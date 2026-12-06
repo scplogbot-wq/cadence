@@ -1,0 +1,177 @@
+use reqwest::Client;
+use serde_json::Value;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::models::{ProviderKind, ResolvedStream, Track};
+
+const RADIO_HOSTS: &[&str] = &[
+    "https://de1.api.radio-browser.info",
+    "https://fi1.api.radio-browser.info",
+    "https://nl1.api.radio-browser.info",
+];
+
+fn epoch_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn parse_station(item: &Value) -> Option<Track> {
+    let uuid = item.get("stationuuid").and_then(|v| v.as_str())?;
+    let name = item.get("name").and_then(|v| v.as_str())?.trim().to_string();
+    let url = item
+        .get("url_resolved")
+        .and_then(|v| v.as_str())
+        .filter(|s| s.starts_with("http"))?
+        .to_string();
+    let tags = item
+        .get("tags")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Live Radio")
+        .split(',')
+        .take(3)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let country = item
+        .get("country")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let bitrate = item.get("bitrate").and_then(|v| v.as_u64()).unwrap_or(128);
+    let codec = item
+        .get("codec")
+        .and_then(|v| v.as_str())
+        .unwrap_or("MP3");
+    let favicon = item
+        .get("favicon")
+        .and_then(|v| v.as_str())
+        .filter(|s| s.starts_with("http"))
+        .unwrap_or("")
+        .to_string();
+
+    Some(Track {
+        id: format!("radio-{uuid}"),
+        title: name,
+        artist: if tags.is_empty() {
+            "24/7 Live Radio".into()
+        } else {
+            tags
+        },
+        album: if country.is_empty() {
+            format!("{codec} {bitrate}k Live")
+        } else {
+            format!("{country} · {codec} {bitrate}k")
+        },
+        duration_ms: 0,
+        artwork_url: favicon,
+        provider: ProviderKind::Radio,
+        source_id: url.clone(),
+        external_url: url,
+        played_at: None,
+        platform: Some("LIVE".into()),
+    })
+}
+
+async fn query_radio_endpoint(client: &Client, path: &str) -> Result<Vec<Track>, String> {
+    let mut last_err = String::from("Radio-Browser mirrors unreachable");
+    for host in RADIO_HOSTS {
+        let url = format!("{host}{path}");
+        match client
+            .get(&url)
+            .header("User-Agent", "Cadence/1.0 (Desktop Music Player)")
+            .header("Accept", "application/json")
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(items) = resp.json::<Vec<Value>>().await {
+                    let tracks: Vec<Track> = items
+                        .iter()
+                        .filter(|s| s.get("hls").and_then(|v| v.as_i64()).unwrap_or(0) == 0)
+                        .filter_map(parse_station)
+                        .collect();
+                    if !tracks.is_empty() {
+                        return Ok(tracks);
+                    }
+                }
+            }
+            Ok(resp) => last_err = format!("Radio HTTP {}", resp.status().as_u16()),
+            Err(e) => last_err = format!("Radio error: {e}"),
+        }
+    }
+    Err(last_err)
+}
+
+pub async fn search(client: &Client, query: &str, limit: usize) -> Result<Vec<Track>, String> {
+    let enc: String = url::form_urlencoded::byte_serialize(query.trim().as_bytes()).collect();
+    let by_tag = format!(
+        "/json/stations/search?tag={enc}&order=clickcount&reverse=true&hidebroken=true&limit={limit}"
+    );
+    if let Ok(list) = query_radio_endpoint(client, &by_tag).await {
+        if !list.is_empty() {
+            return Ok(list);
+        }
+    }
+    let by_name = format!(
+        "/json/stations/search?name={enc}&order=clickcount&reverse=true&hidebroken=true&limit={limit}"
+    );
+    query_radio_endpoint(client, &by_name).await
+}
+
+pub async fn fetch_featured_stations(client: &Client, limit: usize) -> Result<Vec<Track>, String> {
+    let path = format!(
+        "/json/stations/search?tag=lofi,synthwave,jazz,chillout,electronic,classical&order=clickcount&reverse=true&hidebroken=true&limit={limit}"
+    );
+    if let Ok(list) = query_radio_endpoint(client, &path).await {
+        if !list.is_empty() {
+            return Ok(list);
+        }
+    }
+    let fallback = format!("/json/stations/topclick/{limit}?hidebroken=true");
+    query_radio_endpoint(client, &fallback).await
+}
+
+pub async fn resolve_audio_stream(
+    client: &Client,
+    stream_url: &str,
+) -> Result<ResolvedStream, String> {
+    if !stream_url.starts_with("http") {
+        return Err("Invalid radio stream URL".into());
+    }
+    let resp = client
+        .get(stream_url)
+        .header("User-Agent", "Cadence/1.0")
+        .send()
+        .await
+        .map_err(|e| format!("Radio station unreachable: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Radio station HTTP {}", resp.status().as_u16()));
+    }
+    let ct = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("audio/mpeg")
+        .split(';')
+        .next()
+        .unwrap_or("audio/mpeg")
+        .trim()
+        .to_string();
+    let is_hls = ct.contains("mpegurl") || stream_url.contains(".m3u8");
+
+    Ok(ResolvedStream {
+        url: resp.url().to_string(),
+        mime_type: ct,
+        bitrate: 128_000,
+        is_hls,
+        quality_label: "Live Radio · Stream".into(),
+        user_agent: "Cadence/1.0".into(),
+        referer: None,
+        auth_header: None,
+        provider: ProviderKind::Radio,
+        cached_at_epoch: epoch_now(),
+    })
+}

@@ -1,0 +1,45 @@
+# Cadence
+
+Zero-Python standalone Windows desktop music player built with **Tauri v2**, **Rust**, **Edge WebView2**, **React 19**, **TypeScript**, **Web Audio API**, **`hls.js`**, and **WebGL2** audio-reactive shaders.
+
+## Features
+
+- **Pure-Rust Multi-Provider Audio Engine & Failover:** Streams full-length tracks across **YouTube Music**, **SoundCloud (HLS proxy + `hls.js`)**, **JioSaavn (DES-ECB 320/160/96 kbps)**, **Audius (320 kbps MP3)**, **Deezer**, **Jamendo**, **Archive.org**, and **24/7 Live Radio (Radio-Browser)** with automatic provider fallback and a live Source Switcher.
+- **`stats.fm` & Account Linking Hub:** Link public or token-authenticated `stats.fm` profiles (Top Tracks, Recently Played, Artists, Albums, Global Charts), SoundCloud profiles (Likes, Uploads, Playlists), Spotify links/tokens, YouTube Music sessions/custom Invidious instances, Audius handles, Jamendo keys, and ListenBrainz feeds.
+- **Universal Playlist Importer:** Import playlists and albums directly from Spotify, YouTube Music, YouTube, SoundCloud sets/profiles, and Deezer URLs.
+- **Auto-Radio & Live Synced Lyrics:** YouTube Music `Up Next` automatic radio queuing and live time-synced lyrics via LRCLIB (click any lyric line to seek).
+- **Zero-Sharp-Edge Glass UI & 12 WebGL2 Shaders:** 12 curated theme worlds (including cover-art adaptive **Chameleon** theming), 12 single-context GLSL ES 3.00 shaders driven by 64 FFT frequency bins, 10-band parametric EQ, and Apple-style interruptible spring gestures.
+
+## Tech Stack
+
+- **Backend (`src-tauri/`):** Rust, Tauri v2, Tokio, Reqwest (`native-tls`), Axum loopback HTTP Range + HLS CORS proxy.
+- **Frontend (`src/`):** React 19, TypeScript, Vite 6, `hls.js`, WebGL2, Web Audio `BiquadFilterNode` + `AnalyserNode`.
+
+## Development & Build
+
+### Prerequisites
+
+- Node.js 20+ (and npm)
+- Rust toolchain (`rustup`)
+- On Windows without MSVC: `x86_64-pc-windows-gnu` target + MinGW-W64 GCC/UCRT + Edge WebView2 Runtime
+
+### Frontend Dev / Build
+
+```bash
+npm install
+npm run build
+```
+
+### Desktop Run & Release Binary
+
+```bash
+cd src-tauri
+cargo test
+cargo build --release --features custom-protocol
+```
+
+> **Windows MinGW / Low-Memory Tip:** If building with `x86_64-pc-windows-gnu`, create `src-tauri/.cargo/config.toml` with `jobs = 2`, `target = "x86_64-pc-windows-gnu"`, and a space-free `target-dir` outside OneDrive paths so `windres` handles include directories cleanly.
+
+## License
+
+MIT

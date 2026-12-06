@@ -1,0 +1,336 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderKind {
+    Youtube,
+    Soundcloud,
+    Audius,
+    Jiosaavn,
+    Deezer,
+    Radio,
+    Jamendo,
+    Archive,
+    Spotify,
+    StatsFm,
+    ListenBrainz,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Track {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration_ms: u64,
+    pub artwork_url: String,
+    pub provider: ProviderKind,
+    pub source_id: String,
+    pub external_url: String,
+    pub played_at: Option<String>,
+    pub platform: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaybackStream {
+    pub proxy_url: String,
+    pub mime_type: String,
+    pub bitrate: u32,
+    pub is_hls: bool,
+    pub quality_label: String,
+    pub resolved_provider: ProviderKind,
+    pub title: String,
+    pub artist: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedStream {
+    pub url: String,
+    pub mime_type: String,
+    pub bitrate: u32,
+    pub is_hls: bool,
+    pub quality_label: String,
+    pub user_agent: String,
+    pub referer: Option<String>,
+    pub auth_header: Option<String>,
+    pub provider: ProviderKind,
+    pub cached_at_epoch: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportedPlaylist {
+    pub name: String,
+    pub source: String,
+    pub artwork_url: String,
+    pub tracks: Vec<Track>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SoundCloudLibrary {
+    pub username: String,
+    pub permalink: String,
+    pub avatar_url: String,
+    pub followers: u64,
+    pub likes: Vec<Track>,
+    pub tracks: Vec<Track>,
+    pub playlists: Vec<ImportedPlaylist>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudiusLibrary {
+    pub handle: String,
+    pub name: String,
+    pub avatar_url: String,
+    pub followers: u64,
+    pub favorites: Vec<Track>,
+    pub tracks: Vec<Track>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeedShelf {
+    pub title: String,
+    pub tracks: Vec<Track>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YouTubeHomeFeed {
+    pub shelves: Vec<FeedShelf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LyricsData {
+    pub synced_lyrics: Option<String>,
+    pub plain_lyrics: Option<String>,
+    pub instrumental: bool,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderHealth {
+    pub id: String,
+    pub name: String,
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatsFmProfile {
+    pub id: String,
+    pub custom_id: String,
+    pub display_name: String,
+    pub image: Option<String>,
+    pub is_plus: bool,
+    pub bio: Option<String>,
+    pub privacy_summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatsFmSummary {
+    pub count: u64,
+    pub duration_ms: u64,
+    pub avg_track_ms: u64,
+    pub range: String,
+    pub privacy_restricted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatsFmRecentItem {
+    pub end_time: String,
+    pub platform: String,
+    pub track: Track,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatsFmTopTrack {
+    pub position: u32,
+    pub streams: u64,
+    pub played_ms: u64,
+    pub track: Track,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatsFmTopArtist {
+    pub position: u32,
+    pub streams: u64,
+    pub played_ms: u64,
+    pub name: String,
+    pub image: Option<String>,
+    pub genres: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatsFmTopAlbum {
+    pub position: u32,
+    pub streams: u64,
+    pub played_ms: u64,
+    pub name: String,
+    pub artist: String,
+    pub image: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StatsFmDashboard {
+    pub profile: StatsFmProfile,
+    pub currently_playing: Option<Track>,
+    pub summary: StatsFmSummary,
+    pub recent: Vec<StatsFmRecentItem>,
+    pub top_tracks: Vec<StatsFmTopTrack>,
+    pub top_artists: Vec<StatsFmTopArtist>,
+    pub top_albums: Vec<StatsFmTopAlbum>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Playlist {
+    pub id: String,
+    pub name: String,
+    pub created_at: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub artwork_url: String,
+    pub tracks: Vec<Track>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LinkedAccounts {
+    pub soundcloud_handle: String,
+    pub soundcloud_token: String,
+    pub soundcloud_client_id: String,
+    pub spotify_token: String,
+    pub youtube_cookie: String,
+    pub youtube_po_token: String,
+    pub invidious_instance: String,
+    pub audius_handle: String,
+    pub jamendo_client_id: String,
+    pub listenbrainz_user: String,
+    pub provider_order: Vec<String>,
+    pub disabled_providers: Vec<String>,
+    pub auto_radio: bool,
+}
+
+impl Default for LinkedAccounts {
+    fn default() -> Self {
+        Self {
+            soundcloud_handle: String::new(),
+            soundcloud_token: String::new(),
+            soundcloud_client_id: String::new(),
+            spotify_token: String::new(),
+            youtube_cookie: String::new(),
+            youtube_po_token: String::new(),
+            invidious_instance: String::new(),
+            audius_handle: String::new(),
+            jamendo_client_id: String::new(),
+            listenbrainz_user: String::new(),
+            provider_order: vec![
+                "youtube".into(),
+                "soundcloud".into(),
+                "jiosaavn".into(),
+                "audius".into(),
+                "jamendo".into(),
+                "archive".into(),
+            ],
+            disabled_providers: Vec::new(),
+            auto_radio: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShaderConfig {
+    pub id: String,
+    pub reactivity: f32,
+    pub speed: f32,
+    pub frost: u32,
+    pub calm: f32,
+    pub paused: bool,
+}
+
+impl Default for ShaderConfig {
+    fn default() -> Self {
+        Self {
+            id: "silk-folds".into(),
+            reactivity: 0.85,
+            speed: 1.0,
+            frost: 24,
+            calm: 0.72,
+            paused: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EqConfig {
+    pub preset: String,
+    pub bands: Vec<f32>,
+    pub enabled: bool,
+}
+
+impl Default for EqConfig {
+    fn default() -> Self {
+        Self {
+            preset: "Flat".into(),
+            bands: vec![0.0; 10],
+            enabled: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PersistedState {
+    pub theme_id: String,
+    pub shader: ShaderConfig,
+    pub eq: EqConfig,
+    pub volume: f32,
+    pub muted: bool,
+    pub shuffle: bool,
+    pub repeat: String,
+    pub statsfm_handle: String,
+    pub statsfm_token: String,
+    pub accounts: LinkedAccounts,
+    pub favorites: Vec<Track>,
+    pub playlists: Vec<Playlist>,
+    pub recent_searches: Vec<String>,
+}
+
+impl Default for PersistedState {
+    fn default() -> Self {
+        Self {
+            theme_id: "obsidian-ember".into(),
+            shader: ShaderConfig::default(),
+            eq: EqConfig::default(),
+            volume: 0.85,
+            muted: false,
+            shuffle: false,
+            repeat: "off".into(),
+            statsfm_handle: String::new(),
+            statsfm_token: String::new(),
+            accounts: LinkedAccounts::default(),
+            favorites: Vec::new(),
+            playlists: Vec::new(),
+            recent_searches: Vec::new(),
+        }
+    }
+}

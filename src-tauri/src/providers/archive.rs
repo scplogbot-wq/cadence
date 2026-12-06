@@ -1,0 +1,152 @@
+use reqwest::Client;
+use serde_json::Value;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::models::{ProviderKind, ResolvedStream, Track};
+
+fn epoch_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub async fn search(client: &Client, query: &str, limit: usize) -> Result<Vec<Track>, String> {
+    let clean = query.trim().replace('"', "");
+    if clean.is_empty() {
+        return Ok(Vec::new());
+    }
+    let lucene = format!(
+        "mediatype:audio AND (collection:etree OR collection:audio_music OR collection:opensource_audio) AND NOT collection:inlibrary AND ({clean})"
+    );
+    let enc: String = url::form_urlencoded::byte_serialize(lucene.as_bytes()).collect();
+    let url = format!(
+        "https://archive.org/advancedsearch.php?q={enc}&fl[]=identifier,title,creator&sort[]=downloads+desc&rows={limit}&output=json"
+    );
+
+    let resp = client
+        .get(&url)
+        .header("User-Agent", "Cadence/1.0")
+        .send()
+        .await
+        .map_err(|e| format!("Archive.org search failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Archive.org HTTP {}", resp.status().as_u16()));
+    }
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Archive.org JSON error: {e}"))?;
+    let docs = body
+        .pointer("/response/docs")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut out = Vec::new();
+    for doc in docs {
+        let Some(ident) = doc.get("identifier").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let title = doc
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or(ident)
+            .to_string();
+        let artist = doc
+            .get("creator")
+            .and_then(|v| {
+                v.as_str()
+                    .map(String::from)
+                    .or_else(|| v.as_array().and_then(|a| a.first()).and_then(|x| x.as_str()).map(String::from))
+            })
+            .unwrap_or_else(|| "Internet Archive".into());
+
+        out.push(Track {
+            id: format!("ia-{ident}"),
+            title,
+            artist,
+            album: "Internet Archive".into(),
+            duration_ms: 0,
+            artwork_url: format!("https://archive.org/services/img/{ident}"),
+            provider: ProviderKind::Archive,
+            source_id: ident.to_string(),
+            external_url: format!("https://archive.org/details/{ident}"),
+            played_at: None,
+            platform: None,
+        });
+    }
+    Ok(out)
+}
+
+pub async fn resolve_audio_stream(
+    client: &Client,
+    identifier: &str,
+) -> Result<ResolvedStream, String> {
+    let meta_url = format!("https://archive.org/metadata/{identifier}");
+    let resp = client
+        .get(&meta_url)
+        .header("User-Agent", "Cadence/1.0")
+        .send()
+        .await
+        .map_err(|e| format!("Archive metadata error: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Archive HTTP {}", resp.status().as_u16()));
+    }
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Archive JSON error: {e}"))?;
+    let files = body
+        .get("files")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "Archive item has no audio files".to_string())?;
+
+    for file in files {
+        let Some(name) = file.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let low = name.to_lowercase();
+        if !low.ends_with(".mp3") && !low.ends_with(".ogg") && !low.ends_with(".m4a") {
+            continue;
+        }
+        let encoded_name: String = name
+            .split('/')
+            .map(|seg| url::form_urlencoded::byte_serialize(seg.as_bytes()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("/");
+        let dl = format!("https://archive.org/download/{identifier}/{encoded_name}");
+        if let Ok(probe) = client
+            .get(&dl)
+            .header("User-Agent", "Cadence/1.0")
+            .header("Range", "bytes=0-")
+            .send()
+            .await
+        {
+            let code = probe.status().as_u16();
+            if code == 200 || code == 206 {
+                let mime = if low.ends_with(".ogg") {
+                    "audio/ogg"
+                } else if low.ends_with(".m4a") {
+                    "audio/mp4"
+                } else {
+                    "audio/mpeg"
+                };
+                return Ok(ResolvedStream {
+                    url: probe.url().to_string(),
+                    mime_type: mime.into(),
+                    bitrate: 192_000,
+                    is_hls: false,
+                    quality_label: "Archive.org · Open MP3".into(),
+                    user_agent: "Cadence/1.0".into(),
+                    referer: None,
+                    auth_header: None,
+                    provider: ProviderKind::Archive,
+                    cached_at_epoch: epoch_now(),
+                });
+            }
+        }
+    }
+
+    Err("No open-access MP3 found in Archive.org item".into())
+}

@@ -1,0 +1,93 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-05T22:13:00+07:00",
+  "title": "Design System: Cadence",
+  "extensions": {
+    "colorMeta": {
+      "ember-accent": {
+        "role": "primary",
+        "displayName": "Burnt Amber",
+        "canonical": "#e87a3e",
+        "tonalRamp": ["#2d1206", "#54220c", "#823816", "#b85527", "#e87a3e", "#f09966", "#f7bfa0", "#fde6d8"]
+      },
+      "charcoal-ground": {
+        "role": "neutral",
+        "displayName": "Warm Charcoal",
+        "canonical": "#0c0b0a",
+        "tonalRamp": ["#0c0b0a", "#151311", "#231d18", "#342b23", "#4c4036", "#7a695b", "#bcaea0", "#f6efe7"]
+      },
+      "porcelain-ground": {
+        "role": "neutral",
+        "displayName": "Warm Porcelain",
+        "canonical": "#f6f3ee",
+        "tonalRamp": ["#1b1815", "#3d352e", "#61574e", "#8f8377", "#bfb4a8", "#dfd7cd", "#eee9e1", "#f6f3ee"]
+      }
+    },
+    "typographyMeta": {
+      "display": { "displayName": "View Display", "purpose": "Primary workspace headers" },
+      "headline": { "displayName": "Stage Headline", "purpose": "Fullscreen track titles and profile headings" },
+      "body": { "displayName": "Body Sans", "purpose": "Track rows, subtitles, controls" },
+      "label": { "displayName": "Tabular Mono", "purpose": "Durations, play counts, EQ frequencies" }
+    },
+    "shadows": [
+      { "name": "shadow-sm", "value": "0 6px 20px rgba(0, 0, 0, 0.34)", "purpose": "Floating panels, active pills, and cards" },
+      { "name": "shadow-lg", "value": "0 20px 54px rgba(0, 0, 0, 0.55)", "purpose": "Transport dock, fullscreen artwork, and toast alerts" }
+    ],
+    "motion": [
+      { "name": "spring-settle", "value": "dampingRatio 1.0, response 0.34s", "purpose": "Critically damped UI and sheet transitions" },
+      { "name": "spring-gesture", "value": "dampingRatio 0.82, response 0.36s", "purpose": "Momentum-carrying flick and drag release" }
+    ],
+    "breakpoints": [
+      { "name": "compact", "value": "1000px" }
+    ]
+  },
+  "components": [
+    {
+      "name": "Accent Capsule Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "Primary action capsule with instant pointerdown scale response.",
+      "html": "<button class=\"ds-pill-accent\">Play Top Tracks</button>",
+      "css": ".ds-pill-accent { display: inline-flex; align-items: center; gap: 8px; border: 0; border-radius: 9999px; padding: 9px 16px; background: var(--accent, #e87a3e); color: var(--accent-ink, #160d07); font-weight: 600; font-size: 13px; cursor: pointer; transition: transform 90ms ease-out, filter 120ms ease; } .ds-pill-accent:hover { filter: brightness(1.06); } .ds-pill-accent:active { transform: scale(0.965); }"
+    },
+    {
+      "name": "Search Capsule",
+      "kind": "input",
+      "refersTo": "input-search",
+      "description": "Rounded search field with embedded shortcut indicator.",
+      "html": "<div class=\"ds-search\"><input placeholder=\"Search tracks, artists, or playlist URLs\" /></div>",
+      "css": ".ds-search { display: flex; align-items: center; height: 34px; padding: 0 14px; border-radius: 9999px; background: var(--surface-interactive, #28201b); color: var(--ink, #f6efe7); } .ds-search input { flex: 1; border: 0; outline: none; background: transparent; color: inherit; font-size: 13px; }"
+    },
+    {
+      "name": "Theme Swatch Card",
+      "kind": "card",
+      "refersTo": "card-world",
+      "description": "Soft-edged rounded theme card with concentric dot swatches.",
+      "html": "<button class=\"ds-theme-card\"><div class=\"ds-dots\"><span style=\"background:#0c0b0a\"></span><span style=\"background:#e87a3e\"></span><span style=\"background:#f3d7b6\"></span></div><div>Obsidian Ember</div></button>",
+      "css": ".ds-theme-card { border: 0; text-align: left; padding: 14px; border-radius: 18px; background: var(--surface-raised, #231d18); color: var(--ink, #f6efe7); box-shadow: inset 0 1px 0 rgba(255,255,255,0.12), 0 0 0 1px rgba(255,255,255,0.09); transition: transform 140ms ease-out; } .ds-theme-card:hover { transform: translateY(-2px); } .ds-dots { display: flex; gap: 6px; margin-bottom: 8px; } .ds-dots span { width: 20px; height: 20px; border-radius: 9999px; display: inline-block; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "Tactile Hi-Fi Studio & Reactive Glass Shell",
+    "overview": "Cadence treats desktop music playback as a warm, concentrically rounded instrument rather than a flat spreadsheet or terminal grid. Twelve curated dark and light Theme Worlds (plus live album-art Chameleon color extraction) sit over a single shared WebGL2 canvas running 12 audio-reactive GLSL ES 3.00 shaders.",
+    "keyCharacteristics": [
+      "Zero sharp edges across every container, tile, row, and button",
+      "No 1px horizontal dividers; scroll lists feather via gradient alpha masks",
+      "Instant pointerdown feedback and exponential momentum projection"
+    ],
+    "rules": [
+      { "name": "The Calm-Zone Contrast Rule", "body": "Shaders attenuate behind reading islands and open to full intensity inside the Fullscreen Experience Stage.", "section": "colors" },
+      { "name": "The Single-Frost Rule", "body": "Never layer one light translucent surface directly atop another translucent surface without a solid contrast step.", "section": "elevation" }
+    ],
+    "dos": [
+      "Do keep all corner radii concentric (28px / 24px / 18px / 14px / 9999px).",
+      "Do clamp dynamic Chameleon album-art accents to maintain >= 4.5:1 contrast.",
+      "Do preserve prefers-reduced-motion and prefers-reduced-transparency fallbacks plus explicit shader pause."
+    ],
+    "donts": [
+      "Don't add 1px horizontal rules between track rows or headers — use subtle fill steps and scroll alpha masks.",
+      "Don't use gradient text, eyebrows/kickers above headings, or emoji glyphs as UI icons.",
+      "Don't open multiple WebGL contexts; all 12 shaders share one single GPU context."
+    ]
+  }
+}
