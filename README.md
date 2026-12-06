@@ -1,4 +1,6 @@
 # Cadence
+https://kindly-ferry-xahhy.ship.place/
+
 
 Zero-Python standalone Windows desktop music player built with **Tauri v2**, **Rust**, **Edge WebView2**, **React 19**, **TypeScript**, **Web Audio API**, **`hls.js`**, and **WebGL2** audio-reactive shaders.
 
