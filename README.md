@@ -47,4 +47,4 @@ MIT
 
 Zero-Python standalone Windows desktop music player built with **Tauri v2**, **Rust**, **Edge WebView2**, **React 19**, **TypeScript**, **Web Audio API**, **`hls.js`**, and **WebGL2** audio-reactive shaders.
 
-The public project site is maintained under [`website/`](./website/) and deploys to GitHub Pages when merged to `main`.
+The public project site is maintained under [`website/`](./website/) and can be deployed directly to Vercel without a GitHub Pages integration.

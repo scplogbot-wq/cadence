@@ -1,20 +1,24 @@
 # Cadence website
 
-A standalone, responsive GitHub Pages landing page for Cadence. It lives in `website/` so it does not get mixed into the desktop app's Vite entry point.
+A standalone static landing page in `website/`, separate from the desktop app frontend.
 
-## What is included
+## Included
 
-- Four scrollable scenes with pointer-reactive glass artwork and three keyboard-accessible visual modes (keys `1`–`3`).
-- A compact audio dock that loads Creo's official **“Flow”** YouTube video after the visitor presses play. The site embeds the official video instead of redistributing the audio file.
-- The Windows setup file supplied by the project owner at `website/downloads/Cadence-1.2-Setup.exe`.
-- A GitHub Actions workflow that deploys the static `website/` folder to GitHub Pages after changes land on `main`.
+- Four scrollable scenes with pointer-responsive visuals and three switchable modes (`1`–`3`).
+- A user-initiated embed of Creo's official “Flow” video. The site does not redistribute the audio.
+- The supplied installer, `downloads/Cadence-1.2-Setup.exe`.
+- Local Figtree and JetBrains Mono fonts.
 
-## Publish
+## Deploy without GitHub Pages
 
-Merge the website change to `main`. In the repository's **Settings → Pages**, select **GitHub Actions** as the Pages source if it is not already selected. The workflow then publishes the project site at `https://scplogbot-wq.github.io/cadence/`.
+Deploy this directory directly with Vercel's CLI. Sign in to Vercel once, then run from this folder:
 
-The download link is a relative path within the published site, so it serves the bundled setup file from the same GitHub Pages origin.
+```powershell
+npx vercel deploy --prod
+```
+
+When prompted, create a new Vercel project and keep this folder as the project root. This uploads the static site directly; it does not need a GitHub integration. Vercel will return a public `*.vercel.app` URL. The local download link works from that URL as well.
 
 ## Installer provenance
 
-The setup executable is copied from the project owner's Downloads folder. Its local filename is `Cadence-1.2-Setup.exe` (4,157,188 bytes; SHA-256 `77C802252945E921A9BC6677D9F13CAFF02D88AD14946771DDFFA9A3EC7F54A9`). Windows file metadata reports product/file version `2.0.0`; the site therefore describes it as the Windows setup and does not promise a semantic version.
+The supplied file's local filename is `Cadence-1.2-Setup.exe` (4,157,188 bytes; SHA-256 `77C802252945E921A9BC6677D9F13CAFF02D88AD14946771DDFFA9A3EC7F54A9`). Its Windows metadata reports product/file version `2.0.0`; the requested filename is preserved.
