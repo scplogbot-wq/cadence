@@ -1,7 +1,7 @@
-use once_cell::sync::Lazy;
 use regex::Regex;
 use reqwest::Client;
 use serde_json::Value;
+use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
 
@@ -12,12 +12,12 @@ use crate::models::{
 const UA_WEB: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36";
 
-static CLIENT_ID: Lazy<RwLock<Option<String>>> = Lazy::new(|| RwLock::new(None));
-static SCRIPT_RE: Lazy<Regex> = Lazy::new(|| {
+static CLIENT_ID: LazyLock<RwLock<Option<String>>> = LazyLock::new(|| RwLock::new(None));
+static SCRIPT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"src="(https://a-v2\.sndcdn\.com/assets/[^"]+\.js)""#).expect("regex")
 });
-static ID_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r#"client_id:"([a-zA-Z0-9]{32})""#).expect("regex"));
+static ID_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"client_id:"([a-zA-Z0-9]{32})""#).expect("regex"));
 
 fn epoch_now() -> u64 {
     SystemTime::now()
@@ -52,34 +52,65 @@ pub async fn get_client_id(
         }
     }
 
-    let html = client
-        .get("https://soundcloud.com")
-        .header("User-Agent", UA_WEB)
-        .send()
-        .await
-        .map_err(|e| format!("SoundCloud home failed: {e}"))?
-        .text()
-        .await
-        .map_err(|e| format!("SoundCloud HTML error: {e}"))?;
+    let html = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        client.get("https://soundcloud.com").header("User-Agent", UA_WEB).send(),
+    )
+    .await
+    .map_err(|_| "SoundCloud home timed out".to_string())?
+    .map_err(|e| format!("SoundCloud home failed: {e}"))?
+    .text()
+    .await
+    .map_err(|e| format!("SoundCloud HTML error: {e}"))?;
 
     let script_urls: Vec<String> = SCRIPT_RE
         .captures_iter(&html)
         .map(|c| c[1].to_string())
         .collect();
 
-    for script_url in script_urls.into_iter().rev().take(8) {
-        if let Ok(resp) = client.get(&script_url).header("User-Agent", UA_WEB).send().await {
-            if let Ok(js) = resp.text().await {
-                if let Some(cap) = ID_RE.captures(&js) {
-                    let cid = cap[1].to_string();
-                    *CLIENT_ID.write().await = Some(cid.clone());
-                    return Ok(cid);
-                }
-            }
+    // Fetch last 6 asset bundles concurrently and return immediately on first client_id hit
+    let mut set = tokio::task::JoinSet::new();
+    for script_url in script_urls.into_iter().rev().take(6) {
+        let c = client.clone();
+        set.spawn(async move {
+            let resp = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                c.get(&script_url).header("User-Agent", UA_WEB).send(),
+            )
+            .await
+            .ok()?
+            .ok()?;
+            let js = tokio::time::timeout(std::time::Duration::from_secs(3), resp.text())
+                .await
+                .ok()?
+                .ok()?;
+            ID_RE.captures(&js).map(|cap| cap[1].to_string())
+        });
+    }
+
+    while let Some(joined) = set.join_next().await {
+        if let Ok(Some(cid)) = joined {
+            set.abort_all();
+            *CLIENT_ID.write().await = Some(cid.clone());
+            return Ok(cid);
         }
     }
 
     Err("Could not extract SoundCloud client_id".into())
+}
+
+pub async fn warm_client_id(client: &Client, accounts: &LinkedAccounts) {
+    let _ = get_client_id(client, accounts, false).await;
+}
+
+fn normalize_sc_art(raw: &str, is_avatar: bool) -> String {
+    if raw.is_empty() || raw.contains("default_avatar") {
+        return String::new();
+    }
+    if is_avatar {
+        return raw.to_string();
+    }
+    raw.replace("-large", "-t200x200")
 }
 
 fn parse_track_item(item: &Value) -> Option<Track> {
@@ -100,8 +131,15 @@ fn parse_track_item(item: &Value) -> Option<Track> {
     let art = item
         .get("artwork_url")
         .and_then(|v| v.as_str())
-        .or_else(|| item.pointer("/user/avatar_url").and_then(|v| v.as_str()))
-        .map(|s| s.replace("-large", "-t500x500"))
+        .filter(|s| !s.is_empty())
+        .map(|s| normalize_sc_art(s, false))
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            item.pointer("/user/avatar_url")
+                .and_then(|v| v.as_str())
+                .map(|s| normalize_sc_art(s, true))
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or_default();
     let permalink = item
         .get("permalink_url")
@@ -125,20 +163,9 @@ fn parse_track_item(item: &Value) -> Option<Track> {
     })
 }
 
-pub async fn search(
-    client: &Client,
-    query: &str,
-    limit: usize,
-    accounts: &LinkedAccounts,
-) -> Result<Vec<Track>, String> {
-    let cid = get_client_id(client, accounts, false).await?;
-    let encoded: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
-    let url = format!(
-        "https://api-v2.soundcloud.com/search/tracks?q={encoded}&client_id={cid}&limit={limit}"
-    );
-
+fn sc_request(client: &Client, url: &str, accounts: &LinkedAccounts) -> reqwest::RequestBuilder {
     let mut req = client
-        .get(&url)
+        .get(url)
         .header("User-Agent", UA_WEB)
         .header("Origin", "https://soundcloud.com")
         .header("Referer", "https://soundcloud.com/")
@@ -146,27 +173,48 @@ pub async fn search(
     if let Some(auth) = auth_header(accounts) {
         req = req.header("Authorization", auth);
     }
+    req
+}
 
-    let mut res = req
+/// Sends a SoundCloud API v2 GET request with automatic 401 client_id refresh and retry.
+async fn sc_get_with_refresh<F>(
+    client: &Client,
+    accounts: &LinkedAccounts,
+    build_url: F,
+) -> Result<(reqwest::Response, String), String>
+where
+    F: Fn(&str) -> String,
+{
+    let cid = get_client_id(client, accounts, false).await?;
+    let url = build_url(&cid);
+    let res = sc_request(client, &url, accounts)
         .send()
         .await
-        .map_err(|e| format!("SoundCloud search failed: {e}"))?;
+        .map_err(|e| format!("SoundCloud request failed: {e}"))?;
 
-    if res.status().as_u16() == 401 {
+    if res.status().as_u16() == 401 && accounts.soundcloud_client_id.trim().is_empty() {
         let fresh = get_client_id(client, accounts, true).await?;
-        let retry_url = format!(
-            "https://api-v2.soundcloud.com/search/tracks?q={encoded}&client_id={fresh}&limit={limit}"
-        );
-        res = client
-            .get(&retry_url)
-            .header("User-Agent", UA_WEB)
-            .header("Origin", "https://soundcloud.com")
-            .header("Referer", "https://soundcloud.com/")
-            .header("Accept", "application/json")
+        let retry_url = build_url(&fresh);
+        let retry_res = sc_request(client, &retry_url, accounts)
             .send()
             .await
             .map_err(|e| format!("SoundCloud retry failed: {e}"))?;
+        return Ok((retry_res, fresh));
     }
+    Ok((res, cid))
+}
+
+pub async fn search(
+    client: &Client,
+    query: &str,
+    limit: usize,
+    accounts: &LinkedAccounts,
+) -> Result<Vec<Track>, String> {
+    let encoded: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
+    let (res, _) = sc_get_with_refresh(client, accounts, |cid| {
+        format!("https://api-v2.soundcloud.com/search/tracks?q={encoded}&client_id={cid}&limit={limit}")
+    })
+    .await?;
 
     if !res.status().is_success() {
         return Err(format!("SoundCloud HTTP {}", res.status().as_u16()));
@@ -204,25 +252,14 @@ pub async fn resolve_audio_stream(
     source_id: &str,
     accounts: &LinkedAccounts,
 ) -> Result<ResolvedStream, String> {
-    let cid = get_client_id(client, accounts, false).await?;
     let track_id = source_id
         .trim_start_matches("id:")
         .trim_start_matches("sc-");
 
-    let meta_url = format!("https://api-v2.soundcloud.com/tracks/{track_id}?client_id={cid}");
-    let mut meta_req = client
-        .get(&meta_url)
-        .header("User-Agent", UA_WEB)
-        .header("Origin", "https://soundcloud.com")
-        .header("Referer", "https://soundcloud.com/");
-    if let Some(auth) = auth_header(accounts) {
-        meta_req = meta_req.header("Authorization", auth);
-    }
-
-    let meta_resp = meta_req
-        .send()
-        .await
-        .map_err(|e| format!("SoundCloud meta failed: {e}"))?;
+    let (meta_resp, cid) = sc_get_with_refresh(client, accounts, |c| {
+        format!("https://api-v2.soundcloud.com/tracks/{track_id}?client_id={c}")
+    })
+    .await?;
     if !meta_resp.status().is_success() {
         return Err(format!(
             "SoundCloud track HTTP {}",
@@ -322,7 +359,13 @@ pub async fn resolve_audio_stream(
             {
                 if m3u_resp.status().is_success() {
                     if let Ok(m3u_txt) = m3u_resp.text().await {
-                        if m3u_txt.contains("#EXTM3U") && m3u_txt.contains("http") {
+                        let has_segment = m3u_txt
+                            .lines()
+                            .any(|l| {
+                                let t = l.trim();
+                                !t.is_empty() && !t.starts_with('#')
+                            });
+                        if m3u_txt.contains("#EXTM3U") && has_segment {
                             let is_aac = mime.contains("mp4");
                             return Ok(ResolvedStream {
                                 url: stream_url.to_string(),
@@ -345,17 +388,20 @@ pub async fn resolve_audio_stream(
                 }
             }
         } else {
-            // Verify direct progressive stream responds 200/206
+            // Verify direct progressive stream responds 200/206 and drain 2 bytes on 206 for TLS socket reuse
             if let Ok(probe) = client
                 .get(stream_url)
                 .header("User-Agent", UA_WEB)
                 .header("Referer", "https://soundcloud.com/")
-                .header("Range", "bytes=0-")
+                .header("Range", "bytes=0-1")
                 .send()
                 .await
             {
                 let code = probe.status().as_u16();
                 if code == 200 || code == 206 {
+                    if code == 206 {
+                        let _ = probe.bytes().await;
+                    }
                     return Ok(ResolvedStream {
                         url: stream_url.to_string(),
                         mime_type: "audio/mpeg".into(),
@@ -439,24 +485,12 @@ pub async fn fetch_user_library(
     accounts: &LinkedAccounts,
 ) -> Result<SoundCloudLibrary, String> {
     let profile_url = normalize_sc_profile_url(handle_or_url);
-    let cid = get_client_id(client, accounts, false).await?;
     let enc_url: String = url::form_urlencoded::byte_serialize(profile_url.as_bytes()).collect();
 
-    let resolve_url =
-        format!("https://api-v2.soundcloud.com/resolve?url={enc_url}&client_id={cid}");
-    let mut req = client
-        .get(&resolve_url)
-        .header("User-Agent", UA_WEB)
-        .header("Origin", "https://soundcloud.com")
-        .header("Referer", "https://soundcloud.com/");
-    if let Some(auth) = auth_header(accounts) {
-        req = req.header("Authorization", auth);
-    }
-
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("SoundCloud user resolve failed: {e}"))?;
+    let (resp, cid) = sc_get_with_refresh(client, accounts, |c| {
+        format!("https://api-v2.soundcloud.com/resolve?url={enc_url}&client_id={c}")
+    })
+    .await?;
     if !resp.status().is_success() {
         return Err(format!(
             "SoundCloud user not found (HTTP {})",
@@ -485,7 +519,7 @@ pub async fn fetch_user_library(
     let avatar_url = user
         .get("avatar_url")
         .and_then(|v| v.as_str())
-        .map(|s| s.replace("-large", "-t500x500"))
+        .map(|s| normalize_sc_art(s, true))
         .unwrap_or_default();
     let followers = user
         .get("followers_count")
@@ -500,9 +534,9 @@ pub async fn fetch_user_library(
         format!("https://api-v2.soundcloud.com/users/{uid}/playlists?client_id={cid}&limit=16");
 
     let (likes_res, tracks_res, sets_res) = tokio::join!(
-        client.get(&likes_url).header("User-Agent", UA_WEB).send(),
-        client.get(&tracks_url).header("User-Agent", UA_WEB).send(),
-        client.get(&sets_url).header("User-Agent", UA_WEB).send(),
+        sc_request(client, &likes_url, accounts).send(),
+        sc_request(client, &tracks_url, accounts).send(),
+        sc_request(client, &sets_url, accounts).send(),
     );
 
     let mut likes = Vec::new();
@@ -585,25 +619,13 @@ pub async fn import_playlist_url(
     url: &str,
     accounts: &LinkedAccounts,
 ) -> Result<ImportedPlaylist, String> {
-    let cid = get_client_id(client, accounts, false).await?;
     let clean = url.trim();
     let enc_url: String = url::form_urlencoded::byte_serialize(clean.as_bytes()).collect();
-    let resolve_url =
-        format!("https://api-v2.soundcloud.com/resolve?url={enc_url}&client_id={cid}");
 
-    let mut req = client
-        .get(&resolve_url)
-        .header("User-Agent", UA_WEB)
-        .header("Origin", "https://soundcloud.com")
-        .header("Referer", "https://soundcloud.com/");
-    if let Some(auth) = auth_header(accounts) {
-        req = req.header("Authorization", auth);
-    }
-
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("SoundCloud import failed: {e}"))?;
+    let (resp, cid) = sc_get_with_refresh(client, accounts, |c| {
+        format!("https://api-v2.soundcloud.com/resolve?url={enc_url}&client_id={c}")
+    })
+    .await?;
     if !resp.status().is_success() {
         return Err(format!(
             "SoundCloud URL could not be resolved (HTTP {})",

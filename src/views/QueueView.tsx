@@ -1,16 +1,19 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowDown, ArrowUp, Music, Play, Radio, Sparkles, Trash2 } from "lucide-react";
-import { LyricsData, resolveArtworkUrl, Track } from "../api/bridge";
+import { LyricsData, Track } from "../api/bridge";
+import { AudioEngine } from "../audio/AudioEngine";
+import { ArtworkImg } from "../components/ArtworkImg";
+import { useVirtualWindow } from "../components/TrackList";
 import { formatClock, parseSyncedLyrics, providerLabel } from "../utils/format";
 
 interface QueueViewProps {
+  audio: AudioEngine;
   queue: Track[];
   currentIndex: number;
   history: Track[];
   proxyBase: string;
   autoRadio: boolean;
   autoRadioLoading: boolean;
-  currentTime: number;
   lyrics: LyricsData | null;
   lyricsLoading: boolean;
   onToggleAutoRadio: () => void;
@@ -24,13 +27,13 @@ interface QueueViewProps {
 }
 
 export function QueueView({
+  audio,
   queue,
   currentIndex,
   history,
-  proxyBase,
+  proxyBase: _proxyBase,
   autoRadio,
   autoRadioLoading,
-  currentTime,
   lyrics,
   lyricsLoading,
   onToggleAutoRadio,
@@ -43,17 +46,37 @@ export function QueueView({
   onPlayHistoryTrack,
 }: QueueViewProps) {
   const [tab, setTab] = useState<"upnext" | "lyrics" | "history">("upnext");
+  const [activeLyricIdx, setActiveLyricIdx] = useState(-1);
+  const activeLyricRef = useRef<HTMLButtonElement | null>(null);
+  const queueListRef = useRef<HTMLDivElement | null>(null);
+  const queueWindow = useVirtualWindow(queueListRef, tab === "upnext" ? queue.length : 0);
 
   const syncedLines = useMemo(() => parseSyncedLyrics(lyrics?.syncedLyrics), [lyrics?.syncedLyrics]);
-  const activeLyricIdx = useMemo(() => {
-    if (syncedLines.length === 0) return -1;
-    let active = 0;
-    for (let i = 0; i < syncedLines.length; i++) {
-      if (syncedLines[i].timeSec <= currentTime + 0.15) active = i;
-      else break;
+
+  useEffect(() => {
+    if (tab !== "lyrics") return;
+    const syncLyric = () => {
+      if (syncedLines.length === 0) {
+        setActiveLyricIdx((prev) => (prev === -1 ? prev : -1));
+        return;
+      }
+      const t = audio.getCurrentTime();
+      let active = 0;
+      for (let i = 0; i < syncedLines.length; i++) {
+        if (syncedLines[i].timeSec <= t + 0.15) active = i;
+        else break;
+      }
+      setActiveLyricIdx((prev) => (prev === active ? prev : active));
+    };
+    syncLyric();
+    return audio.subscribeTime(syncLyric);
+  }, [audio, tab, syncedLines]);
+
+  useEffect(() => {
+    if (tab === "lyrics" && activeLyricIdx >= 0) {
+      activeLyricRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
     }
-    return active;
-  }, [syncedLines, currentTime]);
+  }, [tab, activeLyricIdx]);
 
   return (
     <div>
@@ -130,19 +153,42 @@ export function QueueView({
               </div>
             </div>
           ) : (
-            <div className="track-list" style={{ marginBottom: 26 }}>
-              {queue.map((track, idx) => {
+            <div
+              ref={queueListRef}
+              className="track-list"
+              role="list"
+              style={{
+                marginBottom: 26,
+                ...(queueWindow.padTop > 0 || queueWindow.padBottom > 0
+                  ? { paddingTop: queueWindow.padTop, paddingBottom: queueWindow.padBottom }
+                  : {}),
+              }}
+            >
+              {(queueWindow.start === 0 && queueWindow.end === queue.length
+                ? queue
+                : queue.slice(queueWindow.start, queueWindow.end)
+              ).map((track, offset) => {
+                const idx = queueWindow.start + offset;
                 const isCurrent = idx === currentIndex;
-                const artSrc = resolveArtworkUrl(track.artworkUrl, proxyBase);
                 return (
                   <div
                     key={`${track.id}-q-${idx}`}
+                    role="listitem"
+                    tabIndex={0}
                     className={`track-row ${isCurrent ? "track-row--active" : ""}`}
                     onClick={() => onPlayQueueIndex(idx)}
+                    onKeyDown={(e) => {
+                      if (e.target !== e.currentTarget) return;
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        onPlayQueueIndex(idx);
+                      }
+                    }}
                   >
                     <div className="track-index">{String(idx + 1).padStart(2, "0")}</div>
                     <div className="track-art">
-                      {artSrc ? <img src={artSrc} alt="" /> : <Music size={16} />}
+                      <ArtworkImg rawUrl={track.artworkUrl} size="thumb" fallback={<Music size={16} />} />
                     </div>
                     <div className="track-primary">
                       <div className="track-title">{track.title}</div>
@@ -211,6 +257,7 @@ export function QueueView({
                 return (
                   <button
                     key={`${line.timeSec}-${i}`}
+                    ref={isActive ? activeLyricRef : undefined}
                     type="button"
                     onClick={() => onSeek(line.timeSec)}
                     style={{
@@ -246,7 +293,9 @@ export function QueueView({
             </pre>
           ) : (
             <div style={{ textAlign: "center", padding: 24, color: "var(--ink-muted)" }}>
-              Play a track to load synced lyrics automatically.
+              {currentIndex >= 0
+                ? "No lyrics found for this track on LRCLIB."
+                : "Play a track to load synced lyrics automatically."}
             </div>
           )}
         </div>
@@ -262,18 +311,26 @@ export function QueueView({
               </div>
             </div>
           ) : (
-            <div className="track-list">
-              {history.map((track, idx) => {
-                const histArtSrc = resolveArtworkUrl(track.artworkUrl, proxyBase);
-                return (
+            <div className="track-list" role="list">
+              {history.map((track, idx) => (
                   <div
                     key={`${track.id}-hist-${idx}`}
+                    role="listitem"
+                    tabIndex={0}
                     className="track-row"
                     onClick={() => onPlayHistoryTrack(track)}
+                    onKeyDown={(e) => {
+                      if (e.target !== e.currentTarget) return;
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        onPlayHistoryTrack(track);
+                      }
+                    }}
                   >
                     <div className="track-index">{String(idx + 1).padStart(2, "0")}</div>
                     <div className="track-art">
-                      {histArtSrc ? <img src={histArtSrc} alt="" /> : <Music size={16} />}
+                      <ArtworkImg rawUrl={track.artworkUrl} size="thumb" fallback={<Music size={16} />} />
                     </div>
                     <div className="track-primary">
                       <div className="track-title">{track.title}</div>
@@ -283,14 +340,18 @@ export function QueueView({
                     <div className="track-row-right">
                       <span className="provider-pill">{providerLabel(track.provider)}</span>
                     </div>
-                    <div className="track-actions">
-                      <button type="button" className="icon-circle" aria-label="Replay track">
+                    <div className="track-actions" onClick={(e) => e.stopPropagation()}>
+                      <button
+                        type="button"
+                        className="icon-circle"
+                        aria-label={`Replay ${track.title}`}
+                        onClick={() => onPlayHistoryTrack(track)}
+                      >
                         <Play size={14} />
                       </button>
                     </div>
                   </div>
-                );
-              })}
+              ))}
             </div>
           )}
         </>

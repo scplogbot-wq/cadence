@@ -19,10 +19,17 @@ pub fn normalize_handle(raw: &str) -> String {
     if let Some((first, _)) = s.split_once('?') {
         s = first.to_string();
     }
+    if let Some((first, _)) = s.split_once('#') {
+        s = first.to_string();
+    }
     if let Some((first, _)) = s.split_once('/') {
         s = first.to_string();
     }
     s.trim_start_matches('@').trim().to_string()
+}
+
+fn enc_segment(seg: &str) -> String {
+    url::form_urlencoded::byte_serialize(seg.as_bytes()).collect()
 }
 
 async fn api_get(client: &Client, path: &str, token: Option<&str>) -> Result<Value, (u16, String)> {
@@ -139,6 +146,7 @@ pub async fn fetch_global_charts(client: &Client, limit: usize) -> Result<Vec<Tr
     Ok(items
         .iter()
         .filter_map(|row| row.get("track").map(|t| parse_track_node(t, "sfm-chart", None, None)))
+        .take(limit)
         .collect())
 }
 
@@ -153,7 +161,8 @@ pub async fn fetch_dashboard(
         return Err("Please enter a valid stats.fm username or profile URL.".into());
     }
 
-    let profile_val = api_get(client, &format!("/users/{handle}"), token)
+    let enc_handle = enc_segment(&handle);
+    let profile_val = api_get(client, &format!("/users/{enc_handle}"), token)
         .await
         .map_err(|(code, msg)| {
             if code == StatusCode::NOT_FOUND.as_u16() {
@@ -164,11 +173,15 @@ pub async fn fetch_dashboard(
         })?;
 
     let user_item = profile_val.get("item").unwrap_or(&Value::Null);
+    if user_item.is_null() {
+        return Err(format!("No stats.fm user found for '{handle}'."));
+    }
     let uid = user_item
         .get("id")
         .and_then(|v| v.as_str())
         .unwrap_or(&handle)
         .to_string();
+    let enc_uid = enc_segment(&uid);
     let custom_id = user_item
         .get("customId")
         .and_then(|v| v.as_str())
@@ -197,12 +210,12 @@ pub async fn fetch_dashboard(
         _ => "weeks",
     };
 
-    let cur_path = format!("/users/{uid}/streams/current");
-    let stats_path = format!("/users/{uid}/streams/stats?range={valid_range}");
-    let recent_path = format!("/users/{uid}/streams/recent?limit=40");
-    let tt_path = format!("/users/{uid}/top/tracks?range={valid_range}&limit=40");
-    let ta_path = format!("/users/{uid}/top/artists?range={valid_range}&limit=24");
-    let tal_path = format!("/users/{uid}/top/albums?range={valid_range}&limit=24");
+    let cur_path = format!("/users/{enc_uid}/streams/current");
+    let stats_path = format!("/users/{enc_uid}/streams/stats?range={valid_range}");
+    let recent_path = format!("/users/{enc_uid}/streams/recent?limit=30");
+    let tt_path = format!("/users/{enc_uid}/top/tracks?range={valid_range}&limit=30");
+    let ta_path = format!("/users/{enc_uid}/top/artists?range={valid_range}&limit=20");
+    let tal_path = format!("/users/{enc_uid}/top/albums?range={valid_range}&limit=20");
 
     let (cur_res, stats_res, recent_res, tt_res, ta_res, tal_res) = tokio::join!(
         api_get(client, &cur_path, token),
@@ -296,6 +309,7 @@ pub async fn fetch_dashboard(
                             track,
                         })
                     })
+                    .take(30)
                     .collect()
             })
             .unwrap_or_default(),
@@ -321,6 +335,7 @@ pub async fn fetch_dashboard(
                             track: parse_track_node(t, "sfm-top", None, None),
                         })
                     })
+                    .take(30)
                     .collect()
             })
             .unwrap_or_default(),
@@ -352,6 +367,7 @@ pub async fn fetch_dashboard(
                                 .unwrap_or_default(),
                         })
                     })
+                    .take(20)
                     .collect()
             })
             .unwrap_or_default(),
@@ -383,6 +399,7 @@ pub async fn fetch_dashboard(
                             image: al.get("image").and_then(|v| v.as_str()).map(String::from),
                         })
                     })
+                    .take(20)
                     .collect()
             })
             .unwrap_or_default(),

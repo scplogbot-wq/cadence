@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useState } from "react";
+import { FormEvent, useEffect, useMemo, useState } from "react";
 import {
   Disc3,
   ExternalLink,
@@ -11,10 +11,10 @@ import {
 } from "lucide-react";
 import {
   openStatsFmAuthWindow,
-  resolveArtworkUrl,
   StatsFmDashboard,
   Track,
 } from "../api/bridge";
+import { ArtworkImg } from "../components/ArtworkImg";
 import { TrackList } from "../components/TrackList";
 import { formatClock, formatHoursTotal } from "../utils/format";
 
@@ -93,8 +93,14 @@ export function StatsFmView({
     }
   };
 
-  const topTrackList: Track[] = dashboard ? dashboard.topTracks.map((t) => t.track) : [];
-  const recentTrackList: Track[] = dashboard ? dashboard.recent.map((r) => r.track) : [];
+  const topTrackList = useMemo<Track[]>(
+    () => (dashboard ? dashboard.topTracks.map((t) => t.track) : []),
+    [dashboard],
+  );
+  const recentTrackList = useMemo<Track[]>(
+    () => (dashboard ? dashboard.recent.map((r) => r.track) : []),
+    [dashboard],
+  );
 
   return (
     <div>
@@ -230,14 +236,12 @@ export function StatsFmView({
           >
             <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
               <div className="avatar-squircle" style={{ width: 64, height: 64, borderRadius: 18 }}>
-                {dashboard.profile.image ? (
-                  <img
-                    src={resolveArtworkUrl(dashboard.profile.image, proxyBase)}
-                    alt={dashboard.profile.displayName}
-                  />
-                ) : (
-                  <User size={28} />
-                )}
+                <ArtworkImg
+                  rawUrl={dashboard.profile.image}
+                  size="thumb"
+                  alt={dashboard.profile.displayName}
+                  fallback={<User size={28} />}
+                />
               </div>
 
               <div>
@@ -453,21 +457,35 @@ export function StatsFmView({
             />
           )}
 
-          {activeTab === "artists" && (
-            <div className="card-grid">
-              {dashboard.topArtists.map((art) => {
-                const src =
-                  art.image && proxyBase
-                    ? `${proxyBase}/artwork?url=${encodeURIComponent(art.image)}`
-                    : art.image || "";
-                return (
+          {activeTab === "artists" &&
+            (dashboard.topArtists.length === 0 ? (
+              <div className="empty-capsule">
+                <div style={{ fontWeight: 700, fontSize: 16, marginBottom: 6 }}>
+                  No top artists visible for this window
+                </div>
+                <div style={{ color: "var(--ink-muted)", fontSize: 13 }}>
+                  Try switching to Lifetime or adding a private stats.fm token.
+                </div>
+              </div>
+            ) : (
+              <div className="card-grid">
+                {dashboard.topArtists.map((art) => (
                   <div
                     key={`${art.position}-${art.name}`}
+                    role="button"
+                    tabIndex={0}
                     className="media-card"
                     onClick={() => onSearchArtistOrAlbum(art.name)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        onSearchArtistOrAlbum(art.name);
+                      }
+                    }}
                   >
                     <div className="media-card__art media-card__art--round">
-                      {src ? <img src={src} alt={art.name} loading="lazy" /> : <User size={34} />}
+                      <ArtworkImg rawUrl={art.image} size="card" alt={art.name} fallback={<User size={34} />} />
                     </div>
                     <div className="media-card__title">
                       #{art.position} · {art.name}
@@ -476,26 +494,39 @@ export function StatsFmView({
                       {art.streams} streams · {formatHoursTotal(art.playedMs)}
                     </div>
                   </div>
-                );
-              })}
-            </div>
-          )}
+                ))}
+              </div>
+            ))}
 
-          {activeTab === "albums" && (
-            <div className="card-grid">
-              {dashboard.topAlbums.map((alb) => {
-                const src =
-                  alb.image && proxyBase
-                    ? `${proxyBase}/artwork?url=${encodeURIComponent(alb.image)}`
-                    : alb.image || "";
-                return (
+          {activeTab === "albums" &&
+            (dashboard.topAlbums.length === 0 ? (
+              <div className="empty-capsule">
+                <div style={{ fontWeight: 700, fontSize: 16, marginBottom: 6 }}>
+                  No top albums visible for this window
+                </div>
+                <div style={{ color: "var(--ink-muted)", fontSize: 13 }}>
+                  Try switching to Lifetime or adding a private stats.fm token.
+                </div>
+              </div>
+            ) : (
+              <div className="card-grid">
+                {dashboard.topAlbums.map((alb) => (
                   <div
                     key={`${alb.position}-${alb.name}`}
+                    role="button"
+                    tabIndex={0}
                     className="media-card"
                     onClick={() => onSearchArtistOrAlbum(`${alb.name} ${alb.artist}`.trim())}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        onSearchArtistOrAlbum(`${alb.name} ${alb.artist}`.trim());
+                      }
+                    }}
                   >
                     <div className="media-card__art">
-                      {src ? <img src={src} alt={alb.name} loading="lazy" /> : <Disc3 size={34} />}
+                      <ArtworkImg rawUrl={alb.image} size="card" alt={alb.name} fallback={<Disc3 size={34} />} />
                     </div>
                     <div className="media-card__title">
                       #{alb.position} · {alb.name}
@@ -504,10 +535,9 @@ export function StatsFmView({
                       {alb.artist} · {alb.streams} streams
                     </div>
                   </div>
-                );
-              })}
-            </div>
-          )}
+                ))}
+              </div>
+            ))}
         </div>
       )}
     </div>

@@ -25,10 +25,10 @@ import {
   LinkedAccounts,
   openAuthWindow,
   ProviderHealth,
-  resolveArtworkUrl,
   SoundCloudLibrary,
   Track,
 } from "../api/bridge";
+import { ArtworkImg } from "../components/ArtworkImg";
 import { TrackList } from "../components/TrackList";
 import { providerLabel } from "../utils/format";
 
@@ -38,9 +38,9 @@ interface AccountsViewProps {
   currentTrackId?: string;
   isPlaying: boolean;
   favoriteIds: Set<string>;
-  onUpdateAccounts: (next: LinkedAccounts) => void;
+  onUpdateAccounts: (next: LinkedAccounts) => Promise<void>;
   onImportPlaylistObject: (pl: ImportedPlaylist) => void;
-  onImportUrl: (url: string) => Promise<void>;
+  onImportUrl: (url: string) => Promise<string | null>;
   onQuickSearch: (query: string) => void;
   onPlayTrack: (track: Track, index: number, list: Track[]) => void;
   onAddToQueue: (track: Track) => void;
@@ -105,13 +105,14 @@ export function AccountsView({
 
   const saveDraft = (override?: LinkedAccounts, message = "Saved source settings") => {
     const next = override ?? draft;
-    onUpdateAccounts(next);
+    void onUpdateAccounts(next);
     onToast(message);
   };
 
   const runHealthCheck = async () => {
     setHealthLoading(true);
     try {
+      await onUpdateAccounts(draft);
       const rows = await checkProvidersHealth();
       setHealth(rows);
     } finally {
@@ -123,10 +124,10 @@ export function AccountsView({
     e?.preventDefault();
     const handle = draft.soundcloudHandle.trim();
     if (!handle) return;
-    onUpdateAccounts(draft);
     setScLoading(true);
     setScError(null);
     try {
+      await onUpdateAccounts(draft);
       const lib = await fetchSoundCloudLibrary(handle);
       setScLib(lib);
       onToast(`Linked SoundCloud: ${lib.username}`);
@@ -141,10 +142,10 @@ export function AccountsView({
     e?.preventDefault();
     const handle = draft.audiusHandle.trim();
     if (!handle) return;
-    onUpdateAccounts(draft);
     setAuLoading(true);
     setAuError(null);
     try {
+      await onUpdateAccounts(draft);
       const lib = await fetchAudiusUserLibrary(handle);
       setAuLib(lib);
       onToast(`Linked Audius: ${lib.name}`);
@@ -160,8 +161,8 @@ export function AccountsView({
     if (!spotifyUrl.trim() || spotifyBusy) return;
     setSpotifyBusy(true);
     try {
-      await onImportUrl(spotifyUrl.trim());
-      setSpotifyUrl("");
+      const ok = await onImportUrl(spotifyUrl.trim());
+      if (ok) setSpotifyUrl("");
     } finally {
       setSpotifyBusy(false);
     }
@@ -172,9 +173,9 @@ export function AccountsView({
       onToast("Paste a Spotify access token first, or paste any public Spotify playlist URL above.");
       return;
     }
-    onUpdateAccounts(draft);
     setSpotifyBusy(true);
     try {
+      await onUpdateAccounts(draft);
       const list = await fetchSpotifyUserPlaylists(draft.spotifyToken);
       setSpotifyPlaylists(list);
       onToast(`Loaded ${list.length} playlists from your Spotify account`);
@@ -247,7 +248,7 @@ export function AccountsView({
                     gap: 4,
                     fontSize: 11.5,
                     fontWeight: 700,
-                    color: item.ok ? "var(--accent)" : "#ef4444",
+                    color: item.ok ? "var(--accent)" : "var(--danger)",
                   }}
                 >
                   {item.ok ? <CheckCircle2 size={14} /> : <XCircle size={14} />}
@@ -342,10 +343,10 @@ export function AccountsView({
                 onClick={() => {
                   const next = { ...draft, soundcloudHandle: "monstercat" };
                   setDraft(next);
-                  onUpdateAccounts(next);
                   setScLoading(true);
                   setScError(null);
-                  fetchSoundCloudLibrary("monstercat")
+                  onUpdateAccounts(next)
+                    .then(() => fetchSoundCloudLibrary("monstercat"))
                     .then((lib) => {
                       setScLib(lib);
                       onToast(`Loaded SoundCloud: ${lib.username}`);
@@ -409,11 +410,12 @@ export function AccountsView({
               >
                 <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
                   <div className="avatar-squircle" style={{ width: 52, height: 52, borderRadius: 16 }}>
-                    {scLib.avatarUrl ? (
-                      <img src={resolveArtworkUrl(scLib.avatarUrl, proxyBase)} alt={scLib.username} />
-                    ) : (
-                      <User size={24} />
-                    )}
+                    <ArtworkImg
+                      rawUrl={scLib.avatarUrl}
+                      size="thumb"
+                      alt={scLib.username}
+                      fallback={<User size={24} />}
+                    />
                   </div>
                   <div>
                     <div style={{ fontWeight: 800, fontSize: 18 }}>{scLib.username}</div>
@@ -478,48 +480,55 @@ export function AccountsView({
                 />
               )}
 
-              {scSubTab === "sets" && (
-                <div className="card-grid">
-                  {scLib.playlists.map((pl, idx) => (
-                    <div key={`${pl.name}-${idx}`} className="media-card">
-                      <div
-                        className="media-card__art"
-                        onClick={() => pl.tracks.length && onPlayTrack(pl.tracks[0], 0, pl.tracks)}
-                      >
-                        {pl.artworkUrl ? (
-                          <img src={resolveArtworkUrl(pl.artworkUrl, proxyBase)} alt="" />
-                        ) : (
-                          <Radio size={32} />
-                        )}
-                      </div>
-                      <div className="media-card__title">{pl.name}</div>
-                      <div className="media-card__sub" style={{ marginBottom: 10 }}>
-                        {pl.tracks.length} tracks · SoundCloud
-                      </div>
-                      <div style={{ display: "flex", gap: 6 }}>
-                        <button
-                          type="button"
-                          className="pill-btn pill-btn--accent"
-                          style={{ flex: 1, minHeight: 30, padding: "5px 10px", fontSize: 12 }}
+              {scSubTab === "sets" &&
+                (scLib.playlists.length === 0 ? (
+                  <div className="empty-capsule">
+                    <div style={{ fontWeight: 700, fontSize: 16, marginBottom: 6 }}>
+                      No public SoundCloud playlists found
+                    </div>
+                    <div style={{ color: "var(--ink-muted)", fontSize: 13 }}>
+                      Add a SoundCloud OAuth token above to access private sets.
+                    </div>
+                  </div>
+                ) : (
+                  <div className="card-grid">
+                    {scLib.playlists.map((pl, idx) => (
+                      <div key={`${pl.name}-${idx}`} className="media-card">
+                        <div
+                          className="media-card__art"
                           onClick={() => pl.tracks.length && onPlayTrack(pl.tracks[0], 0, pl.tracks)}
                         >
-                          <Play size={12} fill="currentColor" />
-                          <span>Play</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="pill-btn"
-                          style={{ minHeight: 30, padding: "5px 10px", fontSize: 12 }}
-                          onClick={() => onImportPlaylistObject(pl)}
-                          title="Save to Cadence Playlists"
-                        >
-                          <Download size={12} />
-                        </button>
+                          <ArtworkImg rawUrl={pl.artworkUrl} size="card" alt={pl.name} fallback={<Radio size={32} />} />
+                        </div>
+                        <div className="media-card__title">{pl.name}</div>
+                        <div className="media-card__sub" style={{ marginBottom: 10 }}>
+                          {pl.tracks.length} tracks · SoundCloud
+                        </div>
+                        <div style={{ display: "flex", gap: 6 }}>
+                          <button
+                            type="button"
+                            className="pill-btn pill-btn--accent"
+                            disabled={pl.tracks.length === 0}
+                            style={{ flex: 1, minHeight: 30, padding: "5px 10px", fontSize: 12 }}
+                            onClick={() => pl.tracks.length && onPlayTrack(pl.tracks[0], 0, pl.tracks)}
+                          >
+                            <Play size={12} fill="currentColor" />
+                            <span>Play</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="pill-btn"
+                            style={{ minHeight: 30, padding: "5px 10px", fontSize: 12 }}
+                            onClick={() => onImportPlaylistObject(pl)}
+                            title="Save to Cadence Playlists"
+                          >
+                            <Download size={12} />
+                          </button>
+                        </div>
                       </div>
-                    </div>
-                  ))}
-                </div>
-              )}
+                    ))}
+                  </div>
+                ))}
             </div>
           )}
         </div>
@@ -629,11 +638,7 @@ export function AccountsView({
                 {spotifyPlaylists.map((pl, idx) => (
                   <div key={`${pl.name}-${idx}`} className="media-card">
                     <div className="media-card__art">
-                      {pl.artworkUrl ? (
-                        <img src={resolveArtworkUrl(pl.artworkUrl, proxyBase)} alt="" />
-                      ) : (
-                        <Radio size={30} />
-                      )}
+                      <ArtworkImg rawUrl={pl.artworkUrl} size="card" alt={pl.name} fallback={<Radio size={30} />} />
                     </div>
                     <div className="media-card__title">{pl.name}</div>
                     <div className="media-card__sub" style={{ marginBottom: 8 }}>
@@ -826,7 +831,7 @@ export function AccountsView({
                 <span>{auLoading ? "Loading..." : "Load Audius Profile"}</span>
               </button>
             </div>
-            {auError && <div style={{ fontSize: 12.5, color: "#ef4444" }}>{auError}</div>}
+            {auError && <div style={{ fontSize: 12.5, color: "var(--danger)" }}>{auError}</div>}
             {auLib && (
               <div style={{ marginTop: 8 }}>
                 <div style={{ fontWeight: 700, marginBottom: 8 }}>

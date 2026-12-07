@@ -1,3 +1,4 @@
+import { memo } from "react";
 import {
   Activity,
   Compass,
@@ -8,7 +9,8 @@ import {
   Sliders,
   User,
 } from "lucide-react";
-import { resolveArtworkUrl, StatsFmProfile, Track } from "../api/bridge";
+import { StatsFmProfile, Track } from "../api/bridge";
+import { ArtworkImg } from "./ArtworkImg";
 
 export type NavSection =
   | "discover"
@@ -31,7 +33,7 @@ interface SidebarRailProps {
   proxyBase: string;
 }
 
-export function SidebarRail({
+export const SidebarRail = memo(function SidebarRail({
   active,
   onSelect,
   queueCount,
@@ -40,7 +42,7 @@ export function SidebarRail({
   statsfmProfile,
   statsfmCurrent,
   linkedHandle,
-  proxyBase,
+  proxyBase: _proxyBase,
 }: SidebarRailProps) {
   const items: Array<{ id: NavSection; label: string; icon: typeof Compass; badge?: number }> = [
     { id: "discover", label: "Discover", icon: Compass },
@@ -83,14 +85,12 @@ export function SidebarRail({
         title={linkedHandle ? `stats.fm linked: ${linkedHandle}` : "Link your stats.fm account"}
       >
         <div className="avatar-squircle">
-          {statsfmProfile?.image ? (
-            <img
-              src={resolveArtworkUrl(statsfmProfile.image, proxyBase)}
-              alt={statsfmProfile.displayName}
-            />
-          ) : (
-            <User size={18} />
-          )}
+          <ArtworkImg
+            rawUrl={statsfmProfile?.image}
+            size="thumb"
+            alt={statsfmProfile?.displayName || ""}
+            fallback={<User size={18} />}
+          />
         </div>
         <div className="profile-meta">
           <div className="profile-meta__name">
@@ -107,4 +107,4 @@ export function SidebarRail({
       </button>
     </aside>
   );
-}
+});

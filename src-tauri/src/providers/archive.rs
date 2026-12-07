@@ -12,7 +12,20 @@ fn epoch_now() -> u64 {
 }
 
 pub async fn search(client: &Client, query: &str, limit: usize) -> Result<Vec<Track>, String> {
-    let clean = query.trim().replace('"', "");
+    let clean: String = query
+        .trim()
+        .chars()
+        .map(|c| {
+            if matches!(c, '"' | ':' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '~' | '*' | '?' | '\\' | '!') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     if clean.is_empty() {
         return Ok(Vec::new());
     }
@@ -83,7 +96,8 @@ pub async fn resolve_audio_stream(
     client: &Client,
     identifier: &str,
 ) -> Result<ResolvedStream, String> {
-    let meta_url = format!("https://archive.org/metadata/{identifier}");
+    let enc_id: String = url::form_urlencoded::byte_serialize(identifier.as_bytes()).collect();
+    let meta_url = format!("https://archive.org/metadata/{enc_id}");
     let resp = client
         .get(&meta_url)
         .header("User-Agent", "Cadence/1.0")
@@ -115,16 +129,20 @@ pub async fn resolve_audio_stream(
             .map(|seg| url::form_urlencoded::byte_serialize(seg.as_bytes()).collect::<String>())
             .collect::<Vec<_>>()
             .join("/");
-        let dl = format!("https://archive.org/download/{identifier}/{encoded_name}");
+        let dl = format!("https://archive.org/download/{enc_id}/{encoded_name}");
         if let Ok(probe) = client
             .get(&dl)
             .header("User-Agent", "Cadence/1.0")
-            .header("Range", "bytes=0-")
+            .header("Range", "bytes=0-1")
             .send()
             .await
         {
             let code = probe.status().as_u16();
             if code == 200 || code == 206 {
+                let final_url = probe.url().to_string();
+                if code == 206 {
+                    let _ = probe.bytes().await;
+                }
                 let mime = if low.ends_with(".ogg") {
                     "audio/ogg"
                 } else if low.ends_with(".m4a") {
@@ -133,7 +151,7 @@ pub async fn resolve_audio_stream(
                     "audio/mpeg"
                 };
                 return Ok(ResolvedStream {
-                    url: probe.url().to_string(),
+                    url: final_url,
                     mime_type: mime.into(),
                     bitrate: 192_000,
                     is_hls: false,

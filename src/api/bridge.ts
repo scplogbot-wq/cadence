@@ -189,6 +189,47 @@ export const DEFAULT_LINKED_ACCOUNTS: LinkedAccounts = {
   autoRadio: true,
 };
 
+export type MaterialStyle = "liquid-glass" | "frosted" | "crystal" | "smoked" | "solid";
+export type CornerScale = "soft" | "apple" | "pill";
+export type UiDensity = "comfortable" | "compact";
+export type PerformanceMode = "eco" | "balanced" | "ultra";
+export type BeatMotion = "off" | "subtle" | "pulse" | "bounce";
+export type ArtworkSize = "thumb" | "card" | "stage";
+
+export interface CustomThemePreset {
+  id: string;
+  name: string;
+  polarity: "dark" | "light";
+  accent: string;
+  base: string;
+  secondary: string;
+  defaultShader: string;
+}
+
+export interface AppearanceConfig {
+  material: MaterialStyle;
+  glassClarity: number;
+  specularSheen: number;
+  cornerScale: CornerScale;
+  density: UiDensity;
+  performanceMode: PerformanceMode;
+  beatMotion: BeatMotion;
+  customAccent: string;
+  customThemes: CustomThemePreset[];
+}
+
+export const DEFAULT_APPEARANCE: AppearanceConfig = {
+  material: "liquid-glass",
+  glassClarity: 0.54,
+  specularSheen: 0.90,
+  cornerScale: "apple",
+  density: "comfortable",
+  performanceMode: "balanced",
+  beatMotion: "pulse",
+  customAccent: "",
+  customThemes: [],
+};
+
 export interface ShaderConfig {
   id: string;
   reactivity: number;
@@ -202,11 +243,17 @@ export interface EqConfig {
   preset: string;
   bands: number[];
   enabled: boolean;
+  limiter: boolean;
+  spatialWidth: number;
+  playbackRate: number;
+  preservesPitch: boolean;
+  crossfadeSec: number;
 }
 
 export interface PersistedState {
   themeId: string;
   shader: ShaderConfig;
+  appearance: AppearanceConfig;
   eq: EqConfig;
   volume: number;
   muted: boolean;
@@ -223,17 +270,23 @@ export interface PersistedState {
 export const DEFAULT_PERSISTED_STATE: PersistedState = {
   themeId: "obsidian-ember",
   shader: {
-    id: "silk-folds",
+    id: "liquid-glass",
     reactivity: 0.85,
     speed: 1.0,
-    frost: 24,
-    calm: 0.72,
+    frost: 18,
+    calm: 0.42,
     paused: false,
   },
+  appearance: DEFAULT_APPEARANCE,
   eq: {
     preset: "Flat",
     bands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
     enabled: true,
+    limiter: true,
+    spatialWidth: 0,
+    playbackRate: 1.0,
+    preservesPitch: true,
+    crossfadeSec: 0,
   },
   volume: 0.85,
   muted: false,
@@ -330,12 +383,101 @@ export async function getProxyBaseUrl(): Promise<string> {
   return cachedProxyBase;
 }
 
-export function resolveArtworkUrl(rawUrl: string, proxyBase: string): string {
+/**
+ * Returns a direct HTTPS CDN URL resized for the exact UI slot so Chromium
+ * fetches thumbnails in parallel over HTTP/2+3 and decodes minimal GPU textures.
+ */
+export function resolveArtworkUrl(
+  rawUrl: string,
+  _proxyBase = "",
+  size: ArtworkSize = "thumb",
+): string {
   if (!rawUrl) return "";
-  if (!proxyBase || rawUrl.startsWith(proxyBase) || rawUrl.startsWith("data:")) {
-    return rawUrl;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.includes("default_avatar")) return "";
+  if (trimmed.startsWith("data:")) return trimmed;
+
+  const url = trimmed.startsWith("//")
+    ? `https:${trimmed}`
+    : trimmed.startsWith("http://")
+      ? trimmed.replace("http://", "https://")
+      : trimmed;
+
+  // YouTube Music thumbnails: 120px list / 280px card / 544px stage
+  if (url.includes("googleusercontent.com") || url.includes("yt3.ggpht.com")) {
+    const dim = size === "stage" ? "=w544-h544-l90-rj" : size === "card" ? "=w280-h280-l85-rj" : "=w120-h120-l80-rj";
+    if (/=w\d+-h\d+[^&\s]*/.test(url)) {
+      return url.replace(/=w\d+-h\d+[^&\s]*/, dim);
+    }
+    return url;
   }
-  return `${proxyBase}/artwork?url=${encodeURIComponent(rawUrl)}`;
+
+  // SoundCloud CDN: never upgrade user avatars; use safe compact variants on track covers
+  if (url.includes("sndcdn.com")) {
+    if (url.includes("avatars")) {
+      return url.replace(/-t\d+x\d+/i, "-large");
+    }
+    const target = size === "stage" ? "-t500x500" : size === "card" ? "-t300x300" : "-t200x200";
+    if (/-(large|t\d+x\d+)/i.test(url)) {
+      return url.replace(/-(large|t\d+x\d+)/i, target);
+    }
+    return url;
+  }
+
+  // Spotify / stats.fm covers: 300px (1e02) for list & cards (4.5x less VRAM than 640px b273)
+  if (url.includes("i.scdn.co/image/ab67616d0000b273") && size !== "stage") {
+    return url.replace("ab67616d0000b273", "ab67616d00001e02");
+  }
+
+  // JioSaavn CDN: 150px for list rows, 500px for cards & stage
+  if (url.includes("saavncdn.com") && size === "thumb") {
+    return url.replace("500x500", "150x150");
+  }
+
+  // Audius nodes: 150px for list rows, 480px for cards & stage
+  if (size === "thumb" && url.includes("480x480")) {
+    return url.replace("480x480", "150x150");
+  }
+
+  return url;
+}
+
+/**
+ * Computes a guaranteed-safe fallback URL when an upgraded CDN image variant returns 404.
+ */
+export function resolveArtworkFallbackUrl(failedUrl: string, originalRaw: string): string {
+  if (failedUrl.includes("sndcdn.com") && /-t\d+x\d+/i.test(failedUrl)) {
+    return failedUrl.replace(/-t\d+x\d+/i, "-large");
+  }
+  if (failedUrl.includes("ab67616d00001e02")) {
+    return failedUrl.replace("ab67616d00001e02", "ab67616d0000b273");
+  }
+  if (failedUrl.includes("150x150") && originalRaw.includes("480x480")) {
+    return originalRaw;
+  }
+  if (originalRaw && !originalRaw.includes("default_avatar")) {
+    const normalized = originalRaw.trim().startsWith("//")
+      ? `https:${originalRaw.trim()}`
+      : originalRaw.trim().startsWith("http://")
+        ? originalRaw.trim().replace("http://", "https://")
+        : originalRaw.trim();
+    if (normalized && normalized !== failedUrl) {
+      return normalized;
+    }
+  }
+  return "";
+}
+
+/**
+ * Localhost CORS-proxied artwork URL strictly for Chameleon <canvas> pixel extraction.
+ */
+export function resolveCorsArtworkUrl(rawUrl: string, proxyBase: string): string {
+  const direct = resolveArtworkUrl(rawUrl, "", "thumb");
+  if (!direct) return "";
+  if (!proxyBase || direct.startsWith(proxyBase) || direct.startsWith("data:")) {
+    return direct;
+  }
+  return `${proxyBase}/artwork?url=${encodeURIComponent(direct)}`;
 }
 
 export async function loadPersistedState(): Promise<PersistedState> {
@@ -347,6 +489,9 @@ export async function loadPersistedState(): Promise<PersistedState> {
         return {
           ...DEFAULT_PERSISTED_STATE,
           ...parsed,
+          shader: { ...DEFAULT_PERSISTED_STATE.shader, ...(parsed.shader ?? {}) },
+          appearance: { ...DEFAULT_APPEARANCE, ...(parsed.appearance ?? {}) },
+          eq: { ...DEFAULT_PERSISTED_STATE.eq, ...(parsed.eq ?? {}) },
           accounts: { ...DEFAULT_LINKED_ACCOUNTS, ...(parsed.accounts ?? {}) },
         };
       }
@@ -359,6 +504,9 @@ export async function loadPersistedState(): Promise<PersistedState> {
   return {
     ...DEFAULT_PERSISTED_STATE,
     ...state,
+    shader: { ...DEFAULT_PERSISTED_STATE.shader, ...(state.shader ?? {}) },
+    appearance: { ...DEFAULT_APPEARANCE, ...(state.appearance ?? {}) },
+    eq: { ...DEFAULT_PERSISTED_STATE.eq, ...(state.eq ?? {}) },
     accounts: { ...DEFAULT_LINKED_ACCOUNTS, ...(state.accounts ?? {}) },
   };
 }
@@ -378,6 +526,7 @@ export async function savePersistedState(state: PersistedState): Promise<void> {
 export async function searchTracks(
   query: string,
   providerFilter: ProviderKind | "all" = "all",
+  searchId?: number,
 ): Promise<Track[]> {
   if (!isTauriRuntime()) {
     const q = query.trim().toLowerCase();
@@ -394,6 +543,7 @@ export async function searchTracks(
   return await invoke<Track[]>("search_tracks", {
     query,
     providerFilter,
+    searchId: searchId ?? null,
   });
 }
 
@@ -593,4 +743,27 @@ export async function openAuthWindow(
 
 export async function openStatsFmAuthWindow(): Promise<void> {
   await openAuthWindow("statsfm");
+}
+
+export async function prefetchTrackStream(track: Track): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  try {
+    return await invoke<boolean>("prefetch_track_stream", { track });
+  } catch {
+    return false;
+  }
+}
+
+export async function trimRuntimeMemory(hidden: boolean): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke("trim_runtime_memory", { hidden });
+  } catch {
+    // Non-fatal memory hint
+  }
+}
+
+export async function quitApp(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("quit_app");
 }

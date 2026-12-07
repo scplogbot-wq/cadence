@@ -22,7 +22,9 @@ uniform vec3 uColor3;
 uniform sampler2D uFftTex;
 
 float hash21(vec2 p) {
-  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+  p = fract(p * vec2(234.34, 435.345));
+  p += dot(p, p + 34.23);
+  return fract(p.x * p.y);
 }
 
 void main() {
@@ -32,17 +34,19 @@ void main() {
   float react = uReactivity;
 
   float r = length(p);
-  float theta = atan(p.y, p.x);
-  float fftAngle = texture(uFftTex, vec2(abs(theta) / 3.14159265, 0.5)).r;
+  float theta = r > 1e-5 ? atan(p.y, p.x) : 0.0;
+  float fftAngle = texture(uFftTex, vec2(abs(theta) * 0.31830989, 0.5)).r;
 
   // Chladni radial standing-wave interference nodes
   float nMode = 3.0 + floor(uMid * react * 3.0);
   float mMode = 5.0 + floor(uBass * react * 3.0);
-  float chladni = cos(nMode * theta + t * 0.6) * sin(mMode * r * 6.5 - t * 1.4)
-                - sin(mMode * theta - t * 0.5) * cos(nMode * r * 6.5 + t);
+  float rScaled = r * 6.5;
+  float chladni = cos(nMode * theta + t * 0.6) * sin(mMode * rScaled - t * 1.4)
+                - sin(mMode * theta - t * 0.5) * cos(nMode * rScaled + t);
 
   float nodalLines = exp(-abs(chladni) * (8.5 - uEnergy * react * 3.5));
-  float haloRing = exp(-pow((r - (0.36 + fftAngle * react * 0.12 + uBeatPulse * react * 0.04)) * 9.0, 2.0));
+  float haloD = (r - (0.36 + fftAngle * react * 0.12 + uBeatPulse * react * 0.04)) * 9.0;
+  float haloRing = exp(-(haloD * haloD));
   float outerFade = exp(-r * 1.85);
 
   vec3 col = mix(uColor0, uColor1, outerFade * 0.9);

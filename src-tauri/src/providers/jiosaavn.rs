@@ -17,6 +17,15 @@ fn epoch_now() -> u64 {
         .unwrap_or(0)
 }
 
+fn decode_html_entities(raw: &str) -> String {
+    raw.replace("&quot;", "\"")
+        .replace("&amp;", "&")
+        .replace("&#039;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+}
+
 pub fn decrypt_media_url(encrypted_b64: &str) -> Result<String, String> {
     let mut raw = STANDARD
         .decode(encrypted_b64.trim())
@@ -28,7 +37,12 @@ pub fn decrypt_media_url(encrypted_b64: &str) -> Result<String, String> {
         .map_err(|e| format!("DES decrypt failed: {e}"))?;
     let mut url =
         String::from_utf8(plain.to_vec()).map_err(|e| format!("UTF-8 decode failed: {e}"))?;
-    url = url.replace("_96.mp4", "_320.mp4");
+    for suf in ["_48.mp4", "_96.mp4", "_160.mp4"] {
+        if url.contains(suf) {
+            url = url.replace(suf, "_320.mp4");
+            break;
+        }
+    }
     Ok(url)
 }
 
@@ -73,34 +87,34 @@ pub async fn search(client: &Client, query: &str, limit: usize) -> Result<Vec<Tr
             continue;
         };
 
-        let title = item
-            .get("title")
-            .and_then(|v| v.as_str())
-            .unwrap_or("Unknown")
-            .replace("&quot;", "\"")
-            .replace("&amp;", "&")
-            .replace("&#039;", "'");
-        let artist = item
-            .pointer("/more_info/artistMap/primary_artists")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|a| a.get("name").and_then(|n| n.as_str()))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                item.get("subtitle")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("JioSaavn")
-                    .to_string()
-            });
-        let album = item
-            .pointer("/more_info/album")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
+        let title = decode_html_entities(
+            item.get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Unknown"),
+        );
+        let artist = decode_html_entities(
+            &item
+                .pointer("/more_info/artistMap/primary_artists")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|a| a.get("name").and_then(|n| n.as_str()))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    item.get("subtitle")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("JioSaavn")
+                        .to_string()
+                }),
+        );
+        let album = decode_html_entities(
+            item.pointer("/more_info/album")
+                .and_then(|v| v.as_str())
+                .unwrap_or(""),
+        );
         let dur_sec = item
             .pointer("/more_info/duration")
             .and_then(|v| v.as_str())
@@ -142,8 +156,9 @@ pub async fn resolve_audio_stream(
         return Err("Invalid JioSaavn stream URL".into());
     }
 
-    // Try 320 kbps -> 160 kbps -> 96 kbps with live open-range verification
-    let candidates = [
+    // Try 320 kbps -> 160 kbps -> 96 kbps with live open-range verification (deduplicated)
+    let mut candidates: Vec<(String, u32, &'static str)> = Vec::with_capacity(3);
+    for (url, bitrate, label) in [
         (source_url.to_string(), 320_000u32, "JioSaavn · AAC 320k"),
         (
             source_url.replace("_320.mp4", "_160.mp4"),
@@ -155,18 +170,25 @@ pub async fn resolve_audio_stream(
             96_000u32,
             "JioSaavn · AAC 96k",
         ),
-    ];
+    ] {
+        if !candidates.iter().any(|(u, _, _)| u == &url) {
+            candidates.push((url, bitrate, label));
+        }
+    }
 
     for (url, bitrate, label) in candidates {
         if let Ok(resp) = client
             .get(&url)
             .header("User-Agent", UA_WEB)
-            .header("Range", "bytes=0-")
+            .header("Range", "bytes=0-1")
             .send()
             .await
         {
             let code = resp.status().as_u16();
             if code == 200 || code == 206 {
+                if code == 206 {
+                    let _ = resp.bytes().await;
+                }
                 return Ok(ResolvedStream {
                     url,
                     mime_type: "audio/mp4".into(),

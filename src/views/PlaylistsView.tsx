@@ -10,9 +10,9 @@ interface PlaylistsViewProps {
   isPlaying: boolean;
   favoriteIds: Set<string>;
   proxyBase: string;
-  onCreatePlaylist: (name: string) => void;
+  onCreatePlaylist: (name: string) => string;
   onDeletePlaylist: (id: string) => void;
-  onImportPlaylistUrl: (urlOrId: string) => Promise<void>;
+  onImportPlaylistUrl: (urlOrId: string) => Promise<string | null>;
   onRemoveFromPlaylist: (playlistId: string, trackIndex: number) => void;
   onPlayTrack: (track: Track, index: number, list: Track[]) => void;
   onAddToQueue: (track: Track) => void;
@@ -40,12 +40,14 @@ export function PlaylistsView({
   const [importing, setImporting] = useState(false);
 
   const activePlaylist = playlists.find((p) => p.id === selectedId);
-  const shownTracks = selectedId === "favorites" ? favorites : activePlaylist?.tracks ?? [];
+  const effectiveSelectedId = selectedId === "favorites" || activePlaylist ? selectedId : "favorites";
+  const shownTracks = effectiveSelectedId === "favorites" ? favorites : activePlaylist?.tracks ?? [];
 
   const handleCreate = (e: FormEvent) => {
     e.preventDefault();
     if (!newName.trim()) return;
-    onCreatePlaylist(newName.trim());
+    const createdId = onCreatePlaylist(newName.trim());
+    setSelectedId(createdId);
     setNewName("");
   };
 
@@ -54,8 +56,11 @@ export function PlaylistsView({
     if (!importUrl.trim() || importing) return;
     setImporting(true);
     try {
-      await onImportPlaylistUrl(importUrl.trim());
-      setImportUrl("");
+      const importedId = await onImportPlaylistUrl(importUrl.trim());
+      if (importedId) {
+        setSelectedId(importedId);
+        setImportUrl("");
+      }
     } finally {
       setImporting(false);
     }
@@ -125,7 +130,12 @@ export function PlaylistsView({
               placeholder="New blank playlist..."
               aria-label="New playlist name"
             />
-            <button type="submit" className="pill-btn" style={{ minHeight: 34, padding: "6px 13px", fontSize: 12.5 }}>
+            <button
+              type="submit"
+              className="pill-btn"
+              disabled={!newName.trim()}
+              style={{ minHeight: 34, padding: "6px 13px", fontSize: 12.5 }}
+            >
               <Plus size={14} />
               <span>Create</span>
             </button>
@@ -136,10 +146,10 @@ export function PlaylistsView({
       <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 18 }}>
         <button
           type="button"
-          className={`pill-btn ${selectedId === "favorites" ? "pill-btn--accent" : ""}`}
+          className={`pill-btn ${effectiveSelectedId === "favorites" ? "pill-btn--accent" : ""}`}
           onClick={() => setSelectedId("favorites")}
         >
-          <Heart size={14} fill={selectedId === "favorites" ? "currentColor" : "none"} />
+          <Heart size={14} fill={effectiveSelectedId === "favorites" ? "currentColor" : "none"} />
           <span>Favorites ({favorites.length})</span>
         </button>
 
@@ -147,7 +157,7 @@ export function PlaylistsView({
           <div key={pl.id} style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
             <button
               type="button"
-              className={`pill-btn ${selectedId === pl.id ? "pill-btn--accent" : ""}`}
+              className={`pill-btn ${effectiveSelectedId === pl.id ? "pill-btn--accent" : ""}`}
               onClick={() => setSelectedId(pl.id)}
             >
               <ListMusic size={14} />
@@ -161,14 +171,14 @@ export function PlaylistsView({
                     opacity: 0.8,
                     padding: "1px 6px",
                     borderRadius: 9999,
-                    background: "rgba(0,0,0,0.18)",
+                    background: "var(--chip-overlay)",
                   }}
                 >
                   {pl.source}
                 </span>
               )}
             </button>
-            {selectedId === pl.id && (
+            {effectiveSelectedId === pl.id && (
               <button
                 type="button"
                 className="icon-circle"
@@ -201,7 +211,7 @@ export function PlaylistsView({
             : undefined
         }
         emptyTitle={
-          selectedId === "favorites" ? "No favorites saved yet" : "This playlist is empty"
+          effectiveSelectedId === "favorites" ? "No favorites saved yet" : "This playlist is empty"
         }
         emptyHint="Paste any Spotify, YouTube Music, SoundCloud, or Deezer playlist link above — or click the heart/plus on any song."
       />

@@ -42,8 +42,20 @@
   --r-row: 14px;
   --r-pill: 9999px;
 
-  /* Frost depth */
-  --frost: 24px;
+  /* Frost & Apple Liquid Glass optical tokens */
+  --frost: 18px;
+  --glass-sat: 195%;
+  --glass-bright: 1.04;
+  --glass-rim-top: rgba(255, 255, 255, 0.24);
+  --glass-rim-bottom: rgba(255, 255, 255, 0.08);
+  --glass-rim-side: rgba(255, 255, 255, 0.10);
+  --glass-edge: rgba(255, 255, 255, 0.14);
+  --glass-sheen-a: rgba(255, 255, 255, 0.11);
+  --glass-sheen-b: rgba(255, 255, 255, 0.04);
+  --glass-catchlight: rgba(255, 255, 255, 0.10);
+  --row-py: 8px;
+  --panel-pad: 22px;
+  --art-size: 44px;
 
   /* Typography */
   --font-ui: "Figtree", system-ui, -apple-system, sans-serif;
@@ -67,6 +79,9 @@
   --shadow-lg: 0 20px 54px rgba(0, 0, 0, 0.55);
   --selection-bg: rgba(232, 122, 62, 0.32);
   --selection-ink: #fff8f0;
+  --scrim: rgba(0, 0, 0, 0.45);
+  --danger: #e14b4b;
+  --chip-overlay: rgba(0, 0, 0, 0.18);
 }
 
 *,
@@ -149,9 +164,11 @@ select {
     --frost: 0px;
   }
   .glass-panel,
-  .dock-capsule,
+  .titlebar,
+  .transport-dock,
   .stage-controls-pill {
     backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
     background: var(--bg-elevated) !important;
   }
 }

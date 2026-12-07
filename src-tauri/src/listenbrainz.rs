@@ -5,12 +5,34 @@ use crate::models::{ProviderKind, Track};
 
 const BASE_URL: &str = "https://api.listenbrainz.org/1";
 
+pub(crate) fn unix_secs_to_iso8601(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let secs_of_day = secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+
+    // Civil date from Unix days (Howard Hinnant algorithm)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
 pub async fn fetch_recent_listens(client: &Client, username: &str, count: usize) -> Result<Vec<Track>, String> {
     let user = username.trim();
     if user.is_empty() {
         return Err("ListenBrainz username is empty.".into());
     }
-    let url = format!("{BASE_URL}/user/{user}/listens?count={count}");
+    let enc_user: String = url::form_urlencoded::byte_serialize(user.as_bytes()).collect();
+    let url = format!("{BASE_URL}/user/{enc_user}/listens?count={count}");
     let resp = client
         .get(&url)
         .header("User-Agent", "Cadence/1.0 (ListenBrainz reader)")
@@ -65,7 +87,7 @@ pub async fn fetch_recent_listens(client: &Client, username: &str, count: usize)
         let played_at = item
             .get("listened_at")
             .and_then(|v| v.as_i64())
-            .map(|ts| format!("{ts}"));
+            .map(unix_secs_to_iso8601);
 
         tracks.push(Track {
             id: format!("lb-{user}-{idx}-{}", title.len()),

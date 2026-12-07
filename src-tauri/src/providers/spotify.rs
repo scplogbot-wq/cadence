@@ -1,18 +1,18 @@
-use once_cell::sync::Lazy;
 use regex::Regex;
 use reqwest::Client;
 use serde_json::Value;
+use std::sync::LazyLock;
 
 use crate::models::{ImportedPlaylist, LinkedAccounts, ProviderKind, Track};
 
 const UA_WEB: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36";
 
-static SPOTIFY_URL_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?:open\.spotify\.com/(?:intl-[a-z-]+/)?|spotify:)(playlist|album|track)[/:]([A-Za-z0-9]{22})")
+static SPOTIFY_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:open\.spotify\.com/(?:intl-[a-z-]+/)?(?:embed/|user/[^/\s]+/)?|spotify:)(playlist|album|track)[/:]([A-Za-z0-9]{22})")
         .expect("spotify url regex")
 });
-static NEXT_DATA_RE: Lazy<Regex> = Lazy::new(|| {
+static NEXT_DATA_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"<script id="__NEXT_DATA__" type="application/json">([\s\S]*?)</script>"#)
         .expect("next data regex")
 });

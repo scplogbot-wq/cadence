@@ -1,8 +1,10 @@
-import { FormEvent, RefObject } from "react";
+import { FormEvent, memo, RefObject, useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   AudioLines,
+  Command,
   Maximize2,
+  Minimize2,
   Minus,
   Palette,
   Pause,
@@ -17,6 +19,7 @@ interface TitleBarProps {
   query: string;
   onQueryChange: (val: string) => void;
   onSearchSubmit: (val: string) => void;
+  onClearSearch: () => void;
   providerFilter: ProviderKind | "all";
   onProviderChange: (next: ProviderKind | "all") => void;
   searchInputRef: RefObject<HTMLInputElement | null>;
@@ -26,6 +29,7 @@ interface TitleBarProps {
   onCycleTheme: () => void;
   onCycleShader: () => void;
   onToggleShaderPause: () => void;
+  onOpenPalette: () => void;
 }
 
 const PROVIDERS: Array<{ id: ProviderKind | "all"; label: string }> = [
@@ -40,10 +44,11 @@ const PROVIDERS: Array<{ id: ProviderKind | "all"; label: string }> = [
   { id: "archive", label: "Archive.org" },
 ];
 
-export function TitleBar({
+export const TitleBar = memo(function TitleBar({
   query,
   onQueryChange,
   onSearchSubmit,
+  onClearSearch,
   providerFilter,
   onProviderChange,
   searchInputRef,
@@ -53,10 +58,35 @@ export function TitleBar({
   onCycleTheme,
   onCycleShader,
   onToggleShaderPause,
+  onOpenPalette,
 }: TitleBarProps) {
+  const [maximized, setMaximized] = useState(false);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const win = getCurrentWindow();
+    let mounted = true;
+    const syncMax = () => {
+      void win.isMaximized().then((m) => {
+        if (mounted) setMaximized(m);
+      });
+    };
+    syncMax();
+    let unlisten: (() => void) | undefined;
+    void win.onResized(syncMax).then((fn) => {
+      if (mounted) unlisten = fn;
+      else fn();
+    });
+    return () => {
+      mounted = false;
+      unlisten?.();
+    };
+  }, []);
+
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     if (query.trim()) onSearchSubmit(query.trim());
+    else onClearSearch();
   };
 
   const handleMinimize = () => {
@@ -64,7 +94,10 @@ export function TitleBar({
   };
 
   const handleMaximize = () => {
-    if (isTauriRuntime()) void getCurrentWindow().toggleMaximize();
+    if (isTauriRuntime()) {
+      const win = getCurrentWindow();
+      void win.toggleMaximize().then(() => win.isMaximized()).then(setMaximized);
+    }
   };
 
   const handleClose = () => {
@@ -93,10 +126,29 @@ export function TitleBar({
           ref={searchInputRef}
           type="text"
           value={query}
-          onChange={(e) => onQueryChange(e.target.value)}
+          onChange={(e) => {
+            const val = e.target.value;
+            onQueryChange(val);
+            if (!val.trim()) onClearSearch();
+          }}
           placeholder="Search songs or paste Spotify, YouTube, SoundCloud, Deezer link"
           aria-label="Search music or paste playlist URL"
         />
+        {query.trim().length > 0 && (
+          <button
+            type="button"
+            className="icon-circle"
+            onClick={() => {
+              onClearSearch();
+              searchInputRef.current?.focus();
+            }}
+            aria-label="Clear search"
+            title="Clear search"
+            style={{ width: 22, height: 22, flexShrink: 0 }}
+          >
+            <X size={12} />
+          </button>
+        )}
         <select
           aria-label="Filter provider"
           value={providerFilter}
@@ -126,24 +178,33 @@ export function TitleBar({
       <div className="titlebar-actions">
         <button
           type="button"
-          className="pill-btn pill-btn--ghost"
+          className="pill-btn pill-btn--ghost titlebar-cycle-btn"
           onClick={onCycleTheme}
           title={`Theme: ${activeThemeName} (T)`}
-          style={{ padding: "5px 11px", minHeight: "30px", fontSize: "12px" }}
         >
-          <Palette size={14} />
-          <span>{activeThemeName}</span>
+          <Palette size={14} style={{ flexShrink: 0 }} />
+          <span className="titlebar-cycle-label">{activeThemeName}</span>
         </button>
 
         <button
           type="button"
-          className="pill-btn pill-btn--ghost"
+          className="pill-btn pill-btn--ghost titlebar-cycle-btn"
           onClick={onCycleShader}
           title={`Shader: ${activeShaderName} (V)`}
-          style={{ padding: "5px 11px", minHeight: "30px", fontSize: "12px" }}
         >
-          <Sparkles size={14} />
-          <span>{activeShaderName}</span>
+          <Sparkles size={14} style={{ flexShrink: 0 }} />
+          <span className="titlebar-cycle-label">{activeShaderName}</span>
+        </button>
+
+        <button
+          type="button"
+          className="icon-circle"
+          onClick={onOpenPalette}
+          aria-label="Open Command Palette"
+          title="Command Palette (Ctrl+P)"
+          style={{ width: "30px", height: "30px" }}
+        >
+          <Command size={13} />
         </button>
 
         <button
@@ -161,14 +222,25 @@ export function TitleBar({
           <button type="button" className="win-btn" onClick={handleMinimize} aria-label="Minimize window">
             <Minus size={14} />
           </button>
-          <button type="button" className="win-btn" onClick={handleMaximize} aria-label="Maximize window">
-            <Maximize2 size={12} />
+          <button
+            type="button"
+            className="win-btn"
+            onClick={handleMaximize}
+            aria-label={maximized ? "Restore window" : "Maximize window"}
+          >
+            {maximized ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
           </button>
-          <button type="button" className="win-btn win-btn--close" onClick={handleClose} aria-label="Close Cadence">
+          <button
+            type="button"
+            className="win-btn win-btn--close"
+            onClick={handleClose}
+            aria-label="Minimize Cadence to system tray"
+            title="Minimize to system tray"
+          >
             <X size={14} />
           </button>
         </div>
       </div>
     </header>
   );
-}
+});

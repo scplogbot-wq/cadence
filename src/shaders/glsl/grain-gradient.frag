@@ -33,12 +33,14 @@ void main() {
   float t = uTime * 0.20;
   float react = uReactivity;
 
-  float swell = 1.0 + uBass * react * 0.42 + uBeatPulse * react * 0.18;
+  float invSwell = 1.0 / (1.0 + uBass * react * 0.42 + uBeatPulse * react * 0.18);
   vec2 orbA = vec2(sin(t * 0.8) * 0.25, cos(t * 0.6) * 0.18) + (uMouse - 0.5) * 0.18;
   vec2 orbB = vec2(cos(t * 0.5) * -0.28, sin(t * 0.7) * -0.15);
 
-  float gA = exp(-dot(p - orbA, p - orbA) * (2.4 / swell));
-  float gB = exp(-dot(p - orbB, p - orbB) * (2.8 / swell));
+  vec2 dA = p - orbA;
+  vec2 dB = p - orbB;
+  float gA = exp(-dot(dA, dA) * (2.4 * invSwell));
+  float gB = exp(-dot(dB, dB) * (2.8 * invSwell));
 
   vec3 col = mix(uColor0, uColor1, smoothstep(-0.5, 0.5, vUv.y - 0.1 * sin(vUv.x * 2.5 + t)));
   col = mix(col, uColor2, clamp(gA * (0.65 + uEnergy * react * 0.4), 0.0, 0.92));

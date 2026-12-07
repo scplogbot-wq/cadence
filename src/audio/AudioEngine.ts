@@ -1,4 +1,4 @@
-import Hls from "hls.js";
+import type HlsType from "hls.js";
 
 export interface AudioAnalysisFrame {
   bass: number;
@@ -6,6 +6,7 @@ export interface AudioAnalysisFrame {
   treble: number;
   energy: number;
   beatPulse: number;
+  fftActive: boolean;
   fft: Uint8Array;
 }
 
@@ -30,22 +31,49 @@ export interface AudioStateSnapshot {
 
 export class AudioEngine {
   private audio: HTMLAudioElement;
-  private hls: Hls | null = null;
+  private hls: HlsType | null = null;
   private ctx: AudioContext | null = null;
   private sourceNode: MediaElementAudioSourceNode | null = null;
   private filters: BiquadFilterNode[] = [];
+  private limiterNode: DynamicsCompressorNode | null = null;
+  private stereoBus: GainNode | null = null;
+  private splitterNode: ChannelSplitterNode | null = null;
+  private mergerNode: ChannelMergerNode | null = null;
+  private spatialDirectL: GainNode | null = null;
+  private spatialDirectR: GainNode | null = null;
+  private spatialCrossLR: GainNode | null = null;
+  private spatialCrossRL: GainNode | null = null;
   private gainNode: GainNode | null = null;
   private analyser: AnalyserNode | null = null;
   private fftData: Uint8Array<ArrayBuffer>;
+  private _chainSignature = "";
+  private _chainEqActive = false;
+  private _chainSpatialActive = false;
+  private _analyserConnected = false;
+  private _visualsActive = true;
+  private _eqDetachTimer: number | null = null;
+  private _spatialDetachTimer: number | null = null;
+  private _lastPosSyncMs = 0;
 
   private eqEnabled = true;
   private eqBands: number[] = [...EQ_PRESETS.Flat];
+  private limiterEnabled = true;
+  private spatialWidth = 0;
+  private playbackRate = 1.0;
+  private preservesPitch = true;
+  private crossfadeSec = 0;
+  private sleepFadeFactor = 1.0;
   private volume = 0.85;
   private muted = false;
   private rollingBass = 0.1;
   private beatPulse = 0.0;
+  private _fftNonZero = false;
+  private _playSeq = 0;
+  private _pendingFadeIn = false;
+  private _abortPendingHls: (() => void) | null = null;
 
   private listeners = new Set<() => void>();
+  private timeListeners = new Set<() => void>();
   private endedHandlers = new Set<() => void>();
   private errorHandlers = new Set<(msg: string) => void>();
   private mediaActionHandlers: {
@@ -60,12 +88,13 @@ export class AudioEngine {
   private _lastTrackKey = "";
   private _switching = false;
   private _hasActiveSrc = false;
+  private _suspendTimer: number | null = null;
   private _lastFrame: AudioAnalysisFrame;
 
   constructor() {
     this.audio = new Audio();
     this.audio.crossOrigin = "anonymous";
-    this.audio.preload = "auto";
+    this.audio.preload = "metadata";
     this.fftData = new Uint8Array(new ArrayBuffer(64));
     this._lastFrame = {
       bass: 0,
@@ -73,36 +102,65 @@ export class AudioEngine {
       treble: 0,
       energy: 0,
       beatPulse: 0,
+      fftActive: false,
       fft: this.fftData,
     };
 
     this.audio.addEventListener("playing", () => {
+      this.cancelIdleSuspend();
       this._buffering = false;
       this._error = null;
+      this.applyPlaybackRateToElement();
+      if (this._pendingFadeIn) {
+        this._pendingFadeIn = false;
+        if (this.crossfadeSec > 0 && this.gainNode && this.ctx) {
+          const now = this.ctx.currentTime;
+          const target = this.effectiveVolume();
+          this.gainNode.gain.cancelScheduledValues(now);
+          this.gainNode.gain.setValueAtTime(Math.min(0.02, target), now);
+          this.gainNode.gain.linearRampToValueAtTime(
+            target,
+            now + Math.min(this.crossfadeSec, 6) * 0.45,
+          );
+        }
+      }
       this.updatePlaybackState("playing");
+      this.syncPositionState(true);
       this.notify();
     });
+    this.audio.addEventListener("loadedmetadata", () => {
+      this.applyPlaybackRateToElement();
+    });
     this.audio.addEventListener("pause", () => {
+      if (!this._switching && !this._buffering) {
+        this.scheduleIdleSuspend();
+      }
       this.updatePlaybackState("paused");
+      this.syncPositionState(true);
       this.notify();
     });
     this.audio.addEventListener("waiting", () => {
+      this.cancelIdleSuspend();
       this._buffering = true;
       this.notify();
     });
     this.audio.addEventListener("canplay", () => {
+      this.cancelIdleSuspend();
       this._buffering = false;
       this.notify();
     });
+    // High-frequency clock ticks only wake time subscribers (scrub bar & lyrics), never the whole app tree
     this.audio.addEventListener("timeupdate", () => {
-      this.syncPositionState();
-      this.notify();
+      this.syncPositionState(false);
+      this.notifyTime();
     });
     this.audio.addEventListener("durationchange", () => {
-      this.syncPositionState();
+      this.syncPositionState(true);
       this.notify();
+      this.notifyTime();
     });
     this.audio.addEventListener("ended", () => {
+      this.scheduleIdleSuspend();
       this._buffering = false;
       this.notify();
       this.endedHandlers.forEach((fn) => fn());
@@ -121,7 +179,30 @@ export class AudioEngine {
     });
   }
 
+  private cancelIdleSuspend(): void {
+    if (this._suspendTimer !== null) {
+      window.clearTimeout(this._suspendTimer);
+      this._suspendTimer = null;
+    }
+  }
+
+  // Suspend Web Audio graph after 2s of silence so the OS audio thread burns 0% CPU when paused
+  private scheduleIdleSuspend(): void {
+    this.cancelIdleSuspend();
+    this._suspendTimer = window.setTimeout(() => {
+      this._suspendTimer = null;
+      if (this.ctx && this.ctx.state === "running" && !this.isPlaying()) {
+        void this.ctx.suspend();
+      }
+    }, 2000);
+  }
+
   private destroyHls(): void {
+    if (this._abortPendingHls) {
+      const abort = this._abortPendingHls;
+      this._abortPendingHls = null;
+      abort();
+    }
     if (this.hls) {
       try {
         this.hls.destroy();
@@ -133,6 +214,10 @@ export class AudioEngine {
   }
 
   private ensureGraph(): void {
+    this.cancelIdleSuspend();
+    if (this.ctx && this.ctx.state === "closed") {
+      this.ctx = null;
+    }
     if (this.ctx) {
       if (this.ctx.state === "suspended") {
         void this.ctx.resume();
@@ -144,10 +229,72 @@ export class AudioEngine {
       (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) return;
 
-    const ctx = new AudioCtx();
-    const src = ctx.createMediaElementSource(this.audio);
+    // Reset element volume to unity so gainNode is the sole volume authority (avoids squared volume or permanent mute)
+    this.audio.volume = 1.0;
+    this.audio.muted = false;
 
-    const filters = EQ_FREQUENCIES.map((freq, index) => {
+    // Request larger OS playback buffer (~40ms vs ~10ms interactive) to cut WASAPI thread wakeups ~3-4x
+    let ctx: AudioContext;
+    try {
+      ctx = new AudioCtx({ latencyHint: "playback" });
+    } catch {
+      ctx = new AudioCtx();
+    }
+    let src: MediaElementAudioSourceNode;
+    try {
+      src = ctx.createMediaElementSource(this.audio);
+    } catch {
+      void ctx.close();
+      return;
+    }
+    this.ctx = ctx;
+    this.sourceNode = src;
+    this._chainSignature = "";
+    this._chainEqActive = false;
+    this._chainSpatialActive = false;
+    this._analyserConnected = false;
+
+    try {
+      // Explicit stereo speaker upmix on gainNode guarantees identical mono->stereo upmix even when M/S matrix is inactive
+      const gain = ctx.createGain();
+      gain.channelCount = 2;
+      gain.channelCountMode = "explicit";
+      gain.channelInterpretation = "speakers";
+      gain.gain.value = this.effectiveVolume();
+      gain.connect(ctx.destination);
+      this.gainNode = gain;
+
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 128; // 64 frequency bins
+      analyser.smoothingTimeConstant = 0.82;
+      this.analyser = analyser;
+      this.fftData = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
+      this._lastFrame.fft = this.fftData;
+
+      this.rewireChain(true);
+      this.syncAnalyserTap();
+    } catch {
+      try {
+        src.disconnect();
+      } catch {
+        // Ignore partial graph disconnect errors
+      }
+      const gain = ctx.createGain();
+      gain.gain.value = this.effectiveVolume();
+      src.connect(gain);
+      gain.connect(ctx.destination);
+      this.gainNode = gain;
+    }
+  }
+
+  private isEqEffectivelyActive(): boolean {
+    return this.eqEnabled && this.eqBands.some((g) => Math.abs(g) > 0.001);
+  }
+
+  private ensureEqNodes(): BiquadFilterNode[] {
+    if (this.filters.length === EQ_FREQUENCIES.length) return this.filters;
+    const ctx = this.ctx!;
+    this.filters = EQ_FREQUENCIES.map((freq, index) => {
       const f = ctx.createBiquadFilter();
       f.type =
         index === 0
@@ -157,32 +304,189 @@ export class AudioEngine {
             : "peaking";
       f.frequency.value = freq;
       f.Q.value = 1.35;
-      f.gain.value = this.eqEnabled ? this.eqBands[index] ?? 0 : 0;
+      f.gain.value = 0;
       return f;
     });
-
-    const gain = ctx.createGain();
-    gain.gain.value = this.muted ? 0 : this.volume;
-
-    const analyser = ctx.createAnalyser();
-    analyser.fftSize = 128; // 64 frequency bins
-    analyser.smoothingTimeConstant = 0.82;
-
-    let cursor: AudioNode = src;
-    for (const f of filters) {
-      cursor.connect(f);
-      cursor = f;
+    for (let i = 0; i < this.filters.length - 1; i++) {
+      this.filters[i].connect(this.filters[i + 1]);
     }
-    cursor.connect(gain);
-    gain.connect(analyser);
-    analyser.connect(ctx.destination);
+    return this.filters;
+  }
 
-    this.ctx = ctx;
-    this.sourceNode = src;
-    this.filters = filters;
-    this.gainNode = gain;
-    this.analyser = analyser;
-    this.fftData = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
+  private ensureLimiterNode(): DynamicsCompressorNode {
+    if (this.limiterNode) return this.limiterNode;
+    const limiter = this.ctx!.createDynamicsCompressor();
+    this.applyLimiterParams(limiter, this.limiterEnabled);
+    this.limiterNode = limiter;
+    return limiter;
+  }
+
+  private ensureSpatialNodes(): void {
+    if (this.stereoBus && this.splitterNode && this.mergerNode) return;
+    const ctx = this.ctx!;
+    const stereoBus = ctx.createGain();
+    stereoBus.channelCount = 2;
+    stereoBus.channelCountMode = "explicit";
+    stereoBus.channelInterpretation = "speakers";
+
+    const splitter = ctx.createChannelSplitter(2);
+    const merger = ctx.createChannelMerger(2);
+    const directL = ctx.createGain();
+    const directR = ctx.createGain();
+    const crossLR = ctx.createGain();
+    const crossRL = ctx.createGain();
+    directL.gain.value = 1;
+    directR.gain.value = 1;
+    crossLR.gain.value = 0;
+    crossRL.gain.value = 0;
+
+    stereoBus.connect(splitter);
+    splitter.connect(directL, 0);
+    splitter.connect(crossLR, 0);
+    splitter.connect(directR, 1);
+    splitter.connect(crossRL, 1);
+    directL.connect(merger, 0, 0);
+    crossRL.connect(merger, 0, 0);
+    directR.connect(merger, 0, 1);
+    crossLR.connect(merger, 0, 1);
+
+    this.stereoBus = stereoBus;
+    this.splitterNode = splitter;
+    this.mergerNode = merger;
+    this.spatialDirectL = directL;
+    this.spatialDirectR = directR;
+    this.spatialCrossLR = crossLR;
+    this.spatialCrossRL = crossRL;
+  }
+
+  private rewireChain(initial = false): void {
+    if (!this.ctx || !this.sourceNode || !this.gainNode) return;
+
+    const wantEq = this.isEqEffectivelyActive() || this._eqDetachTimer !== null;
+    const wantLimiter = this.limiterEnabled;
+    const wantSpatial = this.spatialWidth > 0.001 || this._spatialDetachTimer !== null;
+    const sig = `${wantEq ? 1 : 0}${wantLimiter ? 1 : 0}${wantSpatial ? 1 : 0}`;
+    if (!initial && sig === this._chainSignature) return;
+
+    // Disconnect only upstream links (gainNode -> destination stays permanently connected)
+    try {
+      this.sourceNode.disconnect();
+    } catch {
+      // Ignore
+    }
+    if (this.filters.length === EQ_FREQUENCIES.length) {
+      try {
+        this.filters[this.filters.length - 1].disconnect();
+      } catch {
+        // Ignore
+      }
+    }
+    if (this.limiterNode) {
+      try {
+        this.limiterNode.disconnect();
+      } catch {
+        // Ignore
+      }
+    }
+    if (this.mergerNode) {
+      try {
+        this.mergerNode.disconnect();
+      } catch {
+        // Ignore
+      }
+    }
+
+    let cursor: AudioNode = this.sourceNode;
+
+    if (wantEq) {
+      const filters = this.ensureEqNodes();
+      if (initial) {
+        for (let i = 0; i < filters.length; i++) {
+          filters[i].gain.value = this.eqEnabled ? this.eqBands[i] ?? 0 : 0;
+        }
+      }
+      cursor.connect(filters[0]);
+      cursor = filters[filters.length - 1];
+    }
+
+    if (wantLimiter) {
+      const limiter = this.ensureLimiterNode();
+      this.applyLimiterParams(limiter, true);
+      cursor.connect(limiter);
+      cursor = limiter;
+    }
+
+    if (wantSpatial) {
+      this.ensureSpatialNodes();
+      if (
+        initial &&
+        this.spatialDirectL &&
+        this.spatialDirectR &&
+        this.spatialCrossLR &&
+        this.spatialCrossRL
+      ) {
+        const w = this.spatialWidth * 0.25;
+        this.spatialDirectL.gain.value = 1 + w;
+        this.spatialDirectR.gain.value = 1 + w;
+        this.spatialCrossLR.gain.value = -w;
+        this.spatialCrossRL.gain.value = -w;
+      }
+      cursor.connect(this.stereoBus!);
+      cursor = this.mergerNode!;
+    }
+
+    cursor.connect(this.gainNode);
+    this._chainSignature = sig;
+    this._chainEqActive = wantEq;
+    this._chainSpatialActive = wantSpatial;
+  }
+
+  private syncAnalyserTap(): void {
+    if (!this.gainNode || !this.analyser) return;
+    if (this._visualsActive && !this._analyserConnected) {
+      try {
+        this.gainNode.connect(this.analyser);
+        this._analyserConnected = true;
+      } catch {
+        // Ignore
+      }
+    } else if (!this._visualsActive && this._analyserConnected) {
+      try {
+        this.gainNode.disconnect(this.analyser);
+      } catch {
+        // Ignore
+      }
+      this._analyserConnected = false;
+    }
+  }
+
+  setVisualsActive(active: boolean): void {
+    if (this._visualsActive === active) return;
+    this._visualsActive = active;
+    this.syncAnalyserTap();
+  }
+
+  private effectiveVolume(): number {
+    return (this.muted ? 0 : this.volume) * this.sleepFadeFactor;
+  }
+
+  private applyLimiterParams(node: DynamicsCompressorNode, enabled: boolean): void {
+    node.threshold.value = enabled ? -1.0 : 0.0;
+    node.knee.value = enabled ? 6.0 : 0.0;
+    node.ratio.value = enabled ? 12.0 : 1.0;
+    node.attack.value = 0.003;
+    node.release.value = 0.14;
+  }
+
+  private applyPlaybackRateToElement(): void {
+    this.audio.defaultPlaybackRate = this.playbackRate;
+    this.audio.playbackRate = this.playbackRate;
+    const el = this.audio as HTMLAudioElement & {
+      preservesPitch?: boolean;
+      webkitPreservesPitch?: boolean;
+    };
+    if ("preservesPitch" in el) el.preservesPitch = this.preservesPitch;
+    if ("webkitPreservesPitch" in el) el.webkitPreservesPitch = this.preservesPitch;
   }
 
   setMediaHandlers(handlers: {
@@ -252,10 +556,13 @@ export class AudioEngine {
     }
   }
 
-  private syncPositionState(): void {
+  private syncPositionState(force = false): void {
     if (!("mediaSession" in navigator)) return;
+    const now = performance.now();
+    if (!force && now - this._lastPosSyncMs < 10_000) return;
     const dur = this.audio.duration;
     if (!Number.isFinite(dur) || dur <= 0) return;
+    this._lastPosSyncMs = now;
     try {
       navigator.mediaSession.setPositionState({
         duration: dur,
@@ -271,83 +578,121 @@ export class AudioEngine {
     return this._hasActiveSrc;
   }
 
+  isPlaying(): boolean {
+    return !this.audio.paused && !this.audio.ended && this._hasActiveSrc;
+  }
+
+  getCurrentTime(): number {
+    return this.audio.currentTime || 0;
+  }
+
   /**
    * Starts playback of either a progressive stream (MP4/AAC/MP3/WebM/Live Radio)
-   * or an HLS playlist (SoundCloud .m3u8) via hls.js.
-   * Rejects if the media element fails to load so the caller can seamlessly try a fallback source.
+   * or an HLS playlist (SoundCloud .m3u8) via lazily loaded hls.js.
    */
   async playStream(streamUrl: string, isHls = false): Promise<void> {
+    const seq = ++this._playSeq;
     this.ensureGraph();
     this._switching = true;
     this.destroyHls();
     this.audio.pause();
+    this.cancelIdleSuspend();
+    this._pendingFadeIn = this.crossfadeSec > 0;
     this.audio.removeAttribute("src");
     this.audio.load();
+    this.applyPlaybackRateToElement();
 
     this._hasActiveSrc = true;
     this._buffering = true;
     this._error = null;
     this.notify();
+    this.notifyTime();
 
-    if (isHls && Hls.isSupported()) {
-      this._switching = false;
-      await new Promise<void>((resolve, reject) => {
-        const hls = new Hls({
-          enableWorker: true,
-          lowLatencyMode: false,
-          backBufferLength: 60,
-          maxBufferLength: 30,
+    if (isHls) {
+      // Lazy-load hls.js/light only when an HLS stream is requested (-223 KB JS & zero V8 worker isolate)
+      const { default: Hls } = await import("hls.js/light");
+      if (seq !== this._playSeq) return;
+      if (Hls.isSupported()) {
+        this._switching = false;
+        await new Promise<void>((resolve, reject) => {
+          const hls = new Hls({
+            enableWorker: false,
+            lowLatencyMode: false,
+            backBufferLength: 15,
+            maxBufferLength: 20,
+            maxMaxBufferLength: 30,
+            maxBufferSize: 12 * 1024 * 1024,
+          });
+          this.hls = hls;
+
+          let settled = false;
+          const finishOk = () => {
+            if (settled) return;
+            settled = true;
+            if (this._abortPendingHls === finishOk) this._abortPendingHls = null;
+            resolve();
+          };
+          const finishErr = (msg: string) => {
+            if (settled) return;
+            settled = true;
+            if (this._abortPendingHls === finishOk) this._abortPendingHls = null;
+            this._buffering = false;
+            this._error = msg;
+            this.notify();
+            reject(new Error(msg));
+          };
+          this._abortPendingHls = finishOk;
+
+          hls.on(Hls.Events.MANIFEST_PARSED, () => {
+            if (seq !== this._playSeq) {
+              finishOk();
+              return;
+            }
+            this.applyPlaybackRateToElement();
+            this.audio
+              .play()
+              .then(finishOk)
+              .catch((err) => {
+                if (seq !== this._playSeq) {
+                  finishOk();
+                  return;
+                }
+                const message = err instanceof Error ? err.message : String(err);
+                if (message.toLowerCase().includes("abort")) {
+                  finishOk();
+                } else {
+                  finishErr(message);
+                }
+              });
+          });
+
+          hls.on(Hls.Events.ERROR, (_ev, data) => {
+            if (seq !== this._playSeq) {
+              finishOk();
+              return;
+            }
+            if (data.fatal) {
+              this.destroyHls();
+              finishErr(`HLS stream error: ${data.details || data.type}`);
+            }
+          });
+
+          hls.loadSource(streamUrl);
+          hls.attachMedia(this.audio);
         });
-        this.hls = hls;
-
-        let settled = false;
-        const finishOk = () => {
-          if (settled) return;
-          settled = true;
-          resolve();
-        };
-        const finishErr = (msg: string) => {
-          if (settled) return;
-          settled = true;
-          this._buffering = false;
-          this._error = msg;
-          this.notify();
-          reject(new Error(msg));
-        };
-
-        hls.on(Hls.Events.MANIFEST_PARSED, () => {
-          this.audio
-            .play()
-            .then(finishOk)
-            .catch((err) => {
-              const message = err instanceof Error ? err.message : String(err);
-              if (message.toLowerCase().includes("abort")) {
-                finishOk();
-              } else {
-                finishErr(message);
-              }
-            });
-        });
-
-        hls.on(Hls.Events.ERROR, (_ev, data) => {
-          if (data.fatal) {
-            this.destroyHls();
-            finishErr(`HLS stream error: ${data.details || data.type}`);
-          }
-        });
-
-        hls.loadSource(streamUrl);
-        hls.attachMedia(this.audio);
-      });
-      return;
+        return;
+      }
     }
 
+    if (seq !== this._playSeq) return;
     this.audio.src = streamUrl;
     this.audio.currentTime = 0;
+    this.applyPlaybackRateToElement();
     this._switching = false;
     try {
       await this.audio.play();
     } catch (err) {
+      if (seq !== this._playSeq) return;
       this._buffering = false;
       const message = err instanceof Error ? err.message : String(err);
       if (!message.toLowerCase().includes("abort")) {
@@ -362,6 +707,7 @@ export class AudioEngine {
   async resume(): Promise<void> {
     this.ensureGraph();
     if (!this._hasActiveSrc) return;
+    this.applyPlaybackRateToElement();
     try {
       await this.audio.play();
     } catch {
@@ -374,7 +720,9 @@ export class AudioEngine {
   }
 
   stop(): void {
+    ++this._playSeq;
     this._switching = true;
+    this._pendingFadeIn = false;
     this._hasActiveSrc = false;
     this.destroyHls();
     this.audio.pause();
@@ -385,38 +733,140 @@ export class AudioEngine {
     this._error = null;
     this.updatePlaybackState("none");
     this.notify();
+    this.notifyTime();
   }
 
   seek(seconds: number): void {
     const dur = this.audio.duration;
     if (!Number.isFinite(dur) || dur <= 0) return;
     this.audio.currentTime = Math.max(0, Math.min(seconds, dur));
-    this.notify();
+    this.syncPositionState(true);
+    this.notifyTime();
   }
 
   setVolume(nextVolume: number, muted = this.muted): void {
     this.volume = Math.max(0, Math.min(1, nextVolume));
     this.muted = muted;
-    const target = this.muted ? 0 : this.volume;
+    const target = this.effectiveVolume();
     if (this.gainNode && this.ctx) {
+      this.audio.volume = 1.0;
       const now = this.ctx.currentTime;
       this.gainNode.gain.cancelScheduledValues(now);
       this.gainNode.gain.setTargetAtTime(target, now, 0.015);
     } else {
       this.audio.volume = target;
     }
-    this.notify();
+  }
+
+  setSleepFadeFactor(factor: number): void {
+    this.sleepFadeFactor = Math.max(0, Math.min(1, factor));
+    const target = this.effectiveVolume();
+    if (this.gainNode && this.ctx) {
+      this.audio.volume = 1.0;
+      const now = this.ctx.currentTime;
+      this.gainNode.gain.cancelScheduledValues(now);
+      this.gainNode.gain.setTargetAtTime(target, now, 0.08);
+    } else {
+      this.audio.volume = target;
+    }
   }
 
   setEq(enabled: boolean, bands: number[]): void {
     this.eqEnabled = enabled;
     this.eqBands = bands.slice(0, EQ_FREQUENCIES.length);
-    if (this.ctx && this.filters.length === EQ_FREQUENCIES.length) {
+    if (!this.ctx) return;
+    const needsEq = this.isEqEffectivelyActive();
+    if (needsEq) {
+      if (this._eqDetachTimer !== null) {
+        window.clearTimeout(this._eqDetachTimer);
+        this._eqDetachTimer = null;
+      }
+      this.rewireChain();
       const now = this.ctx.currentTime;
       this.filters.forEach((node, idx) => {
-        const targetGain = enabled ? this.eqBands[idx] ?? 0 : 0;
-        node.gain.setTargetAtTime(targetGain, now, 0.018);
+        node.gain.setTargetAtTime(this.eqBands[idx] ?? 0, now, 0.018);
       });
+    } else if (this._chainEqActive && this.filters.length === EQ_FREQUENCIES.length) {
+      const now = this.ctx.currentTime;
+      this.filters.forEach((node) => {
+        node.gain.setTargetAtTime(0, now, 0.018);
+      });
+      if (this._eqDetachTimer !== null) window.clearTimeout(this._eqDetachTimer);
+      this._eqDetachTimer = window.setTimeout(() => {
+        this._eqDetachTimer = null;
+        this.rewireChain();
+      }, 120);
+    }
+  }
+
+  setDspOptions(opts: {
+    limiter?: boolean;
+    spatialWidth?: number;
+    playbackRate?: number;
+    preservesPitch?: boolean;
+    crossfadeSec?: number;
+  }): void {
+    if (typeof opts.limiter === "boolean") {
+      this.limiterEnabled = opts.limiter;
+      if (this.ctx) {
+        if (this.limiterNode) this.applyLimiterParams(this.limiterNode, opts.limiter);
+        this.rewireChain();
+      }
+    }
+    if (typeof opts.spatialWidth === "number") {
+      this.spatialWidth = Math.max(0, Math.min(1, opts.spatialWidth));
+      if (this.ctx) {
+        const needsSpatial = this.spatialWidth > 0.001;
+        if (needsSpatial) {
+          if (this._spatialDetachTimer !== null) {
+            window.clearTimeout(this._spatialDetachTimer);
+            this._spatialDetachTimer = null;
+          }
+          this.rewireChain();
+          if (
+            this.spatialDirectL &&
+            this.spatialDirectR &&
+            this.spatialCrossLR &&
+            this.spatialCrossRL
+          ) {
+            const now = this.ctx.currentTime;
+            const w = this.spatialWidth * 0.25;
+            this.spatialDirectL.gain.setTargetAtTime(1 + w, now, 0.02);
+            this.spatialDirectR.gain.setTargetAtTime(1 + w, now, 0.02);
+            this.spatialCrossLR.gain.setTargetAtTime(-w, now, 0.02);
+            this.spatialCrossRL.gain.setTargetAtTime(-w, now, 0.02);
+          }
+        } else if (
+          this._chainSpatialActive &&
+          this.spatialDirectL &&
+          this.spatialDirectR &&
+          this.spatialCrossLR &&
+          this.spatialCrossRL
+        ) {
+          const now = this.ctx.currentTime;
+          this.spatialDirectL.gain.setTargetAtTime(1, now, 0.02);
+          this.spatialDirectR.gain.setTargetAtTime(1, now, 0.02);
+          this.spatialCrossLR.gain.setTargetAtTime(0, now, 0.02);
+          this.spatialCrossRL.gain.setTargetAtTime(0, now, 0.02);
+          if (this._spatialDetachTimer !== null) window.clearTimeout(this._spatialDetachTimer);
+          this._spatialDetachTimer = window.setTimeout(() => {
+            this._spatialDetachTimer = null;
+            this.rewireChain();
+          }, 120);
+        }
+      }
+    }
+    if (typeof opts.playbackRate === "number") {
+      this.playbackRate = Math.max(0.65, Math.min(1.5, opts.playbackRate));
+      this.applyPlaybackRateToElement();
+      this.syncPositionState(true);
+    }
+    if (typeof opts.preservesPitch === "boolean") {
+      this.preservesPitch = opts.preservesPitch;
+      this.applyPlaybackRateToElement();
+    }
+    if (typeof opts.crossfadeSec === "number") {
+      this.crossfadeSec = Math.max(0, Math.min(6, Math.round(opts.crossfadeSec)));
     }
   }
 
@@ -432,13 +882,30 @@ export class AudioEngine {
   }
 
   sampleAudioFrame(dtSeconds: number): AudioAnalysisFrame {
-    const isPlaying = !this.audio.paused && !this.audio.ended && this._hasActiveSrc;
-    if (this.analyser && isPlaying) {
+    const frame = this._lastFrame;
+    const isPlaying = this.isPlaying();
+
+    if (this.analyser && this._analyserConnected && isPlaying) {
       this.analyser.getByteFrequencyData(this.fftData);
-    } else {
+      this._fftNonZero = true;
+    } else if (this._fftNonZero) {
+      let any = false;
       for (let i = 0; i < this.fftData.length; i++) {
-        this.fftData[i] = Math.max(0, Math.floor(this.fftData[i] * 0.88));
+        const next = Math.floor(this.fftData[i] * 0.85);
+        this.fftData[i] = next;
+        if (next > 0) any = true;
       }
+      this._fftNonZero = any;
+    } else {
+      // Fully idle: zero allocations and zero FFT scan
+      frame.bass = 0;
+      frame.mid = 0;
+      frame.treble = 0;
+      frame.energy = 0;
+      frame.beatPulse = 0;
+      frame.fftActive = false;
+      this.beatPulse = 0;
+      return frame;
     }
 
     const len = this.fftData.length || 64;
@@ -467,15 +934,15 @@ export class AudioEngine {
       this.beatPulse = Math.max(0.0, this.beatPulse - dtSeconds * 2.4);
     }
 
-    this._lastFrame = {
-      bass,
-      mid,
-      treble,
-      energy,
-      beatPulse: this.beatPulse,
-      fft: this.fftData,
-    };
-    return this._lastFrame;
+    // Mutate in place to avoid per-frame object allocations
+    frame.bass = bass;
+    frame.mid = mid;
+    frame.treble = treble;
+    frame.energy = energy;
+    frame.beatPulse = this.beatPulse;
+    frame.fftActive = true;
+    frame.fft = this.fftData;
+    return frame;
   }
 
   getLatestAudioFrame(): AudioAnalysisFrame {
@@ -485,6 +952,11 @@ export class AudioEngine {
   subscribe(listener: () => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
+  }
+
+  subscribeTime(listener: () => void): () => void {
+    this.timeListeners.add(listener);
+    return () => this.timeListeners.delete(listener);
   }
 
   onEnded(handler: () => void): () => void {
@@ -501,7 +973,20 @@ export class AudioEngine {
     this.listeners.forEach((fn) => fn());
   }
 
+  private notifyTime(): void {
+    this.timeListeners.forEach((fn) => fn());
+  }
+
   dispose(): void {
+    this.cancelIdleSuspend();
+    if (this._eqDetachTimer !== null) {
+      window.clearTimeout(this._eqDetachTimer);
+      this._eqDetachTimer = null;
+    }
+    if (this._spatialDetachTimer !== null) {
+      window.clearTimeout(this._spatialDetachTimer);
+      this._spatialDetachTimer = null;
+    }
     this.stop();
     if (this.sourceNode) {
       try {

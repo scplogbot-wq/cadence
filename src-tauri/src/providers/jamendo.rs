@@ -109,7 +109,7 @@ pub async fn resolve_audio_stream(
     let resp = client
         .get(audio_url)
         .header("User-Agent", "Cadence/1.0")
-        .header("Range", "bytes=0-")
+        .header("Range", "bytes=0-1")
         .send()
         .await
         .map_err(|e| format!("Jamendo stream error: {e}"))?;
@@ -117,8 +117,12 @@ pub async fn resolve_audio_stream(
     if code != 200 && code != 206 {
         return Err(format!("Jamendo HTTP {code}"));
     }
+    let final_url = resp.url().to_string();
+    if code == 206 {
+        let _ = resp.bytes().await;
+    }
     Ok(ResolvedStream {
-        url: resp.url().to_string(),
+        url: final_url,
         mime_type: "audio/mpeg".into(),
         bitrate: 192_000,
         is_hls: false,

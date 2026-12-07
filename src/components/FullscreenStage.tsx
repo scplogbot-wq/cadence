@@ -14,8 +14,9 @@ import {
   SkipForward,
   Sparkles,
 } from "lucide-react";
-import { LyricsData, resolveArtworkUrl, Track } from "../api/bridge";
-import { AudioAnalysisFrame } from "../audio/AudioEngine";
+import { LyricsData, Track } from "../api/bridge";
+import { AudioAnalysisFrame, AudioEngine } from "../audio/AudioEngine";
+import { ArtworkImg } from "./ArtworkImg";
 import {
   createSpringDriver,
   project,
@@ -28,12 +29,12 @@ import {
 import { formatClock, parseSyncedLyrics, providerLabel } from "../utils/format";
 
 interface FullscreenStageProps {
+  audio: AudioEngine;
   open: boolean;
   onClose: () => void;
   currentTrack: Track | null;
   activeQualityLabel: string;
   playing: boolean;
-  currentTime: number;
   duration: number;
   shuffle: boolean;
   repeat: "off" | "all" | "one";
@@ -43,6 +44,7 @@ interface FullscreenStageProps {
   activeShaderName: string;
   shaderPaused: boolean;
   lyrics: LyricsData | null;
+  lyricsLoading?: boolean;
   getAudioFrame: () => AudioAnalysisFrame;
   onTogglePlay: () => void;
   onNext: () => void;
@@ -57,21 +59,22 @@ interface FullscreenStageProps {
 }
 
 export function FullscreenStage({
+  audio,
   open,
   onClose,
   currentTrack,
   activeQualityLabel,
   playing,
-  currentTime,
   duration,
   shuffle,
   repeat,
   isFavorite,
-  proxyBase,
+  proxyBase: _proxyBase,
   activeThemeName,
   activeShaderName,
   shaderPaused,
   lyrics,
+  lyricsLoading = false,
   getAudioFrame,
   onTogglePlay,
   onNext,
@@ -88,27 +91,76 @@ export function FullscreenStage({
   const artRef = useRef<HTMLDivElement | null>(null);
   const barsRef = useRef<HTMLDivElement | null>(null);
   const scrubRef = useRef<HTMLDivElement | null>(null);
+  const scrubFillRef = useRef<HTMLDivElement | null>(null);
+  const scrubThumbRef = useRef<HTMLDivElement | null>(null);
+  const elapsedRef = useRef<HTMLSpanElement | null>(null);
+  const activeLyricRef = useRef<HTMLButtonElement | null>(null);
   const driverRef = useRef<SpringDriverHandle | null>(null);
   const trackerRef = useRef(new VelocityTracker());
   const dragStartY = useRef<number | null>(null);
   const currentOffsetY = useRef(0);
+  const dragPctRef = useRef<number | null>(null);
+  const lastWholeSecRef = useRef(-1);
 
   const [rendered, setRendered] = useState(open);
-  const [dragPct, setDragPct] = useState<number | null>(null);
+  const [activeLyricIdx, setActiveLyricIdx] = useState(-1);
   const [showLyrics, setShowLyrics] = useState(false);
   const openRef = useRef(open);
   openRef.current = open;
 
+  const totalSec = duration > 0 ? duration : currentTrack ? currentTrack.durationMs / 1000 : 0;
+  const totalSecRef = useRef(totalSec);
+  totalSecRef.current = totalSec;
+
   const syncedLines = useMemo(() => parseSyncedLyrics(lyrics?.syncedLyrics), [lyrics?.syncedLyrics]);
-  const activeLyricIdx = useMemo(() => {
-    if (syncedLines.length === 0) return -1;
-    let active = 0;
-    for (let i = 0; i < syncedLines.length; i++) {
-      if (syncedLines[i].timeSec <= currentTime + 0.15) active = i;
-      else break;
+  const syncedLinesRef = useRef(syncedLines);
+  syncedLinesRef.current = syncedLines;
+
+  const paintStageProgress = (timeSec: number, pctOverride: number | null) => {
+    const dur = totalSecRef.current;
+    const pct =
+      pctOverride !== null ? pctOverride : dur > 0 ? Math.min(1, Math.max(0, timeSec / dur)) : 0;
+    if (scrubFillRef.current) {
+      scrubFillRef.current.style.transform = `scaleX(${pct.toFixed(4)})`;
     }
-    return active;
-  }, [syncedLines, currentTime]);
+    if (scrubThumbRef.current) {
+      scrubThumbRef.current.style.left = `${(pct * 100).toFixed(2)}%`;
+    }
+    const shown = pctOverride !== null ? pctOverride * dur : timeSec;
+    const wholeSec = Math.max(0, Math.floor(shown));
+    if (wholeSec !== lastWholeSecRef.current || pctOverride !== null) {
+      lastWholeSecRef.current = wholeSec;
+      if (elapsedRef.current) {
+        elapsedRef.current.textContent = formatClock(shown, false);
+      }
+      if (scrubRef.current) {
+        scrubRef.current.setAttribute("aria-valuenow", String(wholeSec));
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (!rendered) return;
+    lastWholeSecRef.current = -1;
+    const syncAll = () => {
+      const t = audio.getCurrentTime();
+      if (dragPctRef.current === null) {
+        paintStageProgress(t, null);
+      }
+      const lines = syncedLinesRef.current;
+      let nextIdx = -1;
+      if (lines.length > 0) {
+        nextIdx = 0;
+        for (let i = 0; i < lines.length; i++) {
+          if (lines[i].timeSec <= t + 0.15) nextIdx = i;
+          else break;
+        }
+      }
+      setActiveLyricIdx((prev) => (prev === nextIdx ? prev : nextIdx));
+    };
+    syncAll();
+    return audio.subscribeTime(syncAll);
+  }, [audio, rendered, syncedLines, totalSec, currentTrack?.id]);
 
   useEffect(() => {
     if (open) {
@@ -160,38 +212,114 @@ export function FullscreenStage({
   }, []);
 
   useEffect(() => {
-    if (!rendered) return;
-    let raf = 0;
-    const loop = () => {
-      const frame = getAudioFrame();
-      if (artRef.current) {
-        const scale = 1 + frame.bass * 0.045 + frame.beatPulse * 0.025;
-        artRef.current.style.transform = `scale(${scale.toFixed(4)})`;
-      }
+    if (showLyrics && activeLyricIdx >= 0) {
+      activeLyricRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, [showLyrics, activeLyricIdx]);
+
+  useEffect(() => {
+    if (!rendered || !playing || showLyrics) {
+      if (artRef.current) artRef.current.style.transform = "scale(1)";
       if (barsRef.current) {
         const kids = barsRef.current.children;
         for (let i = 0; i < kids.length; i++) {
-          const bin = Math.min(63, Math.floor((i / kids.length) * 44));
-          const mag = frame.fft[bin] / 255;
           const el = kids[i] as HTMLElement;
-          el.style.height = `${Math.max(4, Math.round(mag * 42))}px`;
+          el.style.transform = "scaleY(0.095)";
+          el.style.opacity = "0.35";
+        }
+      }
+      return;
+    }
+    let raf = 0;
+    let timerId = 0;
+    let windowFocused = typeof document.hasFocus === "function" ? document.hasFocus() : true;
+    const prevQuant = new Int16Array(36).fill(-1);
+    let lastArtScale = "";
+
+    const clearTimers = () => {
+      if (raf !== 0) {
+        cancelAnimationFrame(raf);
+        raf = 0;
+      }
+      if (timerId !== 0) {
+        window.clearTimeout(timerId);
+        timerId = 0;
+      }
+    };
+
+    const schedule = () => {
+      if (document.hidden) return;
+      if (windowFocused) {
+        raf = requestAnimationFrame(loop);
+      } else {
+        timerId = window.setTimeout(() => {
+          timerId = 0;
+          if (!document.hidden && raf === 0) raf = requestAnimationFrame(loop);
+        }, 250);
+      }
+    };
+
+    const loop = () => {
+      raf = 0;
+      if (document.hidden) return;
+      const frame = getAudioFrame();
+      if (artRef.current) {
+        const scaleStr = `scale(${(1 + frame.bass * 0.045 + frame.beatPulse * 0.025).toFixed(3)})`;
+        if (scaleStr !== lastArtScale) {
+          artRef.current.style.transform = scaleStr;
+          lastArtScale = scaleStr;
+        }
+      }
+      if (barsRef.current) {
+        const kids = barsRef.current.children;
+        const n = kids.length;
+        for (let i = 0; i < n; i++) {
+          const bin = Math.min(63, Math.floor((i / n) * 44));
+          const mag = frame.fft[bin] / 255;
+          const quant = Math.max(4, Math.round(mag * 42));
+          if (prevQuant[i] === quant) continue;
+          prevQuant[i] = quant;
+          const el = kids[i] as HTMLElement;
+          el.style.transform = `scaleY(${(quant / 42).toFixed(3)})`;
           el.style.opacity = `${(0.35 + mag * 0.65).toFixed(2)}`;
         }
       }
+      schedule();
+    };
+
+    const wake = () => {
+      if (document.hidden) return;
+      clearTimers();
       raf = requestAnimationFrame(loop);
     };
-    raf = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(raf);
-  }, [rendered, getAudioFrame]);
+    const onVis = () => {
+      if (document.hidden) clearTimers();
+      else wake();
+    };
+    const onFocus = () => {
+      windowFocused = true;
+      wake();
+    };
+    const onBlur = () => {
+      windowFocused = false;
+    };
+
+    document.addEventListener("visibilitychange", onVis);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("blur", onBlur);
+    schedule();
+    return () => {
+      document.removeEventListener("visibilitychange", onVis);
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("blur", onBlur);
+      clearTimers();
+    };
+  }, [rendered, playing, showLyrics, getAudioFrame]);
 
   if (!rendered) return null;
 
-  const totalSec = duration > 0 ? duration : currentTrack ? currentTrack.durationMs / 1000 : 0;
-  const pct =
-    dragPct !== null ? dragPct : totalSec > 0 ? Math.min(1, Math.max(0, currentTime / totalSec)) : 0;
-  const artSrc = currentTrack?.artworkUrl ? resolveArtworkUrl(currentTrack.artworkUrl, proxyBase) : "";
-
   const handleGrabDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
     if ((e.target as HTMLElement).closest("button, [role='slider'], .stage-lyrics-box")) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     dragStartY.current = e.clientY - currentOffsetY.current;
@@ -233,6 +361,15 @@ export function FullscreenStage({
     }
   };
 
+  const handleGrabCancel = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (dragStartY.current === null) return;
+    dragStartY.current = null;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    driverRef.current?.setTarget(0);
+  };
+
   const pctFromClientX = (el: HTMLElement, clientX: number) => {
     const rect = el.getBoundingClientRect();
     return rect.width > 0 ? Math.min(1, Math.max(0, (clientX - rect.left) / rect.width)) : 0;
@@ -249,6 +386,7 @@ export function FullscreenStage({
       onPointerDown={handleGrabDown}
       onPointerMove={handleGrabMove}
       onPointerUp={handleGrabUp}
+      onPointerCancel={handleGrabCancel}
     >
       <div className="stage-handle-bar">
         <button type="button" className="pill-btn" onClick={onClose} aria-label="Minimize stage">
@@ -299,13 +437,22 @@ export function FullscreenStage({
               textAlign: "left",
             }}
           >
-            {syncedLines.length > 0 ? (
+            {lyricsLoading ? (
+              <div style={{ textAlign: "center", color: "var(--ink-muted)", padding: 20 }}>
+                Loading lyrics...
+              </div>
+            ) : lyrics?.instrumental ? (
+              <div style={{ textAlign: "center", color: "var(--ink-muted)", padding: 20 }}>
+                Instrumental track
+              </div>
+            ) : syncedLines.length > 0 ? (
               <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                 {syncedLines.map((line, idx) => {
                   const active = idx === activeLyricIdx;
                   return (
                     <button
                       key={`${line.timeSec}-${idx}`}
+                      ref={active ? activeLyricRef : undefined}
                       type="button"
                       onClick={() => onSeek(line.timeSec)}
                       style={{
@@ -346,11 +493,13 @@ export function FullscreenStage({
         ) : (
           <>
             <div ref={artRef} className="stage-artwork">
-              {artSrc ? (
-                <img src={artSrc} alt={currentTrack?.title || "Album art"} />
-              ) : (
-                <Music size={72} style={{ color: "var(--ink-muted)" }} />
-              )}
+              <ArtworkImg
+                rawUrl={currentTrack?.artworkUrl}
+                size="stage"
+                eager
+                alt={currentTrack?.title || "Album art"}
+                fallback={<Music size={72} style={{ color: "var(--ink-muted)" }} />}
+              />
             </div>
 
             <div>
@@ -397,9 +546,7 @@ export function FullscreenStage({
 
       <div className="stage-controls-pill">
         <div className="scrub-row">
-          <span className="scrub-time">
-            {formatClock(dragPct !== null ? dragPct * totalSec : currentTime, false)}
-          </span>
+          <span ref={elapsedRef} className="scrub-time">0:00</span>
           <div
             ref={scrubRef}
             className="scrub-track"
@@ -408,30 +555,63 @@ export function FullscreenStage({
             aria-label="Seek stage position"
             aria-valuemin={0}
             aria-valuemax={Math.round(totalSec)}
-            aria-valuenow={Math.round(currentTime)}
+            aria-valuenow={0}
             onPointerDown={(e) => {
               if (!scrubRef.current || totalSec <= 0) return;
               scrubRef.current.setPointerCapture(e.pointerId);
-              setDragPct(pctFromClientX(scrubRef.current, e.clientX));
+              const next = pctFromClientX(scrubRef.current, e.clientX);
+              dragPctRef.current = next;
+              paintStageProgress(audio.getCurrentTime(), next);
             }}
             onPointerMove={(e) => {
-              if (!scrubRef.current || dragPct === null) return;
-              setDragPct(pctFromClientX(scrubRef.current, e.clientX));
+              if (!scrubRef.current || dragPctRef.current === null) return;
+              const next = pctFromClientX(scrubRef.current, e.clientX);
+              dragPctRef.current = next;
+              paintStageProgress(audio.getCurrentTime(), next);
             }}
             onPointerUp={(e) => {
-              if (!scrubRef.current || dragPct === null) return;
+              if (!scrubRef.current || dragPctRef.current === null) return;
               const next = pctFromClientX(scrubRef.current, e.clientX);
-              setDragPct(null);
+              dragPctRef.current = null;
               onSeek(next * totalSec);
+              paintStageProgress(next * totalSec, null);
               if (scrubRef.current.hasPointerCapture(e.pointerId)) {
                 scrubRef.current.releasePointerCapture(e.pointerId);
               }
             }}
+            onPointerCancel={(e) => {
+              dragPctRef.current = null;
+              paintStageProgress(audio.getCurrentTime(), null);
+              if (scrubRef.current?.hasPointerCapture(e.pointerId)) {
+                scrubRef.current.releasePointerCapture(e.pointerId);
+              }
+            }}
+            onKeyDown={(e) => {
+              if (totalSec <= 0) return;
+              const cur = audio.getCurrentTime();
+              if (e.key === "ArrowRight" || e.key === "ArrowUp") {
+                e.preventDefault();
+                e.stopPropagation();
+                onSeek(Math.min(totalSec, cur + 5));
+              } else if (e.key === "ArrowLeft" || e.key === "ArrowDown") {
+                e.preventDefault();
+                e.stopPropagation();
+                onSeek(Math.max(0, cur - 5));
+              } else if (e.key === "Home") {
+                e.preventDefault();
+                e.stopPropagation();
+                onSeek(0);
+              } else if (e.key === "End") {
+                e.preventDefault();
+                e.stopPropagation();
+                onSeek(totalSec);
+              }
+            }}
           >
             <div className="scrub-rail">
-              <div className="scrub-fill" style={{ width: `${pct * 100}%` }} />
+              <div ref={scrubFillRef} className="scrub-fill" />
             </div>
-            <div className="scrub-thumb" style={{ left: `${pct * 100}%` }} />
+            <div ref={scrubThumbRef} className="scrub-thumb" />
           </div>
           <span className="scrub-time scrub-time--end">{formatClock(totalSec, false)}</span>
         </div>

@@ -1,12 +1,13 @@
-use once_cell::sync::Lazy;
 use regex::Regex;
 use reqwest::Client;
 use serde_json::Value;
+use std::sync::LazyLock;
 
 use crate::models::{ImportedPlaylist, ProviderKind, Track};
 
-static DEEZER_URL_RE: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"deezer\.com/(?:[a-z-]+/)?(playlist|album)/(\d+)").expect("regex"));
+static DEEZER_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"deezer\.com/(?:[a-z-]+/)?(playlist|album|track)/(\d+)").expect("regex")
+});
 
 pub fn parse_deezer_url(input: &str) -> Option<(String, String)> {
     let cap = DEEZER_URL_RE.captures(input.trim())?;
@@ -77,6 +78,9 @@ pub async fn search(client: &Client, query: &str, limit: usize) -> Result<Vec<Tr
         .json()
         .await
         .map_err(|e| format!("Deezer JSON error: {e}"))?;
+    if let Some(err_msg) = body.pointer("/error/message").and_then(|v| v.as_str()) {
+        return Err(format!("Deezer: {err_msg}"));
+    }
     let items = body
         .get("data")
         .and_then(|v| v.as_array())
@@ -105,6 +109,21 @@ pub async fn import_deezer_url(client: &Client, raw_url: &str) -> Result<Importe
         .json()
         .await
         .map_err(|e| format!("Deezer JSON error: {e}"))?;
+    if let Some(err_msg) = body.pointer("/error/message").and_then(|v| v.as_str()) {
+        return Err(format!("Deezer: {err_msg}"));
+    }
+
+    if kind == "track" {
+        if let Some(t) = parse_deezer_track(&body, "", "") {
+            return Ok(ImportedPlaylist {
+                name: t.title.clone(),
+                source: "Deezer".into(),
+                artwork_url: t.artwork_url.clone(),
+                tracks: vec![t],
+            });
+        }
+        return Err("Deezer track could not be parsed.".into());
+    }
 
     let name = body
         .get("title")

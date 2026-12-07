@@ -160,7 +160,8 @@ pub async fn resolve_audio_stream(
         .unwrap_or("audio/mpeg")
         .trim()
         .to_string();
-    let is_hls = ct.contains("mpegurl") || stream_url.contains(".m3u8");
+    let is_hls = ct.to_ascii_lowercase().contains("mpegurl")
+        || stream_url.to_ascii_lowercase().contains(".m3u8");
 
     Ok(ResolvedStream {
         url: resp.url().to_string(),

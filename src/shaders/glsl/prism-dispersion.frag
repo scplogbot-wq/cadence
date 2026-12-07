@@ -22,7 +22,9 @@ uniform vec3 uColor3;
 uniform sampler2D uFftTex;
 
 float hash21(vec2 p) {
-  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+  p = fract(p * vec2(234.34, 435.345));
+  p += dot(p, p + 34.23);
+  return fract(p.x * p.y);
 }
 
 void main() {
@@ -33,13 +35,17 @@ void main() {
   float react = uReactivity;
 
   float angle = 0.42 + sin(t * 0.35) * 0.18 + uMid * react * 0.14;
-  mat2 rot = mat2(cos(angle), -sin(angle), sin(angle), cos(angle));
-  vec2 q = rot * (p - focus);
+  float ca = cos(angle);
+  float sa = sin(angle);
+  vec2 d = p - focus;
+  vec2 q = vec2(ca * d.x - sa * d.y, sa * d.x + ca * d.y);
 
+  // Hoist shared wave displacement once instead of 3x trig per pixel
   float spread = 0.045 + uTreble * react * 0.055 + uBeatPulse * react * 0.02;
-  float beamA = exp(-abs(q.y + sin(q.x * 2.3 + t) * 0.12 - spread) * 6.5);
-  float beamB = exp(-abs(q.y + sin(q.x * 2.3 + t) * 0.12) * 5.8);
-  float beamC = exp(-abs(q.y + sin(q.x * 2.3 + t) * 0.12 + spread) * 6.5);
+  float waveY = q.y + sin(q.x * 2.3 + t) * 0.12;
+  float beamA = exp(-abs(waveY - spread) * 6.5);
+  float beamB = exp(-abs(waveY) * 5.8);
+  float beamC = exp(-abs(waveY + spread) * 6.5);
 
   vec3 spectral = vec3(0.0);
   spectral += uColor2 * beamA * (0.72 + uBass * react * 0.55);

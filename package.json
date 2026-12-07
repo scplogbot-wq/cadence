@@ -1,13 +1,14 @@
 {
   "name": "cadence",
   "private": true,
-  "version": "1.0.0",
+  "version": "2.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview --port 1420 --strictPort",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "bundle:setup": "tauri bundle --bundles nsis --target x86_64-pc-windows-gnu --no-binary-patching"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.9.0",

@@ -256,7 +256,7 @@ impl Default for LinkedAccounts {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct ShaderConfig {
     pub id: String,
     pub reactivity: f32,
@@ -269,22 +269,27 @@ pub struct ShaderConfig {
 impl Default for ShaderConfig {
     fn default() -> Self {
         Self {
-            id: "silk-folds".into(),
+            id: "liquid-glass".into(),
             reactivity: 0.85,
             speed: 1.0,
-            frost: 24,
-            calm: 0.72,
+            frost: 18,
+            calm: 0.42,
             paused: false,
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct EqConfig {
     pub preset: String,
     pub bands: Vec<f32>,
     pub enabled: bool,
+    pub limiter: bool,
+    pub spatial_width: f32,
+    pub playback_rate: f32,
+    pub preserves_pitch: bool,
+    pub crossfade_sec: u32,
 }
 
 impl Default for EqConfig {
@@ -293,6 +298,67 @@ impl Default for EqConfig {
             preset: "Flat".into(),
             bands: vec![0.0; 10],
             enabled: true,
+            limiter: true,
+            spatial_width: 0.0,
+            playback_rate: 1.0,
+            preserves_pitch: true,
+            crossfade_sec: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CustomThemePreset {
+    pub id: String,
+    pub name: String,
+    pub polarity: String,
+    pub accent: String,
+    pub base: String,
+    pub secondary: String,
+    pub default_shader: String,
+}
+
+impl Default for CustomThemePreset {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: "Custom Theme".into(),
+            polarity: "dark".into(),
+            accent: "#e87a3e".into(),
+            base: "#0c0b0a".into(),
+            secondary: "#f3b075".into(),
+            default_shader: "liquid-glass".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AppearanceConfig {
+    pub material: String,
+    pub glass_clarity: f32,
+    pub specular_sheen: f32,
+    pub corner_scale: String,
+    pub density: String,
+    pub performance_mode: String,
+    pub beat_motion: String,
+    pub custom_accent: String,
+    pub custom_themes: Vec<CustomThemePreset>,
+}
+
+impl Default for AppearanceConfig {
+    fn default() -> Self {
+        Self {
+            material: "liquid-glass".into(),
+            glass_clarity: 0.54,
+            specular_sheen: 0.90,
+            corner_scale: "apple".into(),
+            density: "comfortable".into(),
+            performance_mode: "balanced".into(),
+            beat_motion: "pulse".into(),
+            custom_accent: String::new(),
+            custom_themes: Vec::new(),
         }
     }
 }
@@ -302,6 +368,7 @@ impl Default for EqConfig {
 pub struct PersistedState {
     pub theme_id: String,
     pub shader: ShaderConfig,
+    pub appearance: AppearanceConfig,
     pub eq: EqConfig,
     pub volume: f32,
     pub muted: bool,
@@ -320,6 +387,7 @@ impl Default for PersistedState {
         Self {
             theme_id: "obsidian-ember".into(),
             shader: ShaderConfig::default(),
+            appearance: AppearanceConfig::default(),
             eq: EqConfig::default(),
             volume: 0.85,
             muted: false,

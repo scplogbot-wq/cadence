@@ -12,6 +12,7 @@ export function formatClock(msOrSec: number, isMs = true): string {
 }
 
 export function formatHoursTotal(ms: number): string {
+  if (ms <= 0 || !Number.isFinite(ms)) return "0 min";
   const hours = ms / 3600000;
   if (hours >= 100) return `${Math.round(hours).toLocaleString()} hrs`;
   if (hours >= 1) return `${hours.toFixed(1)} hrs`;
@@ -20,7 +21,12 @@ export function formatHoursTotal(ms: number): string {
 
 export function formatRelativeIso(iso: string | null | undefined): string {
   if (!iso) return "";
-  const time = Date.parse(iso);
+  const trimmed = iso.trim();
+  const time = /^\d{9,13}$/.test(trimmed)
+    ? trimmed.length <= 10
+      ? Number(trimmed) * 1000
+      : Number(trimmed)
+    : Date.parse(trimmed);
   if (!Number.isFinite(time)) return "";
   const diffSec = Math.max(0, Math.floor((Date.now() - time) / 1000));
   if (diffSec < 90) return "just now";
@@ -70,9 +76,9 @@ export function parseSyncedLyrics(lrc: string | null | undefined): SyncedLyricLi
   if (!lrc) return [];
   const out: SyncedLyricLine[] = [];
   for (const rawLine of lrc.split(/\r?\n/)) {
-    const matches = [...rawLine.matchAll(/\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]/g)];
+    const matches = [...rawLine.matchAll(/\[(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?\]/g)];
     if (matches.length === 0) continue;
-    const text = rawLine.replace(/\[[^\]]+\]/g, "").trim();
+    const text = rawLine.replace(/\[\d{1,3}:\d{2}(?:\.\d{1,3})?\]/g, "").trim();
     for (const m of matches) {
       const mins = parseInt(m[1], 10);
       const secs = parseInt(m[2], 10);

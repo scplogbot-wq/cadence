@@ -38,10 +38,23 @@ float vnoise(vec2 p) {
   );
 }
 
+// 3-octave FBM for smooth domain warp fields, 4-octave for final satin ridge detail
+float fbm3(vec2 p) {
+  float acc = 0.0;
+  float amp = 0.5;
+  const mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
+  for (int i = 0; i < 3; i++) {
+    acc += amp * vnoise(p);
+    p = rot * p * 2.02 + vec2(13.1, 7.7);
+    amp *= 0.5;
+  }
+  return acc;
+}
+
 float fbm4(vec2 p) {
   float acc = 0.0;
   float amp = 0.5;
-  mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
+  const mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
   for (int i = 0; i < 4; i++) {
     acc += amp * vnoise(p);
     p = rot * p * 2.02 + vec2(13.1, 7.7);
@@ -59,14 +72,13 @@ void main() {
   float t = uTime * 0.22;
   float bassSwell = uBass * react * 0.45 + uBeatPulse * react * 0.16;
 
-  // Domain-warped satin ridges
   vec2 q = vec2(
-    fbm4(p * 1.45 + vec2(t * 0.55, -t * 0.35) + ptr * 0.28),
-    fbm4(p * 1.45 + vec2(-t * 0.40, t * 0.50) + vec2(4.2, 1.9))
+    fbm3(p * 1.45 + vec2(t * 0.55, -t * 0.35) + ptr * 0.28),
+    fbm3(p * 1.45 + vec2(-t * 0.40, t * 0.50) + vec2(4.2, 1.9))
   );
   vec2 r = vec2(
-    fbm4(p * 1.9 + q * (1.8 + bassSwell) + vec2(t * 0.3, 0.0)),
-    fbm4(p * 1.9 + q * (1.6 + uMid * react * 0.4) + vec2(0.0, -t * 0.35))
+    fbm3(p * 1.9 + q * (1.8 + bassSwell) + vec2(t * 0.3, 0.0)),
+    fbm3(p * 1.9 + q * (1.6 + uMid * react * 0.4) + vec2(0.0, -t * 0.35))
   );
 
   float fold = fbm4(p * 1.3 + r * 1.7);
@@ -77,11 +89,8 @@ void main() {
   col = mix(col, uColor2, ridge * (0.48 + uBass * react * 0.38));
   col += uColor3 * specular * (uPolarity > 0.5 ? 0.35 : 0.62);
 
-  // Subtle calm vignette in Operate mode so list contrast stays legible
-  float readMask = mix(0.0, 0.52, uCalm) * (1.0 - 0.22 * length(p));
+  float readMask = uCalm * 0.52 * (1.0 - 0.22 * length(p));
   col = mix(col, uColor0, clamp(readMask, 0.0, 0.62));
-
-  // Filmic dithering eliminates 8-bit gradient banding
   col += (hash21(gl_FragCoord.xy + fract(uTime)) - 0.5) * (1.0 / 255.0);
   fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
 }

@@ -22,7 +22,9 @@ uniform vec3 uColor3;
 uniform sampler2D uFftTex;
 
 float hash21(vec2 p) {
-  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+  p = fract(p * vec2(234.34, 435.345));
+  p += dot(p, p + 34.23);
+  return fract(p.x * p.y);
 }
 
 void main() {
@@ -30,17 +32,21 @@ void main() {
   vec2 p = vUv * aspect;
   float t = uTime * 0.28;
   float react = uReactivity;
-  float radBoost = 1.0 + uBass * react * 0.48 + uBeatPulse * react * 0.22;
+  float invRadBoost = 1.0 / (1.0 + uBass * react * 0.48 + uBeatPulse * react * 0.22);
 
   vec2 n0 = vec2(0.22, 0.25) * aspect + 0.12 * vec2(sin(t * 0.7), cos(t * 0.5));
   vec2 n1 = vec2(0.78, 0.28) * aspect + 0.14 * vec2(cos(t * 0.6), sin(t * 0.8));
   vec2 n2 = vec2(0.68, 0.76) * aspect + 0.13 * vec2(sin(t * 0.9), cos(t * 0.4)) + (uMouse - 0.5) * 0.15;
   vec2 n3 = vec2(0.25, 0.74) * aspect + 0.11 * vec2(cos(t * 0.5), sin(t * 0.7));
 
-  float w0 = exp(-dot(p - n0, p - n0) * (2.2 / radBoost));
-  float w1 = exp(-dot(p - n1, p - n1) * (2.4 / radBoost));
-  float w2 = exp(-dot(p - n2, p - n2) * (2.1 / radBoost));
-  float w3 = exp(-dot(p - n3, p - n3) * (2.5 / radBoost));
+  vec2 d0 = p - n0;
+  vec2 d1 = p - n1;
+  vec2 d2 = p - n2;
+  vec2 d3 = p - n3;
+  float w0 = exp(-dot(d0, d0) * (2.2 * invRadBoost));
+  float w1 = exp(-dot(d1, d1) * (2.4 * invRadBoost));
+  float w2 = exp(-dot(d2, d2) * (2.1 * invRadBoost));
+  float w3 = exp(-dot(d3, d3) * (2.5 * invRadBoost));
   float wSum = max(w0 + w1 + w2 + w3 + 0.35, 0.001);
 
   vec3 col = (uColor0 * (w0 + 0.35) + uColor1 * w1 + uColor2 * w2 + uColor3 * w3) / wSum;
