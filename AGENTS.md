@@ -1,4 +1,4 @@
-# AGENTS.md — Cadence (v2.0.0)
+# AGENTS.md — Cadence (v1.2)
 
 Standalone Windows desktop music player (**Tauri v2 + Rust + Edge WebView2 + React 19 + Vite 6 + WebGL2 + Web Audio**). Zero Python runtime.
 
@@ -17,7 +17,7 @@ Standalone Windows desktop music player (**Tauri v2 + Rust + Edge WebView2 + Rea
 - `src-tauri/tauri.conf.json` — Window config, NSIS installer config (`bundle.windows.nsis`), and `additionalBrowserArgs` (**must stay byte-for-byte identical** to `WEBVIEW_BROWSER_ARGS` in `src-tauri/src/lib.rs`).
 - `src-tauri/nsis/` — NSIS installer hooks (`hooks.nsh`) and branded 24-bit wizard bitmaps (`sidebar.bmp`, `header.bmp`).
 - `release/cadence.exe` — Standalone built executable (paired with `release/WebView2Loader.dll`).
-- `release/Cadence-2.0.0-Setup.exe` (mirrored at `../Cadence-2.0.0-Setup.exe`) — Single-file per-user Windows NSIS setup installer (bundles `cadence.exe`, `WebView2Loader.dll`, and embedded WebView2 bootstrapper).
+- `release/Cadence-1.2-Setup.exe` (mirrored at `../Cadence-1.2-Setup.exe`) — Single-file per-user Windows NSIS setup installer (bundles `cadence.exe`, `WebView2Loader.dll`, and embedded WebView2 bootstrapper).
 
 ## Build, Test & Deploy (Windows / MinGW)
 `src-tauri/.cargo/config.toml` sets `target = "x86_64-pc-windows-gnu"`, `jobs = 2`, and `target-dir = "C:/Users/Julio/AppData/Local/cadence-target"` (outside OneDrive so `windres` paths stay clean).
@@ -43,8 +43,8 @@ Copy-Item -Force "C:\Users\Julio\AppData\Local\cadence-target\x86_64-pc-windows-
 # 5. Build single-file Windows NSIS Setup installer (no extra tools required; Tauri caches NSIS in %LOCALAPPDATA%\tauri)
 cd ..
 npm run bundle:setup
-Copy-Item -Force "C:\Users\Julio\AppData\Local\cadence-target\x86_64-pc-windows-gnu\release\bundle\nsis\Cadence_2.0.0_x64-setup.exe" "release\Cadence-2.0.0-Setup.exe"
-Copy-Item -Force "release\Cadence-2.0.0-Setup.exe" "..\Cadence-2.0.0-Setup.exe"
+Copy-Item -Force "C:\Users\Julio\AppData\Local\cadence-target\x86_64-pc-windows-gnu\release\bundle\nsis\Cadence_1.2.0_x64-setup.exe" "release\Cadence-1.2-Setup.exe"
+Copy-Item -Force "release\Cadence-1.2-Setup.exe" "..\Cadence-1.2-Setup.exe"
 ```
 
 ## Non-Negotiable Rules
