@@ -3,6 +3,7 @@ import {
   CustomThemePreset,
   DEFAULT_APPEARANCE,
   DEFAULT_PERSISTED_STATE,
+  normalizePerformanceMode,
   ShaderConfig,
 } from "../api/bridge";
 
@@ -955,6 +956,7 @@ export function applyThemeCssVars(
   setRootDataset(root, "polarity", theme.polarity);
   setRootDataset(root, "material", appearance.material);
   setRootDataset(root, "density", appearance.density);
+  setRootDataset(root, "perf", normalizePerformanceMode(appearance.performanceMode));
   setRootDataset(root, "beatMotion", appearance.beatMotion || "off");
 
   const t = theme.tokens;
@@ -985,9 +987,9 @@ export function applyThemeCssVars(
     return `rgba(${Math.round(ch[0])}, ${Math.round(ch[1])}, ${Math.round(ch[2])}, ${nextA.toFixed(3)})`;
   };
 
-  // Enforce Edge WebView2 safe DirectComposition backdrop-filter ceiling (<= 26px)
-  const safeFrost =
-    appearance.material === "solid" ? 0 : Math.max(6, Math.min(26, Math.round(frostPx)));
+  // Enforce Edge WebView2 safe DirectComposition backdrop-filter ceiling (<= 26px; 0px in Solid)
+  const noBlur = appearance.material === "solid";
+  const safeFrost = noBlur ? 0 : Math.max(6, Math.min(26, Math.round(frostPx)));
   const sat =
     appearance.material === "crystal"
       ? "210%"
@@ -1106,10 +1108,12 @@ export function readBootSnapshot(): BootThemeSnapshot | null {
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<BootThemeSnapshot>;
     if (!parsed || typeof parsed.themeId !== "string") return null;
+    const appearance = { ...DEFAULT_APPEARANCE, ...(parsed.appearance ?? {}) };
+    appearance.performanceMode = normalizePerformanceMode(appearance.performanceMode);
     return {
       themeId: parsed.themeId,
       shader: { ...DEFAULT_PERSISTED_STATE.shader, ...(parsed.shader ?? {}) },
-      appearance: { ...DEFAULT_APPEARANCE, ...(parsed.appearance ?? {}) },
+      appearance,
     };
   } catch {
     return null;
@@ -1141,9 +1145,14 @@ export function applyCachedBootTheme(): void {
   applyThemeCssVars(theme, snap.appearance, snap.shader.frost);
 }
 
-const MAX_CHAMELEON_CACHE = 12;
+const MAX_CHAMELEON_CACHE = 4;
 const chameleonCache = new Map<string, ThemeWorld>();
 let scratchCanvas: HTMLCanvasElement | null = null;
+
+export function clearChameleonCache(): void {
+  chameleonCache.clear();
+  scratchCanvas = null;
+}
 
 /**
  * Extract a contrast-safe adaptive Chameleon ThemeWorld from cover artwork.

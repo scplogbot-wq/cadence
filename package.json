@@ -1,11 +1,12 @@
 {
   "name": "cadence",
   "private": true,
-  "version": "1.2.0",
+  "version": "1.2.2",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "test:chords": "node --experimental-strip-types --test src/chords/chords.test.ts",
     "preview": "vite preview --port 1420 --strictPort",
     "tauri": "tauri",
     "bundle:setup": "tauri bundle --bundles nsis --target x86_64-pc-windows-gnu --no-binary-patching"

@@ -3,10 +3,12 @@ import { listen } from "@tauri-apps/api/event";
 import { Radio, X } from "lucide-react";
 import {
   AppearanceConfig,
+  ChordChartData,
   CustomThemePreset,
   DEFAULT_PERSISTED_STATE,
   FeedShelf,
   fetchAudiusTrending,
+  fetchChords,
   fetchFeaturedRadio,
   fetchLyrics,
   fetchStatsFmCharts,
@@ -20,7 +22,9 @@ import {
   isTauriRuntime,
   LinkedAccounts,
   loadPersistedState,
+  LyricsChordConfig,
   LyricsData,
+  PerformanceMode,
   PersistedState,
   prefetchTrackStream,
   ProviderKind,
@@ -34,14 +38,17 @@ import {
   Track,
   trimRuntimeMemory,
 } from "./api/bridge";
-import { AudioEngine } from "./audio/AudioEngine";
+import { AudioAnalysisFrame, AudioEngine } from "./audio/AudioEngine";
+import { setChordPreviewAudioPrefs } from "./chords/theory";
 import { NavSection, SidebarRail } from "./components/SidebarRail";
 import { TitleBar } from "./components/TitleBar";
 import { TransportDock } from "./components/TransportDock";
-import { SHADER_PRESETS, ShaderEngine } from "./shaders/ShaderEngine";
+import { SHADER_PRESETS } from "./shaders/presets";
+import type { ShaderEngine } from "./shaders/ShaderEngine";
 import {
   applyAccentOverride,
   applyThemeCssVars,
+  clearChameleonCache,
   extractAlbumTheme,
   getAllThemes,
   getThemeById,
@@ -53,6 +60,7 @@ import { formatClock, providerLabel } from "./utils/format";
 import { DiscoverFeedTab, DiscoverView } from "./views/DiscoverView";
 import type { StatsRange } from "./views/StatsFmView";
 import type { PaletteAction } from "./components/CommandPalette";
+import type { StageBackdropMode } from "./components/FullscreenStage";
 
 // Code-split secondary views, stage sheet & command palette so startup JS stays minimal
 const CommandPalette = lazy(() =>
@@ -78,6 +86,9 @@ const EqualizerView = lazy(() =>
 );
 const ThemesShadersView = lazy(() =>
   import("./views/ThemesShadersView").then((m) => ({ default: m.ThemesShadersView })),
+);
+const SettingsView = lazy(() =>
+  import("./views/SettingsView").then((m) => ({ default: m.SettingsView })),
 );
 
 const DISCOVER_CACHE_KEY = "cadence.cache.discover.v1";
@@ -142,9 +153,15 @@ function readDiscoverCache(): DiscoverCachePayload | null {
 function saveDiscoverCache(charts: Track[], ytShelves: FeedShelf[]): void {
   if (!isTauriRuntime() || (charts.length === 0 && ytShelves.length === 0)) return;
   try {
+    // Keep localStorage payload tiny (< 12 KB) to minimize WebView2 Storage Service commit RAM
+    const slimCharts = charts.slice(0, 12);
+    const slimShelves = ytShelves.slice(0, 2).map((s) => ({
+      title: s.title,
+      tracks: s.tracks.slice(0, 6),
+    }));
     window.localStorage.setItem(
       DISCOVER_CACHE_KEY,
-      JSON.stringify({ ts: Date.now(), charts, ytShelves }),
+      JSON.stringify({ ts: Date.now(), charts: slimCharts, ytShelves: slimShelves }),
     );
   } catch {
     // Ignore storage quota errors
@@ -152,9 +169,161 @@ function saveDiscoverCache(charts: Track[], ytShelves: FeedShelf[]): void {
 }
 
 function getShaderScale(mode: AppearanceConfig["performanceMode"], stageOpen: boolean): number {
-  if (mode === "eco") return stageOpen ? 0.90 : 0.45;
-  if (mode === "ultra") return stageOpen ? 1.25 : 0.88;
-  return stageOpen ? 1.08 : 0.54;
+  if (mode === "eco") return stageOpen ? 0.72 : 0.45;
+  if (mode === "ultra") return stageOpen ? 1.05 : 0.85;
+  return stageOpen ? 0.88 : 0.54;
+}
+
+const MAX_LYRICS_CACHE = 12;
+const LYRICS_MISS_TTL_MS = 15 * 60_000;
+const LYRICS_NOT_FOUND_PREFIX = "LYRICS_NOT_FOUND:";
+const lyricsCache = new Map<string, { ts: number; data: LyricsData | null }>();
+const lyricsInFlight = new Map<string, Promise<{ data: LyricsData | null; error: string | null }>>();
+
+function lyricsCacheKey(track: Track): string {
+  const t = track.title.trim().toLowerCase();
+  const a = track.artist.trim().toLowerCase();
+  const d = Math.round((track.durationMs || 0) / 1000);
+  return `${t}|${a}|${d}`;
+}
+
+async function fetchLyricsCached(
+  track: Track,
+  force = false,
+): Promise<{ data: LyricsData | null; error: string | null }> {
+  if (track.provider === "radio") return { data: null, error: null };
+  const key = lyricsCacheKey(track);
+  if (force) {
+    lyricsCache.delete(key);
+  } else {
+    const hit = lyricsCache.get(key);
+    if (hit) {
+      if (hit.data !== null || Date.now() - hit.ts < LYRICS_MISS_TTL_MS) {
+        lyricsCache.delete(key);
+        lyricsCache.set(key, hit);
+        return { data: hit.data, error: null };
+      }
+      lyricsCache.delete(key);
+    }
+    const existing = lyricsInFlight.get(key);
+    if (existing) return existing;
+  }
+
+  let req: Promise<{ data: LyricsData | null; error: string | null }> | null = null;
+  req = (async (): Promise<{ data: LyricsData | null; error: string | null }> => {
+    try {
+      const res = await fetchLyrics(
+        track.title,
+        track.artist,
+        track.album || undefined,
+        track.durationMs || undefined,
+      );
+      if (lyricsCache.size >= MAX_LYRICS_CACHE) {
+        const oldest = lyricsCache.keys().next().value;
+        if (oldest) lyricsCache.delete(oldest);
+      }
+      lyricsCache.set(key, { ts: Date.now(), data: res });
+      return { data: res, error: null };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith(LYRICS_NOT_FOUND_PREFIX)) {
+        if (lyricsCache.size >= MAX_LYRICS_CACHE) {
+          const oldest = lyricsCache.keys().next().value;
+          if (oldest) lyricsCache.delete(oldest);
+        }
+        lyricsCache.set(key, { ts: Date.now(), data: null });
+        return { data: null, error: null };
+      }
+      // Transient network/timeout error: never poison the 15-minute cache
+      return { data: null, error: msg || "Lyrics lookup timed out" };
+    } finally {
+      if (req && lyricsInFlight.get(key) === req) lyricsInFlight.delete(key);
+    }
+  })();
+
+  lyricsInFlight.set(key, req);
+  return req;
+}
+
+const MAX_CHORDS_CACHE = 10;
+const CHORDS_MISS_TTL_MS = 10 * 60_000;
+const chordsCache = new Map<string, { ts: number; data: ChordChartData | null; error?: string }>();
+const chordsInFlight = new Map<string, Promise<{ data: ChordChartData | null; error: string | null }>>();
+
+function chordsCacheKey(track: Track, preferredUrl?: string, queryOverride?: string): string {
+  const t = track.title.trim().toLowerCase();
+  const a = track.artist.trim().toLowerCase();
+  const u = (preferredUrl || "").trim();
+  const q = (queryOverride || "").trim().toLowerCase();
+  return `${t}|${a}|${u}|${q}`;
+}
+
+async function fetchChordsCached(
+  track: Track,
+  preferredUrl?: string,
+  queryOverride?: string,
+): Promise<{ data: ChordChartData | null; error: string | null }> {
+  if (track.provider === "radio") return { data: null, error: null };
+  const key = chordsCacheKey(track, preferredUrl, queryOverride);
+  const hit = chordsCache.get(key);
+  if (hit) {
+    if (hit.data !== null || Date.now() - hit.ts < CHORDS_MISS_TTL_MS) {
+      chordsCache.delete(key);
+      chordsCache.set(key, hit);
+      return { data: hit.data, error: hit.error ?? null };
+    }
+    chordsCache.delete(key);
+  }
+  const existing = chordsInFlight.get(key);
+  if (existing) return existing;
+
+  let req: Promise<{ data: ChordChartData | null; error: string | null }> | null = null;
+  req = (async (): Promise<{ data: ChordChartData | null; error: string | null }> => {
+    try {
+      const res = await fetchChords(track.title, track.artist, preferredUrl, queryOverride);
+      if (chordsCache.size >= MAX_CHORDS_CACHE) {
+        const oldest = chordsCache.keys().next().value;
+        if (oldest) chordsCache.delete(oldest);
+      }
+      chordsCache.set(key, { ts: Date.now(), data: res });
+      return { data: res, error: null };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isAuthoritativeMiss =
+        msg.toLowerCase().includes("no verified chord") ||
+        msg.toLowerCase().includes("no chord") ||
+        msg.toLowerCase().includes("empty track");
+      if (isAuthoritativeMiss) {
+        if (chordsCache.size >= MAX_CHORDS_CACHE) {
+          const oldest = chordsCache.keys().next().value;
+          if (oldest) chordsCache.delete(oldest);
+        }
+        chordsCache.set(key, { ts: Date.now(), data: null, error: msg });
+      }
+      return { data: null, error: msg };
+    } finally {
+      if (req && chordsInFlight.get(key) === req) chordsInFlight.delete(key);
+    }
+  })();
+
+  chordsInFlight.set(key, req);
+  return req;
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => reject(new Error(message)), ms);
+    promise.then(
+      (val) => {
+        window.clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        window.clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
 }
 
 export default function App() {
@@ -184,8 +353,11 @@ export default function App() {
   const [hydrated, setHydrated] = useState(false);
   const [proxyBase, setProxyBase] = useState("");
   const [activeNav, setActiveNav] = useState<NavSection>("discover");
+  const [discoverFeedTab, setDiscoverFeedTab] = useState<DiscoverFeedTab>("home");
   const [stageOpen, setStageOpen] = useState(false);
-  const [stageEverOpened, setStageEverOpened] = useState(false);
+  const [stageMounted, setStageMounted] = useState(false);
+  const [shaderReadySeq, setShaderReadySeq] = useState(0);
+  const [shaderUnsupported, setShaderUnsupported] = useState(false);
 
   // Audio discrete playback snapshot (does NOT fire on 4Hz timeupdate ticks!)
   const [audioSnap, setAudioSnap] = useState(() => audio.getSnapshot());
@@ -200,10 +372,17 @@ export default function App() {
   const [altSources, setAltSources] = useState<Track[]>([]);
   const [altSourcesLoading, setAltSourcesLoading] = useState(false);
 
-  // Auto-Radio & Synced Lyrics state
+  // Auto-Radio, Synced Lyrics & Verified Chords state
   const [autoRadioLoading, setAutoRadioLoading] = useState(false);
   const [lyrics, setLyrics] = useState<LyricsData | null>(null);
+  const [lyricsTrackId, setLyricsTrackId] = useState<string | null>(null);
   const [lyricsLoading, setLyricsLoading] = useState(false);
+  const [lyricsError, setLyricsError] = useState<string | null>(null);
+  const lyricsReqIdRef = useRef(0);
+  const [chordChart, setChordChart] = useState<ChordChartData | null>(null);
+  const [chordLoading, setChordLoading] = useState(false);
+  const [chordError, setChordError] = useState<string | null>(null);
+  const chordReqIdRef = useRef(0);
 
   // Discover Feeds & Search (Audius & Radio load lazily only when their tab is opened!)
   const [searchQuery, setSearchQuery] = useState("");
@@ -242,15 +421,26 @@ export default function App() {
   const [statsError, setStatsError] = useState<string | null>(null);
   const statsBootFetchedRef = useRef(false);
 
-  // Chameleon live theme override, Sleep Timer, Command Palette
+  // Chameleon live theme override, Stage Backdrop Mode, Sleep Timer, Command Palette
   const [chameleonTheme, setChameleonTheme] = useState<ThemeWorld | null>(null);
+  const [stageBackdropMode, setStageBackdropMode] = useState<StageBackdropMode>("album-mesh");
+  const [stageMatchCover, setStageMatchCover] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [sleepEndsAt, setSleepEndsAt] = useState<number | null>(null);
   const [sleepRemainingSec, setSleepRemainingSec] = useState<number | null>(null);
   const prefetchedTrackIdRef = useRef<string | null>(null);
-  const [toast, setToast] = useState<string | null>(null);
+  const nextShuffleIdxRef = useRef<number>(-1);
+  const stageVisualTickRef = useRef<((frame: AudioAnalysisFrame) => void) | null>(null);
+  const wakeShaderLoopRef = useRef<(() => void) | null>(null);
+  const prevStageOpenForResizeRef = useRef(false);
+  const [toast, setToast] = useState<{ msg: string; isError: boolean } | null>(null);
   const toastTimer = useRef<number | null>(null);
+  const toastHoverRef = useRef(false);
+  const midSongRecoveryRef = useRef<{ trackId: string; count: number }>({ trackId: "", count: 0 });
   const playRequestIdRef = useRef(0);
+  const resolvingIdRef = useRef<string | null>(null);
+  resolvingIdRef.current = resolvingId;
+  const resolvingStartedAtRef = useRef(0);
   const searchReqIdRef = useRef(0);
   const searchDebounceRef = useRef<number | null>(null);
   const searchCacheRef = useRef<Map<string, { ts: number; rows: Track[] }>>(new Map());
@@ -261,6 +451,10 @@ export default function App() {
   stateRef.current = state;
   const hydratedRef = useRef(hydrated);
   hydratedRef.current = hydrated;
+  const activeNavRef = useRef(activeNav);
+  activeNavRef.current = activeNav;
+  const discoverFeedTabRef = useRef<DiscoverFeedTab>(discoverFeedTab);
+  discoverFeedTabRef.current = discoverFeedTab;
   const queueRef = useRef(queue);
   queueRef.current = queue;
   const queueIndexRef = useRef(queueIndex);
@@ -268,6 +462,8 @@ export default function App() {
   const autoRadioInFlightRef = useRef(false);
   const stageOpenRef = useRef(stageOpen);
   stageOpenRef.current = stageOpen;
+  const stageBackdropModeRef = useRef<StageBackdropMode>(stageBackdropMode);
+  stageBackdropModeRef.current = stageBackdropMode;
   const perfModeRef = useRef<AppearanceConfig["performanceMode"]>(state.appearance.performanceMode);
   perfModeRef.current = state.appearance.performanceMode;
   const materialRef = useRef(state.appearance.material);
@@ -296,11 +492,37 @@ export default function App() {
     };
   }, []);
 
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
-    if (toastTimer.current) window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToast(null), 3600);
+  const dismissToast = useCallback(() => {
+    if (toastTimer.current) {
+      window.clearTimeout(toastTimer.current);
+      toastTimer.current = null;
+    }
+    setToast(null);
   }, []);
+
+  const scheduleToastDismiss = useCallback((ms: number) => {
+    if (toastTimer.current) window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => {
+      if (!toastHoverRef.current) setToast(null);
+    }, ms);
+  }, []);
+
+  const showToast = useCallback(
+    (msg: string) => {
+      const low = msg.toLowerCase();
+      const isError =
+        low.includes("no playable stream") ||
+        low.includes("failed") ||
+        low.includes("timed out") ||
+        low.includes("error") ||
+        low.includes("interrupted") ||
+        low.includes("expired") ||
+        low.includes("unavailable");
+      setToast({ msg, isError });
+      scheduleToastDismiss(isError ? 5600 : 3400);
+    },
+    [scheduleToastDismiss],
+  );
 
   const nextPlaylistId = useCallback(() => {
     const seq = playlistSeqRef.current++;
@@ -337,14 +559,27 @@ export default function App() {
     queueIndex >= 0 && queueIndex < queue.length ? queue[queueIndex] : null;
 
   const activeTheme = useMemo(() => {
+    const useChameleon =
+      state.themeId === "chameleon" ||
+      (stageOpen && (stageMatchCover || stageBackdropMode === "album-mesh"));
     const base =
-      state.themeId === "chameleon" && chameleonTheme
+      useChameleon && chameleonTheme
         ? chameleonTheme
         : getThemeById(state.themeId, state.appearance.customThemes);
-    return state.appearance.customAccent
+    return state.appearance.customAccent && !(stageOpen && (stageMatchCover || stageBackdropMode === "album-mesh"))
       ? applyAccentOverride(base, state.appearance.customAccent)
       : base;
-  }, [state.themeId, chameleonTheme, state.appearance.customThemes, state.appearance.customAccent]);
+  }, [
+    state.themeId,
+    stageOpen,
+    stageMatchCover,
+    stageBackdropMode,
+    chameleonTheme,
+    state.appearance.customThemes,
+    state.appearance.customAccent,
+  ]);
+  const activeThemeRef = useRef<ThemeWorld>(activeTheme);
+  activeThemeRef.current = activeTheme;
 
   const activeShaderPreset = useMemo(
     () => SHADER_PRESETS.find((s) => s.id === state.shader.id) ?? SHADER_PRESETS[0],
@@ -395,11 +630,22 @@ export default function App() {
 
   const handleSelectFeedTab = useCallback(
     (tab: DiscoverFeedTab) => {
+      setDiscoverFeedTab(tab);
       if (tab === "audius") loadAudiusFeed();
       if (tab === "radio") loadRadioFeed();
     },
     [loadAudiusFeed, loadRadioFeed],
   );
+
+  // Ensure active Audius/Radio tab reloads if it was purged while in Settings or tray
+  useEffect(() => {
+    if (activeNav !== "discover") return;
+    if (discoverFeedTab === "audius" && !audiusFetchedRef.current) {
+      loadAudiusFeed();
+    } else if (discoverFeedTab === "radio" && !radioFetchedRef.current) {
+      loadRadioFeed();
+    }
+  }, [activeNav, discoverFeedTab, loadAudiusFeed, loadRadioFeed]);
 
   const refreshDiscoverFeeds = useCallback(
     (silent = false) => {
@@ -455,12 +701,13 @@ export default function App() {
     })();
 
     const cached = initialDiscoverRef.current;
-    const isFresh =
+    const isFullAndFresh =
       cached !== null &&
       cached !== undefined &&
-      cached.charts.length > 0 &&
+      cached.charts.length >= 30 &&
+      cached.ytShelves.length >= 3 &&
       Date.now() - cached.ts < DISCOVER_FRESH_MS;
-    if (!isFresh) {
+    if (!isFullAndFresh) {
       refreshDiscoverFeeds(Boolean(cached && cached.charts.length > 0));
     }
 
@@ -485,6 +732,7 @@ export default function App() {
           saveCachedStatsFmProfile(state.statsfmHandle, dash.profile);
         })
         .catch((err) => {
+          statsBootFetchedRef.current = false;
           if (!cancelled) setStatsError(err instanceof Error ? err.message : String(err));
         })
         .finally(() => {
@@ -536,12 +784,74 @@ export default function App() {
     shaderEngineRef.current?.setColors(activeTheme.shaderColors, activeTheme.polarity);
   }, [activeTheme]);
 
-  // 4. Chameleon album-art color extraction (lazily boots loopback proxy only if Chameleon is active)
+  // Unmount FullscreenStage DOM completely after close animation completes (reclaims stage memory)
   useEffect(() => {
-    if (state.themeId !== "chameleon" || !currentTrack?.artworkUrl) {
-      setChameleonTheme(null);
+    if (stageOpen) {
+      setStageMounted(true);
       return;
     }
+    if (!stageMounted) return;
+    const id = window.setTimeout(() => setStageMounted(false), 400);
+    return () => window.clearTimeout(id);
+  }, [stageOpen, stageMounted]);
+
+  const purgeFrontendCaches = useCallback(
+    (keepTrack: Track | null, preserveVisibleDiscover = false) => {
+      searchCacheRef.current.clear();
+      clearChameleonCache();
+      const keepLyrKey = keepTrack ? lyricsCacheKey(keepTrack) : null;
+      for (const k of Array.from(lyricsCache.keys())) {
+        if (k !== keepLyrKey) lyricsCache.delete(k);
+      }
+      const keepChordPrefix = keepTrack
+        ? `${keepTrack.title.trim().toLowerCase()}|${keepTrack.artist.trim().toLowerCase()}|`
+        : null;
+      for (const k of Array.from(chordsCache.keys())) {
+        if (!keepChordPrefix || !k.startsWith(keepChordPrefix)) chordsCache.delete(k);
+      }
+      const keepAudius =
+        preserveVisibleDiscover &&
+        activeNavRef.current === "discover" &&
+        discoverFeedTabRef.current === "audius";
+      if (!keepAudius) {
+        setAudiusTrending((prev) => {
+          if (prev.length > 0) audiusFetchedRef.current = false;
+          return [];
+        });
+      }
+      const keepRadio =
+        preserveVisibleDiscover &&
+        activeNavRef.current === "discover" &&
+        discoverFeedTabRef.current === "radio";
+      if (!keepRadio) {
+        setRadioStations((prev) => {
+          if (prev.length > 0) radioFetchedRef.current = false;
+          return [];
+        });
+      }
+    },
+    [],
+  );
+
+  // 4. Shared Album-Art Loader for Living Album Mesh GPU texture (64x64) + Chameleon palette
+  useEffect(() => {
+    const needArtTex =
+      !shaderUnsupported &&
+      (state.shader.id === "album-mesh" || (stageOpen && stageBackdropMode === "album-mesh"));
+    const needChameleon =
+      state.themeId === "chameleon" ||
+      (stageOpen && (stageMatchCover || stageBackdropMode === "album-mesh"));
+
+    if ((!needChameleon && !needArtTex) || !currentTrack?.artworkUrl) {
+      if (!currentTrack?.artworkUrl || shaderUnsupported) {
+        shaderEngineRef.current?.setArtworkSource(null);
+      }
+      if (!needChameleon || !currentTrack?.artworkUrl) {
+        setChameleonTheme(null);
+      }
+      return;
+    }
+
     let cancelled = false;
     (async () => {
       let base = proxyBase;
@@ -554,410 +864,688 @@ export default function App() {
         }
       }
       if (cancelled) return;
-      const url = resolveCorsArtworkUrl(currentTrack.artworkUrl, base);
-      const derived = await extractAlbumTheme(url, getThemeById("obsidian-ember"));
-      if (!cancelled) setChameleonTheme(derived);
+      const thumbUrl = resolveArtworkUrl(currentTrack.artworkUrl, "", "thumb");
+      const url = resolveCorsArtworkUrl(thumbUrl || currentTrack.artworkUrl, base);
+
+      if (needArtTex && url && shaderEngineRef.current) {
+        try {
+          const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+            const el = new Image();
+            el.crossOrigin = "anonymous";
+            el.onload = () => resolve(el);
+            el.onerror = () => reject(new Error("art texture load failed"));
+            el.src = url;
+          });
+          if (!cancelled && shaderEngineRef.current) {
+            const dim = 64;
+            const scratch = document.createElement("canvas");
+            scratch.width = dim;
+            scratch.height = dim;
+            const ctx = scratch.getContext("2d");
+            if (ctx) {
+              ctx.drawImage(img, 0, 0, dim, dim);
+              shaderEngineRef.current.setArtworkSource(scratch, url);
+            }
+            scratch.width = 0;
+            scratch.height = 0;
+          }
+          img.src = "";
+        } catch {
+          if (!cancelled) shaderEngineRef.current?.setArtworkSource(null);
+        }
+      }
+
+      if (needChameleon && !cancelled) {
+        const derived = await extractAlbumTheme(url, getThemeById("obsidian-ember"));
+        if (!cancelled) setChameleonTheme(derived);
+      }
     })();
     return () => {
       cancelled = true;
     };
-  }, [state.themeId, currentTrack?.artworkUrl, proxyBase]);
+  }, [
+    shaderUnsupported,
+    shaderReadySeq,
+    state.themeId,
+    state.shader.id,
+    stageOpen,
+    stageBackdropMode,
+    stageMatchCover,
+    currentTrack?.artworkUrl,
+    proxyBase,
+  ]);
 
-  // 5. Auto-fetch live synced lyrics whenever current track changes
+  // Keep isolated chord preview synthesizer in sync with user mute & volume
   useEffect(() => {
+    setChordPreviewAudioPrefs(state.volume, state.muted);
+  }, [state.volume, state.muted]);
+
+  // 5. Auto-fetch live synced lyrics with bounded LRU cache (0ms on back/replay/prefetched tracks)
+  useEffect(() => {
+    const reqId = ++lyricsReqIdRef.current;
     if (!currentTrack || currentTrack.provider === "radio") {
       setLyrics(null);
+      setLyricsTrackId(currentTrack?.id ?? null);
+      setLyricsError(null);
       setLyricsLoading(false);
       return;
     }
-    let cancelled = false;
+    const trackId = currentTrack.id;
+    const cached = lyricsCache.get(lyricsCacheKey(currentTrack));
+    if (cached && (cached.data !== null || Date.now() - cached.ts < LYRICS_MISS_TTL_MS)) {
+      setLyrics(cached.data);
+      setLyricsTrackId(trackId);
+      setLyricsError(null);
+      setLyricsLoading(false);
+      return;
+    }
+    setLyrics(null);
+    setLyricsTrackId(null);
+    setLyricsError(null);
     setLyricsLoading(true);
-    fetchLyrics(
-      currentTrack.title,
-      currentTrack.artist,
-      currentTrack.album || undefined,
-      currentTrack.durationMs || undefined,
-    )
+    fetchLyricsCached(currentTrack)
       .then((res) => {
-        if (!cancelled) setLyrics(res);
-      })
-      .catch(() => {
-        if (!cancelled) setLyrics(null);
+        if (reqId !== lyricsReqIdRef.current) return;
+        setLyrics(res.data);
+        setLyricsTrackId(trackId);
+        setLyricsError(res.error);
       })
       .finally(() => {
-        if (!cancelled) setLyricsLoading(false);
+        if (reqId === lyricsReqIdRef.current) setLyricsLoading(false);
       });
-    return () => {
-      cancelled = true;
-    };
-  }, [currentTrack?.id]);
+  }, [currentTrack]);
 
-  // 6. Dual-Mode Adaptive WebGL2 Shader Scheduler (60fps active, Eco 30fps, timer-paced idle, 0% unfocused/hidden CPU)
+  const handleRetryLyrics = useCallback(() => {
+    const idx = queueIndexRef.current;
+    const list = queueRef.current;
+    const track = idx >= 0 && idx < list.length ? list[idx] : null;
+    if (!track || track.provider === "radio") return;
+    const reqId = ++lyricsReqIdRef.current;
+    setLyricsTrackId(null);
+    setLyricsError(null);
+    setLyricsLoading(true);
+    fetchLyricsCached(track, true)
+      .then((res) => {
+        if (reqId !== lyricsReqIdRef.current) return;
+        setLyrics(res.data);
+        setLyricsTrackId(track.id);
+        setLyricsError(res.error);
+      })
+      .finally(() => {
+        if (reqId === lyricsReqIdRef.current) setLyricsLoading(false);
+      });
+  }, []);
+
+  // 5b. Auto-fetch verified chords ONLY when Chord Mode is enabled in Settings (0 requests when off)
   useEffect(() => {
-    const canvas = shaderCanvasRef.current;
-    if (!canvas) return;
-    const engine = new ShaderEngine(canvas);
-    shaderEngineRef.current = engine;
+    const reqId = ++chordReqIdRef.current;
+    if (!state.lyricsChords.enabled || !currentTrack || currentTrack.provider === "radio") {
+      setChordChart(null);
+      setChordLoading(false);
+      setChordError(null);
+      return;
+    }
+    const key = chordsCacheKey(currentTrack);
+    const cached = chordsCache.get(key);
+    if (cached && (cached.data !== null || Date.now() - cached.ts < CHORDS_MISS_TTL_MS)) {
+      setChordChart(cached.data);
+      setChordError(cached.error ?? null);
+      setChordLoading(false);
+      return;
+    }
+    setChordChart(null);
+    setChordError(null);
+    setChordLoading(true);
+    fetchChordsCached(currentTrack)
+      .then((res) => {
+        if (reqId !== chordReqIdRef.current) return;
+        setChordChart(res.data);
+        setChordError(res.error);
+      })
+      .finally(() => {
+        if (reqId === chordReqIdRef.current) setChordLoading(false);
+      });
+  }, [state.lyricsChords.enabled, currentTrack]);
 
-    engine.setActiveShader(stateRef.current.shader.id);
-    engine.setColors(activeTheme.shaderColors, activeTheme.polarity);
-
-    const mediaReduce = window.matchMedia("(prefers-reduced-motion: reduce)");
-    let rafId = 0;
-    let timerId = 0;
-    let hiddenSuspendTimer = 0;
-    let windowFocused = typeof document.hasFocus === "function" ? document.hasFocus() : true;
-    let lastDrawTime = performance.now();
-    let lastInteractionMs = lastDrawTime;
-    let ptrX = 0.5;
-    let ptrY = 0.2;
-    let viewW = window.innerWidth;
-    let viewH = window.innerHeight;
-    let ptrDirty = false;
-    let smoothBeat = 0;
-    let smoothBass = 0;
-    let lastBeatStr = "0";
-    let lastBassStr = "0";
-
-    // Targeted non-inherited Beat Motion element cache (zero full-DOM style invalidation on .app-shell)
-    let playCapEl: HTMLElement | null = null;
-    let dockArtEl: HTMLElement | null = null;
-    let dockEl: HTMLElement | null = null;
-    let badgeEl: HTMLElement | null = null;
-    let sidebarEl: HTMLElement | null = null;
-    let mainStageEl: HTMLElement | null = null;
-    let activeNavEl: HTMLElement | null = null;
-    let activeRowEl: HTMLElement | null = null;
-
-    const refreshBeatTargets = () => {
-      const root = shellRef.current;
-      if (!root) return;
-      if (!playCapEl || !playCapEl.isConnected) playCapEl = root.querySelector(".play-capsule");
-      if (!dockArtEl || !dockArtEl.isConnected) dockArtEl = root.querySelector(".dock-art-btn");
-      if (!dockEl || !dockEl.isConnected) dockEl = root.querySelector(":scope > .transport-dock");
-      if (!badgeEl || !badgeEl.isConnected) badgeEl = root.querySelector(".brand-mark__badge");
-      if (!sidebarEl || !sidebarEl.isConnected) sidebarEl = root.querySelector(".sidebar-rail");
-      if (!mainStageEl || !mainStageEl.isConnected) mainStageEl = root.querySelector(".main-stage");
-      if (!activeNavEl || !activeNavEl.isConnected || !activeNavEl.classList.contains("nav-item--active")) {
-        if (activeNavEl && activeNavEl.isConnected) activeNavEl.style.removeProperty("--beat");
-        activeNavEl = root.querySelector(".nav-item--active");
-      }
-      if (!activeRowEl || !activeRowEl.isConnected || !activeRowEl.classList.contains("track-row--active")) {
-        if (activeRowEl && activeRowEl.isConnected) activeRowEl.style.removeProperty("--beat");
-        activeRowEl = root.querySelector(".track-row--active");
-      }
-    };
-
-    const writeBeatTargets = (beatVal: string, bassVal: string, includeBounce: boolean) => {
-      refreshBeatTargets();
-      if (beatVal !== lastBeatStr) {
-        playCapEl?.style.setProperty("--beat", beatVal);
-        dockArtEl?.style.setProperty("--beat", beatVal);
-        dockEl?.style.setProperty("--beat", beatVal);
-        activeNavEl?.style.setProperty("--beat", beatVal);
-        activeRowEl?.style.setProperty("--beat", beatVal);
-        if (includeBounce) {
-          sidebarEl?.style.setProperty("--beat", beatVal);
-          mainStageEl?.style.setProperty("--beat", beatVal);
-        } else {
-          sidebarEl?.style.removeProperty("--beat");
-          mainStageEl?.style.removeProperty("--beat");
-        }
-        lastBeatStr = beatVal;
-      }
-      if (bassVal !== lastBassStr) {
-        badgeEl?.style.setProperty("--bass", bassVal);
-        lastBassStr = bassVal;
-      }
-    };
-
-    const resetBeatVars = () => {
-      smoothBeat = 0;
-      smoothBass = 0;
-      if (lastBeatStr !== "0") {
-        playCapEl?.style.setProperty("--beat", "0");
-        dockArtEl?.style.setProperty("--beat", "0");
-        dockEl?.style.setProperty("--beat", "0");
-        activeNavEl?.style.setProperty("--beat", "0");
-        activeRowEl?.style.setProperty("--beat", "0");
-        sidebarEl?.style.setProperty("--beat", "0");
-        mainStageEl?.style.setProperty("--beat", "0");
-        lastBeatStr = "0";
-      }
-      if (lastBassStr !== "0") {
-        badgeEl?.style.setProperty("--bass", "0");
-        lastBassStr = "0";
-      }
-    };
-
-    const clearScheduled = () => {
-      if (rafId !== 0) {
-        cancelAnimationFrame(rafId);
-        rafId = 0;
-      }
-      if (timerId !== 0) {
-        window.clearTimeout(timerId);
-        timerId = 0;
-      }
-    };
-
-    const scheduleRaf = () => {
-      timerId = 0;
-      if (rafId === 0 && !document.hidden) {
-        rafId = requestAnimationFrame(frameLoop);
-      }
-    };
-
-    const scheduleNext = (now: number) => {
-      if (document.hidden || engine.isStaticIdle(mediaReduce.matches)) {
-        if (!audio.isPlaying()) resetBeatVars();
-        return;
-      }
-
-      const playing = audio.isPlaying();
-      const transitioning = engine.isTransitioning();
-
-      if (!windowFocused) {
-        if (!playing && !transitioning) {
-          resetBeatVars();
-          return;
-        }
-        timerId = window.setTimeout(scheduleRaf, 250);
-        return;
-      }
-
-      const mode = perfModeRef.current;
-      const idleAge = now - lastInteractionMs;
-      const activeMotion =
-        playing ||
-        stageOpenRef.current ||
-        transitioning ||
-        idleAge < 850 ||
-        mode === "ultra";
-
-      if (activeMotion) {
-        if (mode === "eco" && !stageOpenRef.current && !transitioning && idleAge >= 850) {
-          timerId = window.setTimeout(scheduleRaf, 33);
-        } else {
-          rafId = requestAnimationFrame(frameLoop);
-        }
-      } else if (idleAge < 2600) {
-        // ProMotion-style smooth ease-out settle before resting at 0% idle GPU/CPU
-        timerId = window.setTimeout(scheduleRaf, mode === "eco" ? 56 : 42);
-      } else {
-        resetBeatVars();
-      }
-      // Once idle > 2.6s while paused and untouched, rest at 0fps; any input or Play wakes on frame 0
-    };
-
-    const wakeLoop = () => {
-      if (document.hidden) return;
-      if (timerId !== 0) {
-        window.clearTimeout(timerId);
-        timerId = 0;
-      }
-      if (rafId === 0) {
-        lastDrawTime = performance.now();
-        rafId = requestAnimationFrame(frameLoop);
-      }
-    };
-
-    const markInteraction = () => {
-      lastInteractionMs = performance.now();
-      if (windowFocused) wakeLoop();
-    };
-
-    const frameLoop = (now: number) => {
-      rafId = 0;
-      if (document.hidden) return;
-
-      const rawDt = Math.max(0.001, (now - lastDrawTime) / 1000);
-      lastDrawTime = now;
-
-      // Update Liquid Glass specular catchlight on a dedicated compositor-only layer (zero panel tile repaints)
-      if (ptrDirty && materialRef.current !== "solid" && pointerGlowRef.current) {
-        const gx = (ptrX * viewW - 260).toFixed(1);
-        const gy = (ptrY * viewH - 260).toFixed(1);
-        pointerGlowRef.current.style.transform = `translate3d(${gx}px, ${gy}px, 0)`;
-        ptrDirty = false;
-      }
-
-      const audioFrame = audio.sampleAudioFrame(rawDt);
-      const mode = perfModeRef.current;
-      const idleAge = now - lastInteractionMs;
-      let dtScale = 1.0;
-      if (
-        !audio.isPlaying() &&
-        !stageOpenRef.current &&
-        !engine.isTransitioning() &&
-        mode !== "ultra" &&
-        idleAge > 850
-      ) {
-        const t = Math.min(1, (idleAge - 850) / 1750);
-        dtScale = (1 - t) * (1 - t);
-      }
-      engine.render(rawDt * dtScale, audioFrame, mediaReduce.matches);
-
-      // Drive targeted non-inherited GPU-composited UI Beat Motion (zero full-DOM style recalc, skipped while stage is open)
-      const bm = beatMotionRef.current;
-      if (!stageOpenRef.current && bm !== "off" && !mediaReduce.matches && audioFrame.fftActive) {
-        const mult = bm === "subtle" ? 0.45 : bm === "bounce" ? 1.55 : 1.0;
-        const targetBeat = Math.min(1, (audioFrame.beatPulse * 0.8 + audioFrame.bass * 0.45) * mult);
-        const targetBass = Math.min(1, audioFrame.bass * mult);
-        const attack = targetBeat > smoothBeat ? 0.55 : 0.16;
-        smoothBeat += (targetBeat - smoothBeat) * attack;
-        smoothBass += (targetBass - smoothBass) * 0.28;
-        writeBeatTargets(smoothBeat.toFixed(2), smoothBass.toFixed(2), bm === "bounce");
-      } else {
-        resetBeatVars();
-      }
-
-      scheduleNext(now);
-    };
-
-    engine.setOnDirty(() => {
-      lastInteractionMs = performance.now();
-      wakeLoop();
-    });
-
-    const handleResize = () => {
-      viewW = window.innerWidth;
-      viewH = window.innerHeight;
-      const scale = getShaderScale(perfModeRef.current, stageOpenRef.current);
-      engine.resize(viewW, viewH, scale);
-      markInteraction();
-    };
-    handleResize();
-    window.addEventListener("resize", handleResize);
-
-    const handlePointer = (e: PointerEvent) => {
-      ptrX = e.clientX / Math.max(viewW, 1);
-      ptrY = e.clientY / Math.max(viewH, 1);
-      ptrDirty = true;
-      engine.setPointer(ptrX, ptrY);
-      if (engine.isStaticIdle(mediaReduce.matches) && materialRef.current === "solid") {
-        return;
-      }
-      markInteraction();
-    };
-    window.addEventListener("pointermove", handlePointer, { passive: true });
-    window.addEventListener("pointerdown", markInteraction, { passive: true });
-    window.addEventListener("wheel", markInteraction, { passive: true });
-    window.addEventListener("keydown", markInteraction, { passive: true });
-
-    const handleFocus = () => {
-      windowFocused = true;
-      markInteraction();
-    };
-    const handleBlur = () => {
-      windowFocused = false;
-      if (!audio.isPlaying() && !engine.isTransitioning()) {
-        clearScheduled();
-        resetBeatVars();
-      }
-    };
-    window.addEventListener("focus", handleFocus);
-    window.addEventListener("blur", handleBlur);
-
-    const handleVisibility = () => {
+  // 5c. Visibility & tray memory governor (deduplicated with Rust 4.2s fallback timer)
+  useEffect(() => {
+    let hiddenTimer = 0;
+    const onVisibility = () => {
       if (document.hidden) {
-        clearScheduled();
         audio.setVisualsActive(false);
-        if (!audio.isPlaying()) resetBeatVars();
         if (hydratedRef.current) {
           const cur = stateRef.current;
           saveBootSnapshot(cur.themeId, cur.shader, cur.appearance);
           void savePersistedState(cur);
         }
-        if (hiddenSuspendTimer !== 0) window.clearTimeout(hiddenSuspendTimer);
-        hiddenSuspendTimer = window.setTimeout(() => {
-          hiddenSuspendTimer = 0;
+        if (hiddenTimer !== 0) window.clearTimeout(hiddenTimer);
+        hiddenTimer = window.setTimeout(() => {
+          hiddenTimer = 0;
           if (document.hidden) {
-            engine.suspendBackbuffer();
-            void trimRuntimeMemory(true);
+            shaderEngineRef.current?.suspendBackbuffer();
+            const activeTrack =
+              queueIndexRef.current >= 0 && queueIndexRef.current < queueRef.current.length
+                ? queueRef.current[queueIndexRef.current]
+                : null;
+            purgeFrontendCaches(activeTrack, false);
+            void trimRuntimeMemory(true, !audio.isPlaying(), true);
           }
-        }, 3000);
+        }, 2400);
       } else {
-        if (hiddenSuspendTimer !== 0) {
-          window.clearTimeout(hiddenSuspendTimer);
-          hiddenSuspendTimer = 0;
+        if (hiddenTimer !== 0) {
+          window.clearTimeout(hiddenTimer);
+          hiddenTimer = 0;
         }
-        void trimRuntimeMemory(false);
+        void trimRuntimeMemory(false, false, false);
         audio.setVisualsActive(!shaderPausedRef.current || stageOpenRef.current);
-        if (engine.resumeBackbuffer()) {
-          engine.render(0, audio.sampleAudioFrame(0), mediaReduce.matches);
+        if (activeNavRef.current === "discover") {
+          if (discoverFeedTabRef.current === "audius" && !audiusFetchedRef.current) {
+            loadAudiusFeed();
+          } else if (discoverFeedTabRef.current === "radio" && !radioFetchedRef.current) {
+            loadRadioFeed();
+          }
         }
-        markInteraction();
       }
     };
-    document.addEventListener("visibilitychange", handleVisibility);
-
-    const handleReduceMotionChange = () => {
-      if (mediaReduce.matches) resetBeatVars();
-      wakeLoop();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      if (hiddenTimer !== 0) window.clearTimeout(hiddenTimer);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
-    mediaReduce.addEventListener("change", handleReduceMotionChange);
+  }, [audio, purgeFrontendCaches, loadAudiusFeed, loadRadioFeed]);
 
-    const unsubAudioWake = audio.subscribe(() => {
-      if (audio.isPlaying()) markInteraction();
-      else if (!windowFocused || document.hidden) resetBeatVars();
+  // 6. Hardware WebGL2 Shader Scheduler + Unified Stage 60fps Ticker (canvas stays mounted on pause)
+  useEffect(() => {
+    const canvas = shaderCanvasRef.current;
+    if (!canvas) return;
+    let disposed = false;
+    let cleanupInner: (() => void) | null = null;
+
+    void import("./shaders/ShaderEngine").then(({ ShaderEngine: ShaderEngineCtor }) => {
+      if (disposed || !shaderCanvasRef.current) return;
+      let contextFailed = false;
+      const engine = new ShaderEngineCtor(canvas, () => {
+        contextFailed = true;
+      });
+      if (contextFailed || !engine.isSupported()) {
+        engine.dispose();
+        if (!disposed) {
+          setShaderUnsupported(true);
+          showToast("WebGL2 GPU shaders unavailable — using static Liquid Glass fallback");
+        }
+        return;
+      }
+      shaderEngineRef.current = engine;
+      setShaderUnsupported(false);
+
+      const mediaReduce = window.matchMedia("(prefers-reduced-motion: reduce)");
+      let rafId = 0;
+      let timerId = 0;
+      let windowFocused = typeof document.hasFocus === "function" ? document.hasFocus() : true;
+      let lastDrawTime = performance.now();
+      let lastInteractionMs = lastDrawTime;
+      let ptrX = 0.5;
+      let ptrY = 0.2;
+      let viewW = window.innerWidth;
+      let viewH = window.innerHeight;
+      let ptrDirty = false;
+      let smoothBeat = 0;
+      let smoothBass = 0;
+      let lastBeatStr = "0";
+      let lastBassStr = "0";
+      let slowDrawStreak = 0;
+      let fastDrawStreak = 0;
+      let throttled30 = false;
+
+      let playCapEl: HTMLElement | null = null;
+      let dockArtEl: HTMLElement | null = null;
+      let dockEl: HTMLElement | null = null;
+      let badgeEl: HTMLElement | null = null;
+      let sidebarEl: HTMLElement | null = null;
+      let mainStageEl: HTMLElement | null = null;
+      let activeNavEl: HTMLElement | null = null;
+      let activeRowEl: HTMLElement | null = null;
+
+      const refreshBeatTargets = () => {
+        const root = shellRef.current;
+        if (!root) return;
+        if (!playCapEl || !playCapEl.isConnected) playCapEl = root.querySelector(".play-capsule");
+        if (!dockArtEl || !dockArtEl.isConnected) dockArtEl = root.querySelector(".dock-art-btn");
+        if (!dockEl || !dockEl.isConnected) dockEl = root.querySelector(":scope > .transport-dock");
+        if (!badgeEl || !badgeEl.isConnected) badgeEl = root.querySelector(".brand-mark__badge");
+        if (!sidebarEl || !sidebarEl.isConnected) sidebarEl = root.querySelector(".sidebar-rail");
+        if (!mainStageEl || !mainStageEl.isConnected) mainStageEl = root.querySelector(".main-stage");
+        if (!activeNavEl || !activeNavEl.isConnected || !activeNavEl.classList.contains("nav-item--active")) {
+          if (activeNavEl && activeNavEl.isConnected) activeNavEl.style.removeProperty("--beat");
+          activeNavEl = root.querySelector(".nav-item--active");
+        }
+        if (!activeRowEl || !activeRowEl.isConnected || !activeRowEl.classList.contains("track-row--active")) {
+          if (activeRowEl && activeRowEl.isConnected) activeRowEl.style.removeProperty("--beat");
+          activeRowEl = root.querySelector(".track-row--active");
+        }
+      };
+
+      const writeBeatTargets = (beatVal: string, bassVal: string, includeBounce: boolean) => {
+        refreshBeatTargets();
+        if (beatVal !== lastBeatStr) {
+          playCapEl?.style.setProperty("--beat", beatVal);
+          dockArtEl?.style.setProperty("--beat", beatVal);
+          dockEl?.style.setProperty("--beat", beatVal);
+          activeNavEl?.style.setProperty("--beat", beatVal);
+          activeRowEl?.style.setProperty("--beat", beatVal);
+          if (includeBounce) {
+            sidebarEl?.style.setProperty("--beat", beatVal);
+            mainStageEl?.style.setProperty("--beat", beatVal);
+          } else {
+            sidebarEl?.style.removeProperty("--beat");
+            mainStageEl?.style.removeProperty("--beat");
+          }
+          lastBeatStr = beatVal;
+        }
+        if (bassVal !== lastBassStr) {
+          badgeEl?.style.setProperty("--bass", bassVal);
+          lastBassStr = bassVal;
+        }
+      };
+
+      const resetBeatVars = () => {
+        smoothBeat = 0;
+        smoothBass = 0;
+        if (lastBeatStr !== "0") {
+          playCapEl?.style.setProperty("--beat", "0");
+          dockArtEl?.style.setProperty("--beat", "0");
+          dockEl?.style.setProperty("--beat", "0");
+          activeNavEl?.style.setProperty("--beat", "0");
+          activeRowEl?.style.setProperty("--beat", "0");
+          sidebarEl?.style.setProperty("--beat", "0");
+          mainStageEl?.style.setProperty("--beat", "0");
+          lastBeatStr = "0";
+        }
+        if (lastBassStr !== "0") {
+          badgeEl?.style.setProperty("--bass", "0");
+          lastBassStr = "0";
+        }
+      };
+
+      const clearScheduled = () => {
+        if (rafId !== 0) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+        if (timerId !== 0) {
+          window.clearTimeout(timerId);
+          timerId = 0;
+        }
+      };
+
+      const scheduleRaf = () => {
+        timerId = 0;
+        if (rafId === 0 && !document.hidden) {
+          rafId = requestAnimationFrame(frameLoop);
+        }
+      };
+
+      const stageTickActive = () =>
+        stageOpenRef.current && stageVisualTickRef.current !== null;
+
+      const scheduleNext = (now: number) => {
+        if (document.hidden) {
+          if (!audio.isPlaying()) resetBeatVars();
+          return;
+        }
+
+        // Fullscreen Stage karaoke sweep, smooth scrub & hairline spectrum stay 60fps even if shader motion is paused
+        if (stageTickActive()) {
+          rafId = requestAnimationFrame(frameLoop);
+          return;
+        }
+
+        if (engine.isStaticIdle(mediaReduce.matches)) {
+          if (!audio.isPlaying()) resetBeatVars();
+          return;
+        }
+
+        const playing = audio.isPlaying();
+        const transitioning = engine.isTransitioning();
+
+        if (!windowFocused) {
+          if (!playing && !transitioning) {
+            resetBeatVars();
+            return;
+          }
+          timerId = window.setTimeout(scheduleRaf, 250);
+          return;
+        }
+
+        const mode = perfModeRef.current;
+        const idleAge = now - lastInteractionMs;
+        const stageActive = stageOpenRef.current;
+        const inThemesPreview = activeNavRef.current === "themes";
+
+        if (playing || transitioning || inThemesPreview || idleAge < 850 || mode === "ultra") {
+          const cap30 =
+            (mode === "eco" && !stageActive && !transitioning && idleAge >= 850) ||
+            (throttled30 && !transitioning);
+          if (cap30) {
+            timerId = window.setTimeout(scheduleRaf, 33);
+          } else {
+            rafId = requestAnimationFrame(frameLoop);
+          }
+        } else if (mode === "balanced") {
+          // Maintain smooth gentle ambient motion while focused & unpaused in Balanced mode
+          if (idleAge < 2600) {
+            timerId = window.setTimeout(scheduleRaf, 33);
+          } else {
+            resetBeatVars();
+            timerId = window.setTimeout(scheduleRaf, stageActive ? 42 : 50);
+          }
+        } else if (idleAge < 2600) {
+          timerId = window.setTimeout(scheduleRaf, 56);
+        } else {
+          resetBeatVars();
+        }
+      };
+
+      const wakeLoop = () => {
+        if (document.hidden) return;
+        if (timerId !== 0) {
+          window.clearTimeout(timerId);
+          timerId = 0;
+        }
+        if (rafId === 0) {
+          lastDrawTime = performance.now();
+          rafId = requestAnimationFrame(frameLoop);
+        }
+      };
+      wakeShaderLoopRef.current = wakeLoop;
+
+      const markInteraction = () => {
+        lastInteractionMs = performance.now();
+        if (windowFocused || stageTickActive()) wakeLoop();
+      };
+
+      const frameLoop = (now: number) => {
+        rafId = 0;
+        if (document.hidden) return;
+
+        const rawDt = Math.max(0.001, (now - lastDrawTime) / 1000);
+        lastDrawTime = now;
+
+        if (ptrDirty && materialRef.current !== "solid" && pointerGlowRef.current) {
+          const gx = (ptrX * viewW - 260).toFixed(1);
+          const gy = (ptrY * viewH - 260).toFixed(1);
+          pointerGlowRef.current.style.transform = `translate3d(${gx}px, ${gy}px, 0)`;
+          ptrDirty = false;
+        }
+
+        const audioFrame = audio.sampleAudioFrame(rawDt);
+        const mode = perfModeRef.current;
+        const idleAge = now - lastInteractionMs;
+        const inThemesPreview = activeNavRef.current === "themes";
+        let dtScale = 1.0;
+        if (
+          !audio.isPlaying() &&
+          !stageOpenRef.current &&
+          !inThemesPreview &&
+          !engine.isTransitioning() &&
+          mode !== "ultra" &&
+          idleAge > 850
+        ) {
+          const t = Math.min(1, (idleAge - 850) / 1750);
+          dtScale = mode === "balanced" ? 1.0 - 0.45 * t : (1 - t) * (1 - t);
+        }
+        const drawT0 = performance.now();
+        engine.render(rawDt * dtScale, audioFrame, mediaReduce.matches);
+        const drawMs = performance.now() - drawT0;
+        if (audio.isPlaying() && !shaderPausedRef.current) {
+          if (drawMs > 12) {
+            fastDrawStreak = 0;
+            if (++slowDrawStreak >= 8) {
+              throttled30 = true;
+              slowDrawStreak = 0;
+            }
+          } else if (throttled30 && drawMs < 6) {
+            slowDrawStreak = 0;
+            if (++fastDrawStreak >= 60) {
+              throttled30 = false;
+              fastDrawStreak = 0;
+            }
+          } else {
+            slowDrawStreak = 0;
+          }
+        }
+        if (stageOpenRef.current && stageVisualTickRef.current) {
+          stageVisualTickRef.current(audioFrame);
+        }
+
+        const bm = beatMotionRef.current;
+        if (
+          !stageOpenRef.current &&
+          !shaderPausedRef.current &&
+          bm !== "off" &&
+          !mediaReduce.matches &&
+          audioFrame.fftActive
+        ) {
+          const mult = bm === "subtle" ? 0.45 : bm === "bounce" ? 1.55 : 1.0;
+          const targetBeat = Math.min(1, (audioFrame.beatPulse * 0.8 + audioFrame.bass * 0.45) * mult);
+          const targetBass = Math.min(1, audioFrame.bass * mult);
+          const attack = targetBeat > smoothBeat ? 0.55 : 0.16;
+          smoothBeat += (targetBeat - smoothBeat) * attack;
+          smoothBass += (targetBass - smoothBass) * 0.28;
+          writeBeatTargets(smoothBeat.toFixed(2), smoothBass.toFixed(2), bm === "bounce");
+        } else {
+          resetBeatVars();
+        }
+
+        scheduleNext(now);
+      };
+
+      // Register setOnDirty BEFORE setActiveShader so initial async GLSL import always wakes rendering
+      engine.setOnDirty(() => {
+        lastInteractionMs = performance.now();
+        wakeLoop();
+      });
+
+      const curShader = stateRef.current.shader;
+      const curTheme = activeThemeRef.current;
+      engine.setActiveShader(
+        stageOpenRef.current && stageBackdropModeRef.current === "album-mesh"
+          ? "album-mesh"
+          : curShader.id,
+      );
+      engine.setConfig({
+        reactivity: curShader.reactivity,
+        speed: curShader.speed,
+        calm: stageOpenRef.current ? 0.14 : curShader.calm,
+        paused: curShader.paused,
+      });
+      engine.setColors(curTheme.shaderColors, curTheme.polarity);
+
+      const handleResize = () => {
+        viewW = window.innerWidth;
+        viewH = window.innerHeight;
+        const scale = getShaderScale(perfModeRef.current, stageOpenRef.current);
+        engine.resize(viewW, viewH, scale);
+        markInteraction();
+      };
+      handleResize();
+      window.addEventListener("resize", handleResize);
+
+      const handlePointer = (e: PointerEvent) => {
+        ptrX = e.clientX / Math.max(viewW, 1);
+        ptrY = e.clientY / Math.max(viewH, 1);
+        ptrDirty = true;
+        engine.setPointer(ptrX, ptrY);
+        if (engine.isStaticIdle(mediaReduce.matches) && materialRef.current === "solid" && !stageTickActive()) {
+          return;
+        }
+        markInteraction();
+      };
+      window.addEventListener("pointermove", handlePointer, { passive: true });
+      window.addEventListener("pointerdown", markInteraction, { passive: true });
+      window.addEventListener("wheel", markInteraction, { passive: true });
+      window.addEventListener("keydown", markInteraction, { passive: true });
+
+      const handleFocus = () => {
+        windowFocused = true;
+        markInteraction();
+      };
+      const handleBlur = () => {
+        windowFocused = false;
+        if (!audio.isPlaying() && !engine.isTransitioning() && !stageTickActive()) {
+          clearScheduled();
+          resetBeatVars();
+        }
+      };
+      window.addEventListener("focus", handleFocus);
+      window.addEventListener("blur", handleBlur);
+
+      const handleVisibilityShader = () => {
+        if (document.hidden) {
+          clearScheduled();
+          if (!audio.isPlaying()) resetBeatVars();
+        } else {
+          if (engine.resumeBackbuffer()) {
+            engine.render(0, audio.sampleAudioFrame(0), mediaReduce.matches);
+          }
+          markInteraction();
+        }
+      };
+      document.addEventListener("visibilitychange", handleVisibilityShader);
+
+      const handleReduceMotionChange = () => {
+        if (mediaReduce.matches) resetBeatVars();
+        wakeLoop();
+      };
+      mediaReduce.addEventListener("change", handleReduceMotionChange);
+
+      const unsubAudioWake = audio.subscribe(() => {
+        if (audio.isPlaying()) markInteraction();
+        else if (!windowFocused || document.hidden) resetBeatVars();
+      });
+
+      audio.setVisualsActive(!document.hidden && (!curShader.paused || stageOpenRef.current));
+      setShaderReadySeq((s) => s + 1);
+      wakeLoop();
+
+      cleanupInner = () => {
+        if (wakeShaderLoopRef.current === wakeLoop) wakeShaderLoopRef.current = null;
+        clearScheduled();
+        resetBeatVars();
+        unsubAudioWake();
+        engine.setOnDirty(undefined);
+        mediaReduce.removeEventListener("change", handleReduceMotionChange);
+        document.removeEventListener("visibilitychange", handleVisibilityShader);
+        window.removeEventListener("focus", handleFocus);
+        window.removeEventListener("blur", handleBlur);
+        window.removeEventListener("resize", handleResize);
+        window.removeEventListener("pointermove", handlePointer);
+        window.removeEventListener("pointerdown", markInteraction);
+        window.removeEventListener("wheel", markInteraction);
+        window.removeEventListener("keydown", markInteraction);
+        engine.dispose();
+        if (shaderEngineRef.current === engine) shaderEngineRef.current = null;
+      };
     });
 
-    wakeLoop();
-
     return () => {
-      clearScheduled();
-      if (hiddenSuspendTimer !== 0) window.clearTimeout(hiddenSuspendTimer);
-      unsubAudioWake();
-      engine.setOnDirty(undefined);
-      mediaReduce.removeEventListener("change", handleReduceMotionChange);
-      document.removeEventListener("visibilitychange", handleVisibility);
-      window.removeEventListener("focus", handleFocus);
-      window.removeEventListener("blur", handleBlur);
-      window.removeEventListener("resize", handleResize);
-      window.removeEventListener("pointermove", handlePointer);
-      window.removeEventListener("pointerdown", markInteraction);
-      window.removeEventListener("wheel", markInteraction);
-      window.removeEventListener("keydown", markInteraction);
-      engine.dispose();
-      shaderEngineRef.current = null;
+      disposed = true;
+      cleanupInner?.();
+      cleanupInner = null;
     };
-  }, [audio]);
+  }, [audio, showToast]);
+
+  // 6a. Fallback 60fps Stage visual ticker ONLY when WebGL2 is unavailable
+  useEffect(() => {
+    if (!shaderUnsupported || !stageOpen || !audioSnap.playing) return;
+    let raf = 0;
+    let last = performance.now();
+    const tick = (now: number) => {
+      raf = 0;
+      if (document.hidden) return;
+      const dt = Math.max(0.001, (now - last) / 1000);
+      last = now;
+      if (stageVisualTickRef.current) {
+        stageVisualTickRef.current(audio.sampleAudioFrame(dt));
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    const onVis = () => {
+      if (document.hidden) {
+        if (raf !== 0) {
+          cancelAnimationFrame(raf);
+          raf = 0;
+        }
+      } else if (raf === 0) {
+        last = performance.now();
+        raf = requestAnimationFrame(tick);
+      }
+    };
+    document.addEventListener("visibilitychange", onVis);
+    raf = requestAnimationFrame(tick);
+    return () => {
+      document.removeEventListener("visibilitychange", onVis);
+      if (raf !== 0) cancelAnimationFrame(raf);
+    };
+  }, [audio, shaderUnsupported, stageOpen, audioSnap.playing]);
+
+  // 6b. Wake shader loop immediately on entering Themes preview or opening Stage
+  useEffect(() => {
+    if (activeNav === "themes" || stageOpen) {
+      wakeShaderLoopRef.current?.();
+    }
+  }, [activeNav, stageOpen]);
 
   useEffect(() => {
     const engine = shaderEngineRef.current;
+    audio.setVisualsActive(!document.hidden && (!state.shader.paused || stageOpen));
     if (!engine) return;
-    engine.setActiveShader(state.shader.id);
+    const effectiveShaderId =
+      stageOpen && stageBackdropMode === "album-mesh" ? "album-mesh" : state.shader.id;
+    engine.setActiveShader(effectiveShaderId);
     engine.setConfig({
       reactivity: state.shader.reactivity,
       speed: state.shader.speed,
-      calm: stageOpen ? 0.22 : state.shader.calm,
+      calm: stageOpen ? 0.14 : state.shader.calm,
       paused: state.shader.paused,
     });
-    engine.resize(
-      window.innerWidth,
-      window.innerHeight,
-      getShaderScale(state.appearance.performanceMode, stageOpen),
-    );
-    audio.setVisualsActive(!document.hidden && (!state.shader.paused || stageOpen));
-  }, [audio, state.shader, state.appearance.performanceMode, stageOpen]);
+
+    const targetScale = getShaderScale(state.appearance.performanceMode, stageOpen);
+    const stageToggled = prevStageOpenForResizeRef.current !== stageOpen;
+    prevStageOpenForResizeRef.current = stageOpen;
+    if (stageToggled) {
+      const id = window.setTimeout(() => {
+        engine.resize(window.innerWidth, window.innerHeight, targetScale);
+      }, 340);
+      return () => window.clearTimeout(id);
+    }
+    engine.resize(window.innerWidth, window.innerHeight, targetScale);
+  }, [audio, shaderReadySeq, state.shader, state.appearance.performanceMode, stageOpen, stageBackdropMode]);
 
   // 7. Subscribe to discrete AudioEngine state changes (NOT timeupdate ticks)
   useEffect(() => {
     return audio.subscribe(() => setAudioSnap(audio.getSnapshot()));
   }, [audio]);
 
-  // 7b. Gapless Next-Track Pre-Resolution (warms Rust StreamCache once track passes 70%)
+  // 7b. Shuffle-Aware Gapless Next-Track Pre-Resolution + Lyrics Warmup (at >=70% or <=20s left)
   useEffect(() => {
     prefetchedTrackIdRef.current = null;
-    if (queueIndex < 0 || queue.length === 0 || state.repeat === "one" || state.shuffle) return;
-    const nextIdx =
-      queueIndex + 1 < queue.length
-        ? queueIndex + 1
-        : state.repeat === "all" && queue.length > 1
-          ? 0
-          : -1;
+    nextShuffleIdxRef.current = -1;
+    if (queueIndex < 0 || queue.length === 0 || state.repeat === "one") return;
+
+    let nextIdx = -1;
+    if (state.shuffle && queue.length > 1) {
+      let pick = Math.floor(Math.random() * queue.length);
+      if (pick === queueIndex) pick = (queueIndex + 1) % queue.length;
+      nextShuffleIdxRef.current = pick;
+      nextIdx = pick;
+    } else if (queueIndex + 1 < queue.length) {
+      nextIdx = queueIndex + 1;
+    } else if (state.repeat === "all" && queue.length > 1) {
+      nextIdx = 0;
+    }
     if (nextIdx < 0) return;
+
     const nextTrack = queue[nextIdx];
     if (!nextTrack || nextTrack.provider === "radio" || nextTrack.id === currentTrack?.id) return;
     const unsub = audio.subscribeTime(() => {
@@ -972,6 +1560,10 @@ export default function App() {
         prefetchedTrackIdRef.current = nextTrack.id;
         unsub();
         void prefetchTrackStream(nextTrack);
+        void fetchLyricsCached(nextTrack);
+        if (stateRef.current.lyricsChords.enabled) {
+          void fetchChordsCached(nextTrack);
+        }
       }
     });
     return unsub;
@@ -987,6 +1579,7 @@ export default function App() {
         audio.setSleepFadeFactor(Math.pow(remSec / 15, 1.6));
       } else if (remSec === 0) {
         playRequestIdRef.current += 1;
+        resolvingIdRef.current = null;
         setResolvingId(null);
         audio.pause();
         audio.setSleepFadeFactor(1.0);
@@ -1007,11 +1600,15 @@ export default function App() {
       listOverride?: Track[],
       forceRefresh = false,
       preferredProvider?: string,
+      resumeAtSec = 0,
     ) => {
       const list = listOverride ?? queueRef.current;
       if (index < 0 || index >= list.length) return;
       const target = list[index];
       const reqId = ++playRequestIdRef.current;
+      if (resumeAtSec <= 0 && midSongRecoveryRef.current.trackId !== target.id) {
+        midSongRecoveryRef.current = { trackId: target.id, count: 0 };
+      }
 
       const prevTrack =
         queueIndexRef.current >= 0 && queueIndexRef.current < queueRef.current.length
@@ -1029,9 +1626,11 @@ export default function App() {
       }
       queueIndexRef.current = index;
       setQueueIndex(index);
+      resolvingIdRef.current = target.id;
+      resolvingStartedAtRef.current = Date.now();
       setResolvingId(target.id);
       setActiveQualityLabel("");
-      audio.stop();
+      audio.abortActiveLoad();
 
       const artUrl = resolveArtworkUrl(target.artworkUrl, "", "thumb");
       audio.setMetadata({
@@ -1062,7 +1661,11 @@ export default function App() {
       ): Promise<{ ok: true } | { ok: false; stage: "resolve" | "play"; resolvedProvider?: string; error: string }> => {
         let stream;
         try {
-          stream = await resolveTrackStream(target, refresh, prov);
+          stream = await withTimeout(
+            resolveTrackStream(target, refresh, prov),
+            58_000,
+            "Stream resolution timed out after 58s",
+          );
         } catch (err) {
           return {
             ok: false,
@@ -1073,7 +1676,7 @@ export default function App() {
         if (reqId !== playRequestIdRef.current) return { ok: true };
         setActiveQualityLabel(stream.qualityLabel || providerLabel(stream.resolvedProvider));
         try {
-          await audio.playStream(stream.proxyUrl, stream.isHls);
+          await audio.playStream(stream.proxyUrl, stream.isHls, resumeAtSec);
           return { ok: true };
         } catch (err) {
           return {
@@ -1088,12 +1691,16 @@ export default function App() {
       const first = await tryStream(preferredProvider, forceRefresh);
       if (reqId !== playRequestIdRef.current) return;
       if (first.ok) {
+        if (resolvingIdRef.current === target.id) {
+          resolvingIdRef.current = null;
+          resolvingStartedAtRef.current = 0;
+        }
         setResolvingId((prev) => (prev === target.id ? null : prev));
         return;
       }
 
       let lastErr = first.error;
-      // If Rust resolved a stream whose playback failed (e.g. expired CDN / decode error), fail over across remaining enabled providers
+      // If playback failed (e.g. expired CDN / decode error), fail over across remaining enabled providers
       if (!preferredProvider && target.provider !== "radio" && first.stage === "play") {
         const failedProv = first.resolvedProvider?.toLowerCase();
         for (const prov of fallbackOrder) {
@@ -1102,10 +1709,14 @@ export default function App() {
           const retry = await tryStream(prov, true);
           if (reqId !== playRequestIdRef.current) return;
           if (retry.ok) {
+            if (resolvingIdRef.current === target.id) {
+              resolvingIdRef.current = null;
+              resolvingStartedAtRef.current = 0;
+            }
             setResolvingId((prev) => (prev === target.id ? null : prev));
             return;
           }
-          if (retry.stage === "play") {
+          if (retry.error) {
             lastErr = retry.error;
           }
         }
@@ -1114,6 +1725,10 @@ export default function App() {
       if (reqId !== playRequestIdRef.current) return;
       audio.stop();
       setActiveQualityLabel("");
+      if (resolvingIdRef.current === target.id) {
+        resolvingIdRef.current = null;
+        resolvingStartedAtRef.current = 0;
+      }
       setResolvingId((prev) => (prev === target.id ? null : prev));
       showToast(lastErr);
     },
@@ -1178,37 +1793,35 @@ export default function App() {
   const advanceQueue = useCallback(
     (allowRepeatOne: boolean) => {
       const curQueue = queueRef.current;
+      const curIdx = queueIndexRef.current;
+      const curTrack = curIdx >= 0 && curIdx < curQueue.length ? curQueue[curIdx] : null;
+      const curState = stateRef.current;
       if (curQueue.length === 0) return;
-      if (allowRepeatOne && state.repeat === "one") {
+      if (allowRepeatOne && curState.repeat === "one") {
         audio.seek(0);
         void audio.resume();
         return;
       }
-      if (state.shuffle && curQueue.length > 1) {
-        let nextIdx = Math.floor(Math.random() * curQueue.length);
-        if (nextIdx === queueIndex) nextIdx = (queueIndex + 1) % curQueue.length;
+      if (curState.shuffle && curQueue.length > 1) {
+        let nextIdx = nextShuffleIdxRef.current;
+        if (nextIdx < 0 || nextIdx >= curQueue.length || nextIdx === curIdx) {
+          nextIdx = Math.floor(Math.random() * curQueue.length);
+          if (nextIdx === curIdx) nextIdx = (curIdx + 1) % curQueue.length;
+        }
+        nextShuffleIdxRef.current = -1;
         void playFromQueueIndex(nextIdx);
         return;
       }
-      const nextIdx = queueIndex + 1;
+      const nextIdx = curIdx + 1;
       if (nextIdx < curQueue.length) {
         void playFromQueueIndex(nextIdx);
-      } else if (state.repeat === "all") {
+      } else if (curState.repeat === "all") {
         void playFromQueueIndex(0);
-      } else if (state.accounts.autoRadio && currentTrack) {
-        void appendAutoRadioTracks(currentTrack, true);
+      } else if (curState.accounts.autoRadio && curTrack) {
+        void appendAutoRadioTracks(curTrack, true);
       }
     },
-    [
-      queueIndex,
-      state.repeat,
-      state.shuffle,
-      state.accounts.autoRadio,
-      currentTrack,
-      audio,
-      playFromQueueIndex,
-      appendAutoRadioTracks,
-    ],
+    [audio, playFromQueueIndex, appendAutoRadioTracks],
   );
 
   const handleNext = useCallback(() => advanceQueue(false), [advanceQueue]);
@@ -1219,33 +1832,65 @@ export default function App() {
       audio.seek(0);
       return;
     }
-    if (queueIndex > 0) {
-      void playFromQueueIndex(queueIndex - 1);
-    } else if (queue.length > 0 && state.repeat === "all") {
-      void playFromQueueIndex(queue.length - 1);
-    } else if (queueIndex === 0) {
+    const curQueue = queueRef.current;
+    const curIdx = queueIndexRef.current;
+    if (curIdx > 0) {
+      void playFromQueueIndex(curIdx - 1);
+    } else if (curQueue.length > 0 && stateRef.current.repeat === "all") {
+      void playFromQueueIndex(curQueue.length - 1);
+    } else if (curIdx === 0) {
       audio.seek(0);
     }
-  }, [audio, queueIndex, queue.length, state.repeat, playFromQueueIndex]);
+  }, [audio, playFromQueueIndex]);
 
   const handleTogglePlay = useCallback(() => {
+    const curQueue = queueRef.current;
+    const curIdx = queueIndexRef.current;
+    const curTrack = curIdx >= 0 && curIdx < curQueue.length ? curQueue[curIdx] : null;
+    if (resolvingIdRef.current !== null) {
+      const elapsed = Date.now() - resolvingStartedAtRef.current;
+      if (elapsed > 3_000 && curTrack) {
+        playRequestIdRef.current += 1;
+        resolvingIdRef.current = null;
+        resolvingStartedAtRef.current = 0;
+        setResolvingId(null);
+        audio.abortActiveLoad();
+        void playFromQueueIndex(curIdx, undefined, true);
+      }
+      return;
+    }
     const snap = audio.getSnapshot();
     if (snap.playing) {
       audio.pause();
-    } else if (currentTrack) {
+    } else if (curTrack) {
       if (!audio.hasSource() || snap.error) {
-        void playFromQueueIndex(queueIndex, undefined, Boolean(snap.error));
+        void playFromQueueIndex(curIdx, undefined, Boolean(snap.error));
       } else {
         void audio.resume();
       }
     } else if (charts.length > 0) {
       void playFromQueueIndex(0, charts);
     }
-  }, [audio, currentTrack, queueIndex, charts, playFromQueueIndex]);
+  }, [audio, charts, playFromQueueIndex]);
 
   useEffect(() => {
     const unsubEnded = audio.onEnded(handleTrackEnded);
-    const unsubError = audio.onError((msg) => showToast(msg));
+    const unsubError = audio.onError((msg) => {
+      const idx = queueIndexRef.current;
+      const list = queueRef.current;
+      const curTrack = idx >= 0 && idx < list.length ? list[idx] : null;
+      if (curTrack && resolvingIdRef.current === null) {
+        const rec = midSongRecoveryRef.current;
+        const attempts = rec.trackId === curTrack.id ? rec.count : 0;
+        if (attempts < 1) {
+          midSongRecoveryRef.current = { trackId: curTrack.id, count: attempts + 1 };
+          const resumeSec = curTrack.provider === "radio" ? 0 : audio.getCurrentTime();
+          void playFromQueueIndex(idx, undefined, true, undefined, resumeSec);
+          return;
+        }
+      }
+      showToast(msg);
+    });
     audio.setMediaHandlers({
       onPlay: () => {
         if (!audio.isPlaying()) handleTogglePlay();
@@ -1258,7 +1903,7 @@ export default function App() {
       unsubEnded();
       unsubError();
     };
-  }, [audio, handleTrackEnded, handleTogglePlay, handleNext, handlePrev, showToast]);
+  }, [audio, handleTrackEnded, handleTogglePlay, handleNext, handlePrev, playFromQueueIndex, showToast]);
 
   const trayHandlersRef = useRef({
     togglePlay: handleTogglePlay,
@@ -1413,7 +2058,7 @@ export default function App() {
             const cache = searchCacheRef.current;
             cache.delete(cacheKey);
             cache.set(cacheKey, { ts: Date.now(), rows });
-            if (cache.size > 32) {
+            if (cache.size > 8) {
               const oldest = cache.keys().next().value;
               if (oldest) cache.delete(oldest);
             }
@@ -1562,7 +2207,7 @@ export default function App() {
     const cur = stateRef.current;
     const idx = SHADER_PRESETS.findIndex((s) => s.id === cur.shader.id);
     const next = SHADER_PRESETS[(idx + 1) % SHADER_PRESETS.length];
-    setState((prev) => ({ ...prev, shader: { ...prev.shader, id: next.id } }));
+    setState((prev) => ({ ...prev, shader: { ...prev.shader, id: next.id, paused: false } }));
     showToast(`Shader: ${next.name}`);
   }, [showToast]);
 
@@ -1618,12 +2263,203 @@ export default function App() {
   }, [currentTrack, handleToggleFavorite]);
 
   const handleOpenStage = useCallback(() => {
-    setStageEverOpened(true);
+    setStageMounted(true);
     setStageOpen(true);
   }, []);
   const handleCloseStage = useCallback(() => setStageOpen(false), []);
   const handleOpenEq = useCallback(() => setActiveNav("equalizer"), []);
   const handleOpenQueue = useCallback(() => setActiveNav("queue"), []);
+  const handleSetStageBackdropMode = useCallback((mode: StageBackdropMode) => setStageBackdropMode(mode), []);
+  const handleToggleStageMatchCover = useCallback(() => setStageMatchCover((v) => !v), []);
+  const handleClosePalette = useCallback(() => setPaletteOpen(false), []);
+  const handlePlayQueueIndex = useCallback(
+    (idx: number) => void playFromQueueIndex(idx),
+    [playFromQueueIndex],
+  );
+  const handleToggleAutoRadio = useCallback(() => {
+    setState((prev) => ({
+      ...prev,
+      accounts: { ...prev.accounts, autoRadio: !prev.accounts.autoRadio },
+    }));
+  }, []);
+  const handleQuickSearchFromView = useCallback((q: string) => void runSearch(q), [runSearch]);
+  const handleLinkStatsFm = useCallback(
+    (handle: string, token: string) => void loadStatsFm(handle, token, statsRange),
+    [loadStatsFm, statsRange],
+  );
+  const handleUnlinkStatsFm = useCallback(() => {
+    statsReqIdRef.current += 1;
+    statsBootFetchedRef.current = false;
+    setStatsDashboard(null);
+    setCachedStatsProfile(null);
+    saveCachedStatsFmProfile("", null);
+    setStatsError(null);
+    setState((prev) => ({ ...prev, statsfmHandle: "", statsfmToken: "" }));
+    showToast("Unlinked stats.fm account");
+  }, [showToast]);
+  const handleStatsRangeChange = useCallback(
+    (nextRange: StatsRange) => {
+      setStatsRange(nextRange);
+      const cur = stateRef.current;
+      if (cur.statsfmHandle) {
+        void loadStatsFm(cur.statsfmHandle, cur.statsfmToken, nextRange);
+      }
+    },
+    [loadStatsFm],
+  );
+  const handleStatsRefresh = useCallback(() => {
+    const cur = stateRef.current;
+    if (cur.statsfmHandle) {
+      void loadStatsFm(cur.statsfmHandle, cur.statsfmToken, statsRange);
+    }
+  }, [loadStatsFm, statsRange]);
+  const handleCreatePlaylist = useCallback(
+    (name: string) => {
+      const id = nextPlaylistId();
+      setState((prev) => ({
+        ...prev,
+        playlists: [
+          { id, name, createdAt: new Date().toISOString(), tracks: [] },
+          ...prev.playlists,
+        ],
+      }));
+      showToast(`Created playlist "${name}"`);
+      return id;
+    },
+    [nextPlaylistId, showToast],
+  );
+  const handleDeletePlaylist = useCallback(
+    (id: string) => {
+      setState((prev) => ({
+        ...prev,
+        playlists: prev.playlists.filter((p) => p.id !== id),
+      }));
+      showToast("Deleted playlist");
+    },
+    [showToast],
+  );
+  const handleRemoveFromPlaylist = useCallback((playlistId: string, trackIndex: number) => {
+    setState((prev) => ({
+      ...prev,
+      playlists: prev.playlists.map((pl) =>
+        pl.id === playlistId
+          ? { ...pl, tracks: pl.tracks.filter((_, idx) => idx !== trackIndex) }
+          : pl,
+      ),
+    }));
+  }, []);
+  const handleLoadUpNextNow = useCallback(() => {
+    const idx = queueIndexRef.current;
+    const list = queueRef.current;
+    if (idx >= 0 && idx < list.length) {
+      void appendAutoRadioTracks(list[idx], false);
+    }
+  }, [appendAutoRadioTracks]);
+  const handleMoveQueueItem = useCallback((from: number, to: number) => {
+    const curQ = queueRef.current;
+    if (from === to || from < 0 || to < 0 || from >= curQ.length || to >= curQ.length) return;
+    const copy = [...curQ];
+    const [item] = copy.splice(from, 1);
+    copy.splice(to, 0, item);
+    queueRef.current = copy;
+    setQueue(copy);
+    const curIdx = queueIndexRef.current;
+    const nextIdx =
+      curIdx === from
+        ? to
+        : from < curIdx && to >= curIdx
+          ? curIdx - 1
+          : from > curIdx && to <= curIdx
+            ? curIdx + 1
+            : curIdx;
+    queueIndexRef.current = nextIdx;
+    setQueueIndex(nextIdx);
+  }, []);
+  const handleRemoveQueueItem = useCallback(
+    (idx: number) => {
+      const curQ = queueRef.current;
+      if (idx < 0 || idx >= curQ.length) return;
+      const next = curQ.filter((_, i) => i !== idx);
+      queueRef.current = next;
+      setQueue(next);
+      const curIdx = queueIndexRef.current;
+      if (idx < curIdx) {
+        const nextIdx = Math.max(0, curIdx - 1);
+        queueIndexRef.current = nextIdx;
+        setQueueIndex(nextIdx);
+      } else if (idx === curIdx) {
+        playRequestIdRef.current += 1;
+        resolvingIdRef.current = null;
+        setResolvingId(null);
+        setActiveQualityLabel("");
+        audio.stop();
+        const nextIdx = next.length > 0 ? Math.min(idx, next.length - 1) : -1;
+        queueIndexRef.current = nextIdx;
+        setQueueIndex(nextIdx);
+      }
+    },
+    [audio],
+  );
+  const handleClearQueue = useCallback(() => {
+    playRequestIdRef.current += 1;
+    resolvingIdRef.current = null;
+    setResolvingId(null);
+    setActiveQualityLabel("");
+    audio.stop();
+    queueRef.current = [];
+    queueIndexRef.current = -1;
+    setQueue([]);
+    setQueueIndex(-1);
+  }, [audio]);
+  const handlePlayHistoryTrack = useCallback(
+    (t: Track) => handlePlayTrack(t, 0, [t, ...queueRef.current.filter((x) => x.id !== t.id)]),
+    [handlePlayTrack],
+  );
+  const handleChangeEq = useCallback(
+    (nextEq: PersistedState["eq"]) => {
+      audio.setEq(nextEq.enabled, nextEq.bands);
+      audio.setDspOptions({
+        limiter: nextEq.limiter,
+        spatialWidth: nextEq.spatialWidth,
+        playbackRate: nextEq.playbackRate,
+        preservesPitch: nextEq.preservesPitch,
+        crossfadeSec: nextEq.crossfadeSec,
+      });
+      setState((prev) => ({ ...prev, eq: nextEq }));
+    },
+    [audio],
+  );
+  const handleSelectTheme = useCallback(
+    (themeId: string) => {
+      const chosen = getThemeById(themeId, stateRef.current.appearance.customThemes);
+      setState((prev) => ({
+        ...prev,
+        themeId,
+        appearance: { ...prev.appearance, customAccent: "" },
+        shader:
+          themeId === "chameleon"
+            ? { ...prev.shader, paused: false }
+            : { ...prev.shader, id: chosen.defaultShader, paused: false },
+      }));
+      showToast(`Theme: ${chosen.name}`);
+    },
+    [showToast],
+  );
+  const handleChangeShader = useCallback((nextShader: PersistedState["shader"]) => {
+    setState((prev) => ({ ...prev, shader: nextShader }));
+  }, []);
+  const handleChangeAppearance = useCallback((nextAppearance: AppearanceConfig) => {
+    setState((prev) => ({ ...prev, appearance: nextAppearance }));
+  }, []);
+  const registerStageVisualTick = useCallback(
+    (cb: ((frame: AudioAnalysisFrame) => void) | null) => {
+      stageVisualTickRef.current = cb;
+      if (cb !== null) {
+        wakeShaderLoopRef.current?.();
+      }
+    },
+    [],
+  );
   const getAudioFrame = useCallback(() => audio.getLatestAudioFrame(), [audio]);
 
   const handleSaveCustomTheme = useCallback(
@@ -1654,6 +2490,93 @@ export default function App() {
         };
       });
       showToast("Deleted custom theme");
+    },
+    [showToast],
+  );
+
+  const handleChangeLyricsChords = useCallback(
+    (next: LyricsChordConfig) => {
+      const wasEnabled = stateRef.current.lyricsChords.enabled;
+      setState((prev) => ({ ...prev, lyricsChords: next }));
+      if (wasEnabled !== next.enabled) {
+        showToast(next.enabled ? "Chord Mode enabled in lyrics" : "Chord Mode disabled");
+      }
+    },
+    [showToast],
+  );
+
+  const handleChangePerformanceMode = useCallback((mode: PerformanceMode) => {
+    setState((prev) => ({
+      ...prev,
+      appearance: { ...prev.appearance, performanceMode: mode },
+    }));
+  }, []);
+
+  const handleTrimMemoryNow = useCallback(async () => {
+    const activeTrack =
+      queueIndexRef.current >= 0 && queueIndexRef.current < queueRef.current.length
+        ? queueRef.current[queueIndexRef.current]
+        : null;
+    purgeFrontendCaches(activeTrack, true);
+    await trimRuntimeMemory(false, !audio.isPlaying(), true);
+    showToast("Trimmed runtime memory and cleared idle caches");
+  }, [audio, purgeFrontendCaches, showToast]);
+
+  const handleSelectChordVersion = useCallback(
+    (url: string) => {
+      const track =
+        queueIndexRef.current >= 0 && queueIndexRef.current < queueRef.current.length
+          ? queueRef.current[queueIndexRef.current]
+          : null;
+      if (!track) return;
+      const reqId = ++chordReqIdRef.current;
+      const existingVersions = chordChart?.versions ?? [];
+      setChordLoading(true);
+      setChordError(null);
+      fetchChordsCached(track, url)
+        .then((res) => {
+          if (reqId !== chordReqIdRef.current) return;
+          if (res.data) {
+            const merged =
+              res.data.versions.length > 0 || existingVersions.length === 0
+                ? res.data
+                : { ...res.data, versions: existingVersions };
+            setChordChart(merged);
+            setChordError(null);
+            showToast(`Loaded chart: ${merged.artist || track.artist} — ${merged.title || track.title}`);
+          } else {
+            setChordError(res.error);
+          }
+        })
+        .finally(() => {
+          if (reqId === chordReqIdRef.current) setChordLoading(false);
+        });
+    },
+    [chordChart?.versions, showToast],
+  );
+
+  const handleSearchCustomChordChart = useCallback(
+    (query: string) => {
+      const track =
+        queueIndexRef.current >= 0 && queueIndexRef.current < queueRef.current.length
+          ? queueRef.current[queueIndexRef.current]
+          : null;
+      if (!track || !query.trim()) return;
+      const reqId = ++chordReqIdRef.current;
+      setChordLoading(true);
+      setChordError(null);
+      fetchChordsCached(track, undefined, query.trim())
+        .then((res) => {
+          if (reqId !== chordReqIdRef.current) return;
+          setChordChart(res.data);
+          setChordError(res.error);
+          if (res.data) {
+            showToast(`Loaded chords: ${res.data.artist} — ${res.data.title}`);
+          }
+        })
+        .finally(() => {
+          if (reqId === chordReqIdRef.current) setChordLoading(false);
+        });
     },
     [showToast],
   );
@@ -1728,7 +2651,7 @@ export default function App() {
       } else if (lower === "m") {
         handleToggleMute();
       } else if (lower === "f") {
-        setStageEverOpened(true);
+        setStageMounted(true);
         setStageOpen((v) => !v);
       } else if (lower === "t") {
         cycleTheme();
@@ -1761,6 +2684,7 @@ export default function App() {
       { id: "queue", label: "Go to Up Next & Synced Lyrics" },
       { id: "equalizer", label: "Go to Equalizer & Audiophile DSP" },
       { id: "themes", label: "Go to Themes, Liquid Glass & Shaders" },
+      { id: "settings", label: "Go to Settings & Chord Mode" },
     ];
     const items: PaletteAction[] = [
       ...navItems.map((n) => ({
@@ -1769,6 +2693,19 @@ export default function App() {
         category: "Navigate",
         run: () => setActiveNav(n.id),
       })),
+      {
+        id: "act-chords",
+        label: stateRef.current.lyricsChords.enabled
+          ? "Disable Chord Mode in Lyrics"
+          : "Enable Chord Mode in Lyrics",
+        category: "Lyrics",
+        hint: "Show verified guitar, piano & ukulele chords above lyrics",
+        run: () =>
+          handleChangeLyricsChords({
+            ...stateRef.current.lyricsChords,
+            enabled: !stateRef.current.lyricsChords.enabled,
+          }),
+      },
       {
         id: "act-stage",
         label: "Open Fullscreen Shader Stage",
@@ -1832,7 +2769,10 @@ export default function App() {
             ...prev,
             themeId: th.id,
             appearance: { ...prev.appearance, customAccent: "" },
-            shader: th.id === "chameleon" ? prev.shader : { ...prev.shader, id: th.defaultShader },
+            shader:
+              th.id === "chameleon"
+                ? { ...prev.shader, paused: false }
+                : { ...prev.shader, id: th.defaultShader, paused: false },
           }));
           showToast(`Theme: ${th.name}`);
         },
@@ -1843,7 +2783,7 @@ export default function App() {
         category: "Shader",
         hint: sh.description,
         run: () => {
-          setState((prev) => ({ ...prev, shader: { ...prev.shader, id: sh.id } }));
+          setState((prev) => ({ ...prev, shader: { ...prev.shader, id: sh.id, paused: false } }));
           showToast(`Shader: ${sh.name}`);
         },
       })),
@@ -1861,7 +2801,7 @@ export default function App() {
       },
     ];
     return items;
-  }, [paletteOpen, state.appearance.customThemes, audio, handleOpenStage, setSleepTimerMinutes, showToast]);
+  }, [paletteOpen, state.appearance.customThemes, audio, handleOpenStage, handleChangeLyricsChords, setSleepTimerMinutes, showToast]);
 
   const handleOpenPalette = useCallback(() => setPaletteOpen(true), []);
 
@@ -1876,9 +2816,11 @@ export default function App() {
   return (
     <div ref={shellRef} className={stageOpen ? "app-shell app-shell--stage-open" : "app-shell"}>
       <div className="shader-backdrop" aria-hidden="true">
-        <canvas ref={shaderCanvasRef} />
+        {!shaderUnsupported && <canvas ref={shaderCanvasRef} />}
       </div>
-      <div ref={pointerGlowRef} className="glass-pointer-glow" aria-hidden="true" />
+      {state.appearance.material !== "solid" && (
+        <div ref={pointerGlowRef} className="glass-pointer-glow" aria-hidden="true" />
+      )}
 
       <TitleBar
         query={searchQuery}
@@ -1935,6 +2877,7 @@ export default function App() {
                 isPlaying={audioSnap.playing}
                 favoriteIds={favoriteIds}
                 proxyBase={proxyBase}
+                feedTab={discoverFeedTab}
                 onSelectFeedTab={handleSelectFeedTab}
                 onQuickSearch={runSearch}
                 onClearSearch={handleClearSearch}
@@ -1959,32 +2902,16 @@ export default function App() {
                   isPlaying={audioSnap.playing}
                   favoriteIds={favoriteIds}
                   proxyBase={proxyBase}
-                  onLinkAccount={(handle, token) => void loadStatsFm(handle, token, statsRange)}
-                  onUnlinkAccount={() => {
-                    statsBootFetchedRef.current = false;
-                    setStatsDashboard(null);
-                    setCachedStatsProfile(null);
-                    saveCachedStatsFmProfile("", null);
-                    setStatsError(null);
-                    setState((prev) => ({ ...prev, statsfmHandle: "", statsfmToken: "" }));
-                    showToast("Unlinked stats.fm account");
-                  }}
-                  onRangeChange={(nextRange) => {
-                    setStatsRange(nextRange);
-                    if (state.statsfmHandle) {
-                      void loadStatsFm(state.statsfmHandle, state.statsfmToken, nextRange);
-                    }
-                  }}
-                  onRefresh={() => {
-                    if (state.statsfmHandle) {
-                      void loadStatsFm(state.statsfmHandle, state.statsfmToken, statsRange);
-                    }
-                  }}
+                  onLinkAccount={handleLinkStatsFm}
+                  onUnlinkAccount={handleUnlinkStatsFm}
+                  onRangeChange={handleStatsRangeChange}
+                  onRefresh={handleStatsRefresh}
                   onPlayTrack={handlePlayTrack}
                   onAddToQueue={handleAddToQueue}
                   onToggleFavorite={handleToggleFavorite}
                   onAddToPlaylist={handleAddToPlaylist}
-                  onSearchArtistOrAlbum={(q) => void runSearch(q)}
+                  onSearchArtistOrAlbum={handleQuickSearchFromView}
+                  onToast={showToast}
                 />
               )}
 
@@ -1998,7 +2925,7 @@ export default function App() {
                   onUpdateAccounts={handleUpdateAccounts}
                   onImportPlaylistObject={saveImportedPlaylist}
                   onImportUrl={handleImportPlaylistUrl}
-                  onQuickSearch={(q) => void runSearch(q)}
+                  onQuickSearch={handleQuickSearchFromView}
                   onPlayTrack={handlePlayTrack}
                   onAddToQueue={handleAddToQueue}
                   onToggleFavorite={handleToggleFavorite}
@@ -2015,41 +2942,10 @@ export default function App() {
                   isPlaying={audioSnap.playing}
                   favoriteIds={favoriteIds}
                   proxyBase={proxyBase}
-                  onCreatePlaylist={(name) => {
-                    const id = nextPlaylistId();
-                    setState((prev) => ({
-                      ...prev,
-                      playlists: [
-                        {
-                          id,
-                          name,
-                          createdAt: new Date().toISOString(),
-                          tracks: [],
-                        },
-                        ...prev.playlists,
-                      ],
-                    }));
-                    showToast(`Created playlist "${name}"`);
-                    return id;
-                  }}
-                  onDeletePlaylist={(id) => {
-                    setState((prev) => ({
-                      ...prev,
-                      playlists: prev.playlists.filter((p) => p.id !== id),
-                    }));
-                    showToast("Deleted playlist");
-                  }}
+                  onCreatePlaylist={handleCreatePlaylist}
+                  onDeletePlaylist={handleDeletePlaylist}
                   onImportPlaylistUrl={handleImportPlaylistUrl}
-                  onRemoveFromPlaylist={(playlistId, trackIndex) => {
-                    setState((prev) => ({
-                      ...prev,
-                      playlists: prev.playlists.map((pl) =>
-                        pl.id === playlistId
-                          ? { ...pl, tracks: pl.tracks.filter((_, idx) => idx !== trackIndex) }
-                          : pl,
-                      ),
-                    }));
-                  }}
+                  onRemoveFromPlaylist={handleRemoveFromPlaylist}
                   onPlayTrack={handlePlayTrack}
                   onAddToQueue={handleAddToQueue}
                   onToggleFavorite={handleToggleFavorite}
@@ -2061,75 +2957,30 @@ export default function App() {
                   audio={audio}
                   queue={queue}
                   currentIndex={queueIndex}
+                  currentTrack={currentTrack}
                   history={history}
                   proxyBase={proxyBase}
                   autoRadio={state.accounts.autoRadio}
                   autoRadioLoading={autoRadioLoading}
                   lyrics={lyrics}
                   lyricsLoading={lyricsLoading}
-                  onToggleAutoRadio={() => {
-                    setState((prev) => ({
-                      ...prev,
-                      accounts: { ...prev.accounts, autoRadio: !prev.accounts.autoRadio },
-                    }));
-                  }}
-                  onLoadUpNextNow={() => {
-                    if (currentTrack) void appendAutoRadioTracks(currentTrack, false);
-                  }}
+                  lyricsError={lyricsError}
+                  lyricsChords={state.lyricsChords}
+                  chordChart={chordChart}
+                  chordLoading={chordLoading}
+                  chordError={chordError}
+                  onToggleAutoRadio={handleToggleAutoRadio}
+                  onLoadUpNextNow={handleLoadUpNextNow}
                   onSeek={handleSeek}
-                  onPlayQueueIndex={(idx) => void playFromQueueIndex(idx)}
-                  onMoveQueueItem={(from, to) => {
-                    const curQ = queueRef.current;
-                    if (from === to || from < 0 || to < 0 || from >= curQ.length || to >= curQ.length) return;
-                    const copy = [...curQ];
-                    const [item] = copy.splice(from, 1);
-                    copy.splice(to, 0, item);
-                    queueRef.current = copy;
-                    setQueue(copy);
-                    const curIdx = queueIndexRef.current;
-                    const nextIdx =
-                      curIdx === from
-                        ? to
-                        : from < curIdx && to >= curIdx
-                          ? curIdx - 1
-                          : from > curIdx && to <= curIdx
-                            ? curIdx + 1
-                            : curIdx;
-                    queueIndexRef.current = nextIdx;
-                    setQueueIndex(nextIdx);
-                  }}
-                  onRemoveQueueItem={(idx) => {
-                    const curQ = queueRef.current;
-                    if (idx < 0 || idx >= curQ.length) return;
-                    const next = curQ.filter((_, i) => i !== idx);
-                    queueRef.current = next;
-                    setQueue(next);
-                    const curIdx = queueIndexRef.current;
-                    if (idx < curIdx) {
-                      const nextIdx = Math.max(0, curIdx - 1);
-                      queueIndexRef.current = nextIdx;
-                      setQueueIndex(nextIdx);
-                    } else if (idx === curIdx) {
-                      playRequestIdRef.current += 1;
-                      setResolvingId(null);
-                      setActiveQualityLabel("");
-                      audio.stop();
-                      const nextIdx = next.length > 0 ? Math.min(idx, next.length - 1) : -1;
-                      queueIndexRef.current = nextIdx;
-                      setQueueIndex(nextIdx);
-                    }
-                  }}
-                  onClearQueue={() => {
-                    playRequestIdRef.current += 1;
-                    setResolvingId(null);
-                    setActiveQualityLabel("");
-                    audio.stop();
-                    queueRef.current = [];
-                    queueIndexRef.current = -1;
-                    setQueue([]);
-                    setQueueIndex(-1);
-                  }}
-                  onPlayHistoryTrack={(t) => handlePlayTrack(t, 0, [t, ...queue.filter((x) => x.id !== t.id)])}
+                  onPlayQueueIndex={handlePlayQueueIndex}
+                  onMoveQueueItem={handleMoveQueueItem}
+                  onRemoveQueueItem={handleRemoveQueueItem}
+                  onClearQueue={handleClearQueue}
+                  onPlayHistoryTrack={handlePlayHistoryTrack}
+                  onRetryLyrics={handleRetryLyrics}
+                  onChangeLyricsChords={handleChangeLyricsChords}
+                  onSelectChordVersion={handleSelectChordVersion}
+                  onSearchCustomChordChart={handleSearchCustomChordChart}
                 />
               )}
 
@@ -2137,17 +2988,7 @@ export default function App() {
                 <EqualizerView
                   eq={state.eq}
                   themeKey={`${activeTheme.id}:${state.appearance.customAccent}`}
-                  onChangeEq={(nextEq) => {
-                    audio.setEq(nextEq.enabled, nextEq.bands);
-                    audio.setDspOptions({
-                      limiter: nextEq.limiter,
-                      spatialWidth: nextEq.spatialWidth,
-                      playbackRate: nextEq.playbackRate,
-                      preservesPitch: nextEq.preservesPitch,
-                      crossfadeSec: nextEq.crossfadeSec,
-                    });
-                    setState((prev) => ({ ...prev, eq: nextEq }));
-                  }}
+                  onChangeEq={handleChangeEq}
                 />
               )}
 
@@ -2156,27 +2997,24 @@ export default function App() {
                   activeThemeId={state.themeId}
                   shader={state.shader}
                   appearance={state.appearance}
-                  onSelectTheme={(themeId) => {
-                    const chosen = getThemeById(themeId, state.appearance.customThemes);
-                    setState((prev) => ({
-                      ...prev,
-                      themeId,
-                      appearance: { ...prev.appearance, customAccent: "" },
-                      shader:
-                        themeId === "chameleon"
-                          ? prev.shader
-                          : { ...prev.shader, id: chosen.defaultShader },
-                    }));
-                    showToast(`Theme: ${chosen.name}`);
-                  }}
-                  onChangeShader={(nextShader) => {
-                    setState((prev) => ({ ...prev, shader: nextShader }));
-                  }}
-                  onChangeAppearance={(nextAppearance) => {
-                    setState((prev) => ({ ...prev, appearance: nextAppearance }));
-                  }}
+                  onSelectTheme={handleSelectTheme}
+                  onChangeShader={handleChangeShader}
+                  onChangeAppearance={handleChangeAppearance}
                   onSaveCustomTheme={handleSaveCustomTheme}
                   onDeleteCustomTheme={handleDeleteCustomTheme}
+                />
+              )}
+
+              {activeNav === "settings" && (
+                <SettingsView
+                  lyricsChords={state.lyricsChords}
+                  autoRadio={state.accounts.autoRadio}
+                  performanceMode={state.appearance.performanceMode}
+                  onChangeLyricsChords={handleChangeLyricsChords}
+                  onToggleAutoRadio={handleToggleAutoRadio}
+                  onChangePerformanceMode={handleChangePerformanceMode}
+                  onTrimMemoryNow={handleTrimMemoryNow}
+                  onNavigate={setActiveNav}
                 />
               )}
             </Suspense>
@@ -2212,19 +3050,20 @@ export default function App() {
         onOpenQueue={handleOpenQueue}
         sleepRemainingSec={sleepRemainingSec}
         onCycleSleepTimer={handleCycleSleepTimer}
+        suspended={stageOpen}
       />
 
       {paletteOpen && (
         <Suspense fallback={null}>
           <CommandPalette
             open={paletteOpen}
-            onClose={() => setPaletteOpen(false)}
+            onClose={handleClosePalette}
             actions={paletteActions}
           />
         </Suspense>
       )}
 
-      {stageEverOpened && (
+      {stageMounted && (
         <Suspense fallback={null}>
           <FullscreenStage
             audio={audio}
@@ -2233,7 +3072,10 @@ export default function App() {
             currentTrack={currentTrack}
             activeQualityLabel={activeQualityLabel}
             playing={audioSnap.playing}
+            buffering={audioSnap.buffering || resolvingId !== null}
             duration={audioSnap.duration}
+            volume={state.volume}
+            muted={state.muted}
             shuffle={state.shuffle}
             repeat={state.repeat}
             isFavorite={currentTrack ? favoriteIds.has(currentTrack.id) : false}
@@ -2241,19 +3083,44 @@ export default function App() {
             activeThemeName={activeTheme.name}
             activeShaderName={activeShaderPreset.name}
             shaderPaused={state.shader.paused}
+            stageBackdropMode={stageBackdropMode}
+            stageMatchCover={stageMatchCover}
             lyrics={lyrics}
             lyricsLoading={lyricsLoading}
+            lyricsSettled={!lyricsLoading && lyricsTrackId === (currentTrack?.id ?? null)}
+            lyricsError={lyricsError}
+            lyricsChords={state.lyricsChords}
+            chordChart={chordChart}
+            chordLoading={chordLoading}
+            chordError={chordError}
+            queue={queue}
+            queueIndex={queueIndex}
+            autoRadio={state.accounts.autoRadio}
+            sleepRemainingSec={sleepRemainingSec}
+            registerVisualTick={registerStageVisualTick}
             getAudioFrame={getAudioFrame}
             onTogglePlay={handleTogglePlay}
             onNext={handleNext}
             onPrev={handlePrev}
             onSeek={handleSeek}
+            onVolumeChange={handleVolumeChange}
+            onToggleMute={handleToggleMute}
             onToggleShuffle={handleToggleShuffle}
             onCycleRepeat={handleCycleRepeat}
             onToggleFavorite={handleToggleCurrentFavorite}
+            onOpenSources={handleOpenSourcePicker}
+            onPlayQueueIndex={handlePlayQueueIndex}
+            onToggleAutoRadio={handleToggleAutoRadio}
+            onCycleSleepTimer={handleCycleSleepTimer}
             onCycleTheme={cycleTheme}
             onCycleShader={cycleShader}
             onToggleShaderPause={handleToggleShaderPause}
+            onSetStageBackdropMode={handleSetStageBackdropMode}
+            onToggleStageMatchCover={handleToggleStageMatchCover}
+            onRetryLyrics={handleRetryLyrics}
+            onChangeLyricsChords={handleChangeLyricsChords}
+            onSelectChordVersion={handleSelectChordVersion}
+            onSearchCustomChordChart={handleSearchCustomChordChart}
           />
         </Suspense>
       )}
@@ -2340,8 +3207,11 @@ export default function App() {
                     style={{ border: 0, textAlign: "left", width: "100%", gridTemplateColumns: "1fr auto auto" }}
                     onClick={() => {
                       setSourcePickerOpen(false);
-                      const replaced = queue.map((t, idx) => (idx === queueIndex ? cand : t));
-                      void playFromQueueIndex(queueIndex, replaced, true);
+                      const curIdx = queueIndexRef.current;
+                      const curQueue = queueRef.current;
+                      if (curIdx < 0 || curIdx >= curQueue.length) return;
+                      const replaced = curQueue.map((t, idx) => (idx === curIdx ? cand : t));
+                      void playFromQueueIndex(curIdx, replaced, true);
                     }}
                   >
                     <div className="track-primary">
@@ -2361,8 +3231,27 @@ export default function App() {
       )}
 
       {toast && (
-        <div className="toast-pill" role="status" aria-live="polite">
-          {toast}
+        <div
+          className={`toast-pill ${toast.isError ? "toast-pill--error" : ""}`}
+          role={toast.isError ? "alert" : "status"}
+          aria-live={toast.isError ? "assertive" : "polite"}
+          onMouseEnter={() => {
+            toastHoverRef.current = true;
+          }}
+          onMouseLeave={() => {
+            toastHoverRef.current = false;
+            scheduleToastDismiss(2200);
+          }}
+        >
+          <span className="toast-pill__body">{toast.msg}</span>
+          <button
+            type="button"
+            className="toast-pill__dismiss"
+            onClick={dismissToast}
+            aria-label="Dismiss notification"
+          >
+            <X size={14} />
+          </button>
         </div>
       )}
     </div>

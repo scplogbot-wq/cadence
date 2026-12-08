@@ -80,6 +80,85 @@ export interface LyricsData {
   source: string;
 }
 
+export type ChordInstrument = "guitar" | "piano" | "ukulele";
+export type ChordPitchMode = "capo" | "concert";
+export type ChordViewPreference = "auto" | "sheet";
+
+export interface LyricsChordConfig {
+  enabled: boolean;
+  instrument: ChordInstrument;
+  pitchMode: ChordPitchMode;
+  showChordBar: boolean;
+  viewPreference: ChordViewPreference;
+  lookaheadClarity: boolean;
+}
+
+export const DEFAULT_LYRICS_CHORDS: LyricsChordConfig = {
+  enabled: false,
+  instrument: "guitar",
+  pitchMode: "capo",
+  showChordBar: true,
+  viewPreference: "auto",
+  lookaheadClarity: true,
+};
+
+export interface ChordBarre {
+  fret: number;
+  fromString: number;
+  toString: number;
+  finger: number;
+}
+
+export interface ChordVoicing {
+  frets: number[];
+  fingers: number[];
+  baseFret: number;
+  barres: ChordBarre[];
+}
+
+export interface ChordChartVersion {
+  id: string;
+  artist: string;
+  title: string;
+  rating: number;
+  votes: number;
+  url: string;
+  source: string;
+}
+
+export interface ChordChartData {
+  title: string;
+  artist: string;
+  source: string;
+  sourceUrl: string;
+  key: string | null;
+  capo: number;
+  tuning: string | null;
+  rating: number;
+  votes: number;
+  matchConfidence: "exact" | "cover" | "manual" | string;
+  content: string;
+  contentFormat: "ug" | "chordpro" | "plain" | string;
+  voicings: Record<string, ChordVoicing[]>;
+  versions: ChordChartVersion[];
+}
+
+export interface ProcessMemoryEntry {
+  pid: number;
+  role: string;
+  privateWsMb: number;
+  workingSetMb: number;
+}
+
+export interface RuntimeMemoryStats {
+  totalPrivateWsMb: number;
+  totalWorkingSetMb: number;
+  rustMb: number;
+  webviewMb: number;
+  processCount: number;
+  processes: ProcessMemoryEntry[];
+}
+
 export interface ProviderHealth {
   id: string;
   name: string;
@@ -196,6 +275,11 @@ export type PerformanceMode = "eco" | "balanced" | "ultra";
 export type BeatMotion = "off" | "subtle" | "pulse" | "bounce";
 export type ArtworkSize = "thumb" | "card" | "stage";
 
+export function normalizePerformanceMode(mode: unknown): PerformanceMode {
+  if (mode === "eco" || mode === "balanced" || mode === "ultra") return mode;
+  return "balanced";
+}
+
 export interface CustomThemePreset {
   id: string;
   name: string;
@@ -255,6 +339,7 @@ export interface PersistedState {
   shader: ShaderConfig;
   appearance: AppearanceConfig;
   eq: EqConfig;
+  lyricsChords: LyricsChordConfig;
   volume: number;
   muted: boolean;
   shuffle: boolean;
@@ -288,6 +373,7 @@ export const DEFAULT_PERSISTED_STATE: PersistedState = {
     preservesPitch: true,
     crossfadeSec: 0,
   },
+  lyricsChords: DEFAULT_LYRICS_CHORDS,
   volume: 0.85,
   muted: false,
   shuffle: false,
@@ -403,30 +489,33 @@ export function resolveArtworkUrl(
       ? trimmed.replace("http://", "https://")
       : trimmed;
 
-  // YouTube Music thumbnails: 120px list / 280px card / 544px stage
+  // YouTube Music thumbnails: 96px list / 240px card / 544px stage
   if (url.includes("googleusercontent.com") || url.includes("yt3.ggpht.com")) {
-    const dim = size === "stage" ? "=w544-h544-l90-rj" : size === "card" ? "=w280-h280-l85-rj" : "=w120-h120-l80-rj";
+    const dim = size === "stage" ? "=w544-h544-l90-rj" : size === "card" ? "=w240-h240-l80-rj" : "=w96-h96-l75-rj";
     if (/=w\d+-h\d+[^&\s]*/.test(url)) {
       return url.replace(/=w\d+-h\d+[^&\s]*/, dim);
     }
     return url;
   }
 
-  // SoundCloud CDN: never upgrade user avatars; use safe compact variants on track covers
+  // SoundCloud CDN: never upgrade user avatars; use 100px (-large) for compact list rows
   if (url.includes("sndcdn.com")) {
     if (url.includes("avatars")) {
       return url.replace(/-t\d+x\d+/i, "-large");
     }
-    const target = size === "stage" ? "-t500x500" : size === "card" ? "-t300x300" : "-t200x200";
+    const target = size === "stage" ? "-t500x500" : size === "card" ? "-t300x300" : "-large";
     if (/-(large|t\d+x\d+)/i.test(url)) {
       return url.replace(/-(large|t\d+x\d+)/i, target);
     }
     return url;
   }
 
-  // Spotify / stats.fm covers: 300px (1e02) for list & cards (4.5x less VRAM than 640px b273)
+  // Spotify / stats.fm covers: 64px (4851 = 16 KB RGBA) for 44px rows, 300px (1e02) for cards, 640px for stage
   if (url.includes("i.scdn.co/image/ab67616d0000b273") && size !== "stage") {
-    return url.replace("ab67616d0000b273", "ab67616d00001e02");
+    return url.replace(
+      "ab67616d0000b273",
+      size === "thumb" ? "ab67616d00004851" : "ab67616d00001e02",
+    );
   }
 
   // JioSaavn CDN: 150px for list rows, 500px for cards & stage
@@ -448,6 +537,9 @@ export function resolveArtworkUrl(
 export function resolveArtworkFallbackUrl(failedUrl: string, originalRaw: string): string {
   if (failedUrl.includes("sndcdn.com") && /-t\d+x\d+/i.test(failedUrl)) {
     return failedUrl.replace(/-t\d+x\d+/i, "-large");
+  }
+  if (failedUrl.includes("ab67616d00004851")) {
+    return failedUrl.replace("ab67616d00004851", "ab67616d00001e02");
   }
   if (failedUrl.includes("ab67616d00001e02")) {
     return failedUrl.replace("ab67616d00001e02", "ab67616d0000b273");
@@ -486,12 +578,15 @@ export async function loadPersistedState(): Promise<PersistedState> {
       const raw = localStorage.getItem("cadence.preview.state");
       if (raw) {
         const parsed = JSON.parse(raw) as Partial<PersistedState>;
+        const mergedAppearance = { ...DEFAULT_APPEARANCE, ...(parsed.appearance ?? {}) };
+        mergedAppearance.performanceMode = normalizePerformanceMode(mergedAppearance.performanceMode);
         return {
           ...DEFAULT_PERSISTED_STATE,
           ...parsed,
           shader: { ...DEFAULT_PERSISTED_STATE.shader, ...(parsed.shader ?? {}) },
-          appearance: { ...DEFAULT_APPEARANCE, ...(parsed.appearance ?? {}) },
+          appearance: mergedAppearance,
           eq: { ...DEFAULT_PERSISTED_STATE.eq, ...(parsed.eq ?? {}) },
+          lyricsChords: { ...DEFAULT_LYRICS_CHORDS, ...(parsed.lyricsChords ?? {}) },
           accounts: { ...DEFAULT_LINKED_ACCOUNTS, ...(parsed.accounts ?? {}) },
         };
       }
@@ -501,12 +596,15 @@ export async function loadPersistedState(): Promise<PersistedState> {
     return DEFAULT_PERSISTED_STATE;
   }
   const state = await invoke<PersistedState>("get_persisted_state");
+  const mergedAppearance = { ...DEFAULT_APPEARANCE, ...(state.appearance ?? {}) };
+  mergedAppearance.performanceMode = normalizePerformanceMode(mergedAppearance.performanceMode);
   return {
     ...DEFAULT_PERSISTED_STATE,
     ...state,
     shader: { ...DEFAULT_PERSISTED_STATE.shader, ...(state.shader ?? {}) },
-    appearance: { ...DEFAULT_APPEARANCE, ...(state.appearance ?? {}) },
+    appearance: mergedAppearance,
     eq: { ...DEFAULT_PERSISTED_STATE.eq, ...(state.eq ?? {}) },
+    lyricsChords: { ...DEFAULT_LYRICS_CHORDS, ...(state.lyricsChords ?? {}) },
     accounts: { ...DEFAULT_LINKED_ACCOUNTS, ...(state.accounts ?? {}) },
   };
 }
@@ -661,6 +759,50 @@ export async function fetchLyrics(
   });
 }
 
+export async function fetchChords(
+  title: string,
+  artist: string,
+  preferredUrl?: string,
+  queryOverride?: string,
+): Promise<ChordChartData> {
+  if (!isTauriRuntime()) {
+    return {
+      title: title || "Joy To The World",
+      artist: artist || "Traditional",
+      source: "Preview Fixture",
+      sourceUrl: "",
+      key: "G",
+      capo: 0,
+      tuning: "E A D G B E",
+      rating: 4.81,
+      votes: 2429,
+      matchConfidence: "exact",
+      contentFormat: "ug",
+      content: `[Verse 1]
+[tab][ch]G[/ch]                     [ch]D[/ch]       [ch]G[/ch]
+Joy to the world, the Lord is come![/tab]
+[tab]    [ch]C[/ch]     [ch]D[/ch]           [ch]G[/ch]
+Let earth receive her King;[/tab]
+[tab]    [ch]G[/ch]
+Let every heart prepare Him room,[/tab]
+
+And Heaven and nature sing,
+[tab]    [ch]D[/ch]
+And Heaven and nature sing,[/tab]
+[tab]    [ch]G[/ch]           [ch]C[/ch]           [ch]G[/ch]  [ch]D[/ch]   [ch]G[/ch]
+And Heaven, and Heaven, and nature sing.[/tab]`,
+      voicings: {},
+      versions: [],
+    };
+  }
+  return await invoke<ChordChartData>("fetch_chords", {
+    title,
+    artist,
+    preferredUrl: preferredUrl ?? null,
+    queryOverride: queryOverride ?? null,
+  });
+}
+
 export async function checkProvidersHealth(): Promise<ProviderHealth[]> {
   if (!isTauriRuntime()) {
     return [
@@ -754,10 +896,37 @@ export async function prefetchTrackStream(track: Track): Promise<boolean> {
   }
 }
 
-export async function trimRuntimeMemory(hidden: boolean): Promise<void> {
+export async function getMemoryStats(): Promise<RuntimeMemoryStats | null> {
+  if (!isTauriRuntime()) {
+    return {
+      totalPrivateWsMb: 38.4,
+      totalWorkingSetMb: 74.2,
+      rustMb: 4.8,
+      webviewMb: 33.6,
+      processCount: 5,
+      processes: [
+        { pid: 1001, role: "WebView2 Browser", privateWsMb: 15.2, workingSetMb: 31.0 },
+        { pid: 1002, role: "WebView2 Renderer", privateWsMb: 13.4, workingSetMb: 28.4 },
+        { pid: 1003, role: "WebView2 Utility", privateWsMb: 5.0, workingSetMb: 9.2 },
+        { pid: 1000, role: "Rust Core", privateWsMb: 4.8, workingSetMb: 5.6 },
+      ],
+    };
+  }
+  try {
+    return await invoke<RuntimeMemoryStats>("get_memory_stats");
+  } catch {
+    return null;
+  }
+}
+
+export async function trimRuntimeMemory(
+  hidden: boolean,
+  paused = false,
+  purgeCaches = hidden,
+): Promise<void> {
   if (!isTauriRuntime()) return;
   try {
-    await invoke("trim_runtime_memory", { hidden });
+    await invoke("trim_runtime_memory", { hidden, paused, purgeCaches });
   } catch {
     // Non-fatal memory hint
   }

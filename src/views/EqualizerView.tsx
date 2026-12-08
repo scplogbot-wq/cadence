@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { memo, useEffect, useRef } from "react";
 import { Gauge, Radio, RotateCcw, ShieldCheck, Sliders, Sparkles } from "lucide-react";
 import { EqConfig } from "../api/bridge";
 import { EQ_FREQUENCIES, EQ_PRESETS } from "../audio/AudioEngine";
@@ -13,7 +13,7 @@ function formatFreq(hz: number): string {
   return hz >= 1000 ? `${hz / 1000}k` : `${hz}`;
 }
 
-export function EqualizerView({ eq, themeKey = "", onChangeEq }: EqualizerViewProps) {
+export const EqualizerView = memo(function EqualizerView({ eq, themeKey = "", onChangeEq }: EqualizerViewProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const draggingBandRef = useRef<number | null>(null);
 
@@ -90,13 +90,18 @@ export function EqualizerView({ eq, themeKey = "", onChangeEq }: EqualizerViewPr
     drawCurve();
     const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(drawCurve) : null;
     ro?.observe(canvas);
-    return () => ro?.disconnect();
+    return () => {
+      ro?.disconnect();
+      canvas.width = 0;
+      canvas.height = 0;
+    };
   }, [eq, themeKey]);
 
   const updateBand = (index: number, db: number) => {
+    if (!Number.isFinite(db)) return;
     const rounded = Math.round(Math.max(-12, Math.min(12, db)) * 2) / 2;
     const nextBands = EQ_FREQUENCIES.map((_, i) => (i === index ? rounded : eq.bands[i] ?? 0));
-    onChangeEq({ ...eq, preset: "Custom", bands: nextBands });
+    onChangeEq({ ...eq, enabled: true, preset: "Custom", bands: nextBands });
   };
 
   const applyPreset = (name: string) => {
@@ -111,6 +116,7 @@ export function EqualizerView({ eq, themeKey = "", onChangeEq }: EqualizerViewPr
     clientY: number,
   ) => {
     const rect = el.getBoundingClientRect();
+    if (rect.height <= 0) return;
     const norm = 1 - Math.min(1, Math.max(0, (clientY - rect.top) / rect.height));
     const db = (norm - 0.5) * 24;
     updateBand(index, db);
@@ -348,4 +354,4 @@ export function EqualizerView({ eq, themeKey = "", onChangeEq }: EqualizerViewPr
       </div>
     </div>
   );
-}
+});

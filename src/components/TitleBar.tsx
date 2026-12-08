@@ -126,11 +126,7 @@ export const TitleBar = memo(function TitleBar({
           ref={searchInputRef}
           type="text"
           value={query}
-          onChange={(e) => {
-            const val = e.target.value;
-            onQueryChange(val);
-            if (!val.trim()) onClearSearch();
-          }}
+          onChange={(e) => onQueryChange(e.target.value)}
           placeholder="Search songs or paste Spotify, YouTube, SoundCloud, Deezer link"
           aria-label="Search music or paste playlist URL"
         />

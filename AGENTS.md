@@ -1,4 +1,4 @@
-# AGENTS.md — Cadence (v1.2)
+# AGENTS.md — Cadence (v1.2.2)
 
 Standalone Windows desktop music player (**Tauri v2 + Rust + Edge WebView2 + React 19 + Vite 6 + WebGL2 + Web Audio**). Zero Python runtime.
 
@@ -6,7 +6,7 @@ Standalone Windows desktop music player (**Tauri v2 + Rust + Edge WebView2 + Rea
 - `src/main.tsx` — Entrypoint with top-level `AppErrorBoundary`.
 - `src/App.tsx` — Root shell, queue/playback orchestration, Auto-Radio, sleep timer, adaptive WebGL2 `frameLoop`, keyboard shortcuts, modals.
 - `src/audio/AudioEngine.ts` — Web Audio 10-band EQ, limiter, stereo width, mono→stereo upmix, 64-bin FFT, `hls.js`, crossfade & playbackRate persistence.
-- `src/shaders/ShaderEngine.ts` + `src/shaders/glsl/*.frag` — Single WebGL2 context, 15 GLSL ES 3.00 shaders, 2-program GPU LRU cache, WebGL context-loss recovery.
+- `src/shaders/ShaderEngine.ts` + `src/shaders/glsl/*.frag` — Single WebGL2 context, 16 GLSL ES 3.00 shaders, 2-program GPU LRU cache, WebGL context-loss recovery.
 - `src/components/` — `TitleBar`, `SidebarRail`, `TransportDock`, `FullscreenStage`, `CommandPalette`, `TrackList`, `ArtworkImg`.
 - `src/views/` — `DiscoverView`, `StatsFmView`, `AccountsView`, `PlaylistsView`, `QueueView`, `EqualizerView`, `ThemesShadersView`.
 - `src/themes/themes.ts`, `src/styles/tokens.css`, `src/styles/app.css` — Theme worlds, Liquid Glass tokens, responsive layout (`minWidth: 820px`).
@@ -43,7 +43,7 @@ Copy-Item -Force "C:\Users\Julio\AppData\Local\cadence-target\x86_64-pc-windows-
 # 5. Build single-file Windows NSIS Setup installer (no extra tools required; Tauri caches NSIS in %LOCALAPPDATA%\tauri)
 cd ..
 npm run bundle:setup
-Copy-Item -Force "C:\Users\Julio\AppData\Local\cadence-target\x86_64-pc-windows-gnu\release\bundle\nsis\Cadence_1.2.0_x64-setup.exe" "release\Cadence-1.2-Setup.exe"
+Copy-Item -Force "C:\Users\Julio\AppData\Local\cadence-target\x86_64-pc-windows-gnu\release\bundle\nsis\Cadence_1.2.2_x64-setup.exe" "release\Cadence-1.2-Setup.exe"
 Copy-Item -Force "release\Cadence-1.2-Setup.exe" "..\Cadence-1.2-Setup.exe"
 ```
 

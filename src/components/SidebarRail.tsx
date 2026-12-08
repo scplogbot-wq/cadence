@@ -6,6 +6,7 @@ import {
   ListMusic,
   ListOrdered,
   Palette,
+  Settings,
   Sliders,
   User,
 } from "lucide-react";
@@ -19,7 +20,8 @@ export type NavSection =
   | "playlists"
   | "queue"
   | "equalizer"
-  | "themes";
+  | "themes"
+  | "settings";
 
 interface SidebarRailProps {
   active: NavSection;
@@ -52,6 +54,7 @@ export const SidebarRail = memo(function SidebarRail({
     { id: "queue", label: "Up Next & Lyrics", icon: ListOrdered, badge: queueCount || undefined },
     { id: "equalizer", label: "Equalizer", icon: Sliders },
     { id: "themes", label: "Themes & Shaders", icon: Palette },
+    { id: "settings", label: "Settings", icon: Settings },
   ];
 
   return (

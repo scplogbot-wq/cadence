@@ -1,4 +1,4 @@
-import { FormEvent, useState } from "react";
+import { FormEvent, memo, useState } from "react";
 import { Download, Heart, ListMusic, Play, Plus, Trash2 } from "lucide-react";
 import { Playlist, Track } from "../api/bridge";
 import { TrackList } from "../components/TrackList";
@@ -19,7 +19,7 @@ interface PlaylistsViewProps {
   onToggleFavorite: (track: Track) => void;
 }
 
-export function PlaylistsView({
+export const PlaylistsView = memo(function PlaylistsView({
   favorites,
   playlists,
   currentTrackId,
@@ -217,4 +217,4 @@ export function PlaylistsView({
       />
     </div>
   );
-}
+});

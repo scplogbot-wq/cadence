@@ -10,7 +10,7 @@ Zero-Python standalone Windows desktop music player built with **Tauri v2**, **R
 - **`stats.fm` & Account Linking Hub:** Link public or token-authenticated `stats.fm` profiles (Top Tracks, Recently Played, Artists, Albums, Global Charts), SoundCloud profiles (Likes, Uploads, Playlists), Spotify links/tokens, YouTube Music sessions/custom Invidious instances, Audius handles, Jamendo keys, and ListenBrainz feeds.
 - **Universal Playlist Importer:** Import playlists and albums directly from Spotify, YouTube Music, YouTube, SoundCloud sets/profiles, and Deezer URLs.
 - **Auto-Radio & Live Synced Lyrics:** YouTube Music `Up Next` automatic radio queuing and live time-synced lyrics via LRCLIB (click any lyric line to seek).
-- **Zero-Sharp-Edge Glass UI & 12 WebGL2 Shaders:** 12 curated theme worlds (including cover-art adaptive **Chameleon** theming), 12 single-context GLSL ES 3.00 shaders driven by 64 FFT frequency bins, 10-band parametric EQ, and Apple-style interruptible spring gestures.
+- **Zero-Sharp-Edge Glass UI & 16 WebGL2 Shaders:** 20 curated theme worlds (including cover-art adaptive **Chameleon** theming), 16 single-context GLSL ES 3.00 shaders driven by 64 FFT frequency bins, 10-band parametric EQ, and Apple-style interruptible spring gestures.
 
 ## Tech Stack
 
@@ -42,11 +42,10 @@ cargo build --release --features custom-protocol
 
 > **Windows MinGW / Low-Memory Tip:** If building with `x86_64-pc-windows-gnu`, create `src-tauri/.cargo/config.toml` with `jobs = 2`, `target = "x86_64-pc-windows-gnu"`, and a space-free `target-dir` outside OneDrive paths so `windres` handles include directories cleanly.
 
+## Website
+
+The public project site is maintained under [`website/`](./website/) and can be deployed directly to Vercel without a GitHub Pages integration.
+
 ## License
 
 MIT
-# Cadence
-
-Zero-Python standalone Windows desktop music player built with **Tauri v2**, **Rust**, **Edge WebView2**, **React 19**, **TypeScript**, **Web Audio API**, **`hls.js`**, and **WebGL2** audio-reactive shaders.
-
-The public project site is maintained under [`website/`](./website/) and can be deployed directly to Vercel without a GitHub Pages integration.

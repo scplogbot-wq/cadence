@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useMemo, useState } from "react";
+import { FormEvent, memo, useEffect, useMemo, useState } from "react";
 import {
   Disc3,
   ExternalLink,
@@ -40,6 +40,7 @@ interface StatsFmViewProps {
   onToggleFavorite: (track: Track) => void;
   onAddToPlaylist: (track: Track) => void;
   onSearchArtistOrAlbum: (query: string) => void;
+  onToast?: (msg: string) => void;
 }
 
 const RANGES: Array<{ id: StatsRange; label: string }> = [
@@ -49,7 +50,7 @@ const RANGES: Array<{ id: StatsRange; label: string }> = [
   { id: "lifetime", label: "Lifetime" },
 ];
 
-export function StatsFmView({
+export const StatsFmView = memo(function StatsFmView({
   linkedHandle,
   linkedToken,
   range,
@@ -69,6 +70,7 @@ export function StatsFmView({
   onToggleFavorite,
   onAddToPlaylist,
   onSearchArtistOrAlbum,
+  onToast,
 }: StatsFmViewProps) {
   const [handleInput, setHandleInput] = useState(linkedHandle);
   const [tokenInput, setTokenInput] = useState(linkedToken);
@@ -158,7 +160,11 @@ export function StatsFmView({
           <button
             type="button"
             className="pill-btn pill-btn--ghost"
-            onClick={() => void openStatsFmAuthWindow()}
+            onClick={() => {
+              void openStatsFmAuthWindow().catch((err) => {
+                onToast?.(err instanceof Error ? err.message : String(err));
+              });
+            }}
             title="Open stats.fm login window"
           >
             <ExternalLink size={14} />
@@ -542,4 +548,4 @@ export function StatsFmView({
       )}
     </div>
   );
-}
+});

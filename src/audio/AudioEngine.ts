@@ -21,6 +21,8 @@ export const EQ_PRESETS: Record<string, number[]> = {
   Acoustic: [1.5, 2.0, 1.5, 0.5, 0.5, 1.0, 2.0, 2.5, 3.0, 2.0],
 };
 
+const PLAY_START_TIMEOUT_MS = 14_000;
+
 export interface AudioStateSnapshot {
   playing: boolean;
   buffering: boolean;
@@ -30,7 +32,8 @@ export interface AudioStateSnapshot {
 }
 
 export class AudioEngine {
-  private audio: HTMLAudioElement;
+  private audio!: HTMLAudioElement;
+  private audioAbort: AbortController | null = null;
   private hls: HlsType | null = null;
   private ctx: AudioContext | null = null;
   private sourceNode: MediaElementAudioSourceNode | null = null;
@@ -50,7 +53,7 @@ export class AudioEngine {
   private _chainEqActive = false;
   private _chainSpatialActive = false;
   private _analyserConnected = false;
-  private _visualsActive = true;
+  private _visualsActive = false;
   private _eqDetachTimer: number | null = null;
   private _spatialDetachTimer: number | null = null;
   private _lastPosSyncMs = 0;
@@ -71,6 +74,7 @@ export class AudioEngine {
   private _playSeq = 0;
   private _pendingFadeIn = false;
   private _abortPendingHls: (() => void) | null = null;
+  private _abortPendingPlay: (() => void) | null = null;
 
   private listeners = new Set<() => void>();
   private timeListeners = new Set<() => void>();
@@ -87,14 +91,12 @@ export class AudioEngine {
   private _error: string | null = null;
   private _lastTrackKey = "";
   private _switching = false;
+  private _loadingStream = false;
   private _hasActiveSrc = false;
   private _suspendTimer: number | null = null;
   private _lastFrame: AudioAnalysisFrame;
 
   constructor() {
-    this.audio = new Audio();
-    this.audio.crossOrigin = "anonymous";
-    this.audio.preload = "metadata";
     this.fftData = new Uint8Array(new ArrayBuffer(64));
     this._lastFrame = {
       bass: 0,
@@ -105,8 +107,21 @@ export class AudioEngine {
       fftActive: false,
       fft: this.fftData,
     };
+    this.createAudioElement();
+  }
 
-    this.audio.addEventListener("playing", () => {
+  private createAudioElement(): void {
+    this.audioAbort?.abort();
+    this.audioAbort = new AbortController();
+    const { signal } = this.audioAbort;
+    const el = new Audio();
+    el.crossOrigin = "anonymous";
+    el.preload = "metadata";
+    el.volume = this.effectiveVolume();
+    el.muted = this.muted;
+    this.audio = el;
+
+    el.addEventListener("playing", () => {
       this.cancelIdleSuspend();
       this._buffering = false;
       this._error = null;
@@ -127,46 +142,57 @@ export class AudioEngine {
       this.updatePlaybackState("playing");
       this.syncPositionState(true);
       this.notify();
-    });
-    this.audio.addEventListener("loadedmetadata", () => {
+    }, { signal });
+    el.addEventListener("loadedmetadata", () => {
       this.applyPlaybackRateToElement();
-    });
-    this.audio.addEventListener("pause", () => {
+    }, { signal });
+    el.addEventListener("pause", () => {
       if (!this._switching && !this._buffering) {
         this.scheduleIdleSuspend();
       }
       this.updatePlaybackState("paused");
       this.syncPositionState(true);
       this.notify();
-    });
-    this.audio.addEventListener("waiting", () => {
+    }, { signal });
+    el.addEventListener("waiting", () => {
       this.cancelIdleSuspend();
       this._buffering = true;
       this.notify();
-    });
-    this.audio.addEventListener("canplay", () => {
+    }, { signal });
+    el.addEventListener("canplay", () => {
       this.cancelIdleSuspend();
       this._buffering = false;
       this.notify();
-    });
+    }, { signal });
+    el.addEventListener("canplaythrough", () => {
+      this.cancelIdleSuspend();
+      if (this._buffering) {
+        this._buffering = false;
+        this.notify();
+      }
+    }, { signal });
     // High-frequency clock ticks only wake time subscribers (scrub bar & lyrics), never the whole app tree
-    this.audio.addEventListener("timeupdate", () => {
+    el.addEventListener("timeupdate", () => {
+      if (this._buffering && !this.audio.paused && this.audio.currentTime > 0) {
+        this._buffering = false;
+        this.notify();
+      }
       this.syncPositionState(false);
       this.notifyTime();
-    });
-    this.audio.addEventListener("durationchange", () => {
+    }, { signal });
+    el.addEventListener("durationchange", () => {
       this.syncPositionState(true);
       this.notify();
       this.notifyTime();
-    });
-    this.audio.addEventListener("ended", () => {
+    }, { signal });
+    el.addEventListener("ended", () => {
       this.scheduleIdleSuspend();
       this._buffering = false;
       this.notify();
       this.endedHandlers.forEach((fn) => fn());
-    });
-    this.audio.addEventListener("error", () => {
-      if (this._switching || !this._hasActiveSrc) return;
+    }, { signal });
+    el.addEventListener("error", () => {
+      if (this._switching || this._loadingStream || !this._hasActiveSrc) return;
       this._buffering = false;
       const errCode = this.audio.error?.code;
       const msg =
@@ -176,7 +202,63 @@ export class AudioEngine {
       this._error = msg;
       this.notify();
       this.errorHandlers.forEach((fn) => fn(msg));
-    });
+    }, { signal });
+  }
+
+  private needsWebAudioGraph(): boolean {
+    return (
+      this.isEqEffectivelyActive() ||
+      this.spatialWidth > 0.001 ||
+      this.limiterEnabled ||
+      this._visualsActive ||
+      this.crossfadeSec > 0
+    );
+  }
+
+  /**
+   * Closes an unused Web Audio context and swaps to a clean HTMLAudioElement so
+   * Chromium tears down the Web Audio render thread and native buffers when no DSP/FFT is active.
+   */
+  private releaseGraph(): void {
+    if (!this.ctx) return;
+    this.cancelIdleSuspend();
+    if (this._eqDetachTimer !== null) {
+      window.clearTimeout(this._eqDetachTimer);
+      this._eqDetachTimer = null;
+    }
+    if (this._spatialDetachTimer !== null) {
+      window.clearTimeout(this._spatialDetachTimer);
+      this._spatialDetachTimer = null;
+    }
+    try {
+      this.sourceNode?.disconnect();
+    } catch {
+      // Ignore
+    }
+    void this.ctx.close();
+    this.ctx = null;
+    this.sourceNode = null;
+    this.filters = [];
+    this.limiterNode = null;
+    this.stereoBus = null;
+    this.splitterNode = null;
+    this.mergerNode = null;
+    this.spatialDirectL = null;
+    this.spatialDirectR = null;
+    this.spatialCrossLR = null;
+    this.spatialCrossRL = null;
+    this.gainNode = null;
+    this.analyser = null;
+    this._chainSignature = "";
+    this._chainEqActive = false;
+    this._chainSpatialActive = false;
+    this._analyserConnected = false;
+
+    const old = this.audio;
+    old.pause();
+    old.removeAttribute("src");
+    old.load();
+    this.createAudioElement();
   }
 
   private cancelIdleSuspend(): void {
@@ -213,6 +295,18 @@ export class AudioEngine {
     }
   }
 
+  private abortPendingPlay(): void {
+    if (this._abortPendingPlay) {
+      const abort = this._abortPendingPlay;
+      this._abortPendingPlay = null;
+      abort();
+    }
+  }
+
+  abortActiveLoad(): void {
+    this.stop();
+  }
+
   private ensureGraph(): void {
     this.cancelIdleSuspend();
     if (this.ctx && this.ctx.state === "closed") {
@@ -238,12 +332,20 @@ export class AudioEngine {
     try {
       ctx = new AudioCtx({ latencyHint: "playback" });
     } catch {
-      ctx = new AudioCtx();
+      try {
+        ctx = new AudioCtx();
+      } catch {
+        this.audio.volume = this.effectiveVolume();
+        this.audio.muted = this.muted;
+        return;
+      }
     }
     let src: MediaElementAudioSourceNode;
     try {
       src = ctx.createMediaElementSource(this.audio);
     } catch {
+      this.audio.volume = this.effectiveVolume();
+      this.audio.muted = this.muted;
       void ctx.close();
       return;
     }
@@ -284,6 +386,9 @@ export class AudioEngine {
       src.connect(gain);
       gain.connect(ctx.destination);
       this.gainNode = gain;
+    }
+    if (ctx.state === "suspended") {
+      void ctx.resume();
     }
   }
 
@@ -463,7 +568,11 @@ export class AudioEngine {
   setVisualsActive(active: boolean): void {
     if (this._visualsActive === active) return;
     this._visualsActive = active;
-    this.syncAnalyserTap();
+    if (active && this._hasActiveSrc && !this.ctx && this.needsWebAudioGraph()) {
+      this.ensureGraph();
+    } else {
+      this.syncAnalyserTap();
+    }
   }
 
   private effectiveVolume(): number {
@@ -586,20 +695,37 @@ export class AudioEngine {
     return this.audio.currentTime || 0;
   }
 
+  getDuration(): number {
+    const d = this.audio.duration;
+    return Number.isFinite(d) && d > 0 ? d : 0;
+  }
+
   /**
    * Starts playback of either a progressive stream (MP4/AAC/MP3/WebM/Live Radio)
    * or an HLS playlist (SoundCloud .m3u8) via lazily loaded hls.js.
    */
-  async playStream(streamUrl: string, isHls = false): Promise<void> {
+  async playStream(streamUrl: string, isHls = false, seekToSec = 0): Promise<void> {
     const seq = ++this._playSeq;
-    this.ensureGraph();
     this._switching = true;
+    this._loadingStream = true;
+    const hadHls = this.hls !== null;
+    this.abortPendingPlay();
     this.destroyHls();
     this.audio.pause();
     this.cancelIdleSuspend();
+    if (this.needsWebAudioGraph()) {
+      this.ensureGraph();
+    } else {
+      this.releaseGraph();
+      this.audio.volume = this.effectiveVolume();
+      this.audio.muted = this.muted;
+    }
     this._pendingFadeIn = this.crossfadeSec > 0;
-    this.audio.removeAttribute("src");
-    this.audio.load();
+    // Skip redundant synchronous load() reset before progressive src swap to cut pipeline teardown stutter
+    if (isHls || hadHls) {
+      this.audio.removeAttribute("src");
+      this.audio.load();
+    }
     this.applyPlaybackRateToElement();
 
     this._hasActiveSrc = true;
@@ -608,9 +734,34 @@ export class AudioEngine {
     this.notify();
     this.notifyTime();
 
+    const applyInitialSeek = () => {
+      if (seekToSec > 1 && Number.isFinite(seekToSec)) {
+        try {
+          const dur = this.audio.duration;
+          const clamped = Number.isFinite(dur) && dur > 2 ? Math.min(seekToSec, dur - 1) : seekToSec;
+          this.audio.currentTime = Math.max(0, clamped);
+        } catch {
+          // Ignore seek before seekable range ready
+        }
+      }
+    };
+
+    try {
     if (isHls) {
       // Lazy-load hls.js/light only when an HLS stream is requested (-223 KB JS & zero V8 worker isolate)
-      const { default: Hls } = await import("hls.js/light");
+      let Hls: typeof HlsType;
+      try {
+        ({ default: Hls } = await import("hls.js/light"));
+      } catch (err) {
+        if (seq === this._playSeq) {
+          this._switching = false;
+          this._buffering = false;
+          const message = err instanceof Error ? err.message : String(err);
+          this._error = `HLS player failed to load: ${message}`;
+          this.notify();
+        }
+        throw err;
+      }
       if (seq !== this._playSeq) return;
       if (Hls.isSupported()) {
         this._switching = false;
@@ -618,23 +769,34 @@ export class AudioEngine {
           const hls = new Hls({
             enableWorker: false,
             lowLatencyMode: false,
-            backBufferLength: 15,
-            maxBufferLength: 20,
-            maxMaxBufferLength: 30,
-            maxBufferSize: 12 * 1024 * 1024,
+            backBufferLength: 4,
+            maxBufferLength: 10,
+            maxMaxBufferLength: 16,
+            maxBufferSize: 4 * 1024 * 1024,
           });
           this.hls = hls;
 
           let settled = false;
+          let mediaRecoveryAttempts = 0;
+          let netRecoveryAttempts = 0;
+          let watchdog: number | null = null;
+          const clearWatchdog = () => {
+            if (watchdog !== null) {
+              window.clearTimeout(watchdog);
+              watchdog = null;
+            }
+          };
           const finishOk = () => {
             if (settled) return;
             settled = true;
+            clearWatchdog();
             if (this._abortPendingHls === finishOk) this._abortPendingHls = null;
             resolve();
           };
           const finishErr = (msg: string) => {
             if (settled) return;
             settled = true;
+            clearWatchdog();
             if (this._abortPendingHls === finishOk) this._abortPendingHls = null;
             this._buffering = false;
             this._error = msg;
@@ -643,12 +805,26 @@ export class AudioEngine {
           };
           this._abortPendingHls = finishOk;
 
+          watchdog = window.setTimeout(() => {
+            if (settled) return;
+            if (seq !== this._playSeq) {
+              finishOk();
+              return;
+            }
+            this.destroyHls();
+            this.audio.pause();
+            this.audio.removeAttribute("src");
+            this.audio.load();
+            finishErr("HLS playback timed out after 14s");
+          }, PLAY_START_TIMEOUT_MS);
+
           hls.on(Hls.Events.MANIFEST_PARSED, () => {
             if (seq !== this._playSeq) {
               finishOk();
               return;
             }
             this.applyPlaybackRateToElement();
+            applyInitialSeek();
             this.audio
               .play()
               .then(finishOk)
@@ -658,9 +834,10 @@ export class AudioEngine {
                   return;
                 }
                 const message = err instanceof Error ? err.message : String(err);
-                if (message.toLowerCase().includes("abort")) {
+                if (message.toLowerCase().includes("abort") && !this.audio.paused) {
                   finishOk();
                 } else {
+                  this.destroyHls();
                   finishErr(message);
                 }
               });
@@ -671,10 +848,32 @@ export class AudioEngine {
               finishOk();
               return;
             }
-            if (data.fatal) {
+            if (!data.fatal) return;
+
+            if (!settled) {
               this.destroyHls();
               finishErr(`HLS stream error: ${data.details || data.type}`);
+              return;
             }
+
+            // Post-startup fatal HLS error: attempt in-place hls.js recovery before escalating
+            if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoveryAttempts < 1) {
+              mediaRecoveryAttempts += 1;
+              hls.recoverMediaError();
+              return;
+            }
+            if (data.type === Hls.ErrorTypes.NETWORK_ERROR && netRecoveryAttempts < 1) {
+              netRecoveryAttempts += 1;
+              hls.startLoad();
+              return;
+            }
+
+            const msg = `HLS stream interrupted: ${data.details || data.type}`;
+            this.destroyHls();
+            this._buffering = false;
+            this._error = msg;
+            this.notify();
+            this.errorHandlers.forEach((fn) => fn(msg));
           });
 
           hls.loadSource(streamUrl);
@@ -686,32 +885,99 @@ export class AudioEngine {
 
     if (seq !== this._playSeq) return;
     this.audio.src = streamUrl;
-    this.audio.currentTime = 0;
+    if (this.audio.readyState > 0) {
+      this.audio.currentTime = 0;
+    }
     this.applyPlaybackRateToElement();
     this._switching = false;
     try {
-      await this.audio.play();
+      await new Promise<void>((resolve, reject) => {
+        let done = false;
+        let watchdog: number | null = null;
+        const onMeta = () => {
+          if (seq === this._playSeq) applyInitialSeek();
+        };
+        if (seekToSec > 1) {
+          this.audio.addEventListener("loadedmetadata", onMeta, { once: true });
+        }
+        const clearWatchdog = () => {
+          if (watchdog !== null) {
+            window.clearTimeout(watchdog);
+            watchdog = null;
+          }
+          if (seekToSec > 1) {
+            this.audio.removeEventListener("loadedmetadata", onMeta);
+          }
+        };
+        const ok = () => {
+          if (done) return;
+          done = true;
+          clearWatchdog();
+          if (this._abortPendingPlay === ok) this._abortPendingPlay = null;
+          resolve();
+        };
+        const fail = (err: Error) => {
+          if (done) return;
+          done = true;
+          clearWatchdog();
+          if (this._abortPendingPlay === ok) this._abortPendingPlay = null;
+          reject(err);
+        };
+        this._abortPendingPlay = ok;
+        watchdog = window.setTimeout(() => {
+          if (seq !== this._playSeq) {
+            ok();
+            return;
+          }
+          this.audio.pause();
+          this.audio.removeAttribute("src");
+          this.audio.load();
+          fail(new Error("Stream playback timed out after 14s"));
+        }, PLAY_START_TIMEOUT_MS);
+
+        this.audio
+          .play()
+          .then(ok)
+          .catch((err) => fail(err instanceof Error ? err : new Error(String(err))));
+      });
     } catch (err) {
       if (seq !== this._playSeq) return;
       this._buffering = false;
       const message = err instanceof Error ? err.message : String(err);
-      if (!message.toLowerCase().includes("abort")) {
+      if (!message.toLowerCase().includes("abort") || this.audio.paused) {
         this._error = message;
         this.notify();
         throw new Error(message);
       }
       this.notify();
     }
+    } finally {
+      if (seq === this._playSeq) {
+        this._loadingStream = false;
+      }
+    }
   }
 
-  async resume(): Promise<void> {
-    this.ensureGraph();
-    if (!this._hasActiveSrc) return;
+  async resume(): Promise<boolean> {
+    if (this.needsWebAudioGraph()) {
+      this.ensureGraph();
+    } else if (this.ctx && this.ctx.state === "suspended") {
+      void this.ctx.resume();
+    }
+    if (!this._hasActiveSrc) return false;
     this.applyPlaybackRateToElement();
     try {
       await this.audio.play();
-    } catch {
-      // Ignore interrupted play calls
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.toLowerCase().includes("abort")) {
+        return true;
+      }
+      this._error = "Stream expired while paused";
+      this.notify();
+      this.errorHandlers.forEach((fn) => fn("Stream expired while paused"));
+      return false;
     }
   }
 
@@ -722,8 +988,10 @@ export class AudioEngine {
   stop(): void {
     ++this._playSeq;
     this._switching = true;
+    this._loadingStream = false;
     this._pendingFadeIn = false;
     this._hasActiveSrc = false;
+    this.abortPendingPlay();
     this.destroyHls();
     this.audio.pause();
     this.audio.removeAttribute("src");
@@ -750,11 +1018,13 @@ export class AudioEngine {
     const target = this.effectiveVolume();
     if (this.gainNode && this.ctx) {
       this.audio.volume = 1.0;
+      this.audio.muted = false;
       const now = this.ctx.currentTime;
       this.gainNode.gain.cancelScheduledValues(now);
       this.gainNode.gain.setTargetAtTime(target, now, 0.015);
     } else {
       this.audio.volume = target;
+      this.audio.muted = muted;
     }
   }
 
@@ -774,8 +1044,11 @@ export class AudioEngine {
   setEq(enabled: boolean, bands: number[]): void {
     this.eqEnabled = enabled;
     this.eqBands = bands.slice(0, EQ_FREQUENCIES.length);
-    if (!this.ctx) return;
     const needsEq = this.isEqEffectivelyActive();
+    if (!this.ctx) {
+      if (needsEq && this._hasActiveSrc) this.ensureGraph();
+      return;
+    }
     if (needsEq) {
       if (this._eqDetachTimer !== null) {
         window.clearTimeout(this._eqDetachTimer);
@@ -808,13 +1081,18 @@ export class AudioEngine {
   }): void {
     if (typeof opts.limiter === "boolean") {
       this.limiterEnabled = opts.limiter;
-      if (this.ctx) {
+      if (!this.ctx && opts.limiter && this._hasActiveSrc) {
+        this.ensureGraph();
+      } else if (this.ctx) {
         if (this.limiterNode) this.applyLimiterParams(this.limiterNode, opts.limiter);
         this.rewireChain();
       }
     }
     if (typeof opts.spatialWidth === "number") {
       this.spatialWidth = Math.max(0, Math.min(1, opts.spatialWidth));
+      if (!this.ctx && this.spatialWidth > 0.001 && this._hasActiveSrc) {
+        this.ensureGraph();
+      }
       if (this.ctx) {
         const needsSpatial = this.spatialWidth > 0.001;
         if (needsSpatial) {
@@ -988,6 +1266,8 @@ export class AudioEngine {
       this._spatialDetachTimer = null;
     }
     this.stop();
+    this.audioAbort?.abort();
+    this.audioAbort = null;
     if (this.sourceNode) {
       try {
         this.sourceNode.disconnect();

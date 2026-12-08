@@ -24,6 +24,7 @@ interface DiscoverViewProps {
   isPlaying: boolean;
   favoriteIds: Set<string>;
   proxyBase: string;
+  feedTab?: DiscoverFeedTab;
   onSelectFeedTab?: (tab: DiscoverFeedTab) => void;
   onQuickSearch: (query: string, provider?: ProviderKind | "all") => void;
   onClearSearch: () => void;
@@ -63,6 +64,7 @@ export const DiscoverView = memo(function DiscoverView({
   isPlaying,
   favoriteIds,
   proxyBase,
+  feedTab: controlledFeedTab,
   onSelectFeedTab,
   onQuickSearch,
   onClearSearch,
@@ -72,12 +74,14 @@ export const DiscoverView = memo(function DiscoverView({
   onAddToPlaylist,
   onRefreshCharts,
 }: DiscoverViewProps) {
-  const [feedTab, setFeedTab] = useState<DiscoverFeedTab>("home");
+  const [uncontrolledFeedTab, setUncontrolledFeedTab] = useState<DiscoverFeedTab>("home");
+  const feedTab = controlledFeedTab ?? uncontrolledFeedTab;
   const [showAllHomeCharts, setShowAllHomeCharts] = useState(false);
   const showSearch = searchQuery.trim().length > 0 || searchResults.length > 0 || searchLoading;
 
+  const initialChartCap = 12;
   const homeCharts = useMemo(
-    () => (showAllHomeCharts ? charts : charts.slice(0, 12)),
+    () => (showAllHomeCharts ? charts : charts.slice(0, initialChartCap)),
     [charts, showAllHomeCharts],
   );
   const homeShelves = useMemo(
@@ -86,7 +90,7 @@ export const DiscoverView = memo(function DiscoverView({
   );
 
   const switchTab = (next: DiscoverFeedTab) => {
-    setFeedTab(next);
+    if (controlledFeedTab === undefined) setUncontrolledFeedTab(next);
     onSelectFeedTab?.(next);
   };
 
@@ -321,14 +325,14 @@ export const DiscoverView = memo(function DiscoverView({
               <section>
                 <div className="section-heading">
                   <span>Global stats.fm Top Tracks</span>
-                  {charts.length > 12 && (
+                  {charts.length > initialChartCap && (
                     <button
                       type="button"
                       className="pill-btn"
                       style={{ padding: "4px 11px", minHeight: 28, fontSize: 12 }}
                       onClick={() => setShowAllHomeCharts((v) => !v)}
                     >
-                      <span>{showAllHomeCharts ? "Show Top 12" : `Show All ${charts.length}`}</span>
+                      <span>{showAllHomeCharts ? `Show Top ${initialChartCap}` : `Show All ${charts.length}`}</span>
                     </button>
                   )}
                 </div>

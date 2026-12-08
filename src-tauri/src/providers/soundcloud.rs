@@ -1,9 +1,12 @@
 use regex::Regex;
 use reqwest::Client;
 use serde_json::Value;
-use std::sync::LazyLock;
-use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::RwLock;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    LazyLock,
+};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::{Mutex, RwLock};
 
 use crate::models::{
     ImportedPlaylist, LinkedAccounts, ProviderKind, ResolvedStream, SoundCloudLibrary, Track,
@@ -13,11 +16,13 @@ const UA_WEB: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36";
 
 static CLIENT_ID: LazyLock<RwLock<Option<String>>> = LazyLock::new(|| RwLock::new(None));
+static CLIENT_ID_REFRESH_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+static CLIENT_ID_REFRESHED_AT: AtomicU64 = AtomicU64::new(0);
 static SCRIPT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"src="(https://a-v2\.sndcdn\.com/assets/[^"]+\.js)""#).expect("regex")
 });
 static ID_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"client_id:"([a-zA-Z0-9]{32})""#).expect("regex"));
+    LazyLock::new(|| Regex::new(r#"client_id\s*[:=]\s*["']([a-zA-Z0-9]{32})["']"#).expect("regex"));
 
 fn epoch_now() -> u64 {
     SystemTime::now()
@@ -38,6 +43,34 @@ fn auth_header(accounts: &LinkedAccounts) -> Option<String> {
     }
 }
 
+const SC_CLIENT_ID_TTL_SECS: u64 = 24 * 60 * 60;
+
+fn client_id_cache_path() -> std::path::PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("Cadence")
+        .join("sc_client_id.txt")
+}
+
+fn read_disk_client_id() -> Option<String> {
+    let raw = std::fs::read_to_string(client_id_cache_path()).ok()?;
+    let (ts_str, cid) = raw.trim().split_once(':')?;
+    let ts: u64 = ts_str.parse().ok()?;
+    if epoch_now().saturating_sub(ts) < SC_CLIENT_ID_TTL_SECS && cid.len() == 32 {
+        Some(cid.to_string())
+    } else {
+        None
+    }
+}
+
+fn write_disk_client_id(cid: &str) {
+    let path = client_id_cache_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, format!("{}:{cid}", epoch_now()));
+}
+
 pub async fn get_client_id(
     client: &Client,
     accounts: &LinkedAccounts,
@@ -52,8 +85,23 @@ pub async fn get_client_id(
         }
     }
 
+    // Single-flight lock prevents concurrent searches/resolves from scraping SoundCloud bundles simultaneously
+    let _refresh_guard = CLIENT_ID_REFRESH_LOCK.lock().await;
+    if let Some(id) = CLIENT_ID.read().await.clone() {
+        let age = epoch_now().saturating_sub(CLIENT_ID_REFRESHED_AT.load(Ordering::SeqCst));
+        if !force_refresh || age <= 5 {
+            return Ok(id);
+        }
+    }
+    if !force_refresh {
+        if let Ok(Some(disk_id)) = tokio::task::spawn_blocking(read_disk_client_id).await {
+            *CLIENT_ID.write().await = Some(disk_id.clone());
+            return Ok(disk_id);
+        }
+    }
+
     let html = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
+        Duration::from_secs(8),
         client.get("https://soundcloud.com").header("User-Agent", UA_WEB).send(),
     )
     .await
@@ -67,32 +115,39 @@ pub async fn get_client_id(
         .captures_iter(&html)
         .map(|c| c[1].to_string())
         .collect();
+    drop(html);
 
-    // Fetch last 6 asset bundles concurrently and return immediately on first client_id hit
-    let mut set = tokio::task::JoinSet::new();
-    for script_url in script_urls.into_iter().rev().take(6) {
-        let c = client.clone();
-        set.spawn(async move {
-            let resp = tokio::time::timeout(
-                std::time::Duration::from_secs(3),
-                c.get(&script_url).header("User-Agent", UA_WEB).send(),
-            )
-            .await
-            .ok()?
-            .ok()?;
-            let js = tokio::time::timeout(std::time::Duration::from_secs(3), resp.text())
+    // Fetch up to 6 trailing JS chunks in bounded parallel waves of 3 (fast cold scrape without heap spike)
+    let candidates: Vec<String> = script_urls.into_iter().rev().take(6).collect();
+    for wave in candidates.chunks(3) {
+        let mut set = tokio::task::JoinSet::new();
+        for script_url in wave {
+            let c = client.clone();
+            let u = script_url.clone();
+            set.spawn(async move {
+                let resp = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    c.get(&u).header("User-Agent", UA_WEB).send(),
+                )
                 .await
                 .ok()?
                 .ok()?;
-            ID_RE.captures(&js).map(|cap| cap[1].to_string())
-        });
-    }
-
-    while let Some(joined) = set.join_next().await {
-        if let Ok(Some(cid)) = joined {
-            set.abort_all();
-            *CLIENT_ID.write().await = Some(cid.clone());
-            return Ok(cid);
+                let js = tokio::time::timeout(Duration::from_secs(4), resp.text())
+                    .await
+                    .ok()?
+                    .ok()?;
+                ID_RE.captures(&js).map(|cap| cap[1].to_string())
+            });
+        }
+        while let Some(joined) = set.join_next().await {
+            if let Ok(Some(cid)) = joined {
+                set.abort_all();
+                *CLIENT_ID.write().await = Some(cid.clone());
+                CLIENT_ID_REFRESHED_AT.store(epoch_now(), Ordering::SeqCst);
+                let cid_disk = cid.clone();
+                let _ = tokio::task::spawn_blocking(move || write_disk_client_id(&cid_disk)).await;
+                return Ok(cid);
+            }
         }
     }
 
@@ -176,7 +231,7 @@ fn sc_request(client: &Client, url: &str, accounts: &LinkedAccounts) -> reqwest:
     req
 }
 
-/// Sends a SoundCloud API v2 GET request with automatic 401 client_id refresh and retry.
+/// Sends a SoundCloud API v2 GET request with 1 transient transport retry and automatic 401 client_id refresh.
 async fn sc_get_with_refresh<F>(
     client: &Client,
     accounts: &LinkedAccounts,
@@ -187,15 +242,24 @@ where
 {
     let cid = get_client_id(client, accounts, false).await?;
     let url = build_url(&cid);
-    let res = sc_request(client, &url, accounts)
+    let res = match sc_request(client, &url, accounts)
+        .timeout(Duration::from_secs(10))
         .send()
         .await
-        .map_err(|e| format!("SoundCloud request failed: {e}"))?;
+    {
+        Ok(r) => r,
+        Err(_) => sc_request(client, &url, accounts)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .map_err(|e| format!("SoundCloud request failed: {e}"))?,
+    };
 
     if res.status().as_u16() == 401 && accounts.soundcloud_client_id.trim().is_empty() {
         let fresh = get_client_id(client, accounts, true).await?;
         let retry_url = build_url(&fresh);
         let retry_res = sc_request(client, &retry_url, accounts)
+            .timeout(Duration::from_secs(10))
             .send()
             .await
             .map_err(|e| format!("SoundCloud retry failed: {e}"))?;
@@ -204,11 +268,27 @@ where
     Ok((res, cid))
 }
 
-pub async fn search(
+fn item_has_full_transcoding(item: &Value) -> bool {
+    let policy = item.get("policy").and_then(|v| v.as_str()).unwrap_or("ALLOW");
+    if policy == "BLOCK" || policy == "SNIP" {
+        return false;
+    }
+    if let Some(arr) = item.pointer("/media/transcodings").and_then(|v| v.as_array()) {
+        if !arr.is_empty() {
+            return arr
+                .iter()
+                .any(|tr| !tr.get("snipped").and_then(|v| v.as_bool()).unwrap_or(false));
+        }
+    }
+    true
+}
+
+pub async fn search_with_policy(
     client: &Client,
     query: &str,
     limit: usize,
     accounts: &LinkedAccounts,
+    full_only: bool,
 ) -> Result<Vec<Track>, String> {
     let encoded: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
     let (res, _) = sc_get_with_refresh(client, accounts, |cid| {
@@ -230,21 +310,35 @@ pub async fn search(
         .cloned()
         .unwrap_or_default();
 
-    // Filter out SNIP-only Go+ preview-only tracks when full tracks exist
+    // Filter out SNIP-only Go+ preview-only tracks when full tracks are required
     let mut full_tracks = Vec::new();
     let mut fallback_tracks = Vec::new();
     for item in items {
         let policy = item.get("policy").and_then(|v| v.as_str()).unwrap_or("ALLOW");
+        if policy == "BLOCK" {
+            continue;
+        }
         if let Some(t) = parse_track_item(&item) {
-            if policy != "SNIP" && policy != "BLOCK" {
+            if item_has_full_transcoding(&item) {
                 full_tracks.push(t);
-            } else if policy != "BLOCK" {
+            } else if !full_only {
                 fallback_tracks.push(t);
             }
         }
     }
-    full_tracks.extend(fallback_tracks);
+    if !full_only {
+        full_tracks.extend(fallback_tracks);
+    }
     Ok(full_tracks)
+}
+
+pub async fn search(
+    client: &Client,
+    query: &str,
+    limit: usize,
+    accounts: &LinkedAccounts,
+) -> Result<Vec<Track>, String> {
+    search_with_policy(client, query, limit, accounts, false).await
 }
 
 pub async fn resolve_audio_stream(
@@ -329,6 +423,7 @@ pub async fn resolve_audio_stream(
 
         let mut req = client
             .get(&full)
+            .timeout(Duration::from_secs(8))
             .header("User-Agent", UA_WEB)
             .header("Origin", "https://soundcloud.com")
             .header("Referer", "https://soundcloud.com/");
@@ -353,12 +448,15 @@ pub async fn resolve_audio_stream(
             // Verify HLS playlist is reachable and has at least 1 segment
             if let Ok(m3u_resp) = client
                 .get(stream_url)
+                .timeout(Duration::from_secs(8))
                 .header("User-Agent", UA_WEB)
                 .send()
                 .await
             {
                 if m3u_resp.status().is_success() {
-                    if let Ok(m3u_txt) = m3u_resp.text().await {
+                    if let Ok(Ok(m3u_txt)) =
+                        tokio::time::timeout(Duration::from_secs(5), m3u_resp.text()).await
+                    {
                         let has_segment = m3u_txt
                             .lines()
                             .any(|l| {
@@ -382,6 +480,7 @@ pub async fn resolve_audio_stream(
                                 auth_header: auth_hdr,
                                 provider: ProviderKind::Soundcloud,
                                 cached_at_epoch: epoch_now(),
+                                warmed_head: None,
                             });
                         }
                     }
@@ -391,6 +490,7 @@ pub async fn resolve_audio_stream(
             // Verify direct progressive stream responds 200/206 and drain 2 bytes on 206 for TLS socket reuse
             if let Ok(probe) = client
                 .get(stream_url)
+                .timeout(Duration::from_secs(8))
                 .header("User-Agent", UA_WEB)
                 .header("Referer", "https://soundcloud.com/")
                 .header("Range", "bytes=0-1")
@@ -400,7 +500,7 @@ pub async fn resolve_audio_stream(
                 let code = probe.status().as_u16();
                 if code == 200 || code == 206 {
                     if code == 206 {
-                        let _ = probe.bytes().await;
+                        let _ = tokio::time::timeout(Duration::from_secs(5), probe.bytes()).await;
                     }
                     return Ok(ResolvedStream {
                         url: stream_url.to_string(),
@@ -413,6 +513,7 @@ pub async fn resolve_audio_stream(
                         auth_header: auth_hdr,
                         provider: ProviderKind::Soundcloud,
                         cached_at_epoch: epoch_now(),
+                        warmed_head: None,
                     });
                 }
             }
@@ -459,6 +560,7 @@ async fn hydrate_track_stubs(
         let url = format!("https://api-v2.soundcloud.com/tracks?ids={id_csv}&client_id={cid}");
         let mut req = client
             .get(&url)
+            .timeout(Duration::from_secs(8))
             .header("User-Agent", UA_WEB)
             .header("Origin", "https://soundcloud.com")
             .header("Referer", "https://soundcloud.com/");
@@ -534,9 +636,9 @@ pub async fn fetch_user_library(
         format!("https://api-v2.soundcloud.com/users/{uid}/playlists?client_id={cid}&limit=16");
 
     let (likes_res, tracks_res, sets_res) = tokio::join!(
-        sc_request(client, &likes_url, accounts).send(),
-        sc_request(client, &tracks_url, accounts).send(),
-        sc_request(client, &sets_url, accounts).send(),
+        sc_request(client, &likes_url, accounts).timeout(Duration::from_secs(8)).send(),
+        sc_request(client, &tracks_url, accounts).timeout(Duration::from_secs(8)).send(),
+        sc_request(client, &sets_url, accounts).timeout(Duration::from_secs(8)).send(),
     );
 
     let mut likes = Vec::new();

@@ -18,8 +18,121 @@ use url::Url;
 
 use crate::models::ResolvedStream;
 
-const MAX_PROXY_STREAMS: usize = 16;
-const MAX_HLS_HOSTS: usize = 24;
+const MAX_PROXY_STREAMS: usize = 12;
+const MAX_HLS_HOSTS: usize = 32;
+pub(crate) const WARM_HEAD_CHUNK_BYTES: usize = 96 * 1024;
+const WARM_HEAD_MAX_BYTES: usize = 128 * 1024;
+const WARM_HEAD_TTL_SECS: u64 = 180;
+const MAX_ARTWORK_CACHE_ENTRIES: usize = 4;
+const MAX_ARTWORK_ENTRY_BYTES: usize = 48 * 1024;
+
+fn epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone)]
+pub struct WarmedHead {
+    pub url: String,
+    pub content_type: String,
+    pub bytes: Vec<u8>,
+    pub total_len: Option<u64>,
+    pub cached_at_secs: u64,
+}
+
+pub struct HlsHostCache {
+    pub set: HashSet<String>,
+    pub order: VecDeque<String>,
+}
+
+impl HlsHostCache {
+    pub fn new() -> Self {
+        Self {
+            set: HashSet::with_capacity(MAX_HLS_HOSTS),
+            order: VecDeque::with_capacity(MAX_HLS_HOSTS),
+        }
+    }
+
+    pub fn contains(&self, host: &str) -> bool {
+        self.set.contains(host)
+    }
+
+    pub fn insert(&mut self, host: String) {
+        if self.set.contains(&host) {
+            self.order.retain(|h| h != &host);
+            self.order.push_back(host);
+            return;
+        }
+        while self.set.len() >= MAX_HLS_HOSTS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            } else {
+                self.set.clear();
+                break;
+            }
+        }
+        self.order.push_back(host.clone());
+        self.set.insert(host);
+    }
+
+    pub fn clear(&mut self) {
+        self.set.clear();
+        self.order.clear();
+    }
+
+    pub fn shrink_to_fit(&mut self) {
+        self.set.shrink_to_fit();
+        self.order.shrink_to_fit();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.set.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.set.len()
+    }
+}
+
+pub struct ArtworkCache {
+    pub map: HashMap<String, (String, Vec<u8>)>,
+    pub order: VecDeque<String>,
+}
+
+impl ArtworkCache {
+    fn new() -> Self {
+        Self {
+            map: HashMap::with_capacity(MAX_ARTWORK_CACHE_ENTRIES),
+            order: VecDeque::with_capacity(MAX_ARTWORK_CACHE_ENTRIES),
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<(String, Vec<u8>)> {
+        self.map.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: String, content_type: String, bytes: Vec<u8>) {
+        if bytes.len() > MAX_ARTWORK_ENTRY_BYTES {
+            return;
+        }
+        if self.map.contains_key(&key) {
+            self.order.retain(|k| k != &key);
+        } else {
+            while self.map.len() >= MAX_ARTWORK_CACHE_ENTRIES {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.map.remove(&oldest);
+                } else {
+                    self.map.clear();
+                    break;
+                }
+            }
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, (content_type, bytes));
+    }
+}
 
 static HLS_URI_ATTR_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"URI="([^"]+)""#).expect("hls uri regex"));
@@ -43,8 +156,11 @@ pub struct StreamRegistry {
 pub struct ProxyState {
     pub client: reqwest::Client,
     pub registry: Arc<RwLock<StreamRegistry>>,
-    pub hls_hosts: Arc<RwLock<HashSet<String>>>,
+    pub hls_hosts: Arc<RwLock<HlsHostCache>>,
+    pub warmed_head: Arc<RwLock<Option<WarmedHead>>>,
+    pub artwork_cache: Arc<RwLock<ArtworkCache>>,
     pub base_url: Arc<str>,
+    pub allow_loopback_upstream: bool,
 }
 
 #[derive(Deserialize)]
@@ -98,6 +214,20 @@ fn cors_error(status: StatusCode, msg: &'static str) -> axum::response::Response
 
 impl StreamProxyHandle {
     pub async fn start(client: reqwest::Client) -> Result<Self, String> {
+        Self::start_with_loopback(client, false).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn start_allow_loopback_for_test(
+        client: reqwest::Client,
+    ) -> Result<Self, String> {
+        Self::start_with_loopback(client, true).await
+    }
+
+    async fn start_with_loopback(
+        client: reqwest::Client,
+        allow_loopback_upstream: bool,
+    ) -> Result<Self, String> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .map_err(|e| format!("Failed binding loopback audio proxy: {e}"))?;
@@ -113,8 +243,11 @@ impl StreamProxyHandle {
                 map: HashMap::with_capacity(MAX_PROXY_STREAMS),
                 order: VecDeque::with_capacity(MAX_PROXY_STREAMS),
             })),
-            hls_hosts: Arc::new(RwLock::new(HashSet::with_capacity(MAX_HLS_HOSTS))),
+            hls_hosts: Arc::new(RwLock::new(HlsHostCache::new())),
+            warmed_head: Arc::new(RwLock::new(None)),
+            artwork_cache: Arc::new(RwLock::new(ArtworkCache::new())),
             base_url: Arc::from(base_url.as_str()),
+            allow_loopback_upstream,
         };
 
         let app = Router::new()
@@ -140,7 +273,8 @@ impl StreamProxyHandle {
         Ok(Self { base_url, state })
     }
 
-    pub async fn register_stream(&self, stream: ResolvedStream) -> String {
+    pub async fn register_stream(&self, mut stream: ResolvedStream) -> String {
+        stream.warmed_head = None;
         let token = next_stream_token();
         let is_hls = stream.is_hls;
         let mut reg = self.state.registry.write().await;
@@ -161,6 +295,180 @@ impl StreamProxyHandle {
             format!("{}/stream/{token}", self.base_url)
         }
     }
+
+    pub async fn seed_warmed_head(&self, head: WarmedHead) -> bool {
+        if head.url.is_empty() || head.bytes.is_empty() || head.bytes.len() > WARM_HEAD_MAX_BYTES {
+            return false;
+        }
+        if let Some(total) = head.total_len {
+            if total < head.bytes.len() as u64 {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        let mut guard = self.state.warmed_head.write().await;
+        *guard = Some(head);
+        true
+    }
+
+    /// Pre-fetches the first 192 KB of an upcoming progressive stream into a single bounded slot
+    /// (<= 256 KB total RAM) so track transitions start decoding immediately from localhost RAM.
+    pub async fn warm_stream_head(&self, stream: &ResolvedStream) -> bool {
+        if stream.is_hls || stream.url.is_empty() {
+            return false;
+        }
+        if !self.state.allow_loopback_upstream && validate_public_http_url(&stream.url).is_err() {
+            return false;
+        }
+        {
+            let guard = self.state.warmed_head.read().await;
+            if let Some(existing) = guard.as_ref() {
+                if existing.url == stream.url
+                    && epoch_secs().saturating_sub(existing.cached_at_secs) < WARM_HEAD_TTL_SECS
+                {
+                    return true;
+                }
+            }
+        }
+
+        let range_hdr = format!("bytes=0-{}", WARM_HEAD_CHUNK_BYTES - 1);
+        let mut req = self
+            .state
+            .client
+            .get(&stream.url)
+            .timeout(std::time::Duration::from_secs(4))
+            .header(reqwest::header::USER_AGENT, &stream.user_agent)
+            .header(reqwest::header::RANGE, range_hdr);
+        if let Some(ref_url) = &stream.referer {
+            req = req.header(reqwest::header::REFERER, ref_url);
+        }
+        if let Some(auth) = &stream.auth_header {
+            req = req.header(reqwest::header::AUTHORIZATION, auth);
+        }
+
+        let Ok(resp) = req.send().await else {
+            return false;
+        };
+        if !self.state.allow_loopback_upstream
+            && validate_public_http_url(resp.url().as_str()).is_err()
+        {
+            return false;
+        }
+        let code = resp.status().as_u16();
+        if code != 200 && code != 206 {
+            return false;
+        }
+        let ct = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+            .filter(|s| {
+                let low = s.to_ascii_lowercase();
+                !low.starts_with("text/") && !low.starts_with("application/octet-stream")
+            })
+            .unwrap_or_else(|| stream.mime_type.clone());
+
+        let total_len = if code == 206 {
+            resp.headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range_total)
+        } else {
+            resp.headers()
+                .get(reqwest::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+        };
+        if code == 200 && total_len.map(|n| n as usize > WARM_HEAD_MAX_BYTES).unwrap_or(true) {
+            // Upstream ignored Range header and tried sending a large full file; abort immediately
+            return false;
+        }
+
+        let Ok(chunk) = resp.bytes().await else {
+            return false;
+        };
+        if chunk.is_empty() || chunk.len() > WARM_HEAD_MAX_BYTES {
+            return false;
+        }
+        let final_total = total_len.or(if code == 200 {
+            Some(chunk.len() as u64)
+        } else {
+            None
+        });
+        let Some(total) = final_total else {
+            return false;
+        };
+        if total < chunk.len() as u64 {
+            return false;
+        }
+
+        let mut guard = self.state.warmed_head.write().await;
+        *guard = Some(WarmedHead {
+            url: stream.url.clone(),
+            content_type: ct,
+            bytes: chunk.to_vec(),
+            total_len: Some(total),
+            cached_at_secs: epoch_secs(),
+        });
+        true
+    }
+
+    pub async fn purge_caches(&self) {
+        *self.state.warmed_head.write().await = None;
+        let mut art = self.state.artwork_cache.write().await;
+        art.map.clear();
+        art.map.shrink_to_fit();
+        art.order.clear();
+        art.order.shrink_to_fit();
+        drop(art);
+
+        // Preserve dynamically discovered HLS CDN hosts while any registered HLS stream is active
+        // so background trims never cause 403 mid-playback.
+        let has_active_hls = self
+            .state
+            .registry
+            .read()
+            .await
+            .map
+            .values()
+            .any(|s| s.is_hls);
+        if !has_active_hls {
+            let mut hosts = self.state.hls_hosts.write().await;
+            hosts.clear();
+            hosts.shrink_to_fit();
+        }
+    }
+}
+
+pub(crate) fn parse_content_range_total(header_val: &str) -> Option<u64> {
+    let slash = header_val.rfind('/')?;
+    let total_str = header_val[slash + 1..].trim();
+    if total_str == "*" {
+        return None;
+    }
+    total_str.parse::<u64>().ok()
+}
+
+fn parse_head_range_request(range_hdr: Option<&str>) -> Option<Option<usize>> {
+    let Some(raw) = range_hdr else {
+        return Some(None);
+    };
+    let spec = raw.strip_prefix("bytes=")?.trim();
+    if spec.contains(',') {
+        return None;
+    }
+    let (start_s, end_s) = spec.split_once('-')?;
+    if start_s.trim() != "0" {
+        return None;
+    }
+    let end_trim = end_s.trim();
+    if end_trim.is_empty() {
+        return Some(Some(usize::MAX));
+    }
+    let end = end_trim.parse::<usize>().ok()?;
+    Some(Some(end))
 }
 
 async fn serve_stream(
@@ -172,6 +480,76 @@ async fn serve_stream(
     let Some(spec) = state.registry.read().await.map.get(&token).cloned() else {
         return cors_error(StatusCode::NOT_FOUND, "Unknown stream token");
     };
+    if !state.allow_loopback_upstream && validate_public_http_url(&spec.url).is_err() {
+        return cors_error(StatusCode::FORBIDDEN, "Disallowed stream host");
+    }
+
+    let range_hdr = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+
+    // Fast path: serve pre-warmed initial bytes directly from RAM on open `bytes=0-`,
+    // bounded head `bytes=0-N` (where N < warmed len), or full un-ranged small response.
+    if method == Method::GET {
+        if let Some(req_end_opt) = parse_head_range_request(range_hdr) {
+            let hit = {
+                let guard = state.warmed_head.read().await;
+                guard.as_ref().and_then(|w| {
+                    if w.url == spec.url
+                        && epoch_secs().saturating_sub(w.cached_at_secs) < WARM_HEAD_TTL_SECS
+                        && !w.bytes.is_empty()
+                    {
+                        let total = w.total_len?;
+                        match req_end_opt {
+                            None => {
+                                if total == w.bytes.len() as u64 {
+                                    Some((w.content_type.clone(), w.bytes.clone(), total, false))
+                                } else {
+                                    None
+                                }
+                            }
+                            Some(usize::MAX) => {
+                                Some((w.content_type.clone(), w.bytes.clone(), total, true))
+                            }
+                            Some(end_idx) if end_idx < w.bytes.len() => Some((
+                                w.content_type.clone(),
+                                w.bytes[0..=end_idx].to_vec(),
+                                total,
+                                true,
+                            )),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some((ct, bytes, total, is_partial)) = hit {
+                let len = bytes.len();
+                let mut out_headers = cors_headers();
+                if let Ok(hv) = HeaderValue::from_str(&ct) {
+                    out_headers.insert(header::CONTENT_TYPE, hv);
+                }
+                if is_partial {
+                    if let Ok(hv) = HeaderValue::from_str(&format!("bytes 0-{}/{total}", len - 1)) {
+                        out_headers.insert(header::CONTENT_RANGE, hv);
+                    }
+                }
+                if let Ok(hv) = HeaderValue::from_str(&len.to_string()) {
+                    out_headers.insert(header::CONTENT_LENGTH, hv);
+                }
+                out_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+                out_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                let status = if is_partial {
+                    StatusCode::PARTIAL_CONTENT
+                } else {
+                    StatusCode::OK
+                };
+                return (status, out_headers, Body::from(bytes)).into_response();
+            }
+        }
+    }
 
     let req_method = if method == Method::HEAD {
         reqwest::Method::HEAD
@@ -190,16 +568,23 @@ async fn serve_stream(
     if let Some(auth) = &spec.auth_header {
         req = req.header(reqwest::header::AUTHORIZATION, auth);
     }
-    if let Some(range_val) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+    if let Some(range_val) = range_hdr {
         req = req.header(reqwest::header::RANGE, range_val);
     }
 
-    let Ok(upstream) = req.send().await else {
-        return cors_error(StatusCode::BAD_GATEWAY, "Upstream stream request failed");
+    let upstream = match tokio::time::timeout(std::time::Duration::from_secs(12), req.send()).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(_)) => return cors_error(StatusCode::BAD_GATEWAY, "Upstream stream request failed"),
+        Err(_) => return cors_error(StatusCode::GATEWAY_TIMEOUT, "Upstream stream headers timed out"),
     };
+    if !state.allow_loopback_upstream
+        && validate_public_http_url(upstream.url().as_str()).is_err()
+    {
+        return cors_error(StatusCode::FORBIDDEN, "Disallowed stream redirect host");
+    }
 
     let raw_status = upstream.status().as_u16();
-    if raw_status == 403 || raw_status == 410 {
+    if raw_status == 403 || raw_status == 404 || raw_status == 410 {
         return cors_error(StatusCode::BAD_GATEWAY, "Upstream stream expired");
     }
 
@@ -306,11 +691,8 @@ async fn register_discovered_hosts(state: &ProxyState, discovered_hosts: Vec<Str
         return;
     }
     let mut guard = state.hls_hosts.write().await;
-    if guard.len() >= MAX_HLS_HOSTS {
-        guard.clear();
-    }
     for h in discovered_hosts {
-        if !is_private_or_local_host(&h) {
+        if state.allow_loopback_upstream || !is_private_or_local_host(&h) {
             guard.insert(h);
         }
     }
@@ -323,6 +705,9 @@ async fn serve_hls_playlist(
     let Some(spec) = state.registry.read().await.map.get(&token).cloned() else {
         return cors_error(StatusCode::NOT_FOUND, "Unknown HLS token");
     };
+    if !state.allow_loopback_upstream && validate_public_http_url(&spec.url).is_err() {
+        return cors_error(StatusCode::FORBIDDEN, "Disallowed HLS playlist host");
+    }
 
     let mut req = state
         .client
@@ -335,9 +720,16 @@ async fn serve_hls_playlist(
         req = req.header(reqwest::header::AUTHORIZATION, auth);
     }
 
-    let Ok(upstream) = req.send().await else {
-        return cors_error(StatusCode::BAD_GATEWAY, "HLS playlist fetch failed");
+    let upstream = match tokio::time::timeout(std::time::Duration::from_secs(12), req.send()).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(_)) => return cors_error(StatusCode::BAD_GATEWAY, "HLS playlist fetch failed"),
+        Err(_) => return cors_error(StatusCode::GATEWAY_TIMEOUT, "HLS playlist fetch timed out"),
     };
+    if !state.allow_loopback_upstream
+        && validate_public_http_url(upstream.url().as_str()).is_err()
+    {
+        return cors_error(StatusCode::FORBIDDEN, "Disallowed HLS redirect host");
+    }
     if !upstream.status().is_success() {
         return cors_error(StatusCode::BAD_GATEWAY, "HLS playlist upstream error");
     }
@@ -358,6 +750,18 @@ async fn serve_hls_playlist(
     );
     out.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     (StatusCode::OK, out, rewritten).into_response()
+}
+
+pub(crate) fn validate_public_http_url(raw: &str) -> Result<Url, String> {
+    let parsed = Url::parse(raw.trim()).map_err(|_| "Invalid stream URL".to_string())?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err("Unsupported stream URL scheme".to_string());
+    }
+    let host = parsed.host_str().unwrap_or("");
+    if host.is_empty() || is_private_or_local_host(host) {
+        return Err("Disallowed private or local stream host".to_string());
+    }
+    Ok(parsed)
 }
 
 pub(crate) fn is_private_or_local_host(host: &str) -> bool {
@@ -403,7 +807,7 @@ pub(crate) fn is_private_or_local_host(host: &str) -> bool {
     false
 }
 
-fn is_allowed_hls_host(host: &str, dynamic_hosts: &HashSet<String>) -> bool {
+fn is_allowed_hls_host(host: &str, dynamic_hosts: &HlsHostCache) -> bool {
     let h = host.to_lowercase();
     if is_private_or_local_host(&h) {
         return false;
@@ -433,6 +837,20 @@ fn is_allowed_hls_host(host: &str, dynamic_hosts: &HashSet<String>) -> bool {
     }) || h.contains("creatornode")
 }
 
+pub(crate) fn should_forward_segment_auth(spec_url: &str, seg_host: &str) -> bool {
+    let sh = seg_host.to_ascii_lowercase();
+    if sh.is_empty() {
+        return false;
+    }
+    if sh == "soundcloud.com" || sh.ends_with(".soundcloud.com") {
+        return true;
+    }
+    Url::parse(spec_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case(&sh)))
+        .unwrap_or(false)
+}
+
 async fn serve_hls_segment(
     State(state): State<ProxyState>,
     Path(token): Path<String>,
@@ -441,6 +859,9 @@ async fn serve_hls_segment(
     let Some(spec) = state.registry.read().await.map.get(&token).cloned() else {
         return cors_error(StatusCode::NOT_FOUND, "Unknown HLS token");
     };
+    if !state.allow_loopback_upstream && validate_public_http_url(&spec.url).is_err() {
+        return cors_error(StatusCode::FORBIDDEN, "Disallowed HLS playlist host");
+    }
     let Ok(parsed) = Url::parse(&q.u) else {
         return cors_error(StatusCode::BAD_REQUEST, "Invalid segment URL");
     };
@@ -448,7 +869,7 @@ async fn serve_hls_segment(
     let allowed = {
         let dyn_hosts = state.hls_hosts.read().await;
         (parsed.scheme() == "https" || parsed.scheme() == "http")
-            && is_allowed_hls_host(host, &dyn_hosts)
+            && (state.allow_loopback_upstream || is_allowed_hls_host(host, &dyn_hosts))
     };
     if !allowed {
         return cors_error(StatusCode::FORBIDDEN, "Disallowed segment host");
@@ -461,10 +882,22 @@ async fn serve_hls_segment(
     if let Some(ref_url) = &spec.referer {
         req = req.header(reqwest::header::REFERER, ref_url);
     }
+    if let Some(auth) = &spec.auth_header {
+        if should_forward_segment_auth(&spec.url, host) {
+            req = req.header(reqwest::header::AUTHORIZATION, auth);
+        }
+    }
 
-    let Ok(upstream) = req.send().await else {
-        return cors_error(StatusCode::BAD_GATEWAY, "HLS segment fetch failed");
+    let upstream = match tokio::time::timeout(std::time::Duration::from_secs(12), req.send()).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(_)) => return cors_error(StatusCode::BAD_GATEWAY, "HLS segment fetch failed"),
+        Err(_) => return cors_error(StatusCode::GATEWAY_TIMEOUT, "HLS segment fetch timed out"),
     };
+    if !state.allow_loopback_upstream
+        && validate_public_http_url(upstream.url().as_str()).is_err()
+    {
+        return cors_error(StatusCode::FORBIDDEN, "Disallowed segment redirect host");
+    }
     if !upstream.status().is_success() {
         return cors_error(StatusCode::BAD_GATEWAY, "HLS segment upstream error");
     }
@@ -529,15 +962,38 @@ async fn serve_artwork(
         return cors_error(StatusCode::FORBIDDEN, "Disallowed artwork host");
     }
 
+    // Fast path: 0ms loopback hit for recently loaded 120px thumbnails (Living Album Mesh + Chameleon)
+    let cache_key = parsed.as_str().to_string();
+    if let Some((ct, bytes)) = state.artwork_cache.read().await.get(&cache_key) {
+        let mut out = cors_headers();
+        if let Ok(hv) = HeaderValue::from_str(&ct) {
+            out.insert(header::CONTENT_TYPE, hv);
+        }
+        if let Ok(hv) = HeaderValue::from_str(&bytes.len().to_string()) {
+            out.insert(header::CONTENT_LENGTH, hv);
+        }
+        out.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=86400"),
+        );
+        return (StatusCode::OK, out, Body::from(bytes)).into_response();
+    }
+
     let Ok(upstream) = state
         .client
         .get(parsed.as_str())
+        .timeout(std::time::Duration::from_secs(6))
         .header(reqwest::header::USER_AGENT, "Cadence/1.0")
         .send()
         .await
     else {
         return cors_error(StatusCode::BAD_GATEWAY, "Artwork fetch failed");
     };
+    if !state.allow_loopback_upstream
+        && validate_public_http_url(upstream.url().as_str()).is_err()
+    {
+        return cors_error(StatusCode::FORBIDDEN, "Disallowed artwork redirect host");
+    }
 
     if !upstream.status().is_success() {
         return cors_error(StatusCode::BAD_GATEWAY, "Artwork upstream error");
@@ -552,26 +1008,55 @@ async fn serve_artwork(
     if !ct.to_lowercase().starts_with("image/") {
         return cors_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "Not an image");
     }
-    let cl = upstream
+    let cl_num = upstream
         .headers()
         .get(reqwest::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
-        .map(String::from);
+        .and_then(|s| s.parse::<usize>().ok());
 
     let mut out = cors_headers();
     if let Ok(hv) = HeaderValue::from_str(&ct) {
         out.insert(header::CONTENT_TYPE, hv);
-    }
-    if let Some(len_str) = cl {
-        if let Ok(hv) = HeaderValue::from_str(&len_str) {
-            out.insert(header::CONTENT_LENGTH, hv);
-        }
     }
     out.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("public, max-age=86400"),
     );
 
-    // Stream artwork directly without buffering full image payloads on the Rust heap
+    // Cache compact thumbnails (<= 48 KB) in the 8-entry LRU; stream larger covers directly
+    if cl_num.map(|n| n <= MAX_ARTWORK_ENTRY_BYTES).unwrap_or(false) {
+        if let Ok(bytes) = upstream.bytes().await {
+            let vec = bytes.to_vec();
+            if let Ok(hv) = HeaderValue::from_str(&vec.len().to_string()) {
+                out.insert(header::CONTENT_LENGTH, hv);
+            }
+            if vec.len() <= MAX_ARTWORK_ENTRY_BYTES {
+                state
+                    .artwork_cache
+                    .write()
+                    .await
+                    .insert(cache_key, ct, vec.clone());
+            }
+            return (StatusCode::OK, out, Body::from(vec)).into_response();
+        }
+        return cors_error(StatusCode::BAD_GATEWAY, "Artwork read failed");
+    }
+
+    if let Some(len) = cl_num {
+        if let Ok(hv) = HeaderValue::from_str(&len.to_string()) {
+            out.insert(header::CONTENT_LENGTH, hv);
+        }
+    }
     (StatusCode::OK, out, Body::from_stream(upstream.bytes_stream())).into_response()
+}
+
+#[cfg(test)]
+pub(crate) fn test_artwork_lru_helper() -> (usize, bool) {
+    let mut cache = ArtworkCache::new();
+    for i in 0..12 {
+        cache.insert(format!("https://img.example/{i}.jpg"), "image/jpeg".into(), vec![1u8; 1024]);
+    }
+    // Oversized image (> 48 KB) must be ignored
+    cache.insert("https://img.example/huge.jpg".into(), "image/jpeg".into(), vec![2u8; MAX_ARTWORK_ENTRY_BYTES + 1]);
+    (cache.map.len(), cache.get("https://img.example/huge.jpg").is_none())
 }

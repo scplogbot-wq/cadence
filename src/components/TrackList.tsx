@@ -25,7 +25,12 @@ export function useVirtualWindow(
   });
 
   useEffect(() => {
-    if (!active) return;
+    if (!active) {
+      setRange((prev) =>
+        prev.start === 0 && prev.end === count ? prev : { start: 0, end: count, stride: strideRef.current },
+      );
+      return;
+    }
     const container = containerRef.current;
     if (!container) return;
     const scroller = (container.closest(".scroll-region") as HTMLElement | null) ?? container.parentElement;
@@ -34,17 +39,21 @@ export function useVirtualWindow(
     let raf = 0;
     const measureAndUpdate = () => {
       raf = 0;
-      const firstRow = container.firstElementChild as HTMLElement | null;
-      if (firstRow && firstRow.offsetHeight >= 36) {
-        strideRef.current = firstRow.offsetHeight + 4; // row height + 4px flex gap
+      const sampleRow = container.querySelector(".track-row") as HTMLElement | null;
+      if (sampleRow && sampleRow.offsetHeight >= 36) {
+        strideRef.current = sampleRow.offsetHeight + 4; // row height + 4px flex gap
       }
       const stride = strideRef.current;
       const scrollerRect = scroller.getBoundingClientRect();
       const listRect = container.getBoundingClientRect();
       const visibleTop = Math.max(0, scrollerRect.top - listRect.top);
       const viewportH = scroller.clientHeight || 600;
-      const start = Math.max(0, Math.floor(visibleTop / stride) - VIRTUAL_OVERSCAN);
-      const end = Math.min(count, Math.ceil((visibleTop + viewportH) / stride) + VIRTUAL_OVERSCAN);
+      const maxStart = Math.max(0, count - 1);
+      const start = Math.min(maxStart, Math.max(0, Math.floor(visibleTop / stride) - VIRTUAL_OVERSCAN));
+      const end = Math.min(
+        count,
+        Math.max(start, Math.ceil((visibleTop + viewportH) / stride) + VIRTUAL_OVERSCAN),
+      );
       setRange((prev) =>
         prev.start === start && prev.end === end && prev.stride === stride
           ? prev
@@ -70,7 +79,7 @@ export function useVirtualWindow(
   if (!active) {
     return { start: 0, end: count, padTop: 0, padBottom: 0 };
   }
-  const start = Math.min(range.start, count);
+  const start = Math.min(Math.max(0, range.start), Math.max(0, count - 1));
   const end = Math.min(Math.max(range.end, start), count);
   return {
     start,

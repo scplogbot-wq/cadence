@@ -3,11 +3,14 @@ use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::LazyLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::models::{
     FeedShelf, ImportedPlaylist, LinkedAccounts, ProviderKind, ResolvedStream, Track,
     YouTubeHomeFeed,
+};
+use crate::stream_proxy::{
+    parse_content_range_total, validate_public_http_url, WarmedHead, WARM_HEAD_CHUNK_BYTES,
 };
 
 static ART_SIZE_RE: LazyLock<Regex> =
@@ -216,6 +219,15 @@ fn is_view_or_meta_count(seg: &str) -> bool {
         || low == "album"
 }
 
+fn contains_term_boundary(hay: &str, term: &str) -> bool {
+    if term.chars().all(|c| c.is_alphanumeric()) {
+        hay.split(|c: char| !c.is_alphanumeric())
+            .any(|w| w == term)
+    } else {
+        hay.contains(term)
+    }
+}
+
 pub fn is_official_music_track(
     title: &str,
     artist: &str,
@@ -246,7 +258,7 @@ pub fn is_official_music_track(
 
     let hay = format!("{title} {artist} {album}").to_lowercase();
     for term in BANNED_NON_MUSIC_TERMS {
-        if hay.contains(term) {
+        if contains_term_boundary(&hay, term) {
             let core = term.trim_matches(|c: char| !c.is_alphanumeric()).trim();
             if core.is_empty() || !q_low.contains(core) {
                 return false;
@@ -262,6 +274,14 @@ pub fn is_official_music_track(
 }
 
 fn parse_music_item(item: &Value, user_query: Option<&str>) -> Option<Track> {
+    parse_music_item_opts(item, user_query, true)
+}
+
+fn parse_music_item_opts(
+    item: &Value,
+    user_query: Option<&str>,
+    strict_official: bool,
+) -> Option<Track> {
     let video_type = extract_music_video_type(item);
     let video_id = item
         .pointer("/playlistItemData/videoId")
@@ -340,7 +360,9 @@ fn parse_music_item(item: &Value, user_query: Option<&str>) -> Option<Track> {
         duration_ms = parse_duration_text(&fixed_txt);
     }
 
-    if !is_official_music_track(&title, &artist, &album, duration_ms, video_type, user_query) {
+    if strict_official
+        && !is_official_music_track(&title, &artist, &album, duration_ms, video_type, user_query)
+    {
         return None;
     }
 
@@ -415,8 +437,8 @@ pub async fn search_songs(client: &Client, query: &str, limit: usize) -> Result<
 
         let mut seen_ids = HashSet::new();
         let mut seen_sig = HashSet::new();
-        let tracks: Vec<Track> = raw_items
-            .into_iter()
+        let mut tracks: Vec<Track> = raw_items
+            .iter()
             .filter_map(|item| parse_music_item(item, Some(query)))
             .filter(|t| {
                 let sig = format!(
@@ -428,6 +450,24 @@ pub async fn search_songs(client: &Client, query: &str, limit: usize) -> Result<
             })
             .take(limit)
             .collect();
+
+        if tracks.is_empty() {
+            seen_ids.clear();
+            seen_sig.clear();
+            tracks = raw_items
+                .into_iter()
+                .filter_map(|item| parse_music_item_opts(item, Some(query), false))
+                .filter(|t| {
+                    let sig = format!(
+                        "{}|{}",
+                        t.title.to_lowercase().trim(),
+                        t.artist.to_lowercase().trim()
+                    );
+                    seen_ids.insert(t.source_id.clone()) && seen_sig.insert(sig)
+                })
+                .take(limit)
+                .collect();
+        }
 
         if !tracks.is_empty() {
             return Ok(tracks);
@@ -461,6 +501,10 @@ pub async fn search_web_videos(
         .send()
         .await
         .map_err(|e| format!("YouTube web search failed: {e}"))?;
+
+    if !res.status().is_success() {
+        return Err(format!("YouTube web search HTTP {}", res.status().as_u16()));
+    }
 
     let body: Value = res
         .json()
@@ -698,7 +742,7 @@ pub async fn import_playlist(
                 let mut seen = HashSet::new();
                 let tracks: Vec<Track> = raw
                     .into_iter()
-                    .filter_map(|item| parse_music_item(item, None))
+                    .filter_map(|item| parse_music_item_opts(item, None, false))
                     .filter(|t| seen.insert(t.source_id.clone()))
                     .take(limit)
                     .collect();
@@ -880,6 +924,10 @@ pub async fn fetch_single_video_meta(client: &Client, video_id: &str) -> Result<
         .await
         .map_err(|e| format!("YouTube meta error: {e}"))?;
 
+    if !res.status().is_success() {
+        return Err(format!("YouTube meta HTTP {}", res.status().as_u16()));
+    }
+
     let body: Value = res
         .json()
         .await
@@ -926,38 +974,153 @@ pub async fn fetch_single_video_meta(client: &Client, video_id: &str) -> Result<
     })
 }
 
-/// Probes open-ended Range: bytes=0- (exactly what Chromium <audio> sends) so we NEVER
-/// hand back a PO-token-gated URL that 403s on playback!
-async fn probe_open_range_playable(client: &Client, url: &str, user_agent: &str) -> bool {
-    let Ok(resp) = client
-        .get(url)
-        .header("User-Agent", user_agent)
-        .header("Range", "bytes=0-")
-        .send()
-        .await
-    else {
-        return false;
-    };
-    let code = resp.status().as_u16();
-    if code != 200 && code != 206 {
-        return false;
-    }
-    let ct = resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    if ct.starts_with("text/") || ct.starts_with("application/json") {
-        return false;
-    }
-    true
+const YT_PLAYER_ENDPOINT: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
+
+enum AndroidPlayerErr {
+    HardUnplayable(String),
+    Retryable(String),
 }
 
-async fn try_android_player(
+pub(crate) fn is_hard_unplayable_status(status: &str) -> bool {
+    matches!(
+        status,
+        "LOGIN_REQUIRED"
+            | "UNPLAYABLE"
+            | "ERROR"
+            | "CONTENT_CHECK_REQUIRED"
+            | "AGE_CHECK_REQUIRED"
+    )
+}
+
+/// Distinguishes permanent blocks (private, age-gated, members-only, unavailable)
+/// from transient anonymous bot-checks (`LOGIN_REQUIRED: Sign in to confirm you're not a bot`)
+/// which succeed on immediate retry.
+pub(crate) fn is_hard_unplayable_response(status: &str, reason: &str) -> bool {
+    if status == "LOGIN_REQUIRED" {
+        let r = reason.to_ascii_lowercase();
+        let is_transient_bot_check = r.contains("not a bot")
+            || (r.contains("confirm you") && !r.contains("age"));
+        if is_transient_bot_check {
+            return false;
+        }
+        return true;
+    }
+    is_hard_unplayable_status(status)
+}
+
+/// Probes open-ended Range: bytes=0- (preserving PO-token 403 detection) and captures the
+/// first 96 KB chunk + Content-Range total from that exact response into a WarmedHead so
+/// Chromium <audio> starts decoding from localhost RAM at 0ms without a second TLS handshake.
+async fn probe_and_warm_open_range(
     client: &Client,
+    url: &str,
+    user_agent: &str,
+    fallback_mime: &str,
+    timeout: Duration,
+) -> Option<(String, Option<WarmedHead>)> {
+    tokio::time::timeout(timeout, async move {
+        let mut resp = client
+            .get(url)
+            .header("User-Agent", user_agent)
+            .header("Range", "bytes=0-")
+            .send()
+            .await
+            .ok()?;
+        let final_url = resp.url().to_string();
+        if validate_public_http_url(&final_url).is_err() {
+            return None;
+        }
+        let code = resp.status().as_u16();
+        if code != 200 && code != 206 {
+            return None;
+        }
+        let raw_ct = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let ct_low = raw_ct.to_ascii_lowercase();
+        if ct_low.starts_with("text/") || ct_low.starts_with("application/json") {
+            return None;
+        }
+        let content_type = if !raw_ct.is_empty() && !ct_low.starts_with("application/octet-stream") {
+            raw_ct
+        } else {
+            fallback_mime.to_string()
+        };
+
+        let total_len = if code == 206 {
+            resp.headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range_total)
+        } else {
+            resp.headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+        };
+
+        let mut buf = Vec::with_capacity(WARM_HEAD_CHUNK_BYTES);
+        let mut hit_eof = false;
+        while buf.len() < WARM_HEAD_CHUNK_BYTES {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    let remain = WARM_HEAD_CHUNK_BYTES.saturating_sub(buf.len());
+                    let take = chunk.len().min(remain);
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+                Ok(None) => {
+                    hit_eof = true;
+                    break;
+                }
+                Err(_) => return None,
+            }
+        }
+        if buf.is_empty() {
+            return None;
+        }
+        // Reject disguised HTML error pages returned with audio/octet-stream headers
+        let head_str = std::str::from_utf8(&buf[..buf.len().min(64)])
+            .unwrap_or("")
+            .trim_start()
+            .to_ascii_lowercase();
+        if head_str.starts_with("<!doctype") || head_str.starts_with("<html") {
+            return None;
+        }
+        let final_total = total_len.or(if code == 200 && hit_eof {
+            Some(buf.len() as u64)
+        } else {
+            None
+        });
+        let warmed = final_total.and_then(|total| {
+            if total >= buf.len() as u64 {
+                Some(WarmedHead {
+                    url: final_url.clone(),
+                    content_type,
+                    bytes: buf,
+                    total_len: Some(total),
+                    cached_at_secs: epoch_now(),
+                })
+            } else {
+                None
+            }
+        });
+        Some((final_url, warmed))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn try_android_player_at(
+    client: &Client,
+    endpoint: &str,
     video_id: &str,
     accounts: &LinkedAccounts,
-) -> Result<ResolvedStream, String> {
+    allow_anon_adaptive: bool,
+) -> Result<ResolvedStream, AndroidPlayerErr> {
     let mut payload = json!({
         "videoId": video_id,
         "context": {
@@ -973,6 +1136,8 @@ async fn try_android_player(
         "racyCheckOk": true
     });
 
+    let has_auth =
+        !accounts.youtube_po_token.trim().is_empty() || !accounts.youtube_cookie.trim().is_empty();
     if !accounts.youtube_po_token.trim().is_empty() {
         payload["serviceIntegrityDimensions"] = json!({
             "poToken": accounts.youtube_po_token.trim()
@@ -980,7 +1145,8 @@ async fn try_android_player(
     }
 
     let mut req = client
-        .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+        .post(endpoint)
+        .timeout(Duration::from_secs(8))
         .header("User-Agent", UA_ANDROID);
 
     if !accounts.youtube_cookie.trim().is_empty() {
@@ -991,11 +1157,17 @@ async fn try_android_player(
         .json(&payload)
         .send()
         .await
-        .map_err(|e| format!("YouTube ANDROID request failed: {e}"))?;
+        .map_err(|e| AndroidPlayerErr::Retryable(format!("YouTube ANDROID request failed: {e}")))?;
+    if !resp.status().is_success() {
+        return Err(AndroidPlayerErr::Retryable(format!(
+            "YouTube ANDROID HTTP {}",
+            resp.status().as_u16()
+        )));
+    }
     let body: Value = resp
         .json()
         .await
-        .map_err(|e| format!("YouTube ANDROID JSON invalid: {e}"))?;
+        .map_err(|e| AndroidPlayerErr::Retryable(format!("YouTube ANDROID JSON invalid: {e}")))?;
 
     let status = body
         .pointer("/playabilityStatus/status")
@@ -1006,11 +1178,16 @@ async fn try_android_player(
             .pointer("/playabilityStatus/reason")
             .and_then(|v| v.as_str())
             .unwrap_or(status);
-        return Err(format!("YouTube ANDROID: {reason}"));
+        let msg = format!("YouTube ANDROID: {reason}");
+        return if is_hard_unplayable_response(status, reason) {
+            Err(AndroidPlayerErr::HardUnplayable(msg))
+        } else {
+            Err(AndroidPlayerErr::Retryable(msg))
+        };
     }
 
     // 1. If user supplied a PO Token or Cookie, check high-bitrate adaptive audio FIRST (verified open-range)
-    if !accounts.youtube_po_token.trim().is_empty() || !accounts.youtube_cookie.trim().is_empty() {
+    if has_auth {
         if let Some(formats) = body
             .pointer("/streamingData/adaptiveFormats")
             .and_then(|v| v.as_array())
@@ -1033,11 +1210,19 @@ async fn try_android_player(
                 .collect();
             audio_cands.sort_by(|a, b| b.0.cmp(&a.0));
             for (bitrate, mime_type, url) in audio_cands.into_iter().take(2) {
-                if probe_open_range_playable(client, &url, UA_ANDROID).await {
+                if let Some((final_url, warmed_head)) = probe_and_warm_open_range(
+                    client,
+                    &url,
+                    UA_ANDROID,
+                    &mime_type,
+                    Duration::from_secs(8),
+                )
+                .await
+                {
                     let kbps = (bitrate / 1000).max(96);
                     let codec_name = if mime_type.contains("webm") { "Opus" } else { "AAC" };
                     return Ok(ResolvedStream {
-                        url,
+                        url: final_url,
                         mime_type,
                         bitrate,
                         is_hls: false,
@@ -1047,13 +1232,15 @@ async fn try_android_player(
                         auth_header: None,
                         provider: ProviderKind::Youtube,
                         cached_at_epoch: epoch_now(),
+                        warmed_head,
                     });
                 }
             }
         }
     }
 
-    // 2. Primary reliable 2026 stream: progressive formats (itag 18 MP4 with AAC audio — unblocked full-song 206!)
+    // 2. Primary reliable stream: progressive formats (itag 18 MP4 with AAC audio — unblocked full-song 206!)
+    let mut had_prog_formats = false;
     if let Some(progs) = body
         .pointer("/streamingData/formats")
         .and_then(|v| v.as_array())
@@ -1074,13 +1261,22 @@ async fn try_android_player(
                 Some((br, clean_mime, url.to_string()))
             })
             .collect();
+        had_prog_formats = !prog_cands.is_empty();
         // Prefer standard itag 18 (lowest video overhead, full AAC audio)
         prog_cands.sort_by_key(|c| c.0);
 
-        for (bitrate, mime_type, url) in prog_cands {
-            if probe_open_range_playable(client, &url, UA_ANDROID).await {
+        for (bitrate, mime_type, url) in prog_cands.into_iter().take(2) {
+            if let Some((final_url, warmed_head)) = probe_and_warm_open_range(
+                client,
+                &url,
+                UA_ANDROID,
+                &mime_type,
+                Duration::from_secs(8),
+            )
+            .await
+            {
                 return Ok(ResolvedStream {
-                    url,
+                    url: final_url,
                     mime_type,
                     bitrate: bitrate.min(192_000).max(96_000),
                     is_hls: false,
@@ -1090,54 +1286,69 @@ async fn try_android_player(
                     auth_header: None,
                     provider: ProviderKind::Youtube,
                     cached_at_epoch: epoch_now(),
+                    warmed_head,
                 });
             }
         }
     }
 
-    // 3. Opportunistically check if adaptive audio is open on this IP/video (verified via open-range!)
-    if let Some(formats) = body
-        .pointer("/streamingData/adaptiveFormats")
-        .and_then(|v| v.as_array())
-    {
-        let mut audio_cands: Vec<(u32, String, String)> = formats
-            .iter()
-            .filter_map(|fmt| {
-                let mime = fmt.get("mimeType").and_then(|v| v.as_str())?;
-                if !mime.starts_with("audio/") {
-                    return None;
+    // 3. Only on the final attempt (when progressive formats were absent and no auth configured),
+    // probe at most 1 top adaptive candidate with a tight 2.2s cap so retries stay fast.
+    if allow_anon_adaptive && !has_auth && !had_prog_formats {
+        if let Some(formats) = body
+            .pointer("/streamingData/adaptiveFormats")
+            .and_then(|v| v.as_array())
+        {
+            let best_audio = formats
+                .iter()
+                .filter_map(|fmt| {
+                    let mime = fmt.get("mimeType").and_then(|v| v.as_str())?;
+                    if !mime.starts_with("audio/") {
+                        return None;
+                    }
+                    let url = fmt.get("url").and_then(|v| v.as_str())?;
+                    if url.is_empty() {
+                        return None;
+                    }
+                    let br = fmt.get("bitrate").and_then(|v| v.as_u64()).unwrap_or(128_000) as u32;
+                    let clean_mime = mime.split(';').next().unwrap_or("audio/mp4").trim().to_string();
+                    Some((br, clean_mime, url.to_string()))
+                })
+                .max_by_key(|c| c.0);
+
+            if let Some((bitrate, mime_type, url)) = best_audio {
+                if let Some((final_url, warmed_head)) = probe_and_warm_open_range(
+                    client,
+                    &url,
+                    UA_ANDROID,
+                    &mime_type,
+                    Duration::from_millis(2200),
+                )
+                .await
+                {
+                    let kbps = (bitrate / 1000).max(96);
+                    let codec_name = if mime_type.contains("webm") { "Opus" } else { "AAC" };
+                    return Ok(ResolvedStream {
+                        url: final_url,
+                        mime_type,
+                        bitrate,
+                        is_hls: false,
+                        quality_label: format!("YouTube · {codec_name} {kbps}k"),
+                        user_agent: UA_ANDROID.to_string(),
+                        referer: None,
+                        auth_header: None,
+                        provider: ProviderKind::Youtube,
+                        cached_at_epoch: epoch_now(),
+                        warmed_head,
+                    });
                 }
-                let url = fmt.get("url").and_then(|v| v.as_str())?;
-                if url.is_empty() {
-                    return None;
-                }
-                let br = fmt.get("bitrate").and_then(|v| v.as_u64()).unwrap_or(128_000) as u32;
-                let clean_mime = mime.split(';').next().unwrap_or("audio/mp4").trim().to_string();
-                Some((br, clean_mime, url.to_string()))
-            })
-            .collect();
-        audio_cands.sort_by(|a, b| b.0.cmp(&a.0));
-        for (bitrate, mime_type, url) in audio_cands.into_iter().take(3) {
-            if probe_open_range_playable(client, &url, UA_ANDROID).await {
-                let kbps = (bitrate / 1000).max(96);
-                let codec_name = if mime_type.contains("webm") { "Opus" } else { "AAC" };
-                return Ok(ResolvedStream {
-                    url,
-                    mime_type,
-                    bitrate,
-                    is_hls: false,
-                    quality_label: format!("YouTube · {codec_name} {kbps}k"),
-                    user_agent: UA_ANDROID.to_string(),
-                    referer: None,
-                    auth_header: None,
-                    provider: ProviderKind::Youtube,
-                    cached_at_epoch: epoch_now(),
-                });
             }
         }
     }
 
-    Err("YouTube returned no open-range playable stream for this video ID".into())
+    Err(AndroidPlayerErr::Retryable(
+        "YouTube returned no open-range playable stream for this video ID".into(),
+    ))
 }
 
 async fn try_custom_invidious(
@@ -1149,9 +1360,11 @@ async fn try_custom_invidious(
     if clean_base.is_empty() {
         return Err("No Invidious instance configured".into());
     }
+    validate_public_http_url(clean_base)?;
     let url = format!("{clean_base}/api/v1/videos/{video_id}?local=true");
     let res = client
         .get(&url)
+        .timeout(Duration::from_secs(9))
         .header("User-Agent", UA_WEB)
         .send()
         .await
@@ -1180,10 +1393,21 @@ async fn try_custom_invidious(
         } else {
             raw_url.to_string()
         };
-        if probe_open_range_playable(client, &full_url, UA_WEB).await {
-            let mime = typ.split(';').next().unwrap_or("audio/mp4").trim().to_string();
+        if validate_public_http_url(&full_url).is_err() {
+            continue;
+        }
+        let mime = typ.split(';').next().unwrap_or("audio/mp4").trim().to_string();
+        if let Some((final_url, warmed_head)) = probe_and_warm_open_range(
+            client,
+            &full_url,
+            UA_WEB,
+            &mime,
+            Duration::from_secs(8),
+        )
+        .await
+        {
             return Ok(ResolvedStream {
-                url: full_url,
+                url: final_url,
                 mime_type: mime,
                 bitrate: 160_000,
                 is_hls: false,
@@ -1193,25 +1417,40 @@ async fn try_custom_invidious(
                 auth_header: None,
                 provider: ProviderKind::Youtube,
                 cached_at_epoch: epoch_now(),
+                warmed_head,
             });
         }
     }
     Err("Custom Invidious instance returned no playable audio".into())
 }
 
-pub async fn resolve_audio_stream(
+pub(crate) async fn resolve_audio_stream_at_endpoint(
     client: &Client,
+    endpoint: &str,
     video_id: &str,
     accounts: &LinkedAccounts,
 ) -> Result<ResolvedStream, String> {
-    // Attempt 1-3: ANDROID player (YouTube intermittently A/B omits progressive `formats`)
-    for _ in 0..3 {
-        if let Ok(stream) = try_android_player(client, video_id, accounts).await {
-            return Ok(stream);
+    // Up to 3 fast attempts handle intermittent bot-checks and OK-with-omitted-formats A/B responses;
+    // 0 retries on permanent blocks (private/age-gated/unavailable).
+    let mut last_err = format!("No unblocked YouTube stream for video {video_id}");
+    for attempt in 0..3 {
+        let is_final = attempt == 2;
+        match try_android_player_at(client, endpoint, video_id, accounts, is_final).await {
+            Ok(stream) => return Ok(stream),
+            Err(AndroidPlayerErr::HardUnplayable(msg)) => {
+                last_err = msg;
+                break;
+            }
+            Err(AndroidPlayerErr::Retryable(msg)) => {
+                last_err = msg;
+                if is_final {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
         }
     }
 
-    // Attempt 3: Optional custom Invidious instance linked by user
     if !accounts.invidious_instance.trim().is_empty() {
         if let Ok(stream) =
             try_custom_invidious(client, video_id, &accounts.invidious_instance).await
@@ -1220,7 +1459,13 @@ pub async fn resolve_audio_stream(
         }
     }
 
-    Err(format!(
-        "No unblocked YouTube stream for video {video_id}"
-    ))
+    Err(last_err)
+}
+
+pub async fn resolve_audio_stream(
+    client: &Client,
+    video_id: &str,
+    accounts: &LinkedAccounts,
+) -> Result<ResolvedStream, String> {
+    resolve_audio_stream_at_endpoint(client, YT_PLAYER_ENDPOINT, video_id, accounts).await
 }

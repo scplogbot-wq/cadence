@@ -100,6 +100,7 @@ pub async fn resolve_audio_stream(
     let meta_url = format!("https://archive.org/metadata/{enc_id}");
     let resp = client
         .get(&meta_url)
+        .timeout(std::time::Duration::from_secs(8))
         .header("User-Agent", "Cadence/1.0")
         .send()
         .await
@@ -116,14 +117,26 @@ pub async fn resolve_audio_stream(
         .and_then(|v| v.as_array())
         .ok_or_else(|| "Archive item has no audio files".to_string())?;
 
-    for file in files {
-        let Some(name) = file.get("name").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let low = name.to_lowercase();
-        if !low.ends_with(".mp3") && !low.ends_with(".ogg") && !low.ends_with(".m4a") {
-            continue;
-        }
+    let mut candidates: Vec<(u8, &str, String)> = files
+        .iter()
+        .filter_map(|file| {
+            let name = file.get("name").and_then(|v| v.as_str())?;
+            let low = name.to_lowercase();
+            let prio = if low.ends_with(".mp3") {
+                0
+            } else if low.ends_with(".m4a") {
+                1
+            } else if low.ends_with(".ogg") {
+                2
+            } else {
+                return None;
+            };
+            Some((prio, name, low))
+        })
+        .collect();
+    candidates.sort_by_key(|c| c.0);
+
+    for (_, name, low) in candidates.into_iter().take(5) {
         let encoded_name: String = name
             .split('/')
             .map(|seg| url::form_urlencoded::byte_serialize(seg.as_bytes()).collect::<String>())
@@ -132,6 +145,7 @@ pub async fn resolve_audio_stream(
         let dl = format!("https://archive.org/download/{enc_id}/{encoded_name}");
         if let Ok(probe) = client
             .get(&dl)
+            .timeout(std::time::Duration::from_secs(8))
             .header("User-Agent", "Cadence/1.0")
             .header("Range", "bytes=0-1")
             .send()
@@ -140,8 +154,15 @@ pub async fn resolve_audio_stream(
             let code = probe.status().as_u16();
             if code == 200 || code == 206 {
                 let final_url = probe.url().to_string();
+                if crate::stream_proxy::validate_public_http_url(&final_url).is_err() {
+                    continue;
+                }
                 if code == 206 {
-                    let _ = probe.bytes().await;
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        probe.bytes(),
+                    )
+                    .await;
                 }
                 let mime = if low.ends_with(".ogg") {
                     "audio/ogg"
@@ -161,6 +182,7 @@ pub async fn resolve_audio_stream(
                     auth_header: None,
                     provider: ProviderKind::Archive,
                     cached_at_epoch: epoch_now(),
+                    warmed_head: None,
                 });
             }
         }

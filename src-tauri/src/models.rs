@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -57,6 +58,7 @@ pub struct ResolvedStream {
     pub auth_header: Option<String>,
     pub provider: ProviderKind,
     pub cached_at_epoch: u64,
+    pub warmed_head: Option<crate::stream_proxy::WarmedHead>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -111,6 +113,103 @@ pub struct LyricsData {
     pub plain_lyrics: Option<String>,
     pub instrumental: bool,
     pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChordBarre {
+    pub fret: u8,
+    pub from_string: u8,
+    pub to_string: u8,
+    pub finger: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChordVoicing {
+    /// 6-string guitar frets in standard low-E to high-e order (-1 = muted, 0 = open, >0 = absolute fret).
+    pub frets: Vec<i8>,
+    /// Matching left-hand finger indices in low-E to high-e order (0 = open/muted, 1..4 = index..pinky).
+    pub fingers: Vec<u8>,
+    pub base_fret: u8,
+    pub barres: Vec<ChordBarre>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChordChartVersion {
+    pub id: String,
+    pub artist: String,
+    pub title: String,
+    pub rating: f64,
+    pub votes: u64,
+    pub url: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChordChartData {
+    pub title: String,
+    pub artist: String,
+    pub source: String,
+    pub source_url: String,
+    pub key: Option<String>,
+    pub capo: u8,
+    pub tuning: Option<String>,
+    pub rating: f64,
+    pub votes: u64,
+    /// "exact" | "cover" | "manual"
+    pub match_confidence: String,
+    pub content: String,
+    /// "ug" | "chordpro" | "plain"
+    pub content_format: String,
+    pub voicings: HashMap<String, Vec<ChordVoicing>>,
+    pub versions: Vec<ChordChartVersion>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LyricsChordConfig {
+    pub enabled: bool,
+    pub instrument: String,
+    pub pitch_mode: String,
+    pub show_chord_bar: bool,
+    pub view_preference: String,
+    pub lookahead_clarity: bool,
+}
+
+impl Default for LyricsChordConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            instrument: "guitar".into(),
+            pitch_mode: "capo".into(),
+            show_chord_bar: true,
+            view_preference: "auto".into(),
+            lookahead_clarity: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessMemoryEntry {
+    pub pid: u32,
+    pub role: String,
+    pub private_ws_mb: f64,
+    pub working_set_mb: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeMemoryStats {
+    pub total_private_ws_mb: f64,
+    pub total_working_set_mb: f64,
+    pub rust_mb: f64,
+    pub webview_mb: f64,
+    pub process_count: usize,
+    pub processes: Vec<ProcessMemoryEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -370,6 +469,7 @@ pub struct PersistedState {
     pub shader: ShaderConfig,
     pub appearance: AppearanceConfig,
     pub eq: EqConfig,
+    pub lyrics_chords: LyricsChordConfig,
     pub volume: f32,
     pub muted: bool,
     pub shuffle: bool,
@@ -389,6 +489,7 @@ impl Default for PersistedState {
             shader: ShaderConfig::default(),
             appearance: AppearanceConfig::default(),
             eq: EqConfig::default(),
+            lyrics_chords: LyricsChordConfig::default(),
             volume: 0.85,
             muted: false,
             shuffle: false,

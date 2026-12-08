@@ -21,6 +21,10 @@ fn decode_html_entities(raw: &str) -> String {
     raw.replace("&quot;", "\"")
         .replace("&amp;", "&")
         .replace("&#039;", "'")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&#8217;", "'")
+        .replace("&#8216;", "'")
         .replace("&apos;", "'")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
@@ -52,12 +56,22 @@ pub async fn search(client: &Client, query: &str, limit: usize) -> Result<Vec<Tr
         "https://www.jiosaavn.com/api.php?__call=search.getResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&q={encoded}&n={limit}"
     );
 
-    let res = client
+    let res = match client
         .get(&url)
+        .timeout(std::time::Duration::from_secs(8))
         .header("User-Agent", UA_WEB)
         .send()
         .await
-        .map_err(|e| format!("JioSaavn search failed: {e}"))?;
+    {
+        Ok(r) => r,
+        Err(_) => client
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(8))
+            .header("User-Agent", UA_WEB)
+            .send()
+            .await
+            .map_err(|e| format!("JioSaavn search failed: {e}"))?,
+    };
 
     if !res.status().is_success() {
         return Err(format!("JioSaavn HTTP {}", res.status().as_u16()));
@@ -152,9 +166,7 @@ pub async fn resolve_audio_stream(
     client: &Client,
     source_url: &str,
 ) -> Result<ResolvedStream, String> {
-    if !source_url.starts_with("http") {
-        return Err("Invalid JioSaavn stream URL".into());
-    }
+    crate::stream_proxy::validate_public_http_url(source_url)?;
 
     // Try 320 kbps -> 160 kbps -> 96 kbps with live open-range verification (deduplicated)
     let mut candidates: Vec<(String, u32, &'static str)> = Vec::with_capacity(3);
@@ -177,20 +189,39 @@ pub async fn resolve_audio_stream(
     }
 
     for (url, bitrate, label) in candidates {
+        if crate::stream_proxy::validate_public_http_url(&url).is_err() {
+            continue;
+        }
         if let Ok(resp) = client
             .get(&url)
+            .timeout(std::time::Duration::from_secs(5))
             .header("User-Agent", UA_WEB)
             .header("Range", "bytes=0-1")
             .send()
             .await
         {
             let code = resp.status().as_u16();
-            if code == 200 || code == 206 {
+            let final_url = resp.url().to_string();
+            let ct_low = resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let is_valid_ct = !ct_low.starts_with("text/") && !ct_low.starts_with("application/json");
+            if (code == 200 || code == 206)
+                && is_valid_ct
+                && crate::stream_proxy::validate_public_http_url(&final_url).is_ok()
+            {
                 if code == 206 {
-                    let _ = resp.bytes().await;
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(3),
+                        resp.bytes(),
+                    )
+                    .await;
                 }
                 return Ok(ResolvedStream {
-                    url,
+                    url: final_url,
                     mime_type: "audio/mp4".into(),
                     bitrate,
                     is_hls: false,
@@ -200,6 +231,7 @@ pub async fn resolve_audio_stream(
                     auth_header: None,
                     provider: ProviderKind::Jiosaavn,
                     cached_at_epoch: epoch_now(),
+                    warmed_head: None,
                 });
             }
         }

@@ -61,7 +61,8 @@ impl Store {
 
     pub fn open_at(path: PathBuf) -> Self {
         let tmp = path.with_extension("json.tmp");
-        let loaded = fs::read_to_string(&path)
+        let mut migrated = false;
+        let mut loaded = fs::read_to_string(&path)
             .ok()
             .and_then(|raw| serde_json::from_str::<PersistedState>(&raw).ok())
             .or_else(|| {
@@ -71,11 +72,25 @@ impl Store {
             })
             .unwrap_or_default();
 
-        Self {
-            path,
-            state: RwLock::new(loaded),
-            io_lock: Mutex::new(None),
+        // Cleanly normalize any legacy "feather" state back to "balanced" so hardware WebGL2 & Liquid Glass run immediately.
+        if loaded
+            .appearance
+            .performance_mode
+            .eq_ignore_ascii_case("feather")
+        {
+            loaded.appearance.performance_mode = "balanced".into();
+            migrated = true;
         }
+
+        let store = Self {
+            path,
+            state: RwLock::new(loaded.clone()),
+            io_lock: Mutex::new(None),
+        };
+        if migrated && (store.path.exists() || tmp.exists()) {
+            let _ = store.save(loaded);
+        }
+        store
     }
 
     pub fn get(&self) -> PersistedState {

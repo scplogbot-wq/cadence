@@ -1,21 +1,28 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, ArrowUp, Music, Play, Radio, Sparkles, Trash2 } from "lucide-react";
-import { LyricsData, Track } from "../api/bridge";
+import { memo, RefObject, useEffect, useMemo, useRef, useState } from "react";
+import { ArrowDown, ArrowUp, Guitar, Music, Play, Radio, RotateCcw, Sparkles, Trash2 } from "lucide-react";
+import { ChordChartData, LyricsChordConfig, LyricsData, Track } from "../api/bridge";
 import { AudioEngine } from "../audio/AudioEngine";
 import { ArtworkImg } from "../components/ArtworkImg";
+import { ChordLyricsPane } from "../components/ChordLyricsPane";
 import { useVirtualWindow } from "../components/TrackList";
-import { formatClock, parseSyncedLyrics, providerLabel } from "../utils/format";
+import { findActiveLyricIndex, formatClock, parseSyncedLyrics, providerLabel } from "../utils/format";
 
 interface QueueViewProps {
   audio: AudioEngine;
   queue: Track[];
   currentIndex: number;
+  currentTrack: Track | null;
   history: Track[];
   proxyBase: string;
   autoRadio: boolean;
   autoRadioLoading: boolean;
   lyrics: LyricsData | null;
   lyricsLoading: boolean;
+  lyricsError?: string | null;
+  lyricsChords: LyricsChordConfig;
+  chordChart: ChordChartData | null;
+  chordLoading: boolean;
+  chordError: string | null;
   onToggleAutoRadio: () => void;
   onLoadUpNextNow: () => void;
   onSeek: (seconds: number) => void;
@@ -24,18 +31,28 @@ interface QueueViewProps {
   onRemoveQueueItem: (index: number) => void;
   onClearQueue: () => void;
   onPlayHistoryTrack: (track: Track) => void;
+  onRetryLyrics?: () => void;
+  onChangeLyricsChords: (next: LyricsChordConfig) => void;
+  onSelectChordVersion: (url: string) => void;
+  onSearchCustomChordChart: (query: string) => void;
 }
 
-export function QueueView({
+export const QueueView = memo(function QueueView({
   audio,
   queue,
   currentIndex,
+  currentTrack,
   history,
   proxyBase: _proxyBase,
   autoRadio,
   autoRadioLoading,
   lyrics,
   lyricsLoading,
+  lyricsError = null,
+  lyricsChords,
+  chordChart,
+  chordLoading,
+  chordError,
   onToggleAutoRadio,
   onLoadUpNextNow,
   onSeek,
@@ -44,14 +61,49 @@ export function QueueView({
   onRemoveQueueItem,
   onClearQueue,
   onPlayHistoryTrack,
+  onRetryLyrics,
+  onChangeLyricsChords,
+  onSelectChordVersion,
+  onSearchCustomChordChart,
 }: QueueViewProps) {
   const [tab, setTab] = useState<"upnext" | "lyrics" | "history">("upnext");
   const [activeLyricIdx, setActiveLyricIdx] = useState(-1);
-  const activeLyricRef = useRef<HTMLButtonElement | null>(null);
+  const activeLyricRef = useRef<HTMLElement | null>(null);
+  const lyricsPanelRef = useRef<HTMLDivElement | null>(null);
+  const userScrolledUntilRef = useRef(0);
+  const programmaticScrollUntilRef = useRef(0);
   const queueListRef = useRef<HTMLDivElement | null>(null);
   const queueWindow = useVirtualWindow(queueListRef, tab === "upnext" ? queue.length : 0);
 
   const syncedLines = useMemo(() => parseSyncedLyrics(lyrics?.syncedLyrics), [lyrics?.syncedLyrics]);
+
+  useEffect(() => {
+    userScrolledUntilRef.current = 0;
+  }, [currentTrack?.id]);
+
+  // Pause auto-scroll for 3.5s whenever user manually scrolls inside the Lyrics tab
+  useEffect(() => {
+    if (tab !== "lyrics") return;
+    const scroller =
+      (lyricsPanelRef.current?.closest(".scroll-region") as HTMLElement | null) ??
+      lyricsPanelRef.current;
+    if (!scroller) return;
+    const markUserScroll = () => {
+      userScrolledUntilRef.current = performance.now() + 3500;
+    };
+    const onScroll = () => {
+      if (performance.now() < programmaticScrollUntilRef.current) return;
+      markUserScroll();
+    };
+    scroller.addEventListener("wheel", markUserScroll, { passive: true });
+    scroller.addEventListener("touchstart", markUserScroll, { passive: true });
+    scroller.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      scroller.removeEventListener("wheel", markUserScroll);
+      scroller.removeEventListener("touchstart", markUserScroll);
+      scroller.removeEventListener("scroll", onScroll);
+    };
+  }, [tab]);
 
   useEffect(() => {
     if (tab !== "lyrics") return;
@@ -60,12 +112,7 @@ export function QueueView({
         setActiveLyricIdx((prev) => (prev === -1 ? prev : -1));
         return;
       }
-      const t = audio.getCurrentTime();
-      let active = 0;
-      for (let i = 0; i < syncedLines.length; i++) {
-        if (syncedLines[i].timeSec <= t + 0.15) active = i;
-        else break;
-      }
+      const active = findActiveLyricIndex(syncedLines, audio.getCurrentTime());
       setActiveLyricIdx((prev) => (prev === active ? prev : active));
     };
     syncLyric();
@@ -73,8 +120,11 @@ export function QueueView({
   }, [audio, tab, syncedLines]);
 
   useEffect(() => {
-    if (tab === "lyrics" && activeLyricIdx >= 0) {
-      activeLyricRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+    if (tab !== "lyrics" || activeLyricIdx < 0) return;
+    if (performance.now() < userScrolledUntilRef.current) return;
+    if (activeLyricRef.current) {
+      programmaticScrollUntilRef.current = performance.now() + 550;
+      activeLyricRef.current.scrollIntoView({ behavior: "smooth", block: "center" });
     }
   }, [tab, activeLyricIdx]);
 
@@ -241,8 +291,47 @@ export function QueueView({
       )}
 
       {tab === "lyrics" && (
-        <div className="glass-raised" style={{ padding: 24 }}>
-          {lyricsLoading ? (
+        <div ref={lyricsPanelRef} className="glass-raised" style={{ padding: 24 }}>
+          <div className="queue-lyrics-bar">
+            <div style={{ fontSize: 12.5, color: "var(--ink-muted)", fontWeight: 600 }}>
+              {currentTrack
+                ? `${currentTrack.title} — ${currentTrack.artist}`
+                : "Play any song to load lyrics and chords"}
+            </div>
+            <button
+              type="button"
+              className={`pill-btn ${lyricsChords.enabled ? "pill-btn--accent" : ""}`}
+              style={{ minHeight: 32, padding: "5px 12px", fontSize: 12 }}
+              onClick={() =>
+                onChangeLyricsChords({ ...lyricsChords, enabled: !lyricsChords.enabled })
+              }
+            >
+              <Guitar size={13} />
+              <span>Chord Mode {lyricsChords.enabled ? "On" : "Off"}</span>
+            </button>
+          </div>
+
+          {lyricsChords.enabled && currentTrack && currentTrack.provider !== "radio" ? (
+            <ChordLyricsPane
+              variant="panel"
+              trackId={currentTrack.id}
+              trackTitle={currentTrack.title}
+              trackArtist={currentTrack.artist}
+              config={lyricsChords}
+              chordChart={chordChart}
+              chordLoading={chordLoading}
+              chordError={chordError}
+              lyrics={lyrics}
+              lyricsLoading={lyricsLoading}
+              syncedLines={syncedLines}
+              activeLyricIdx={activeLyricIdx}
+              activeLyricRef={activeLyricRef}
+              onSeek={onSeek}
+              onChangeConfig={onChangeLyricsChords}
+              onSelectVersion={onSelectChordVersion}
+              onSearchCustomChart={onSearchCustomChordChart}
+            />
+          ) : lyricsLoading ? (
             <div style={{ color: "var(--ink-muted)", textAlign: "center", padding: 24 }}>
               Fetching lyrics from LRCLIB...
             </div>
@@ -257,7 +346,7 @@ export function QueueView({
                 return (
                   <button
                     key={`${line.timeSec}-${i}`}
-                    ref={isActive ? activeLyricRef : undefined}
+                    ref={isActive ? (activeLyricRef as RefObject<HTMLButtonElement | null>) : undefined}
                     type="button"
                     onClick={() => onSeek(line.timeSec)}
                     style={{
@@ -291,6 +380,20 @@ export function QueueView({
             >
               {lyrics.plainLyrics}
             </pre>
+          ) : lyricsError ? (
+            <div style={{ textAlign: "center", padding: 24, color: "var(--ink-muted)" }}>
+              <div style={{ marginBottom: 12 }}>Could not load lyrics: {lyricsError}</div>
+              {onRetryLyrics && (
+                <button
+                  type="button"
+                  className="pill-btn pill-btn--accent"
+                  onClick={onRetryLyrics}
+                >
+                  <RotateCcw size={13} />
+                  <span>Retry Lyrics</span>
+                </button>
+              )}
+            </div>
           ) : (
             <div style={{ textAlign: "center", padding: 24, color: "var(--ink-muted)" }}>
               {currentIndex >= 0
@@ -358,4 +461,4 @@ export function QueueView({
       )}
     </div>
   );
-}
+});

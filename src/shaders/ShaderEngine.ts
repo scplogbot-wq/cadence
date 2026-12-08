@@ -1,127 +1,10 @@
 import vertSrc from "./glsl/quad.vert?raw";
-import silkFoldsSrc from "./glsl/silk-folds.frag?raw";
-import liquidGlassSrc from "./glsl/liquid-glass.frag?raw";
 import { RgbTriple } from "../themes/themes";
 import { AudioAnalysisFrame } from "../audio/AudioEngine";
+import { SHADER_PRESETS } from "./presets";
 
-export type PerformanceMode = "eco" | "balanced" | "ultra";
-
-export interface ShaderPreset {
-  id: string;
-  name: string;
-  description: string;
-  category: "glass" | "organic" | "optical" | "audio";
-  loadSource: () => Promise<string>;
-}
-
-// Keep the two primary default shaders instant-ready; lazy-load the other 12 on demand to shrink startup RAM
-export const SHADER_PRESETS: ShaderPreset[] = [
-  {
-    id: "liquid-glass",
-    name: "Liquid Glass",
-    description: "Refractive meniscus droplets with dual-edge optical specular catchlight",
-    category: "glass",
-    loadSource: async () => liquidGlassSrc,
-  },
-  {
-    id: "silk-folds",
-    name: "Silk Folds",
-    description: "Domain-warped liquid satin folds breathing on bass swells",
-    category: "organic",
-    loadSource: async () => silkFoldsSrc,
-  },
-  {
-    id: "velvet-bokeh",
-    name: "Velvet Bokeh",
-    description: "Depth-layered studio glass bokeh orbs pulsing to live FFT slices",
-    category: "glass",
-    loadSource: () => import("./glsl/velvet-bokeh.frag?raw").then((m) => m.default),
-  },
-  {
-    id: "fluted-glass",
-    name: "Fluted Glass",
-    description: "Reeded architectural glass refracting moving color columns",
-    category: "glass",
-    loadSource: () => import("./glsl/fluted-glass.frag?raw").then((m) => m.default),
-  },
-  {
-    id: "water-caustics",
-    name: "Water Caustics",
-    description: "Dual-layer refractive caustic lattice pulsing on beats",
-    category: "optical",
-    loadSource: () => import("./glsl/water-caustics.frag?raw").then((m) => m.default),
-  },
-  {
-    id: "aurora-curtains",
-    name: "Aurora Curtains",
-    description: "S-curve northern light curtains shimmering to treble detail",
-    category: "organic",
-    loadSource: () => import("./glsl/aurora-curtains.frag?raw").then((m) => m.default),
-  },
-  {
-    id: "prism-dispersion",
-    name: "Prism Dispersion",
-    description: "Spectral chromatic dispersion bands refracting across the deck",
-    category: "optical",
-    loadSource: () => import("./glsl/prism-dispersion.frag?raw").then((m) => m.default),
-  },
-  {
-    id: "gradient-mesh",
-    name: "Gradient Mesh",
-    description: "Organic 5-node fluid color mesh with filmic anti-band dithering",
-    category: "organic",
-    loadSource: () => import("./glsl/gradient-mesh.frag?raw").then((m) => m.default),
-  },
-  {
-    id: "grain-gradient",
-    name: "Grain Gradient",
-    description: "Luminous slow-breathing studio washes with 35mm analog grain",
-    category: "organic",
-    loadSource: () => import("./glsl/grain-gradient.frag?raw").then((m) => m.default),
-  },
-  {
-    id: "orb-sphere",
-    name: "Resonant Orb",
-    description: "Raymarched translucent SDF sphere with audio-modulated Fresnel rim",
-    category: "optical",
-    loadSource: () => import("./glsl/orb-sphere.frag?raw").then((m) => m.default),
-  },
-  {
-    id: "painterly-horizon",
-    name: "Painterly Horizon",
-    description: "Layered atmospheric ridges shifting luminance with track energy",
-    category: "organic",
-    loadSource: () => import("./glsl/painterly-horizon.frag?raw").then((m) => m.default),
-  },
-  {
-    id: "ridgeline-waves",
-    name: "Harmonic Ridgelines",
-    description: "Stacked studio spectrum ridgelines driven live by 64 FFT bins",
-    category: "audio",
-    loadSource: () => import("./glsl/ridgeline-waves.frag?raw").then((m) => m.default),
-  },
-  {
-    id: "film-light-leak",
-    name: "Film Light Leak",
-    description: "Warm optical lens flares and soft bokeh discs drifting smoothly",
-    category: "optical",
-    loadSource: () => import("./glsl/film-light-leak.frag?raw").then((m) => m.default),
-  },
-  {
-    id: "cymatics-halo",
-    name: "Cymatics Halo",
-    description: "Chladni radial standing-wave interference tuned to harmonics",
-    category: "audio",
-    loadSource: () => import("./glsl/cymatics-halo.frag?raw").then((m) => m.default),
-  },
-  {
-    id: "event-horizon",
-    name: "Event Horizon",
-    description: "Interstellar gravitational lensing accretion disc & relativistic photon ring",
-    category: "optical",
-    loadSource: () => import("./glsl/event-horizon.frag?raw").then((m) => m.default),
-  },
-];
+export { SHADER_PRESETS } from "./presets";
+export type { PerformanceMode, ShaderPreset } from "./presets";
 
 interface UniformMap {
   uTime: WebGLUniformLocation | null;
@@ -140,6 +23,10 @@ interface UniformMap {
   uColor2: WebGLUniformLocation | null;
   uColor3: WebGLUniformLocation | null;
   uFftTex: WebGLUniformLocation | null;
+  uArtTex: WebGLUniformLocation | null;
+  uPrevArtTex: WebGLUniformLocation | null;
+  uArtMix: WebGLUniformLocation | null;
+  uHasArt: WebGLUniformLocation | null;
 }
 
 interface CompiledProgram {
@@ -149,19 +36,23 @@ interface CompiledProgram {
 }
 
 const MAX_CACHED_PROGRAMS = 2;
+const ART_TEX_DIM = 64;
 
 export class ShaderEngine {
   private canvas: HTMLCanvasElement;
   private gl: WebGL2RenderingContext | null = null;
   private programs = new Map<string, CompiledProgram>();
-  private sourceCache = new Map<string, string>([
-    ["liquid-glass", liquidGlassSrc],
-    ["silk-folds", silkFoldsSrc],
-  ]);
+  private sourceCache = new Map<string, string>();
   private loadingIds = new Set<string>();
   private failedIds = new Set<string>();
   private vao: WebGLVertexArrayObject | null = null;
   private fftTex: WebGLTexture | null = null;
+  private artTex: WebGLTexture | null = null;
+  private prevArtTex: WebGLTexture | null = null;
+  private hasArt = false;
+  private artMix = 1.0;
+  private artPresence = 0.0;
+  private lastArtKey = "";
   private fftClearedOnGpu = true;
   private contextLost = false;
   private backbufferSuspended = false;
@@ -207,6 +98,9 @@ export class ShaderEngine {
   private lastSentCalm = -1;
   private lastSentPolarity = -1;
   private colorsUniformDirty = true;
+  private slowFrameStreak = 0;
+  private fastFrameStreak = 0;
+  private adaptiveScale = 1.0;
   private onDirty?: () => void;
 
   private fallbackHandler?: () => void;
@@ -223,6 +117,11 @@ export class ShaderEngine {
       this.boundProgramId = "";
       this.vao = null;
       this.fftTex = null;
+      this.artTex = null;
+      this.prevArtTex = null;
+      this.hasArt = false;
+      this.artPresence = 0;
+      this.lastArtKey = "";
     };
     this.handleContextRestored = () => {
       if (this.disposed) return;
@@ -268,6 +167,26 @@ export class ShaderEngine {
     const empty = new Uint8Array(64);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 64, 1, 0, gl.RED, gl.UNSIGNED_BYTE, empty);
     this.fftTex = tex;
+
+    const makeArtTex = (): WebGLTexture | null => {
+      const t = gl.createTexture();
+      if (!t) return null;
+      gl.bindTexture(gl.TEXTURE_2D, t);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      const blank = new Uint8Array([16, 16, 20, 255]);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, blank);
+      return t;
+    };
+    this.artTex = makeArtTex();
+    this.prevArtTex = makeArtTex();
+    this.hasArt = false;
+    this.artMix = 1.0;
+    this.artPresence = 0.0;
+    this.lastArtKey = "";
+
     this.fftClearedOnGpu = true;
     this.colorsUniformDirty = true;
     this.dirty = true;
@@ -300,9 +219,12 @@ export class ShaderEngine {
   }
 
   private ensureSourceLoaded(id: string): void {
-    if (this.sourceCache.has(id) || this.loadingIds.has(id)) return;
+    if (this.sourceCache.has(id) || this.loadingIds.has(id) || this.failedIds.has(id)) return;
     const preset = SHADER_PRESETS.find((p) => p.id === id);
-    if (!preset) return;
+    if (!preset) {
+      this.failedIds.add(id);
+      return;
+    }
     this.loadingIds.add(id);
     preset
       .loadSource()
@@ -313,7 +235,12 @@ export class ShaderEngine {
         this.onDirty?.();
       })
       .catch((err) => {
+        this.failedIds.add(id);
         console.error(`Shader load error (${id}):`, err);
+        if (!this.disposed) {
+          this.dirty = true;
+          this.onDirty?.();
+        }
       })
       .finally(() => {
         this.loadingIds.delete(id);
@@ -339,8 +266,7 @@ export class ShaderEngine {
     const src = this.sourceCache.get(id);
     if (!src) {
       this.ensureSourceLoaded(id);
-      // Render last ready shader seamlessly while async chunk loads (<1ms)
-      return this.programs.get(this.lastDrawnId) ?? this.getOrCompileProgram("liquid-glass");
+      return this.programs.get(this.lastDrawnId) ?? null;
     }
 
     const gl = this.gl;
@@ -390,6 +316,10 @@ export class ShaderEngine {
           uColor2: gl.getUniformLocation(program, "uColor2"),
           uColor3: gl.getUniformLocation(program, "uColor3"),
           uFftTex: gl.getUniformLocation(program, "uFftTex"),
+          uArtTex: gl.getUniformLocation(program, "uArtTex"),
+          uPrevArtTex: gl.getUniformLocation(program, "uPrevArtTex"),
+          uArtMix: gl.getUniformLocation(program, "uArtMix"),
+          uHasArt: gl.getUniformLocation(program, "uHasArt"),
         },
       };
       this.programs.set(id, compiled);
@@ -404,15 +334,73 @@ export class ShaderEngine {
     }
   }
 
+  private getActiveFillScale(): number {
+    const preset = SHADER_PRESETS.find((p) => p.id === this.activeId);
+    return preset?.fillScale ?? 1.0;
+  }
+
   setActiveShader(id: string): void {
     const resolved = SHADER_PRESETS.some((p) => p.id === id) ? id : SHADER_PRESETS[0].id;
-    if (this.activeId !== resolved) {
-      this.activeId = resolved;
-      this.ensureSourceLoaded(resolved);
+    const changed = this.activeId !== resolved;
+    this.activeId = resolved;
+    this.ensureSourceLoaded(resolved);
+    if (changed) {
+      if (this.lastResizeArgs) {
+        const [w, h, s] = this.lastResizeArgs;
+        this.resize(w, h, s);
+      }
       this.dirty = true;
       this.onDirty?.();
     }
   }
+
+  /**
+   * Uploads a compact 64x64 cover texture into the shared WebGL2 context (<16 KB VRAM)
+   * and triggers a smooth crossfade from the prior cover inside `album-mesh.frag`.
+   */
+  setArtworkSource(source: TexImageSource | null, key = ""): void {
+    const gl = this.gl;
+    if (!gl || this.contextLost) return;
+    if (!source) {
+      if (this.hasArt) {
+        this.hasArt = false;
+        this.lastArtKey = "";
+        this.dirty = true;
+        this.onDirty?.();
+      }
+      return;
+    }
+    if (key && key === this.lastArtKey && this.hasArt) return;
+    if (!this.artTex || !this.prevArtTex) return;
+
+    // Swap texture handles so previous artwork becomes uPrevArtTex with zero GPU copy
+    const oldCurrent = this.artTex;
+    this.artTex = this.prevArtTex;
+    this.prevArtTex = oldCurrent;
+
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.artTex);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 1);
+    try {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+    } catch {
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+      return;
+    }
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, this.prevArtTex);
+
+    const hadArt = this.hasArt;
+    this.hasArt = true;
+    this.lastArtKey = key;
+    this.artMix = hadArt ? 0.0 : 1.0;
+    this.dirty = true;
+    this.onDirty?.();
+  }
+
+  static readonly ART_TEX_SIZE = ART_TEX_DIM;
 
   setColors(colors: [RgbTriple, RgbTriple, RgbTriple, RgbTriple], polarity: "dark" | "light"): void {
     this.targetColors = colors;
@@ -438,6 +426,9 @@ export class ShaderEngine {
   isTransitioning(): boolean {
     if (Math.abs(this.targetCalm - this.currentCalm) > 0.004) return true;
     if (Math.abs(this.targetPolarity - this.currentPolarity) > 0.004) return true;
+    if (this.artMix < 0.996) return true;
+    const targetArtPresence = this.hasArt ? 1.0 : 0.0;
+    if (Math.abs(targetArtPresence - this.artPresence) > 0.004) return true;
     for (let i = 0; i < 4; i++) {
       const c = this.currentColors[i];
       const t = this.targetColors[i];
@@ -455,7 +446,8 @@ export class ShaderEngine {
   resize(widthCss: number, heightCss: number, scaleFactor = 0.78): void {
     this.lastResizeArgs = [widthCss, heightCss, scaleFactor];
     if (!this.gl || this.contextLost || this.backbufferSuspended) return;
-    const dpr = Math.min(window.devicePixelRatio || 1, 1.5) * scaleFactor;
+    const fill = this.getActiveFillScale();
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5) * scaleFactor * fill * this.adaptiveScale;
     const w = Math.max(2, Math.round(widthCss * dpr));
     const h = Math.max(2, Math.round(heightCss * dpr));
     if (this.canvas.width !== w || this.canvas.height !== h) {
@@ -493,7 +485,8 @@ export class ShaderEngine {
     if (!this.gl || this.contextLost) return false;
     if (this.lastResizeArgs) {
       const [w, h, s] = this.lastResizeArgs;
-      const dpr = Math.min(window.devicePixelRatio || 1, 1.5) * s;
+      const dpr =
+        Math.min(window.devicePixelRatio || 1, 1.5) * s * this.getActiveFillScale() * this.adaptiveScale;
       const pw = Math.max(2, Math.round(w * dpr));
       const ph = Math.max(2, Math.round(h * dpr));
       this.canvas.width = pw;
@@ -520,6 +513,7 @@ export class ShaderEngine {
     const compiled = this.getOrCompileProgram(this.activeId);
     if (!compiled) return;
 
+    const frameStart = performance.now();
     const clampedDt = Math.min(Math.max(dtSeconds, 0), 0.1);
     if (!staticMode) {
       this.time += clampedDt * this.speed;
@@ -549,12 +543,28 @@ export class ShaderEngine {
       this.currentMouse[1] += (this.targetMouse[1] - this.currentMouse[1]) * mouseRate;
     }
 
+    if (this.artMix < 1.0) {
+      this.artMix = staticMode ? 1.0 : Math.min(1.0, this.artMix + clampedDt * 1.45);
+    }
+    const targetArtPresence = this.hasArt ? 1.0 : 0.0;
+    if (Math.abs(targetArtPresence - this.artPresence) > 0.001) {
+      this.artPresence = staticMode
+        ? targetArtPresence
+        : this.artPresence + (targetArtPresence - this.artPresence) * Math.min(1, clampedDt * 4.5);
+    }
+
     const switchedProgram = this.boundProgramId !== compiled.id;
     if (switchedProgram) {
       gl.useProgram(compiled.program);
       gl.bindVertexArray(this.vao);
       if (compiled.uniforms.uFftTex !== null) {
         gl.uniform1i(compiled.uniforms.uFftTex, 0);
+      }
+      if (compiled.uniforms.uArtTex !== null) {
+        gl.uniform1i(compiled.uniforms.uArtTex, 1);
+      }
+      if (compiled.uniforms.uPrevArtTex !== null) {
+        gl.uniform1i(compiled.uniforms.uPrevArtTex, 2);
       }
       this.boundProgramId = compiled.id;
       this.lastResW = 0;
@@ -634,8 +644,51 @@ export class ShaderEngine {
       this.colorsUniformDirty = transitioning;
     }
 
+    if (compiled.uniforms.uArtTex !== null && this.artTex && this.prevArtTex) {
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.artTex);
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, this.prevArtTex);
+      if (compiled.uniforms.uArtMix !== null) {
+        gl.uniform1f(compiled.uniforms.uArtMix, this.artMix);
+      }
+      if (compiled.uniforms.uHasArt !== null) {
+        gl.uniform1f(compiled.uniforms.uHasArt, this.artPresence);
+      }
+    }
+
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     this.dirty = false;
+
+    // Dynamic GPU frame-time governor: smoothly downscale fill-rate on integrated GPUs when frames exceed 12ms
+    if (!staticMode) {
+      const elapsed = performance.now() - frameStart;
+      if (elapsed > 12) {
+        this.fastFrameStreak = 0;
+        this.slowFrameStreak += 1;
+        if (this.slowFrameStreak >= 6 && this.adaptiveScale > 0.72) {
+          this.adaptiveScale = Math.max(0.72, Number((this.adaptiveScale * 0.84).toFixed(2)));
+          this.slowFrameStreak = 0;
+          if (this.lastResizeArgs) {
+            const [w, h, s] = this.lastResizeArgs;
+            this.resize(w, h, s);
+          }
+        }
+      } else if (elapsed < 5 && this.adaptiveScale < 1.0) {
+        this.slowFrameStreak = 0;
+        this.fastFrameStreak += 1;
+        if (this.fastFrameStreak >= 120) {
+          this.adaptiveScale = 1.0;
+          this.fastFrameStreak = 0;
+          if (this.lastResizeArgs) {
+            const [w, h, s] = this.lastResizeArgs;
+            this.resize(w, h, s);
+          }
+        }
+      } else {
+        this.slowFrameStreak = 0;
+      }
+    }
   }
 
   dispose(): void {
@@ -647,6 +700,8 @@ export class ShaderEngine {
     this.programs.forEach((p) => gl.deleteProgram(p.program));
     this.programs.clear();
     if (this.fftTex) gl.deleteTexture(this.fftTex);
+    if (this.artTex) gl.deleteTexture(this.artTex);
+    if (this.prevArtTex) gl.deleteTexture(this.prevArtTex);
     if (this.vao) gl.deleteVertexArray(this.vao);
     this.gl = null;
   }

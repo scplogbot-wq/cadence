@@ -78,7 +78,8 @@ async fn import_via_api_token(
         while let Some(page) = next_page {
             if let Some(items) = page.get("items").and_then(|v| v.as_array()) {
                 for row in items {
-                    if let Some(t) = row.get("track").and_then(|tr| parse_api_track(tr, "")) {
+                    let next_idx = tracks.len();
+                    if let Some(t) = row.get("track").and_then(|tr| parse_api_track(tr, "", next_idx)) {
                         tracks.push(t);
                     }
                 }
@@ -118,7 +119,7 @@ async fn import_via_api_token(
     Err("Spotify API fallback required".into())
 }
 
-fn parse_api_track(tr: &Value, fallback_art: &str) -> Option<Track> {
+fn parse_api_track(tr: &Value, fallback_art: &str, fallback_idx: usize) -> Option<Track> {
     let tid = tr.get("id").and_then(|v| v.as_str()).unwrap_or("");
     let title = tr.get("name").and_then(|v| v.as_str())?.trim().to_string();
     if title.is_empty() {
@@ -147,8 +148,19 @@ fn parse_api_track(tr: &Value, fallback_art: &str) -> Option<Track> {
         .to_string();
     let duration_ms = tr.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(0);
 
+    let track_id = if tid.is_empty() {
+        let slug: String = title
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .take(24)
+            .collect();
+        format!("sp-idx-{fallback_idx}-{slug}")
+    } else {
+        format!("sp-{tid}")
+    };
+
     Some(Track {
-        id: format!("sp-{}", if tid.is_empty() { &title } else { tid }),
+        id: track_id,
         title: title.clone(),
         artist: artist.clone(),
         album,

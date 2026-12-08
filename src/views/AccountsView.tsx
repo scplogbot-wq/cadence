@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useState } from "react";
+import { FormEvent, memo, useEffect, useRef, useState } from "react";
 import {
   Activity,
   ArrowDown,
@@ -58,7 +58,7 @@ const ALL_CASCADE_PROVIDERS = [
   { id: "archive", label: "Archive.org", hint: "Open-access live concerts & recordings" },
 ];
 
-export function AccountsView({
+export const AccountsView = memo(function AccountsView({
   accounts,
   proxyBase,
   currentTrackId,
@@ -99,8 +99,13 @@ export function AccountsView({
   const [health, setHealth] = useState<ProviderHealth[]>([]);
   const [healthLoading, setHealthLoading] = useState(false);
 
+  const lastAccountsJsonRef = useRef<string>(JSON.stringify(accounts));
   useEffect(() => {
-    setDraft(accounts);
+    const serialized = JSON.stringify(accounts);
+    if (serialized !== lastAccountsJsonRef.current) {
+      lastAccountsJsonRef.current = serialized;
+      setDraft(accounts);
+    }
   }, [accounts]);
 
   const saveDraft = (override?: LinkedAccounts, message = "Saved source settings") => {
@@ -156,6 +161,12 @@ export function AccountsView({
     }
   };
 
+  const handleOpenAuth = (service: "soundcloud" | "spotify" | "youtube" | "jamendo") => {
+    void openAuthWindow(service).catch((err) => {
+      onToast(err instanceof Error ? err.message : String(err));
+    });
+  };
+
   const handleImportSpotify = async (e: FormEvent) => {
     e.preventDefault();
     if (!spotifyUrl.trim() || spotifyBusy) return;
@@ -163,6 +174,16 @@ export function AccountsView({
     try {
       const ok = await onImportUrl(spotifyUrl.trim());
       if (ok) setSpotifyUrl("");
+    } finally {
+      setSpotifyBusy(false);
+    }
+  };
+
+  const handleQuickImportSpotify = async (url: string) => {
+    if (spotifyBusy) return;
+    setSpotifyBusy(true);
+    try {
+      await onImportUrl(url);
     } finally {
       setSpotifyBusy(false);
     }
@@ -191,12 +212,13 @@ export function AccountsView({
     : ALL_CASCADE_PROVIDERS.map((p) => p.id);
 
   const toggleProvider = (id: string) => {
-    const disabled = new Set(draft.disabledProviders);
-    if (disabled.has(id)) disabled.delete(id);
-    else disabled.add(id);
+    const low = id.toLowerCase();
+    const disabled = new Set(draft.disabledProviders.map((d) => d.toLowerCase()));
+    if (disabled.has(low)) disabled.delete(low);
+    else disabled.add(low);
     const next = { ...draft, disabledProviders: [...disabled] };
     setDraft(next);
-    onUpdateAccounts(next);
+    void onUpdateAccounts(next);
   };
 
   const moveProvider = (index: number, delta: number) => {
@@ -207,7 +229,7 @@ export function AccountsView({
     copy.splice(target, 0, item);
     const next = { ...draft, providerOrder: copy };
     setDraft(next);
-    onUpdateAccounts(next);
+    void onUpdateAccounts(next);
   };
 
   return (
@@ -313,7 +335,7 @@ export function AccountsView({
               <button
                 type="button"
                 className="pill-btn pill-btn--ghost"
-                onClick={() => void openAuthWindow("soundcloud")}
+                onClick={() => handleOpenAuth("soundcloud")}
               >
                 <ExternalLink size={14} />
                 <span>Sign in to SoundCloud</span>
@@ -552,7 +574,7 @@ export function AccountsView({
               <button
                 type="button"
                 className="pill-btn pill-btn--ghost"
-                onClick={() => void openAuthWindow("spotify")}
+                onClick={() => handleOpenAuth("spotify")}
               >
                 <ExternalLink size={14} />
                 <span>Open Spotify</span>
@@ -583,7 +605,8 @@ export function AccountsView({
                 type="button"
                 className="pill-btn"
                 style={{ minHeight: 30, padding: "5px 12px", fontSize: 12 }}
-                onClick={() => void onImportUrl("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M")}
+                disabled={spotifyBusy}
+                onClick={() => void handleQuickImportSpotify("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M")}
               >
                 Import Today's Top Hits
               </button>
@@ -591,7 +614,8 @@ export function AccountsView({
                 type="button"
                 className="pill-btn"
                 style={{ minHeight: 30, padding: "5px 12px", fontSize: 12 }}
-                onClick={() => void onImportUrl("https://open.spotify.com/album/4m2880jivSbbyEGAKfITCa")}
+                disabled={spotifyBusy}
+                onClick={() => void handleQuickImportSpotify("https://open.spotify.com/album/4m2880jivSbbyEGAKfITCa")}
               >
                 Import Daft Punk · Random Access Memories
               </button>
@@ -673,7 +697,7 @@ export function AccountsView({
             <button
               type="button"
               className="pill-btn pill-btn--ghost"
-              onClick={() => void openAuthWindow("youtube")}
+              onClick={() => handleOpenAuth("youtube")}
             >
               <ExternalLink size={14} />
               <span>Open YouTube Music</span>
@@ -744,7 +768,9 @@ export function AccountsView({
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
               {order.map((id, idx) => {
                 const meta = ALL_CASCADE_PROVIDERS.find((p) => p.id === id);
-                const enabled = !draft.disabledProviders.includes(id);
+                const enabled = !draft.disabledProviders.some(
+                  (d) => d.toLowerCase() === id.toLowerCase(),
+                );
                 return (
                   <div
                     key={id}
@@ -867,7 +893,7 @@ export function AccountsView({
               <button
                 type="button"
                 className="pill-btn pill-btn--ghost"
-                onClick={() => void openAuthWindow("jamendo")}
+                onClick={() => handleOpenAuth("jamendo")}
               >
                 <ExternalLink size={14} />
                 <span>Get Free Key</span>
@@ -901,4 +927,4 @@ export function AccountsView({
       )}
     </div>
   );
-}
+});

@@ -103,11 +103,10 @@ pub async fn resolve_audio_stream(
     client: &Client,
     audio_url: &str,
 ) -> Result<ResolvedStream, String> {
-    if !audio_url.starts_with("http") {
-        return Err("Invalid Jamendo URL".into());
-    }
+    crate::stream_proxy::validate_public_http_url(audio_url)?;
     let resp = client
         .get(audio_url)
+        .timeout(std::time::Duration::from_secs(8))
         .header("User-Agent", "Cadence/1.0")
         .header("Range", "bytes=0-1")
         .send()
@@ -118,8 +117,9 @@ pub async fn resolve_audio_stream(
         return Err(format!("Jamendo HTTP {code}"));
     }
     let final_url = resp.url().to_string();
+    crate::stream_proxy::validate_public_http_url(&final_url)?;
     if code == 206 {
-        let _ = resp.bytes().await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), resp.bytes()).await;
     }
     Ok(ResolvedStream {
         url: final_url,
@@ -132,5 +132,6 @@ pub async fn resolve_audio_stream(
         auth_header: None,
         provider: ProviderKind::Jamendo,
         cached_at_epoch: epoch_now(),
+        warmed_head: None,
     })
 }

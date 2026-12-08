@@ -50,6 +50,8 @@ interface TransportDockProps {
   onOpenQueue: () => void;
   sleepRemainingSec: number | null;
   onCycleSleepTimer: () => void;
+  /** Pause 4Hz timeupdate DOM paints while hidden behind FullscreenStage. */
+  suspended?: boolean;
 }
 
 export const TransportDock = memo(function TransportDock({
@@ -80,6 +82,7 @@ export const TransportDock = memo(function TransportDock({
   onOpenQueue,
   sleepRemainingSec,
   onCycleSleepTimer,
+  suspended = false,
 }: TransportDockProps) {
   const scrubRef = useRef<HTMLDivElement | null>(null);
   const scrubFillRef = useRef<HTMLDivElement | null>(null);
@@ -124,6 +127,7 @@ export const TransportDock = memo(function TransportDock({
   };
 
   useEffect(() => {
+    if (suspended) return;
     lastWholeSecRef.current = -1;
     paintProgress(audio.getCurrentTime(), dragPctRef.current, true);
     return audio.subscribeTime(() => {
@@ -131,7 +135,7 @@ export const TransportDock = memo(function TransportDock({
         paintProgress(audio.getCurrentTime(), null);
       }
     });
-  }, [audio, totalSec, currentTrack?.id]);
+  }, [audio, totalSec, currentTrack?.id, suspended]);
 
   useEffect(() => {
     if (!volDraggingRef.current) {

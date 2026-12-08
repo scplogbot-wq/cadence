@@ -1,24 +1,24 @@
-# Cadence website
+# Cadence 1.2 Website
 
-A standalone static landing page in `website/`, separate from the desktop app frontend.
+Standalone static landing and download page for Cadence (`player/website/`).
 
 ## Included
 
-- Four scrollable scenes with pointer-responsive visuals and three switchable modes (`1`–`3`).
-- A user-initiated embed of Creo's official “Flow” video. The site does not redistribute the audio.
-- The supplied installer, `downloads/Cadence-1.2-Setup.exe`.
-- Local Figtree and JetBrains Mono fonts.
+- Direct Windows installer download: `downloads/Cadence-1.2-Setup.exe` (`4,373,235` bytes / `4.17 MiB`, version `1.2.2`, SHA-256 `8F6A528A1A29E34BF8E215025EA7CEDB96B0D218AB6E613CC4F33AD1F142DAF9`).
+- Interactive Cadence app preview (track switching, pointer-captured 10-band equalizer sliders, studio presets, and world swatch preview).
+- Multi-source audio routing diagram with local full-colour SVG marks (`assets/icons/`).
+- Self-hosted `Figtree` and `JetBrains Mono` variable WOFF2 fonts (`fonts/`).
 
-## Deploy without GitHub Pages
-
-Deploy this directory directly with Vercel's CLI. Sign in to Vercel once, then run from this folder:
+## Preview locally
 
 ```powershell
-npx vercel deploy --prod
+cd player/website
+npx serve .
 ```
 
-When prompted, create a new Vercel project and keep this folder as the project root. This uploads the static site directly; it does not need a GitHub integration. Vercel will return a public `*.vercel.app` URL. The local download link works from that URL as well.
+## Deploy
 
-## Installer provenance
-
-The supplied file's local filename is `Cadence-1.2-Setup.exe` (4,157,188 bytes; SHA-256 `77C802252945E921A9BC6677D9F13CAFF02D88AD14946771DDFFA9A3EC7F54A9`). Its Windows metadata reports product/file version `2.0.0`; the requested filename is preserved.
+```powershell
+cd player/website
+npx vercel deploy --prod
+```

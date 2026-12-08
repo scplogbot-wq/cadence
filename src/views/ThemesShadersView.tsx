@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import {
   Activity,
   Check,
@@ -25,7 +25,7 @@ import {
   ShaderConfig,
   UiDensity,
 } from "../api/bridge";
-import { SHADER_PRESETS } from "../shaders/ShaderEngine";
+import { SHADER_PRESETS } from "../shaders/presets";
 import {
   CURATED_ACCENT_CHIPS,
   getAllThemes,
@@ -53,12 +53,12 @@ const MATERIALS: Array<{ id: MaterialStyle; name: string; hint: string }> = [
 ];
 
 const PERF_MODES: Array<{ id: PerformanceMode; label: string; detail: string }> = [
-  { id: "eco", label: "Eco", detail: "30 fps · lowest GPU & RAM" },
+  { id: "eco", label: "Eco", detail: "30 fps · low GPU & RAM" },
   { id: "balanced", label: "Balanced", detail: "Adaptive 36–60 fps" },
   { id: "ultra", label: "Ultra", detail: "60 fps · native crispness" },
 ];
 
-export function ThemesShadersView({
+export const ThemesShadersView = memo(function ThemesShadersView({
   activeThemeId,
   shader,
   appearance,
@@ -663,7 +663,7 @@ export function ThemesShadersView({
                 key={preset.id}
                 type="button"
                 className={`theme-card ${active ? "theme-card--active" : ""}`}
-                onClick={() => onChangeShader({ ...shader, id: preset.id })}
+                onClick={() => onChangeShader({ ...shader, id: preset.id, paused: false })}
               >
                 <div
                   style={{
@@ -697,4 +697,4 @@ export function ThemesShadersView({
       </section>
     </div>
   );
-}
+});

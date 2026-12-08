@@ -138,11 +138,10 @@ pub async fn resolve_audio_stream(
     client: &Client,
     stream_url: &str,
 ) -> Result<ResolvedStream, String> {
-    if !stream_url.starts_with("http") {
-        return Err("Invalid radio stream URL".into());
-    }
+    crate::stream_proxy::validate_public_http_url(stream_url)?;
     let resp = client
         .get(stream_url)
+        .timeout(std::time::Duration::from_secs(8))
         .header("User-Agent", "Cadence/1.0")
         .send()
         .await
@@ -150,6 +149,8 @@ pub async fn resolve_audio_stream(
     if !resp.status().is_success() {
         return Err(format!("Radio station HTTP {}", resp.status().as_u16()));
     }
+    let final_url = resp.url().to_string();
+    crate::stream_proxy::validate_public_http_url(&final_url)?;
     let ct = resp
         .headers()
         .get("content-type")
@@ -160,11 +161,13 @@ pub async fn resolve_audio_stream(
         .unwrap_or("audio/mpeg")
         .trim()
         .to_string();
+    drop(resp);
     let is_hls = ct.to_ascii_lowercase().contains("mpegurl")
-        || stream_url.to_ascii_lowercase().contains(".m3u8");
+        || stream_url.to_ascii_lowercase().contains(".m3u8")
+        || final_url.to_ascii_lowercase().contains(".m3u8");
 
     Ok(ResolvedStream {
-        url: resp.url().to_string(),
+        url: final_url,
         mime_type: ct,
         bitrate: 128_000,
         is_hls,
@@ -174,5 +177,6 @@ pub async fn resolve_audio_stream(
         auth_header: None,
         provider: ProviderKind::Radio,
         cached_at_epoch: epoch_now(),
+        warmed_head: None,
     })
 }

@@ -32,10 +32,16 @@ fn enc_segment(seg: &str) -> String {
     url::form_urlencoded::byte_serialize(seg.as_bytes()).collect()
 }
 
-async fn api_get(client: &Client, path: &str, token: Option<&str>) -> Result<Value, (u16, String)> {
+async fn api_get_timeout(
+    client: &Client,
+    path: &str,
+    token: Option<&str>,
+    timeout_secs: u64,
+) -> Result<Value, (u16, String)> {
     let url = format!("{API_BASE}{path}");
     let mut req = client
         .get(&url)
+        .timeout(std::time::Duration::from_secs(timeout_secs))
         .header(header::ACCEPT, "application/json")
         .header(header::USER_AGENT, "Cadence/1.0");
 
@@ -62,6 +68,10 @@ async fn api_get(client: &Client, path: &str, token: Option<&str>) -> Result<Val
     res.json::<Value>()
         .await
         .map_err(|e| (0, format!("Invalid stats.fm JSON: {e}")))
+}
+
+async fn api_get(client: &Client, path: &str, token: Option<&str>) -> Result<Value, (u16, String)> {
+    api_get_timeout(client, path, token, 7).await
 }
 
 fn parse_track_node(node: &Value, id_prefix: &str, played_at: Option<String>, platform: Option<String>) -> Track {
@@ -218,7 +228,7 @@ pub async fn fetch_dashboard(
     let tal_path = format!("/users/{enc_uid}/top/albums?range={valid_range}&limit=20");
 
     let (cur_res, stats_res, recent_res, tt_res, ta_res, tal_res) = tokio::join!(
-        api_get(client, &cur_path, token),
+        api_get_timeout(client, &cur_path, token, 4),
         api_get(client, &stats_path, token),
         api_get(client, &recent_path, token),
         api_get(client, &tt_path, token),

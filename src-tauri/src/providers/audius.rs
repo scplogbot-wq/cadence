@@ -6,8 +6,13 @@ use tokio::sync::RwLock;
 
 use crate::models::{AudiusLibrary, ProviderKind, ResolvedStream, Track};
 
-static NODE_HOSTS: LazyLock<RwLock<Vec<String>>> = LazyLock::new(|| RwLock::new(Vec::new()));
-const FALLBACK_NODE: &str = "https://discoveryprovider.audius.co";
+static NODE_HOSTS: LazyLock<RwLock<Vec<String>>> = LazyLock::new(|| {
+    RwLock::new(vec![
+        "https://api.audius.co".to_string(),
+        "https://discoveryprovider.audius.co".to_string(),
+    ])
+});
+const FALLBACK_NODE: &str = "https://api.audius.co";
 
 fn epoch_now() -> u64 {
     SystemTime::now()
@@ -21,7 +26,7 @@ async fn pick_node(client: &Client) -> String {
         return first;
     }
     if let Ok(Ok(res)) = tokio::time::timeout(
-        std::time::Duration::from_millis(2000),
+        std::time::Duration::from_millis(3500),
         client.get("https://api.audius.co").send(),
     )
     .await
@@ -45,10 +50,6 @@ async fn pick_node(client: &Client) -> String {
     FALLBACK_NODE.to_string()
 }
 
-pub async fn warm_nodes(client: &Client) {
-    let _ = pick_node(client).await;
-}
-
 async fn rotate_dead_node(bad_node: &str) {
     let mut guard = NODE_HOSTS.write().await;
     if guard.first().map(|s| s.as_str()) == Some(bad_node) {
@@ -62,7 +63,7 @@ async fn audius_get(client: &Client, path_and_query: &str) -> Result<reqwest::Re
         let node = pick_node(client).await;
         let url = format!("{node}{path_and_query}");
         match tokio::time::timeout(
-            std::time::Duration::from_millis(2500),
+            std::time::Duration::from_millis(6500),
             client
                 .get(&url)
                 .header("Accept", "application/json")
@@ -226,7 +227,16 @@ pub async fn fetch_user_library(
     let tracks_url = format!("{node}/v1/users/{uid}/tracks?limit=40&app_name=Cadence");
     let favs_url = format!("{node}/v1/users/{uid}/favorites?limit=40&app_name=Cadence");
 
-    let (tracks_res, favs_res) = tokio::join!(client.get(&tracks_url).send(), client.get(&favs_url).send());
+    let (tracks_res, favs_res) = tokio::join!(
+        client
+            .get(&tracks_url)
+            .timeout(std::time::Duration::from_secs(6))
+            .send(),
+        client
+            .get(&favs_url)
+            .timeout(std::time::Duration::from_secs(6))
+            .send(),
+    );
 
     let tracks = if let Ok(r) = tracks_res {
         r.json::<Value>()
@@ -258,7 +268,12 @@ pub async fn fetch_user_library(
                         let c = client.clone();
                         let t_url = format!("{node}/v1/tracks/{fid}?app_name=Cadence");
                         set.spawn(async move {
-                            let tr = c.get(&t_url).send().await.ok()?;
+                            let tr = c
+                                .get(&t_url)
+                                .timeout(std::time::Duration::from_secs(6))
+                                .send()
+                                .await
+                                .ok()?;
                             let tv = tr.json::<Value>().await.ok()?;
                             let t = tv.get("data").and_then(parse_audius_track)?;
                             Some((pos, t))
@@ -295,11 +310,26 @@ pub async fn resolve_audio_stream(
     for _ in 0..2 {
         let node = pick_node(client).await;
         let url = format!("{node}/v1/tracks/{track_id}/stream?app_name=Cadence");
-        match client.get(&url).header("Range", "bytes=0-1").send().await {
+        match client
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(8))
+            .header("Range", "bytes=0-1")
+            .send()
+            .await
+        {
             Ok(probe) if probe.status().is_success() || probe.status().as_u16() == 206 => {
                 let final_url = probe.url().to_string();
+                if crate::stream_proxy::validate_public_http_url(&final_url).is_err() {
+                    last_err = "Audius stream redirected to disallowed host".into();
+                    rotate_dead_node(&node).await;
+                    continue;
+                }
                 if probe.status().as_u16() == 206 {
-                    let _ = probe.bytes().await;
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(6),
+                        probe.bytes(),
+                    )
+                    .await;
                 }
                 return Ok(ResolvedStream {
                     url: final_url,
@@ -312,6 +342,7 @@ pub async fn resolve_audio_stream(
                     auth_header: None,
                     provider: ProviderKind::Audius,
                     cached_at_epoch: epoch_now(),
+                    warmed_head: None,
                 });
             }
             Ok(probe) if probe.status().is_server_error() => {

@@ -1,0 +1,456 @@
+import { memo, useCallback, useEffect, useState } from "react";
+import {
+  Cpu,
+  Eye,
+  Gauge,
+  Guitar,
+  Link2,
+  Music,
+  Palette,
+  Radio,
+  RefreshCw,
+  Sliders,
+} from "lucide-react";
+import {
+  AppearanceConfig,
+  ChordInstrument,
+  ChordPitchMode,
+  ChordViewPreference,
+  getMemoryStats,
+  LyricsChordConfig,
+  PerformanceMode,
+  RuntimeMemoryStats,
+} from "../api/bridge";
+import type { NavSection } from "../components/SidebarRail";
+import { previewChordAudio } from "../chords/theory";
+
+interface SettingsViewProps {
+  lyricsChords: LyricsChordConfig;
+  autoRadio: boolean;
+  performanceMode: AppearanceConfig["performanceMode"];
+  onChangeLyricsChords: (next: LyricsChordConfig) => void;
+  onToggleAutoRadio: () => void;
+  onChangePerformanceMode: (mode: PerformanceMode) => void;
+  onTrimMemoryNow: () => Promise<void>;
+  onNavigate: (section: NavSection) => void;
+}
+
+const INSTRUMENTS: Array<{ id: ChordInstrument; label: string }> = [
+  { id: "guitar", label: "Guitar" },
+  { id: "piano", label: "Piano" },
+  { id: "ukulele", label: "Ukulele" },
+];
+
+const PITCH_MODES: Array<{ id: ChordPitchMode; label: string; detail: string }> = [
+  { id: "capo", label: "Capo Shapes", detail: "Easier open chords when a song uses a capo" },
+  { id: "concert", label: "Concert Pitch", detail: "Exact sounding key (best for piano or no capo)" },
+];
+
+const VIEW_MODES: Array<{ id: ChordViewPreference; label: string }> = [
+  { id: "auto", label: "Sync with Live Lyrics" },
+  { id: "sheet", label: "Full Chord Sheet" },
+];
+
+const PERF_MODES: Array<{ id: PerformanceMode; label: string }> = [
+  { id: "eco", label: "Eco" },
+  { id: "balanced", label: "Balanced" },
+  { id: "ultra", label: "Ultra" },
+];
+
+const PREVIEW_LINE_1: Array<{ chord?: string; text: string }> = [
+  { chord: "G", text: "Joy to the world, the " },
+  { chord: "D", text: "Lord is " },
+  { chord: "G", text: "come!" },
+];
+
+const PREVIEW_LINE_2: Array<{ chord?: string; text: string }> = [
+  { text: "Let " },
+  { chord: "C", text: "earth " },
+  { chord: "D", text: "receive her " },
+  { chord: "G", text: "King;" },
+];
+
+export const SettingsView = memo(function SettingsView({
+  lyricsChords,
+  autoRadio,
+  performanceMode,
+  onChangeLyricsChords,
+  onToggleAutoRadio,
+  onChangePerformanceMode,
+  onTrimMemoryNow,
+  onNavigate,
+}: SettingsViewProps) {
+  const [memStats, setMemStats] = useState<RuntimeMemoryStats | null>(null);
+  const [trimming, setTrimming] = useState(false);
+
+  const refreshStats = useCallback(async () => {
+    const next = await getMemoryStats();
+    if (next) setMemStats(next);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    let id: number | null = null;
+    const poll = () => {
+      if (document.hidden) return;
+      void getMemoryStats().then((next) => {
+        if (active && next) setMemStats(next);
+      });
+    };
+    const startPolling = () => {
+      if (id !== null) return;
+      poll();
+      id = window.setInterval(poll, 4000);
+    };
+    const stopPolling = () => {
+      if (id !== null) {
+        window.clearInterval(id);
+        id = null;
+      }
+    };
+    const onVisibility = () => {
+      if (document.hidden) stopPolling();
+      else startPolling();
+    };
+    if (!document.hidden) startPolling();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      active = false;
+      stopPolling();
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, []);
+
+  const handleTrimNow = async () => {
+    setTrimming(true);
+    try {
+      await onTrimMemoryNow();
+      await refreshStats();
+    } finally {
+      setTrimming(false);
+    }
+  };
+
+  const update = (patch: Partial<LyricsChordConfig>) => {
+    onChangeLyricsChords({ ...lyricsChords, ...patch });
+  };
+
+  return (
+    <div className="settings-page">
+      <div className="view-header">
+        <div>
+          <h1 className="view-title">Settings</h1>
+          <p className="view-subtitle">
+            Lyrics chord learning mode, playback behavior, and quick shortcuts across Cadence
+          </p>
+        </div>
+      </div>
+
+      {/* Primary Section: Lyrics Chord Mode */}
+      <section className="glass-raised settings-section" aria-labelledby="settings-chords-heading">
+        <div className="settings-hero-row">
+          <div className="settings-hero-copy">
+            <div className="settings-title-line">
+              <Guitar size={18} style={{ color: "var(--accent)", flexShrink: 0 }} />
+              <h2 id="settings-chords-heading" className="settings-section-title">
+                Chord Mode in Lyrics
+              </h2>
+            </div>
+            <p className="settings-section-desc">
+              Overlay community-verified chords directly above song lyrics in Fullscreen Stage and Up Next &amp; Lyrics.
+              Click any chord pill to view fingerings and hear how it sounds.
+            </p>
+          </div>
+
+          <button
+            type="button"
+            role="switch"
+            aria-checked={lyricsChords.enabled}
+            aria-label="Enable Chord Mode in Lyrics"
+            className={`cadence-switch ${lyricsChords.enabled ? "cadence-switch--on" : ""}`}
+            onClick={() => update({ enabled: !lyricsChords.enabled })}
+          >
+            <span className="cadence-switch__thumb" />
+          </button>
+        </div>
+
+        {/* Interactive live preview of exact chord-over-lyric layout */}
+        <div
+          className={`settings-chord-preview ${lyricsChords.enabled ? "" : "settings-chord-preview--dim"}`}
+          aria-label="Live preview of chord badges over lyrics"
+        >
+          <div className="settings-preview-meta">
+            <span className="chord-section-tag">[Verse 1]</span>
+            <span className="settings-preview-hint">
+              {lyricsChords.enabled
+                ? `Active · ${lyricsChords.instrument[0].toUpperCase()}${lyricsChords.instrument.slice(1)} · Click a chord to audition`
+                : "Off · Zero chord requests while disabled"}
+            </span>
+          </div>
+          <div className="settings-preview-line">
+            {PREVIEW_LINE_1.map((seg, i) => (
+              <span key={i} className="chord-preview-seg">
+                {seg.chord ? (
+                  <button
+                    type="button"
+                    className="chord-pill chord-pill--interactive"
+                    onClick={() => previewChordAudio(seg.chord!, lyricsChords.instrument)}
+                    title={`Hear ${seg.chord} on ${lyricsChords.instrument}`}
+                  >
+                    {seg.chord}
+                  </button>
+                ) : (
+                  <span className="chord-spacer" aria-hidden="true" />
+                )}
+                <span className="chord-preview-text">{seg.text}</span>
+              </span>
+            ))}
+          </div>
+          <div className="settings-preview-line">
+            {PREVIEW_LINE_2.map((seg, i) => (
+              <span key={i} className="chord-preview-seg">
+                {seg.chord ? (
+                  <button
+                    type="button"
+                    className="chord-pill chord-pill--interactive"
+                    onClick={() => previewChordAudio(seg.chord!, lyricsChords.instrument)}
+                    title={`Hear ${seg.chord} on ${lyricsChords.instrument}`}
+                  >
+                    {seg.chord}
+                  </button>
+                ) : (
+                  <span className="chord-spacer" aria-hidden="true" />
+                )}
+                <span className="chord-preview-text">{seg.text}</span>
+              </span>
+            ))}
+          </div>
+        </div>
+
+        {/* Chord learning preference controls */}
+        <div className="settings-rows">
+          <div className="settings-row">
+            <div className="settings-row-copy">
+              <div className="settings-row-label">Default Instrument</div>
+              <div className="settings-row-hint">
+                Fingering diagram and chord audition voice shown when clicking a chord
+              </div>
+            </div>
+            <div className="pill-tabs" role="radiogroup" aria-label="Default chord instrument">
+              {INSTRUMENTS.map((inst) => (
+                <button
+                  key={inst.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={lyricsChords.instrument === inst.id}
+                  className={`pill-tab ${lyricsChords.instrument === inst.id ? "pill-tab--active" : ""}`}
+                  onClick={() => update({ instrument: inst.id })}
+                >
+                  {inst.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="settings-row">
+            <div className="settings-row-copy">
+              <div className="settings-row-label">Capo &amp; Pitch Display</div>
+              <div className="settings-row-hint">
+                {PITCH_MODES.find((p) => p.id === lyricsChords.pitchMode)?.detail}
+              </div>
+            </div>
+            <div className="pill-tabs" role="radiogroup" aria-label="Capo and pitch display">
+              {PITCH_MODES.map((pm) => (
+                <button
+                  key={pm.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={lyricsChords.pitchMode === pm.id}
+                  className={`pill-tab ${lyricsChords.pitchMode === pm.id ? "pill-tab--active" : ""}`}
+                  onClick={() => update({ pitchMode: pm.id })}
+                >
+                  {pm.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="settings-row">
+            <div className="settings-row-copy">
+              <div className="settings-row-label">Lyrics Alignment Mode</div>
+              <div className="settings-row-hint">
+                Fuse verified chords onto live-scrolling synced lyrics, or always open the full unabridged chord sheet
+              </div>
+            </div>
+            <div className="pill-tabs" role="radiogroup" aria-label="Lyrics chord layout">
+              {VIEW_MODES.map((vm) => (
+                <button
+                  key={vm.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={lyricsChords.viewPreference === vm.id}
+                  className={`pill-tab ${lyricsChords.viewPreference === vm.id ? "pill-tab--active" : ""}`}
+                  onClick={() => update({ viewPreference: vm.id })}
+                >
+                  {vm.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="settings-row">
+            <div className="settings-row-copy">
+              <div className="settings-row-label">
+                <Music size={14} style={{ color: "var(--accent)" }} />
+                <span>Show Song Chords Bar</span>
+              </div>
+              <div className="settings-row-hint">
+                Pin a compact strip of every chord used in the track at the top of lyrics for quick review
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={lyricsChords.showChordBar}
+              aria-label="Show Song Chords Bar"
+              className={`cadence-switch cadence-switch--sm ${lyricsChords.showChordBar ? "cadence-switch--on" : ""}`}
+              onClick={() => update({ showChordBar: !lyricsChords.showChordBar })}
+            >
+              <span className="cadence-switch__thumb" />
+            </button>
+          </div>
+
+          <div className="settings-row">
+            <div className="settings-row-copy">
+              <div className="settings-row-label">
+                <Eye size={14} style={{ color: "var(--accent)" }} />
+                <span>Look-Ahead Sharpness in Fullscreen</span>
+              </div>
+              <div className="settings-row-hint">
+                Keep the next two lyric lines unblurred during Chord Mode so you can prepare your fingers early
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={lyricsChords.lookaheadClarity}
+              aria-label="Look-Ahead Sharpness in Fullscreen"
+              className={`cadence-switch cadence-switch--sm ${lyricsChords.lookaheadClarity ? "cadence-switch--on" : ""}`}
+              onClick={() => update({ lookaheadClarity: !lyricsChords.lookaheadClarity })}
+            >
+              <span className="cadence-switch__thumb" />
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {/* Secondary Section: Playback & Quick Links */}
+      <section className="glass-raised settings-section" aria-labelledby="settings-general-heading">
+        <h2 id="settings-general-heading" className="settings-section-title" style={{ marginBottom: 4 }}>
+          Playback &amp; System
+        </h2>
+
+        <div className="settings-rows">
+          <div className="settings-row">
+            <div className="settings-row-copy">
+              <div className="settings-row-label">
+                <Radio size={14} style={{ color: "var(--accent)" }} />
+                <span>Auto-Radio Up Next</span>
+              </div>
+              <div className="settings-row-hint">
+                Automatically queue related songs when your queue reaches the end
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={autoRadio}
+              aria-label="Auto-Radio Up Next"
+              className={`cadence-switch cadence-switch--sm ${autoRadio ? "cadence-switch--on" : ""}`}
+              onClick={onToggleAutoRadio}
+            >
+              <span className="cadence-switch__thumb" />
+            </button>
+          </div>
+
+          <div className="settings-row">
+            <div className="settings-row-copy">
+              <div className="settings-row-label">
+                <Gauge size={14} style={{ color: "var(--accent)" }} />
+                <span>Render Efficiency</span>
+              </div>
+              <div className="settings-row-hint">
+                Balance WebGL2 backdrop frame rate and GPU memory
+              </div>
+            </div>
+            <div className="pill-tabs" role="radiogroup" aria-label="Render efficiency">
+              {PERF_MODES.map((m) => (
+                <button
+                  key={m.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={performanceMode === m.id}
+                  className={`pill-tab ${performanceMode === m.id ? "pill-tab--active" : ""}`}
+                  onClick={() => onChangePerformanceMode(m.id)}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="settings-mem-bar" aria-live="polite">
+            <div className="settings-mem-head">
+              <div className="settings-row-copy">
+                <div className="settings-row-label">
+                  <Cpu size={14} style={{ color: "var(--accent)" }} />
+                  <span>Memory Footprint</span>
+                </div>
+                <div className="settings-row-hint">
+                  {memStats
+                    ? `Rust ${memStats.rustMb.toFixed(1)} MB · WebView2 ${memStats.webviewMb.toFixed(1)} MB · ${memStats.processCount} processes`
+                    : "Reading Task Manager private working set…"}
+                </div>
+              </div>
+              <div className="settings-mem-actions">
+                {memStats && (
+                  <span
+                    className={`settings-mem-total mono-num ${memStats.totalPrivateWsMb <= 100 ? "settings-mem-total--ok" : ""}`}
+                    title="Total Private Working Set matching Windows Task Manager"
+                  >
+                    {memStats.totalPrivateWsMb.toFixed(1)} MB
+                  </span>
+                )}
+                <button
+                  type="button"
+                  className="pill-btn"
+                  style={{ minHeight: 32, padding: "5px 12px", fontSize: 12 }}
+                  disabled={trimming}
+                  onClick={() => void handleTrimNow()}
+                >
+                  <RefreshCw size={13} />
+                  <span>{trimming ? "Trimming…" : "Trim RAM Now"}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="settings-links-row">
+            <button type="button" className="pill-btn" onClick={() => onNavigate("themes")}>
+              <Palette size={14} />
+              <span>Appearance &amp; Shaders</span>
+            </button>
+            <button type="button" className="pill-btn" onClick={() => onNavigate("equalizer")}>
+              <Sliders size={14} />
+              <span>Equalizer &amp; DSP</span>
+            </button>
+            <button type="button" className="pill-btn" onClick={() => onNavigate("accounts")}>
+              <Link2 size={14} />
+              <span>Sources &amp; Accounts</span>
+            </button>
+          </div>
+        </div>
+      </section>
+    </div>
+  );
+});

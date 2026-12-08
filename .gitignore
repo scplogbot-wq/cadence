@@ -19,5 +19,6 @@ release/
 *.log
 npm-debug.log*
 .ag_buf.txt
+.taste-skill/
 .DS_Store
 Thumbs.db
