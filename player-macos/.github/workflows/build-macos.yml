@@ -47,9 +47,9 @@ jobs:
       - name: Install npm dependencies
         run: npm install
 
-      - name: Verify TypeScript and chord parser tests
+      - name: Verify TypeScript, frontend dist, and chord parser tests
         run: |
-          npx tsc --noEmit
+          npm run build
           npm run test:chords
 
       - name: Verify Rust offline unit tests

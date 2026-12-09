@@ -54,7 +54,8 @@ else
   npm install
 fi
 
-echo "==> Running frontend chord unit tests"
+echo "==> Building frontend dist and running chord unit tests"
+npm run build
 npm run test:chords
 
 echo "==> Running Rust offline unit tests"

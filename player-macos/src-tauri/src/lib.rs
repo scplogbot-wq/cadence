@@ -1440,7 +1440,7 @@ pub fn run() {
                 if let Ok(tpl) =
                     tauri::image::Image::from_bytes(include_bytes!("../icons/tray-template.png"))
                 {
-                    tray_builder = tray_builder.icon(tpl).icon_as_template(true);
+                    tray_builder = tray_builder.icon_templated(tpl);
                 } else if let Some(icon) = app.default_window_icon() {
                     tray_builder = tray_builder.icon(icon.clone());
                 }
