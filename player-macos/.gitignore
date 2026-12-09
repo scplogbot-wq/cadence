@@ -1,0 +1,23 @@
+# Dependencies
+node_modules/
+
+# Frontend build outputs
+dist/
+dist-ssr/
+*.local
+
+# Rust / Tauri build artifacts
+target/
+src-tauri/target/
+src-tauri/gen/
+
+# Staged Windows release executables (distribute via GitHub Releases)
+release/
+
+# Logs, caches & temporary files
+*.log
+npm-debug.log*
+.ag_buf.txt
+.taste-skill/
+.DS_Store
+Thumbs.db

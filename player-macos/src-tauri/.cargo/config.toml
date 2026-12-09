@@ -1,0 +1,6 @@
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 8
+panic = "abort"
+strip = "symbols"

@@ -1,0 +1,80 @@
+name: Build Cadence macOS (.dmg & .app)
+
+on:
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: Target macOS architecture
+        required: true
+        default: universal
+        type: choice
+        options:
+          - universal
+          - arm64
+          - x64
+  push:
+    branches:
+      - macos
+    tags:
+      - "v*"
+
+jobs:
+  build-macos:
+    runs-on: macos-14
+    defaults:
+      run:
+        working-directory: player-macos
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Rust stable + macOS targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: player-macos/src-tauri
+
+      - name: Install npm dependencies
+        run: npm install
+
+      - name: Verify TypeScript and chord parser tests
+        run: |
+          npx tsc --noEmit
+          npm run test:chords
+
+      - name: Verify Rust offline unit tests
+        working-directory: player-macos/src-tauri
+        run: cargo test --lib -- --skip _live
+
+      - name: Build macOS .app and .dmg
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          chmod +x scripts/build-macos.sh
+          ./scripts/build-macos.sh "${{ inputs.arch || 'universal' }}"
+
+      - name: Zip Cadence.app bundle
+        run: |
+          cd release
+          ditto -c -k --sequesterRsrc --keepParent Cadence.app Cadence-1.2.2-macOS-App.zip
+
+      - name: Upload macOS DMG & App artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cadence-1.2.2-macos-${{ inputs.arch || 'universal' }}
+          path: |
+            player-macos/release/*.dmg
+            player-macos/release/Cadence-1.2.2-macOS-App.zip

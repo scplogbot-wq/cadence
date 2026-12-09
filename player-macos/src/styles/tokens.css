@@ -1,0 +1,193 @@
+@font-face {
+  font-family: "Figtree";
+  font-style: normal;
+  font-weight: 400 800;
+  font-display: swap;
+  src: url("/fonts/figtree-latin-ext.woff2") format("woff2");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+
+@font-face {
+  font-family: "Figtree";
+  font-style: normal;
+  font-weight: 400 800;
+  font-display: swap;
+  src: url("/fonts/figtree-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  font-style: normal;
+  font-weight: 400 600;
+  font-display: swap;
+  src: url("/fonts/jetbrains-mono-latin-ext.woff2") format("woff2");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  font-style: normal;
+  font-weight: 400 600;
+  font-display: swap;
+  src: url("/fonts/jetbrains-mono-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+:root {
+  /* Concentric zero-sharp-edge curvature scale */
+  --r-shell: 28px;
+  --r-panel: 24px;
+  --r-card: 18px;
+  --r-row: 14px;
+  --r-pill: 9999px;
+
+  /* Frost & Apple Liquid Glass optical tokens */
+  --frost: 18px;
+  --glass-sat: 195%;
+  --glass-bright: 1.04;
+  --glass-rim-top: rgba(255, 255, 255, 0.24);
+  --glass-rim-bottom: rgba(255, 255, 255, 0.08);
+  --glass-rim-side: rgba(255, 255, 255, 0.10);
+  --glass-edge: rgba(255, 255, 255, 0.14);
+  --glass-sheen-a: rgba(255, 255, 255, 0.11);
+  --glass-sheen-b: rgba(255, 255, 255, 0.04);
+  --glass-catchlight: rgba(255, 255, 255, 0.10);
+  --row-py: 8px;
+  --panel-pad: 22px;
+  --art-size: 44px;
+
+  /* Typography */
+  --font-ui: "Figtree", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+
+  /* Theme tokens (overridden dynamically by themes.ts) */
+  --bg: #0c0b0a;
+  --bg-elevated: #151311;
+  --surface: rgba(24, 20, 17, 0.72);
+  --surface-raised: rgba(35, 29, 24, 0.84);
+  --surface-interactive: rgba(48, 39, 32, 0.9);
+  --surface-active: rgba(232, 122, 62, 0.18);
+  --ink: #f6efe7;
+  --ink-muted: #bcaea0;
+  --accent: #e87a3e;
+  --accent-soft: rgba(232, 122, 62, 0.16);
+  --accent-ink: #160d07;
+  --specular: rgba(255, 234, 214, 0.12);
+  --border-soft: rgba(255, 224, 194, 0.09);
+  --shadow-sm: 0 6px 20px rgba(0, 0, 0, 0.34);
+  --shadow-lg: 0 20px 54px rgba(0, 0, 0, 0.55);
+  --selection-bg: rgba(232, 122, 62, 0.32);
+  --selection-ink: #fff8f0;
+  --scrim: rgba(0, 0, 0, 0.45);
+  --danger: #e14b4b;
+  --chip-overlay: rgba(0, 0, 0, 0.18);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 14px;
+  line-height: 1.45;
+  font-optical-sizing: auto;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  user-select: none;
+}
+
+::selection {
+  background: var(--selection-bg);
+  color: var(--selection-ink);
+}
+
+input,
+textarea {
+  user-select: text;
+  caret-color: var(--accent);
+  font-family: var(--font-ui);
+}
+
+button,
+input,
+select {
+  font: inherit;
+  color: inherit;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.mono-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
+}
+
+/* Custom translucent rounded scrollbars */
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+*::-webkit-scrollbar-thumb {
+  background: var(--border-soft);
+  border-radius: var(--r-pill);
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: var(--ink-muted);
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  :root {
+    --frost: 0px;
+  }
+  .glass-panel,
+  .titlebar,
+  .transport-dock,
+  .stage-controls-pill {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    background: var(--bg-elevated) !important;
+  }
+}
+
+@media (prefers-contrast: more) {
+  :root {
+    --border-soft: var(--ink-muted);
+  }
+  .glass-panel {
+    background: var(--bg-elevated) !important;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 120ms !important;
+  }
+}

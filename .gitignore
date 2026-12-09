@@ -1,0 +1,28 @@
+# Separate Windows git repo
+player/
+
+# Archives & installers (too large for git)
+*.rar
+*.zip
+*.exe
+*.dmg
+*.app/
+
+# Dependencies & build outputs
+node_modules/
+dist/
+dist-ssr/
+target/
+release/
+src-tauri/target/
+src-tauri/gen/
+
+# Logs & local scratch
+*.log
+npm-debug.log*
+.ag_buf.txt
+.ag_err.txt
+.impeccable/
+plan.md
+.DS_Store
+Thumbs.db
