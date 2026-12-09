@@ -34,7 +34,7 @@
     "macOS": {
       "minimumSystemVersion": "12.0",
       "frameworks": [],
-      "hardenedRuntime": true,
+      "hardenedRuntime": false,
       "dmg": {
         "appPosition": {
           "x": 180,

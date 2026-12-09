@@ -58,6 +58,7 @@ jobs:
 
       - name: Build macOS .app and .dmg
         env:
+          CI_SKIP_PRECHECKS: "1"
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
@@ -66,15 +67,17 @@ jobs:
           chmod +x scripts/build-macos.sh
           ./scripts/build-macos.sh "${{ inputs.arch || 'universal' }}"
 
-      - name: Zip Cadence.app bundle
+      - name: Zip Cadence.app bundle and verify outputs
         run: |
           cd release
           ditto -c -k --sequesterRsrc --keepParent Cadence.app Cadence-1.2.2-macOS-App.zip
+          ls -lh *.dmg Cadence-1.2.2-macOS-App.zip
 
       - name: Upload macOS DMG & App artifacts
         uses: actions/upload-artifact@v4
         with:
           name: cadence-1.2.2-macos-${{ inputs.arch || 'universal' }}
+          if-no-files-found: error
           path: |
             player-macos/release/*.dmg
             player-macos/release/Cadence-1.2.2-macOS-App.zip

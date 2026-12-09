@@ -12,7 +12,10 @@
     "tauri:dev": "tauri dev",
     "bundle:arm64": "tauri build --bundles dmg,app --target aarch64-apple-darwin",
     "bundle:x64": "tauri build --bundles dmg,app --target x86_64-apple-darwin",
-    "bundle:universal": "tauri build --bundles dmg,app --target universal-apple-darwin"
+    "bundle:universal": "tauri build --bundles dmg,app --target universal-apple-darwin",
+    "bundle:app:arm64": "tauri build --bundles app --target aarch64-apple-darwin",
+    "bundle:app:x64": "tauri build --bundles app --target x86_64-apple-darwin",
+    "bundle:app:universal": "tauri build --bundles app --target universal-apple-darwin"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.9.0",
