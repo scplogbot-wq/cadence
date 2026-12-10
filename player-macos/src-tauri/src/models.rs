@@ -303,6 +303,8 @@ pub struct Playlist {
     pub name: String,
     pub created_at: String,
     #[serde(default)]
+    pub updated_at_ms: u64,
+    #[serde(default)]
     pub source: String,
     #[serde(default)]
     pub artwork_url: String,
@@ -397,7 +399,7 @@ impl Default for EqConfig {
             preset: "Flat".into(),
             bands: vec![0.0; 10],
             enabled: true,
-            limiter: true,
+            limiter: !cfg!(target_os = "android"),
             spatial_width: 0.0,
             playback_rate: 1.0,
             preserves_pitch: true,
@@ -490,7 +492,7 @@ impl Default for PersistedState {
             appearance: AppearanceConfig::default(),
             eq: EqConfig::default(),
             lyrics_chords: LyricsChordConfig::default(),
-            volume: 0.85,
+            volume: if cfg!(target_os = "android") { 1.0 } else { 0.85 },
             muted: false,
             shuffle: false,
             repeat: "off".into(),
@@ -502,4 +504,36 @@ impl Default for PersistedState {
             recent_searches: Vec::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountStatus {
+    /// "guest" | "account"
+    pub mode: String,
+    pub signed_in: bool,
+    pub username: Option<String>,
+    pub sync_server_url: String,
+    /// "guest" | "synced" | "pending" | "offline" | "local_only"
+    pub sync_state: String,
+    pub revision: u64,
+    pub last_synced_at: Option<String>,
+    pub pending_sync: bool,
+    pub encryption_label: String,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountAuthResponse {
+    pub status: AccountStatus,
+    pub state: PersistedState,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncResult {
+    pub status: AccountStatus,
+    pub state: Option<PersistedState>,
+    pub changed: bool,
 }

@@ -5,17 +5,23 @@ import {
   Gauge,
   Guitar,
   Link2,
+  Lock,
+  LogOut,
   Music,
   Palette,
   Radio,
   RefreshCw,
+  ShieldCheck,
   Sliders,
 } from "lucide-react";
 import {
+  AccountStatus,
   AppearanceConfig,
   ChordInstrument,
   ChordPitchMode,
   ChordViewPreference,
+  describeAccountSyncState,
+  formatLastSynced,
   getMemoryStats,
   LyricsChordConfig,
   PerformanceMode,
@@ -34,6 +40,11 @@ interface SettingsViewProps {
   onChangePerformanceMode: (mode: PerformanceMode) => void;
   onTrimMemoryNow: () => Promise<void>;
   onNavigate: (section: NavSection) => void;
+  accountStatus: AccountStatus;
+  accountSyncing: boolean;
+  onOpenAccount: (tab?: "signin" | "register") => void;
+  onSyncAccountNow: () => Promise<void>;
+  onSignOutAccount: () => Promise<void>;
 }
 
 const INSTRUMENTS: Array<{ id: ChordInstrument; label: string }> = [
@@ -80,9 +91,15 @@ export const SettingsView = memo(function SettingsView({
   onChangePerformanceMode,
   onTrimMemoryNow,
   onNavigate,
+  accountStatus,
+  accountSyncing,
+  onOpenAccount,
+  onSyncAccountNow,
+  onSignOutAccount,
 }: SettingsViewProps) {
   const [memStats, setMemStats] = useState<RuntimeMemoryStats | null>(null);
   const [trimming, setTrimming] = useState(false);
+  const syncMeta = describeAccountSyncState(accountStatus);
 
   const refreshStats = useCallback(async () => {
     const next = await getMemoryStats();
@@ -146,6 +163,95 @@ export const SettingsView = memo(function SettingsView({
           </p>
         </div>
       </div>
+
+      {/* Optional Cadence Account & Encrypted Sync (Guest Mode first) */}
+      <section className="glass-raised settings-section settings-account-card" aria-labelledby="settings-account-heading">
+        <div className="settings-hero-row">
+          <div className="settings-hero-copy">
+            <div className="settings-title-line">
+              <ShieldCheck size={18} style={{ color: "var(--accent)", flexShrink: 0 }} />
+              <h2 id="settings-account-heading" className="settings-section-title">
+                {accountStatus.signedIn ? `@${accountStatus.username}` : "Cadence Account & Encrypted Sync"}
+              </h2>
+              <span className={`account-status-pill account-status-pill--${syncMeta.tone}`}>
+                <span
+                  className={`account-status-dot account-status-dot--${syncMeta.tone} ${accountSyncing ? "account-status-dot--pulse" : ""}`}
+                  aria-hidden="true"
+                />
+                {accountSyncing ? "Syncing…" : syncMeta.label}
+              </span>
+            </div>
+            <p className="settings-section-desc">
+              {accountStatus.signedIn ? (
+                <>
+                  Encrypted with {accountStatus.encryptionLabel} · Rev {accountStatus.revision} ·{" "}
+                  {formatLastSynced(accountStatus.lastSyncedAt)}
+                  {accountStatus.syncServerUrl ? " · Syncing across linked devices." : " · Stored encrypted on this device."}
+                </>
+              ) : (
+                <>
+                  Guest Mode is active with full offline features. Sign in anytime to encrypt your favorites,
+                  playlists, themes, shaders, EQ, and linked handles with {accountStatus.encryptionLabel} and sync
+                  them across devices.
+                </>
+              )}
+            </p>
+          </div>
+        </div>
+
+        <div className="settings-account-actions">
+          {!accountStatus.signedIn ? (
+            <>
+              <button
+                type="button"
+                className="pill-btn pill-btn--accent"
+                onClick={() => onOpenAccount("signin")}
+              >
+                <Lock size={14} />
+                <span>Sign In</span>
+              </button>
+              <button
+                type="button"
+                className="pill-btn pill-btn--ghost"
+                onClick={() => onOpenAccount("register")}
+              >
+                <span>Create Account</span>
+              </button>
+            </>
+          ) : (
+            <>
+              {accountStatus.syncServerUrl && (
+                <button
+                  type="button"
+                  className="pill-btn pill-btn--accent"
+                  onClick={() => void onSyncAccountNow()}
+                  disabled={accountSyncing}
+                >
+                  <RefreshCw size={14} className={accountSyncing ? "spin-icon" : ""} />
+                  <span>{accountSyncing ? "Syncing…" : "Sync Now"}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="pill-btn pill-btn--ghost"
+                onClick={() => onOpenAccount("signin")}
+              >
+                <Lock size={14} />
+                <span>Manage Account</span>
+              </button>
+              <button
+                type="button"
+                className="pill-btn pill-btn--ghost"
+                onClick={() => void onSignOutAccount()}
+                disabled={accountSyncing}
+              >
+                <LogOut size={14} />
+                <span>Sign Out to Guest</span>
+              </button>
+            </>
+          )}
+        </div>
+      </section>
 
       {/* Primary Section: Lyrics Chord Mode */}
       <section className="glass-raised settings-section" aria-labelledby="settings-chords-heading">

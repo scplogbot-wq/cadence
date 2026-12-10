@@ -183,7 +183,7 @@ export const StatsFmView = memo(function StatsFmView({
               aria-label="Optional private stats.fm bearer token"
             />
             <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-              Public profiles only need your handle. For private profiles, sign in to stats.fm or paste your session token here (stored locally on this PC).
+              Public profiles only need your handle. For private profiles, sign in to stats.fm or paste your session token here (encrypted on this device, and end-to-end encrypted if you sign in).
             </span>
           </div>
         )}

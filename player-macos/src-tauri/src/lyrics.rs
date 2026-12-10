@@ -147,7 +147,9 @@ pub(crate) fn primary_artist_name(artist: &str) -> String {
     let mut s = artist.trim().to_string();
     for sep in [",", " & ", " feat.", " ft.", " feat ", " ft ", " x ", " / "] {
         if let Some(idx) = s.to_ascii_lowercase().find(sep) {
-            s.truncate(idx);
+            if idx > 0 {
+                s.truncate(idx);
+            }
         }
     }
     s.trim().to_string()

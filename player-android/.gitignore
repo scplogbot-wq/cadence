@@ -1,0 +1,10 @@
+node_modules/
+dist/
+release/
+src-tauri/target/
+src-tauri/gen/
+*.apk
+*.aab
+*.keystore
+*.jks
+.ag_buf.txt

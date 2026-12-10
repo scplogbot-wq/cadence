@@ -1,0 +1,114 @@
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import { createSyncHandler, MemorySyncStorage } from "./src/core.ts";
+
+export function createFileBackedStorage(filePath) {
+  const mem = new MemorySyncStorage();
+  if (filePath && fs.existsSync(filePath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+      mem.importSnapshot(parsed);
+    } catch {
+      // Start fresh on unreadable state file
+    }
+  }
+  const flush = () => {
+    if (!filePath) return;
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const tmp = `${filePath}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(mem.exportSnapshot()), "utf8");
+    fs.renameSync(tmp, filePath);
+  };
+  return {
+    getAccount: (u) => mem.getAccount(u),
+    createAccountIfAbsent: async (u, r) => {
+      const ok = await mem.createAccountIfAbsent(u, r);
+      if (ok) flush();
+      return ok;
+    },
+    updateAccount: async (u, rev, next) => {
+      const res = await mem.updateAccount(u, rev, next);
+      if (res.ok) flush();
+      return res;
+    },
+    deleteAccount: async (u) => {
+      await mem.deleteAccount(u);
+      flush();
+    },
+    getSession: (h) => mem.getSession(h),
+    putSession: async (h, s, ttl) => {
+      await mem.putSession(h, s, ttl);
+      flush();
+    },
+    deleteSession: async (h) => {
+      await mem.deleteSession(h);
+      flush();
+    },
+  };
+}
+
+export async function startSyncDevServer({
+  port = 8787,
+  host = "127.0.0.1",
+  dataFile = null,
+  pepper = "cadence-local-dev-pepper",
+  rateLimitDisabled = false,
+} = {}) {
+  const storage = dataFile ? createFileBackedStorage(dataFile) : new MemorySyncStorage();
+  const handle = createSyncHandler({ storage, pepper, rateLimitDisabled });
+  let actualPort = port;
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      const chunks = [];
+      let total = 0;
+      for await (const chunk of req) {
+        total += chunk.length;
+        if (total > 2 * 1024 * 1024 + 65536) {
+          res.writeHead(413, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "Payload too large" }));
+          return;
+        }
+        chunks.push(chunk);
+      }
+      const method = req.method || "GET";
+      const url = `http://${host}:${actualPort}${req.url || "/"}`;
+      const headers = new Headers();
+      for (const [k, v] of Object.entries(req.headers)) {
+        if (typeof v === "string") headers.set(k, v);
+        else if (Array.isArray(v)) headers.set(k, v.join(", "));
+      }
+      const body = method === "GET" || method === "HEAD" || method === "OPTIONS" ? undefined : Buffer.concat(chunks);
+      const webReq = new Request(url, { method, headers, body });
+      const webRes = await handle(webReq);
+      res.writeHead(webRes.status, Object.fromEntries(webRes.headers.entries()));
+      const outBuf = Buffer.from(await webRes.arrayBuffer());
+      res.end(outBuf);
+    } catch (err) {
+      res.writeHead(500, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: err instanceof Error ? err.message : "Internal error" }));
+    }
+  });
+
+  await new Promise((resolve) => server.listen(port, host, resolve));
+  const addr = server.address();
+  actualPort = typeof addr === "object" && addr ? addr.port : port;
+  return {
+    server,
+    url: `http://${host}:${actualPort}`,
+    close: () => new Promise((resolve) => server.close(() => resolve())),
+  };
+}
+
+if (import.meta.url === `file://${process.argv[1]?.replace(/\\/g, "/")}` || process.argv[1]?.endsWith("dev-server.mjs")) {
+  const port = process.env.PORT !== undefined ? Number(process.env.PORT) : 8787;
+  const dataFile =
+    process.env.SYNC_MEMORY_ONLY === "1"
+      ? null
+      : process.env.SYNC_DATA_FILE || path.resolve(process.cwd(), ".cadence-sync-data.json");
+  const rateLimitDisabled = process.env.SYNC_DISABLE_RATE_LIMIT === "1";
+  startSyncDevServer({ port, dataFile, rateLimitDisabled }).then(({ url }) => {
+    console.log(`Cadence zero-knowledge sync server listening on ${url} (data: ${dataFile ?? "memory"})`);
+  });
+}

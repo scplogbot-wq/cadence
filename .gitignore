@@ -16,6 +16,9 @@ target/
 release/
 src-tauri/target/
 src-tauri/gen/
+src-tauri/.cargo/
+*.apk
+*.aab
 
 # Logs & local scratch
 *.log

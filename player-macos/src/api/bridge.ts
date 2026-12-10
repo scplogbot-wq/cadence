@@ -231,9 +231,83 @@ export interface Playlist {
   id: string;
   name: string;
   createdAt: string;
+  updatedAtMs?: number;
   source?: string;
   artworkUrl?: string;
   tracks: Track[];
+}
+
+export type AccountSyncState = "guest" | "synced" | "pending" | "offline" | "local_only";
+
+export interface AccountStatus {
+  mode: "guest" | "account";
+  signedIn: boolean;
+  username: string | null;
+  syncServerUrl: string;
+  syncState: AccountSyncState;
+  revision: number;
+  lastSyncedAt: string | null;
+  pendingSync: boolean;
+  encryptionLabel: string;
+  lastError: string | null;
+}
+
+export interface AccountAuthResponse {
+  status: AccountStatus;
+  state: PersistedState;
+}
+
+export interface SyncResult {
+  status: AccountStatus;
+  state: PersistedState | null;
+  changed: boolean;
+}
+
+export const DEFAULT_ACCOUNT_STATUS: AccountStatus = {
+  mode: "guest",
+  signedIn: false,
+  username: null,
+  syncServerUrl: "",
+  syncState: "guest",
+  revision: 0,
+  lastSyncedAt: null,
+  pendingSync: false,
+  encryptionLabel: "Argon2id + AES-256-GCM",
+  lastError: null,
+};
+
+export function describeAccountSyncState(status: AccountStatus): {
+  label: string;
+  shortLabel: string;
+  tone: "guest" | "synced" | "pending" | "offline" | "local";
+} {
+  if (!status.signedIn) {
+    return { label: "Guest Mode", shortLabel: "Sign in to sync", tone: "guest" };
+  }
+  if (status.syncState === "synced") {
+    return { label: "Synced", shortLabel: "Synced", tone: "synced" };
+  }
+  if (status.syncState === "pending") {
+    return { label: "Pending sync", shortLabel: "Pending sync", tone: "pending" };
+  }
+  if (status.syncState === "offline") {
+    return { label: "Offline · Encrypted locally", shortLabel: "Offline", tone: "offline" };
+  }
+  return { label: "Encrypted on this device", shortLabel: "Encrypted locally", tone: "local" };
+}
+
+export function formatLastSynced(iso: string | null): string {
+  if (!iso) return "Not synced yet";
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return "Recently";
+  const diffSec = Math.max(0, Math.round((Date.now() - ts) / 1000));
+  if (diffSec < 15) return "Just now";
+  if (diffSec < 60) return `${diffSec}s ago`;
+  const diffMin = Math.round(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.round(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  return new Date(ts).toLocaleDateString();
 }
 
 export interface LinkedAccounts {
@@ -935,4 +1009,101 @@ export async function trimRuntimeMemory(
 export async function quitApp(): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke("quit_app");
+}
+
+export async function getAccountStatus(): Promise<AccountStatus> {
+  if (!isTauriRuntime()) return { ...DEFAULT_ACCOUNT_STATUS };
+  try {
+    return await invoke<AccountStatus>("get_account_status");
+  } catch {
+    return { ...DEFAULT_ACCOUNT_STATUS };
+  }
+}
+
+export async function getSyncServerUrl(): Promise<string> {
+  if (!isTauriRuntime()) return "";
+  try {
+    return await invoke<string>("get_sync_server_url");
+  } catch {
+    return "";
+  }
+}
+
+export async function setSyncServerUrl(url: string): Promise<AccountStatus> {
+  if (!isTauriRuntime()) {
+    return { ...DEFAULT_ACCOUNT_STATUS, syncServerUrl: url.trim() };
+  }
+  return await invoke<AccountStatus>("set_sync_server_url", { url });
+}
+
+export async function registerAccount(params: {
+  username: string;
+  password: string;
+  includeGuestData: boolean;
+  rememberDevice: boolean;
+  syncServerUrl?: string;
+}): Promise<AccountAuthResponse> {
+  if (!isTauriRuntime()) {
+    throw new Error("Encrypted Cadence accounts require the native desktop or mobile app.");
+  }
+  return await invoke<AccountAuthResponse>("register_account", {
+    username: params.username,
+    password: params.password,
+    includeGuestData: params.includeGuestData,
+    rememberDevice: params.rememberDevice,
+    syncServerUrl: params.syncServerUrl?.trim() ? params.syncServerUrl.trim() : null,
+  });
+}
+
+export async function signInAccount(params: {
+  username: string;
+  password: string;
+  mergeGuestData: boolean;
+  rememberDevice: boolean;
+  syncServerUrl?: string;
+}): Promise<AccountAuthResponse> {
+  if (!isTauriRuntime()) {
+    throw new Error("Encrypted Cadence accounts require the native desktop or mobile app.");
+  }
+  return await invoke<AccountAuthResponse>("sign_in_account", {
+    username: params.username,
+    password: params.password,
+    mergeGuestData: params.mergeGuestData,
+    rememberDevice: params.rememberDevice,
+    syncServerUrl: params.syncServerUrl?.trim() ? params.syncServerUrl.trim() : null,
+  });
+}
+
+export async function signOutAccount(): Promise<AccountAuthResponse> {
+  if (!isTauriRuntime()) {
+    return { status: { ...DEFAULT_ACCOUNT_STATUS }, state: { ...DEFAULT_PERSISTED_STATE } };
+  }
+  return await invoke<AccountAuthResponse>("sign_out_account");
+}
+
+export async function syncAccountNow(): Promise<SyncResult> {
+  if (!isTauriRuntime()) {
+    return { status: { ...DEFAULT_ACCOUNT_STATUS }, state: null, changed: false };
+  }
+  return await invoke<SyncResult>("sync_account_now");
+}
+
+export async function changeAccountPassword(
+  currentPassword: string,
+  newPassword: string,
+): Promise<AccountStatus> {
+  if (!isTauriRuntime()) {
+    throw new Error("Encrypted Cadence accounts require the native desktop or mobile app.");
+  }
+  return await invoke<AccountStatus>("change_account_password", {
+    currentPassword,
+    newPassword,
+  });
+}
+
+export async function deleteAccount(password: string): Promise<AccountAuthResponse> {
+  if (!isTauriRuntime()) {
+    throw new Error("Encrypted Cadence accounts require the native desktop or mobile app.");
+  }
+  return await invoke<AccountAuthResponse>("delete_account", { password });
 }

@@ -1,0 +1,12 @@
+name = "cadence-sync"
+main = "src/worker.ts"
+compatibility_date = "2025-02-01"
+
+# Create a KV namespace once:
+#   npx wrangler kv namespace create CADENCE_SYNC
+# Then paste the returned id below and run:
+#   npx wrangler secret put SYNC_PEPPER
+#   npx wrangler deploy
+[[kv_namespaces]]
+binding = "CADENCE_SYNC"
+id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"

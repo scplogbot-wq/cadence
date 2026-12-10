@@ -55,6 +55,10 @@ async fn rotate_dead_node(bad_node: &str) {
     if guard.first().map(|s| s.as_str()) == Some(bad_node) {
         guard.remove(0);
     }
+    if guard.is_empty() {
+        guard.push("https://api.audius.co".to_string());
+        guard.push("https://discoveryprovider.audius.co".to_string());
+    }
 }
 
 async fn audius_get(client: &Client, path_and_query: &str) -> Result<reqwest::Response, String> {
@@ -202,7 +206,6 @@ pub async fn fetch_user_library(
     if !resp.status().is_success() {
         return Err(format!("Audius user '@{handle}' not found."));
     }
-    let node = pick_node(client).await;
     let body: Value = resp.json().await.map_err(|e| format!("Audius JSON: {e}"))?;
     let u = body
         .get("data")
@@ -224,18 +227,12 @@ pub async fn fetch_user_library(
         .to_string();
     let followers = u.get("follower_count").and_then(|v| v.as_u64()).unwrap_or(0);
 
-    let tracks_url = format!("{node}/v1/users/{uid}/tracks?limit=40&app_name=Cadence");
-    let favs_url = format!("{node}/v1/users/{uid}/favorites?limit=40&app_name=Cadence");
+    let tracks_path = format!("/v1/users/{uid}/tracks?limit=40&app_name=Cadence");
+    let favs_path = format!("/v1/users/{uid}/favorites?limit=40&app_name=Cadence");
 
     let (tracks_res, favs_res) = tokio::join!(
-        client
-            .get(&tracks_url)
-            .timeout(std::time::Duration::from_secs(14))
-            .send(),
-        client
-            .get(&favs_url)
-            .timeout(std::time::Duration::from_secs(14))
-            .send(),
+        audius_get(client, &tracks_path),
+        audius_get(client, &favs_path),
     );
 
     let tracks = if let Ok(r) = tracks_res {
@@ -266,14 +263,9 @@ pub async fn fetch_user_library(
                     let mut set = tokio::task::JoinSet::new();
                     for (pos, fid) in chunk.iter().enumerate() {
                         let c = client.clone();
-                        let t_url = format!("{node}/v1/tracks/{fid}?app_name=Cadence");
+                        let t_path = format!("/v1/tracks/{fid}?app_name=Cadence");
                         set.spawn(async move {
-                            let tr = c
-                                .get(&t_url)
-                                .timeout(std::time::Duration::from_secs(14))
-                                .send()
-                                .await
-                                .ok()?;
+                            let tr = audius_get(&c, &t_path).await.ok()?;
                             let tv = tr.json::<Value>().await.ok()?;
                             let t = tv.get("data").and_then(parse_audius_track)?;
                             Some((pos, t))

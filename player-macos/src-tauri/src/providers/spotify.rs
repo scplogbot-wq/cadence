@@ -116,6 +116,78 @@ async fn import_via_api_token(
                 tracks,
             });
         }
+    } else if kind == "album" {
+        let meta_url = format!("https://api.spotify.com/v1/albums/{id}");
+        let resp = client
+            .get(&meta_url)
+            .timeout(std::time::Duration::from_secs(14))
+            .header("Authorization", &bearer)
+            .header("User-Agent", UA_WEB)
+            .send()
+            .await
+            .map_err(|e| format!("Spotify API error: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("Spotify API HTTP {}", resp.status().as_u16()));
+        }
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("Spotify JSON error: {e}"))?;
+        let name = body
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Spotify Album")
+            .to_string();
+        let art = body
+            .pointer("/images/0/url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let mut tracks = Vec::new();
+        if let Some(items) = body.pointer("/tracks/items").and_then(|v| v.as_array()) {
+            for tr in items {
+                let idx = tracks.len();
+                if let Some(mut t) = parse_api_track(tr, &art, idx) {
+                    if t.album.is_empty() {
+                        t.album = name.clone();
+                    }
+                    tracks.push(t);
+                }
+            }
+        }
+        if !tracks.is_empty() {
+            return Ok(ImportedPlaylist {
+                name,
+                source: "Spotify".into(),
+                artwork_url: art,
+                tracks,
+            });
+        }
+    } else if kind == "track" {
+        let meta_url = format!("https://api.spotify.com/v1/tracks/{id}");
+        let resp = client
+            .get(&meta_url)
+            .timeout(std::time::Duration::from_secs(14))
+            .header("Authorization", &bearer)
+            .header("User-Agent", UA_WEB)
+            .send()
+            .await
+            .map_err(|e| format!("Spotify API error: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("Spotify API HTTP {}", resp.status().as_u16()));
+        }
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("Spotify JSON error: {e}"))?;
+        if let Some(t) = parse_api_track(&body, "", 0) {
+            return Ok(ImportedPlaylist {
+                name: t.title.clone(),
+                source: "Spotify".into(),
+                artwork_url: t.artwork_url.clone(),
+                tracks: vec![t],
+            });
+        }
     }
 
     Err("Spotify API fallback required".into())

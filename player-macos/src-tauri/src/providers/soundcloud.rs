@@ -46,10 +46,7 @@ fn auth_header(accounts: &LinkedAccounts) -> Option<String> {
 const SC_CLIENT_ID_TTL_SECS: u64 = 24 * 60 * 60;
 
 fn client_id_cache_path() -> std::path::PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("Cadence")
-        .join("sc_client_id.txt")
+    crate::store::data_dir().join("sc_client_id.txt")
 }
 
 fn read_disk_client_id() -> Option<String> {
@@ -68,7 +65,13 @@ fn write_disk_client_id(cid: &str) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = std::fs::write(path, format!("{}:{cid}", epoch_now()));
+    let tmp = path.with_extension("txt.tmp");
+    if std::fs::write(&tmp, format!("{}:{cid}", epoch_now())).is_ok() {
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
 }
 
 pub async fn get_client_id(
@@ -574,30 +577,40 @@ async fn hydrate_track_stubs(
     }
 
     // Batch-fetch stub IDs in chunks of 45 (SoundCloud /tracks?ids=... limit is 50)
+    let mut active_cid = cid.to_string();
     for chunk in missing_ids.chunks(45) {
         let id_csv = chunk
             .iter()
             .map(|id| id.to_string())
             .collect::<Vec<_>>()
             .join(",");
-        let url = format!("https://api-v2.soundcloud.com/tracks?ids={id_csv}&client_id={cid}");
-        let mut req = client
-            .get(&url)
-            .timeout(Duration::from_secs(18))
-            .header("User-Agent", UA_WEB)
-            .header("Origin", "https://soundcloud.com")
-            .header("Referer", "https://soundcloud.com/");
-        if let Some(auth) = auth_header(accounts) {
-            req = req.header("Authorization", auth);
-        }
-        if let Ok(resp) = req.send().await {
-            if let Ok(arr) = resp.json::<Vec<Value>>().await {
-                for item in arr {
-                    if let Some(t) = parse_track_item(&item) {
-                        hydrated.push(t);
+        for attempt in 0..2 {
+            let url = format!("https://api-v2.soundcloud.com/tracks?ids={id_csv}&client_id={active_cid}");
+            let mut req = client
+                .get(&url)
+                .timeout(Duration::from_secs(18))
+                .header("User-Agent", UA_WEB)
+                .header("Origin", "https://soundcloud.com")
+                .header("Referer", "https://soundcloud.com/");
+            if let Some(auth) = auth_header(accounts) {
+                req = req.header("Authorization", auth);
+            }
+            if let Ok(resp) = req.send().await {
+                if resp.status().as_u16() == 401 && attempt == 0 {
+                    if let Ok(fresh) = get_client_id(client, accounts, true).await {
+                        active_cid = fresh;
+                        continue;
+                    }
+                }
+                if let Ok(arr) = resp.json::<Vec<Value>>().await {
+                    for item in arr {
+                        if let Some(t) = parse_track_item(&item) {
+                            hydrated.push(t);
+                        }
                     }
                 }
             }
+            break;
         }
     }
 

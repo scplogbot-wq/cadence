@@ -146,6 +146,8 @@ export const ChordLyricsPane = memo(function ChordLyricsPane({
   const [userTranspose, setUserTranspose] = useState(0);
   const [viewOverride, setViewOverride] = useState<"synced" | "sheet" | null>(null);
   const [popover, setPopover] = useState<ActiveChordPopover | null>(null);
+  const popoverRef = useRef<ActiveChordPopover | null>(null);
+  popoverRef.current = popover;
   const [versionMenuOpen, setVersionMenuOpen] = useState(false);
   const [versionMenuPos, setVersionMenuPos] = useState<{ left: number; top: number } | null>(null);
   const [customQuery, setCustomQuery] = useState("");
@@ -249,8 +251,11 @@ export const ChordLyricsPane = memo(function ChordLyricsPane({
       e.stopPropagation();
       const rect = e.currentTarget.getBoundingClientRect();
       setVersionMenuOpen(false);
-      setPopover((prev) => (prev && prev.symbol === symbol ? null : { symbol, rect }));
-      previewChordAudio(symbol, config.instrument);
+      const closingSame = popoverRef.current?.symbol === symbol;
+      setPopover(closingSame ? null : { symbol, rect });
+      if (!closingSame) {
+        previewChordAudio(symbol, config.instrument);
+      }
     },
     [config.instrument],
   );

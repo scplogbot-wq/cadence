@@ -16,6 +16,35 @@ function formatFreq(hz: number): string {
 export const EqualizerView = memo(function EqualizerView({ eq, themeKey = "", onChangeEq }: EqualizerViewProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const draggingBandRef = useRef<number | null>(null);
+  const themeColorsRef = useRef<{ key: string; accent: string; muted: string }>({
+    key: "",
+    accent: "#e87a3e",
+    muted: "#999",
+  });
+  const pendingDragRef = useRef<{ index: number; db: number } | null>(null);
+  const dragRafRef = useRef<number | null>(null);
+  const eqRef = useRef(eq);
+  eqRef.current = eq;
+  const onChangeEqRef = useRef(onChangeEq);
+  onChangeEqRef.current = onChangeEq;
+
+  useEffect(() => {
+    const style = getComputedStyle(document.documentElement);
+    themeColorsRef.current = {
+      key: themeKey,
+      accent: style.getPropertyValue("--accent").trim() || "#e87a3e",
+      muted: style.getPropertyValue("--ink-muted").trim() || "#999",
+    };
+  }, [themeKey]);
+
+  useEffect(() => {
+    return () => {
+      if (dragRafRef.current !== null) {
+        cancelAnimationFrame(dragRafRef.current);
+        dragRafRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -32,9 +61,15 @@ export const EqualizerView = memo(function EqualizerView({ eq, themeKey = "", on
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, w, h);
 
-      const style = getComputedStyle(document.documentElement);
-      const accent = style.getPropertyValue("--accent").trim() || "#e87a3e";
-      const muted = style.getPropertyValue("--ink-muted").trim() || "#999";
+      if (themeColorsRef.current.key !== themeKey) {
+        const style = getComputedStyle(document.documentElement);
+        themeColorsRef.current = {
+          key: themeKey,
+          accent: style.getPropertyValue("--accent").trim() || "#e87a3e",
+          muted: style.getPropertyValue("--ink-muted").trim() || "#999",
+        };
+      }
+      const { accent, muted } = themeColorsRef.current;
 
       // Subtle 0 dB center reference line
       ctx.strokeStyle = muted;
@@ -99,9 +134,11 @@ export const EqualizerView = memo(function EqualizerView({ eq, themeKey = "", on
 
   const updateBand = (index: number, db: number) => {
     if (!Number.isFinite(db)) return;
+    const cur = eqRef.current;
     const rounded = Math.round(Math.max(-12, Math.min(12, db)) * 2) / 2;
-    const nextBands = EQ_FREQUENCIES.map((_, i) => (i === index ? rounded : eq.bands[i] ?? 0));
-    onChangeEq({ ...eq, enabled: true, preset: "Custom", bands: nextBands });
+    if ((cur.bands[index] ?? 0) === rounded && cur.enabled && cur.preset === "Custom") return;
+    const nextBands = EQ_FREQUENCIES.map((_, i) => (i === index ? rounded : cur.bands[i] ?? 0));
+    onChangeEqRef.current({ ...cur, enabled: true, preset: "Custom", bands: nextBands });
   };
 
   const applyPreset = (name: string) => {
@@ -114,12 +151,26 @@ export const EqualizerView = memo(function EqualizerView({ eq, themeKey = "", on
     index: number,
     el: HTMLDivElement,
     clientY: number,
+    immediate = false,
   ) => {
     const rect = el.getBoundingClientRect();
     if (rect.height <= 0) return;
     const norm = 1 - Math.min(1, Math.max(0, (clientY - rect.top) / rect.height));
     const db = (norm - 0.5) * 24;
-    updateBand(index, db);
+    if (immediate) {
+      pendingDragRef.current = null;
+      updateBand(index, db);
+      return;
+    }
+    pendingDragRef.current = { index, db };
+    if (dragRafRef.current === null) {
+      dragRafRef.current = requestAnimationFrame(() => {
+        dragRafRef.current = null;
+        const pending = pendingDragRef.current;
+        pendingDragRef.current = null;
+        if (pending) updateBand(pending.index, pending.db);
+      });
+    }
   };
 
   return (
@@ -190,7 +241,7 @@ export const EqualizerView = memo(function EqualizerView({ eq, themeKey = "", on
                   onPointerDown={(e) => {
                     draggingBandRef.current = i;
                     e.currentTarget.setPointerCapture(e.pointerId);
-                    handleFaderPointer(i, e.currentTarget, e.clientY);
+                    handleFaderPointer(i, e.currentTarget, e.clientY, true);
                   }}
                   onPointerMove={(e) => {
                     if (draggingBandRef.current !== i) return;

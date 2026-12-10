@@ -1,0 +1,9 @@
+{
+  "name": "cadence-sync-server",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node dev-server.mjs",
+    "test": "node --test test/sync.test.mjs"
+  }
+}

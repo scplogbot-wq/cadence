@@ -82,7 +82,7 @@ void main() {
   );
 
   float fold = fbm4(p * 1.3 + r * 1.7);
-  float ridge = pow(clamp(1.0 - abs(fold * 2.0 - 1.0), 0.0, 1.0), 1.75);
+  float ridge = pow(clamp(1.0 - abs(fold * 2.0 - 1.0), 1e-4, 1.0), 1.75);
   float specular = smoothstep(0.55, 0.96, ridge) * (0.45 + uEnergy * react * 0.75);
 
   vec3 col = mix(uColor0, uColor1, smoothstep(0.18, 0.72, fold));

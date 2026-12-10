@@ -1043,12 +1043,13 @@ pub(crate) async fn probe_and_warm_open_range(
     fallback_mime: &str,
     header_timeout: Duration,
 ) -> Option<(String, Option<WarmedHead>)> {
+    let range_hdr = format!("bytes=0-{}", WARM_HEAD_CHUNK_BYTES.saturating_sub(1));
     let mut resp = tokio::time::timeout(
         header_timeout,
         media_client
             .get(url)
             .header("User-Agent", user_agent)
-            .header("Range", "bytes=0-")
+            .header("Range", range_hdr)
             .send(),
     )
     .await

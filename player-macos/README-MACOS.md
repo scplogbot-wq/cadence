@@ -1,4 +1,4 @@
-# Cadence 1.2.2 — macOS Port (`player-macos/`)
+# Cadence 1.2.3 — macOS Port (`player-macos/`)
 
 Standalone native macOS port of **Cadence** (Tauri v2 + React 19 + WebGL2 + Rust), separated from the Windows build in `player/`.
 
@@ -30,7 +30,7 @@ chmod +x scripts/build-macos.sh
 ```
 
 Outputs are copied to:
-- `player-macos/release/Cadence-1.2.2-macOS-Universal.dmg`
+- `player-macos/release/Cadence-1.2.3-macOS-Universal.dmg`
 - `player-macos/release/Cadence.app`
 
 ### First Launch (Unsigned / Ad-Hoc Builds)
@@ -51,4 +51,4 @@ export APPLE_TEAM_ID="TEAMID"
 ```
 
 ## Build Automatically via GitHub Actions (No Mac Required)
-Copy `.github/workflows/build-macos.yml` into your repository root `.github/workflows/` and trigger **Actions -> Build Cadence macOS (.dmg & .app)** to produce downloadable `Cadence-1.2.2-macOS-Universal.dmg` and `Cadence-1.2.2-macOS-App.zip` artifacts on `macos-14`.
+Copy `.github/workflows/build-macos.yml` into your repository root `.github/workflows/` and trigger **Actions -> Build Cadence macOS (.dmg & .app)** to produce downloadable `Cadence-1.2.3-macOS-Universal.dmg` and `Cadence-1.2.3-macOS-App.zip` artifacts on `macos-14`.

@@ -712,6 +712,11 @@ where
 
                     // Stream progressive hits to the UI whenever a provider lands non-empty tracks
                     if added_count > 0 && !set.is_empty() {
+                        if grace_deadline.is_none() && (kind == "youtube" || added_count >= 6) {
+                            grace_deadline = Some(
+                                tokio::time::Instant::now() + Duration::from_millis(450),
+                            );
+                        }
                         on_partial(merge_search_buckets(&yt, &sc, &js, &au, &dz, &jm));
                     }
                 }
@@ -1271,7 +1276,7 @@ async fn resolve_track_stream_internal(
                         if let FlightSlot::Leader(guard) = enter_resolve_flight(&cache_key) {
                             break Some(guard);
                         }
-                        break None;
+                        return Err("Stream resolution busy; please retry".into());
                     }
                 }
             }

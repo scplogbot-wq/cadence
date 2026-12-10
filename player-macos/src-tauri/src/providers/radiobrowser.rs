@@ -140,15 +140,26 @@ pub async fn resolve_audio_stream(
     stream_url: &str,
 ) -> Result<ResolvedStream, String> {
     crate::stream_proxy::validate_public_http_url(stream_url)?;
-    let resp = client
-        .get(stream_url)
-        .timeout(std::time::Duration::from_secs(14))
+    let head_resp = client
+        .head(stream_url)
+        .timeout(std::time::Duration::from_secs(5))
         .header("User-Agent", "Cadence/1.0")
         .send()
-        .await
-        .map_err(|e| format!("Radio station unreachable: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("Radio station HTTP {}", resp.status().as_u16()));
+        .await;
+    let resp = match head_resp {
+        Ok(r) if r.status().is_success() => r,
+        _ => client
+            .get(stream_url)
+            .timeout(std::time::Duration::from_secs(8))
+            .header("User-Agent", "Cadence/1.0")
+            .header("Range", "bytes=0-1")
+            .send()
+            .await
+            .map_err(|e| format!("Radio station unreachable: {e}"))?,
+    };
+    let code = resp.status().as_u16();
+    if !resp.status().is_success() && code != 206 {
+        return Err(format!("Radio station HTTP {code}"));
     }
     let final_url = resp.url().to_string();
     crate::stream_proxy::validate_public_http_url(&final_url)?;

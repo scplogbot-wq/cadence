@@ -7,10 +7,11 @@ import {
   ListOrdered,
   Palette,
   Settings,
+  ShieldCheck,
   Sliders,
   User,
 } from "lucide-react";
-import { StatsFmProfile, Track } from "../api/bridge";
+import { AccountStatus, describeAccountSyncState, StatsFmProfile, Track } from "../api/bridge";
 import { ArtworkImg } from "./ArtworkImg";
 
 export type NavSection =
@@ -33,6 +34,9 @@ interface SidebarRailProps {
   statsfmCurrent: Track | null;
   linkedHandle: string;
   proxyBase: string;
+  accountStatus: AccountStatus;
+  accountSyncing: boolean;
+  onOpenAccount: () => void;
 }
 
 export const SidebarRail = memo(function SidebarRail({
@@ -45,7 +49,12 @@ export const SidebarRail = memo(function SidebarRail({
   statsfmCurrent,
   linkedHandle,
   proxyBase: _proxyBase,
+  accountStatus,
+  accountSyncing,
+  onOpenAccount,
 }: SidebarRailProps) {
+  const syncMeta = describeAccountSyncState(accountStatus);
+  const accountInitials = (accountStatus.username || "G").slice(0, 2).toUpperCase();
   const items: Array<{ id: NavSection; label: string; icon: typeof Compass; badge?: number }> = [
     { id: "discover", label: "Discover", icon: Compass },
     { id: "statsfm", label: "stats.fm", icon: Activity },
@@ -81,33 +90,66 @@ export const SidebarRail = memo(function SidebarRail({
         })}
       </nav>
 
-      <button
-        type="button"
-        className="sidebar-profile"
-        onClick={() => onSelect("statsfm")}
-        title={linkedHandle ? `stats.fm linked: ${linkedHandle}` : "Link your stats.fm account"}
-      >
-        <div className="avatar-squircle">
-          <ArtworkImg
-            rawUrl={statsfmProfile?.image}
-            size="thumb"
-            alt={statsfmProfile?.displayName || ""}
-            fallback={<User size={18} />}
-          />
-        </div>
-        <div className="profile-meta">
-          <div className="profile-meta__name">
-            {statsfmProfile?.displayName || (linkedHandle ? linkedHandle : "Link stats.fm")}
+      <div className="sidebar-footer">
+        <button
+          type="button"
+          className={`sidebar-account-pill sidebar-account-pill--${syncMeta.tone}`}
+          onClick={onOpenAccount}
+          title={
+            accountStatus.signedIn
+              ? `Cadence Account @${accountStatus.username} (${syncMeta.label})`
+              : "Guest Mode · Optional encrypted account sync"
+          }
+          aria-label={
+            accountStatus.signedIn
+              ? `Manage Cadence account ${accountStatus.username}`
+              : "Sign in or create encrypted Cadence account"
+          }
+        >
+          <span className="sidebar-account-avatar" aria-hidden="true">
+            {accountStatus.signedIn ? accountInitials : <ShieldCheck size={15} strokeWidth={2.1} />}
+            <span
+              className={`account-status-dot account-status-dot--${syncMeta.tone} ${accountSyncing ? "account-status-dot--pulse" : ""}`}
+            />
+          </span>
+          <div className="profile-meta">
+            <div className="profile-meta__name">
+              {accountStatus.signedIn ? `@${accountStatus.username}` : "Guest Mode"}
+            </div>
+            <div className="profile-meta__sub">
+              {accountSyncing ? "Syncing vault…" : syncMeta.shortLabel}
+            </div>
           </div>
-          <div className="profile-meta__sub">
-            {statsfmCurrent
-              ? `Playing: ${statsfmCurrent.title}`
-              : statsfmProfile
-                ? `@${statsfmProfile.customId}`
-                : "Tap to connect handle"}
+        </button>
+
+        <button
+          type="button"
+          className="sidebar-profile"
+          onClick={() => onSelect("statsfm")}
+          title={linkedHandle ? `stats.fm linked: ${linkedHandle}` : "Link your stats.fm account"}
+        >
+          <div className="avatar-squircle">
+            <ArtworkImg
+              rawUrl={statsfmProfile?.image}
+              size="thumb"
+              alt={statsfmProfile?.displayName || ""}
+              fallback={<User size={18} />}
+            />
           </div>
-        </div>
-      </button>
+          <div className="profile-meta">
+            <div className="profile-meta__name">
+              {statsfmProfile?.displayName || (linkedHandle ? linkedHandle : "Link stats.fm")}
+            </div>
+            <div className="profile-meta__sub">
+              {statsfmCurrent
+                ? `Playing: ${statsfmCurrent.title}`
+                : statsfmProfile
+                  ? `@${statsfmProfile.customId}`
+                  : "Tap to connect handle"}
+            </div>
+          </div>
+        </button>
+      </div>
     </aside>
   );
 });

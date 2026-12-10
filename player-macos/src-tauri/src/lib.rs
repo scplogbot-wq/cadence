@@ -1,3 +1,5 @@
+pub mod account_crypto;
+pub mod account_sync;
 pub mod chords;
 pub mod listenbrainz;
 pub mod lyrics;
@@ -33,17 +35,18 @@ static WEBVIEW_LOW_MEM: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "windows")]
 static MEMORY_PRIORITY_LOWERED: AtomicBool = AtomicBool::new(false);
 
+use crate::account_sync::AccountManager;
 use crate::models::{
-    AudiusLibrary, ChordChartData, ImportedPlaylist, LyricsData, PersistedState, PlaybackStream,
-    ProcessMemoryEntry, ProviderHealth, RuntimeMemoryStats, SoundCloudLibrary, StatsFmDashboard,
-    Track, YouTubeHomeFeed,
+    AccountAuthResponse, AccountStatus, AudiusLibrary, ChordChartData, ImportedPlaylist,
+    LyricsData, PersistedState, PlaybackStream, ProcessMemoryEntry, ProviderHealth,
+    RuntimeMemoryStats, SoundCloudLibrary, StatsFmDashboard, SyncResult, Track, YouTubeHomeFeed,
 };
 use crate::providers::{new_stream_cache, StreamCache};
 use crate::store::Store;
 use crate::stream_proxy::StreamProxyHandle;
 
 #[cfg(target_os = "windows")]
-const WEBVIEW_ARGS_LEAN_GPU: &str = r#"--enable-features=NetworkServiceInProcess --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,msEdgeSmartScreen,msEdgeShoppingAssistant,msEdgeCollections,msEdgeWorkspaces,msEdgeSidebarV2,msEdgeDiscover,msEdgeMiniMenu,InterestFeedContentSuggestions,PasswordManager,Translate,MediaRouter,OptimizationHints,AutofillServerCommunication,BackForwardCache,Prerender2,SpareRendererForSitePerProcess,OptimizationGuideModelDownloading,OptimizationGuideOnDeviceModel,AudioServiceOutOfProcess,MetricsReporting,WebRtcHideLocalIpsWithMdns,Spellcheck,CanvasOopRasterization --disable-breakpad --disable-crash-reporter --disable-site-isolation-trials --renderer-process-limit=1 --num-raster-threads=1 --disable-gpu-shader-disk-cache --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-extensions --disable-speech-api --disable-notifications --disable-logging --no-pings --disable-default-apps --disable-spell-checking --disable-client-side-phishing-detection --disable-metrics --disable-metrics-reporting --disable-hang-monitor --disk-cache-size=4194304 --media-cache-size=16777216 --js-flags="--max-old-space-size=96 --max-semi-space-size=2 --optimize-for-size --memory-reducer""#;
+const WEBVIEW_ARGS_LEAN_GPU: &str = r#"--enable-features=NetworkServiceInProcess --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,msEdgeSmartScreen,msEdgeShoppingAssistant,msEdgeCollections,msEdgeWorkspaces,msEdgeSidebarV2,msEdgeDiscover,msEdgeMiniMenu,InterestFeedContentSuggestions,PasswordManager,Translate,MediaRouter,OptimizationHints,AutofillServerCommunication,BackForwardCache,Prerender2,SpareRendererForSitePerProcess,OptimizationGuideModelDownloading,OptimizationGuideOnDeviceModel,AudioServiceOutOfProcess,MetricsReporting,WebRtcHideLocalIpsWithMdns,Spellcheck,CanvasOopRasterization --disable-breakpad --disable-crash-reporter --disable-site-isolation-trials --renderer-process-limit=1 --disable-gpu-shader-disk-cache --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-extensions --disable-speech-api --disable-notifications --disable-logging --no-pings --disable-default-apps --disable-spell-checking --disable-client-side-phishing-detection --disable-metrics --disable-metrics-reporting --disable-hang-monitor --disk-cache-size=4194304 --media-cache-size=16777216 --js-flags="--max-old-space-size=96 --max-semi-space-size=2 --optimize-for-size --memory-reducer""#;
 
 #[cfg(target_os = "windows")]
 fn webview_browser_args() -> String {
@@ -54,6 +57,7 @@ pub struct AppRuntime {
     pub client: Client,
     pub stream_client: Client,
     pub store: Store,
+    pub accounts: AccountManager,
     pub cache: StreamCache,
     pub proxy: OnceCell<StreamProxyHandle>,
 }
@@ -83,10 +87,17 @@ impl AppRuntime {
             .pool_idle_timeout(std::time::Duration::from_secs(120))
             .build()
             .expect("Stream HTTP client init");
+        let store = Store::open();
+        let accounts = AccountManager::open(store.dir().to_path_buf());
+        if accounts.is_signed_in() {
+            let guest_snapshot = store.get();
+            store.set_active_in_memory(accounts.hydrate_initial_state(&guest_snapshot));
+        }
         Self {
             client,
             stream_client,
-            store: Store::open(),
+            store,
+            accounts,
             cache: new_stream_cache(),
             proxy: OnceCell::new(),
         }
@@ -123,9 +134,137 @@ async fn save_persisted_state(
         state.appearance.performance_mode = "balanced".into();
     }
     let rt = Arc::clone(&*runtime);
-    tokio::task::spawn_blocking(move || rt.store.save(state))
+    if rt.accounts.is_signed_in() {
+        tokio::task::spawn_blocking(move || {
+            rt.store.save_device_local_fields(&state)?;
+            let _ = rt.accounts.record_signed_in_save(&state)?;
+            Ok::<(), String>(())
+        })
         .await
-        .map_err(|e| format!("State save task failed: {e}"))?
+        .map_err(|e| format!("Encrypted vault save task failed: {e}"))?
+    } else {
+        let seq = rt.store.next_save_seq();
+        tokio::task::spawn_blocking(move || rt.store.save_with_seq(seq, state))
+            .await
+            .map_err(|e| format!("State save task failed: {e}"))?
+    }
+}
+
+#[tauri::command]
+fn get_account_status(runtime: State<'_, Arc<AppRuntime>>) -> AccountStatus {
+    runtime.accounts.status()
+}
+
+#[tauri::command]
+fn get_sync_server_url(runtime: State<'_, Arc<AppRuntime>>) -> String {
+    runtime.accounts.get_sync_server_url()
+}
+
+#[tauri::command]
+fn set_sync_server_url(
+    runtime: State<'_, Arc<AppRuntime>>,
+    url: String,
+) -> Result<AccountStatus, String> {
+    runtime.accounts.set_sync_server_url(&url)?;
+    Ok(runtime.accounts.status())
+}
+
+#[tauri::command]
+async fn register_account(
+    runtime: State<'_, Arc<AppRuntime>>,
+    username: String,
+    password: String,
+    include_guest_data: bool,
+    remember_device: bool,
+    sync_server_url: Option<String>,
+) -> Result<AccountAuthResponse, String> {
+    let guest_state = runtime.store.read_guest_from_disk();
+    let res = runtime
+        .accounts
+        .register(
+            &runtime.client,
+            &username,
+            &password,
+            &guest_state,
+            include_guest_data,
+            remember_device,
+            sync_server_url.as_deref(),
+        )
+        .await?;
+    runtime.store.set_active_in_memory(res.state.clone());
+    Ok(res)
+}
+
+#[tauri::command]
+async fn sign_in_account(
+    runtime: State<'_, Arc<AppRuntime>>,
+    username: String,
+    password: String,
+    merge_guest_data: bool,
+    remember_device: bool,
+    sync_server_url: Option<String>,
+) -> Result<AccountAuthResponse, String> {
+    let guest_state = runtime.store.read_guest_from_disk();
+    let res = runtime
+        .accounts
+        .sign_in(
+            &runtime.client,
+            &username,
+            &password,
+            &guest_state,
+            merge_guest_data,
+            remember_device,
+            sync_server_url.as_deref(),
+        )
+        .await?;
+    runtime.store.set_active_in_memory(res.state.clone());
+    Ok(res)
+}
+
+#[tauri::command]
+async fn sign_out_account(
+    runtime: State<'_, Arc<AppRuntime>>,
+) -> Result<AccountAuthResponse, String> {
+    let guest_state = runtime.store.read_guest_from_disk();
+    let res = runtime.accounts.sign_out(&runtime.client, guest_state).await?;
+    runtime.store.set_active_in_memory(res.state.clone());
+    Ok(res)
+}
+
+#[tauri::command]
+async fn sync_account_now(runtime: State<'_, Arc<AppRuntime>>) -> Result<SyncResult, String> {
+    let cur = runtime.store.get();
+    let res = runtime.accounts.sync_now(&runtime.client, &cur).await?;
+    if let Some(ref next_state) = res.state {
+        runtime.store.set_active_in_memory(next_state.clone());
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+async fn change_account_password(
+    runtime: State<'_, Arc<AppRuntime>>,
+    current_password: String,
+    new_password: String,
+) -> Result<AccountStatus, String> {
+    runtime
+        .accounts
+        .change_password(&runtime.client, &current_password, &new_password)
+        .await
+}
+
+#[tauri::command]
+async fn delete_account(
+    runtime: State<'_, Arc<AppRuntime>>,
+    password: String,
+) -> Result<AccountAuthResponse, String> {
+    let guest_state = runtime.store.read_guest_from_disk();
+    let res = runtime
+        .accounts
+        .delete_account(&runtime.client, &password, guest_state)
+        .await?;
+    runtime.store.set_active_in_memory(res.state.clone());
+    Ok(res)
 }
 
 #[tauri::command]
@@ -755,9 +894,7 @@ async fn purge_runtime_caches(runtime: &Arc<AppRuntime>) {
 }
 
 #[cfg(target_os = "windows")]
-fn schedule_tray_memory_trim(app: tauri::AppHandle, runtime: Arc<AppRuntime>) {
-    // Fallback timer (4.2s) if JS visibilitychange did not already drive trim_runtime_memory at 2.4s.
-    // Any JS trim_runtime_memory call or window restore bumps TRIM_GENERATION and cancels this fallback.
+fn schedule_tray_memory_trim(app: tauri::AppHandle, _runtime: Arc<AppRuntime>) {
     let gen = TRIM_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(4200)).await;
@@ -771,7 +908,6 @@ fn schedule_tray_memory_trim(app: tauri::AppHandle, runtime: Arc<AppRuntime>) {
         if !still_background {
             return;
         }
-        purge_runtime_caches(&runtime).await;
         set_webview_memory_level(&app, true);
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         if TRIM_GENERATION.load(Ordering::SeqCst) != gen {
@@ -782,7 +918,7 @@ fn schedule_tray_memory_trim(app: tauri::AppHandle, runtime: Arc<AppRuntime>) {
             .into_iter()
             .map(|(pid, _)| pid)
             .collect();
-        let _ = tokio::task::spawn_blocking(move || trim_process_tree_memory(extra, true)).await;
+        let _ = tokio::task::spawn_blocking(move || trim_process_tree_memory(extra, false)).await;
     });
 }
 
@@ -1514,6 +1650,15 @@ pub fn run() {
             get_proxy_base_url,
             get_persisted_state,
             save_persisted_state,
+            get_account_status,
+            get_sync_server_url,
+            set_sync_server_url,
+            register_account,
+            sign_in_account,
+            sign_out_account,
+            sync_account_now,
+            change_account_password,
+            delete_account,
             search_tracks,
             resolve_track_stream,
             find_alternate_sources,

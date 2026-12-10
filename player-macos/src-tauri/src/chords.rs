@@ -127,7 +127,9 @@ pub(crate) fn clean_chord_title(raw: &str) -> String {
         " - live",
     ] {
         if let Some(idx) = s.to_ascii_lowercase().find(marker) {
-            s.truncate(idx);
+            if idx > 0 {
+                s.truncate(idx);
+            }
         }
     }
     s.trim().trim_end_matches('-').trim().to_string()

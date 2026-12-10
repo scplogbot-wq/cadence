@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/mobile-schema.json",
+  "identifier": "default",
+  "description": "Default mobile capabilities for Cadence Beta",
+  "windows": ["main"],
+  "permissions": [
+    "core:default"
+  ]
+}

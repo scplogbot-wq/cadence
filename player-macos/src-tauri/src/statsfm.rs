@@ -10,11 +10,11 @@ const API_BASE: &str = "https://api.stats.fm/api/v1";
 
 pub fn normalize_handle(raw: &str) -> String {
     let mut s = raw.trim().trim_end_matches('/').to_string();
-    if let Some(pos) = s.find("stats.fm/") {
+    if let Some(pos) = s.to_ascii_lowercase().find("stats.fm/") {
         s = s[pos + "stats.fm/".len()..].to_string();
     }
-    if let Some(stripped) = s.strip_prefix("user/") {
-        s = stripped.to_string();
+    if s.len() >= 5 && s[..5].eq_ignore_ascii_case("user/") {
+        s = s[5..].to_string();
     }
     if let Some((first, _)) = s.split_once('?') {
         s = first.to_string();

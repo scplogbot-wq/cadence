@@ -25,6 +25,7 @@ const WARM_HEAD_MAX_BYTES: usize = 128 * 1024;
 const WARM_HEAD_TTL_SECS: u64 = 180;
 const MAX_ARTWORK_CACHE_ENTRIES: usize = 4;
 const MAX_ARTWORK_ENTRY_BYTES: usize = 48 * 1024;
+const MAX_ARTWORK_STREAM_BYTES: usize = 5 * 1024 * 1024;
 
 fn epoch_secs() -> u64 {
     SystemTime::now()
@@ -109,8 +110,11 @@ impl ArtworkCache {
         }
     }
 
-    fn get(&self, key: &str) -> Option<(String, Vec<u8>)> {
-        self.map.get(key).cloned()
+    fn get(&mut self, key: &str) -> Option<(String, Vec<u8>)> {
+        let hit = self.map.get(key).cloned()?;
+        self.order.retain(|k| k != key);
+        self.order.push_back(key.to_string());
+        Some(hit)
     }
 
     fn insert(&mut self, key: String, content_type: String, bytes: Vec<u8>) {
@@ -267,7 +271,12 @@ impl StreamProxyHandle {
                     .head(serve_hls_segment)
                     .options(cors_preflight),
             )
-            .route("/artwork", get(serve_artwork).options(cors_preflight))
+            .route(
+                "/artwork",
+                get(serve_artwork)
+                    .head(serve_artwork)
+                    .options(cors_preflight),
+            )
             .with_state(state.clone());
 
         tokio::spawn(async move {
@@ -703,8 +712,8 @@ async fn register_discovered_hosts(state: &ProxyState, discovered_hosts: Vec<Str
 }
 
 async fn serve_hls_playlist(
-    method: Method,
     State(state): State<ProxyState>,
+    method: Method,
     Path(token): Path<String>,
 ) -> impl IntoResponse {
     let Some(spec) = state.registry.read().await.map.get(&token).cloned() else {
@@ -788,26 +797,24 @@ pub(crate) fn is_private_or_local_host(host: &str) -> bool {
     {
         return true;
     }
+    fn is_non_public_v4(v4: std::net::Ipv4Addr) -> bool {
+        let oct = v4.octets();
+        v4.is_loopback()
+            || v4.is_private()
+            || v4.is_link_local()
+            || v4.is_unspecified()
+            || v4.is_broadcast()
+            || v4.is_multicast()
+            || oct[0] == 0 // 0.0.0.0/8 "this network"
+            || (oct[0] == 100 && (oct[1] & 0b1100_0000) == 64) // 100.64.0.0/10 CGNAT
+            || (oct[0] == 198 && (oct[1] & 0xfe) == 18) // 198.18.0.0/15 benchmark
+    }
     if let Ok(ip) = h.parse::<IpAddr>() {
         return match ip {
-            IpAddr::V4(v4) => {
-                let oct = v4.octets();
-                v4.is_loopback()
-                    || v4.is_private()
-                    || v4.is_link_local()
-                    || v4.is_unspecified()
-                    || v4.is_broadcast()
-                    || v4.is_multicast()
-                    || (oct[0] == 100 && (oct[1] & 0b1100_0000) == 64)
-            }
+            IpAddr::V4(v4) => is_non_public_v4(v4),
             IpAddr::V6(v6) => {
-                if let Some(mapped) = v6.to_ipv4_mapped() {
-                    let oct = mapped.octets();
-                    return mapped.is_loopback()
-                        || mapped.is_private()
-                        || mapped.is_link_local()
-                        || mapped.is_unspecified()
-                        || (oct[0] == 100 && (oct[1] & 0b1100_0000) == 64);
+                if let Some(mapped) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
+                    return is_non_public_v4(mapped);
                 }
                 let seg0 = v6.segments()[0];
                 v6.is_loopback()
@@ -821,7 +828,7 @@ pub(crate) fn is_private_or_local_host(host: &str) -> bool {
     false
 }
 
-fn is_allowed_hls_host(host: &str, dynamic_hosts: &HlsHostCache) -> bool {
+pub(crate) fn is_allowed_hls_host(host: &str, dynamic_hosts: &HlsHostCache) -> bool {
     let h = host.to_lowercase();
     if is_private_or_local_host(&h) {
         return false;
@@ -838,6 +845,7 @@ fn is_allowed_hls_host(host: &str, dynamic_hosts: &HlsHostCache) -> bool {
         "cloudfront.net",
         "fastly.net",
         "audius.co",
+        "audius.org",
         "saavncdn.com",
         "bcbits.com",
         "jamendo.com",
@@ -848,7 +856,7 @@ fn is_allowed_hls_host(host: &str, dynamic_hosts: &HlsHostCache) -> bool {
             || (h.len() > s.len()
                 && h.ends_with(s)
                 && h.as_bytes()[h.len() - s.len() - 1] == b'.')
-    }) || h.contains("creatornode")
+    })
 }
 
 pub(crate) fn should_forward_segment_auth(spec_url: &str, seg_host: &str) -> bool {
@@ -866,8 +874,8 @@ pub(crate) fn should_forward_segment_auth(spec_url: &str, seg_host: &str) -> boo
 }
 
 async fn serve_hls_segment(
-    method: Method,
     State(state): State<ProxyState>,
+    method: Method,
     Path(token): Path<String>,
     Query(q): Query<SegmentQuery>,
 ) -> impl IntoResponse {
@@ -890,15 +898,12 @@ async fn serve_hls_segment(
         return cors_error(StatusCode::FORBIDDEN, "Disallowed segment host");
     }
 
-    let req_method = if method == Method::HEAD {
-        reqwest::Method::HEAD
+    let mut req = if method == Method::HEAD {
+        state.client.head(parsed.as_str())
     } else {
-        reqwest::Method::GET
-    };
-    let mut req = state
-        .client
-        .request(req_method, parsed.as_str())
-        .header(reqwest::header::USER_AGENT, &spec.user_agent);
+        state.client.get(parsed.as_str())
+    }
+    .header(reqwest::header::USER_AGENT, &spec.user_agent);
     if let Some(ref_url) = &spec.referer {
         req = req.header(reqwest::header::REFERER, ref_url);
     }
@@ -928,6 +933,25 @@ async fn serve_hls_segment(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
+    if method == Method::HEAD {
+        let mut out = cors_headers();
+        if !ct_raw.is_empty() {
+            if let Ok(hv) = HeaderValue::from_str(&ct_raw) {
+                out.insert(header::CONTENT_TYPE, hv);
+            }
+        }
+        if let Some(cl) = upstream
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+        {
+            if let Ok(hv) = HeaderValue::from_str(cl) {
+                out.insert(header::CONTENT_LENGTH, hv);
+            }
+        }
+        out.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=300"));
+        return (StatusCode::OK, out, Body::empty()).into_response();
+    }
     let is_nested_manifest = ct_raw.to_ascii_lowercase().contains("mpegurl")
         || parsed.path().to_ascii_lowercase().ends_with(".m3u8");
     if is_nested_manifest {
@@ -963,9 +987,6 @@ async fn serve_hls_segment(
         }
     }
     out.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=300"));
-    if method == Method::HEAD {
-        return (StatusCode::OK, out, Body::empty()).into_response();
-    }
     (StatusCode::OK, out, Body::from_stream(upstream.bytes_stream())).into_response()
 }
 
@@ -975,6 +996,7 @@ fn is_allowed_artwork_host(host: &str) -> bool {
 
 async fn serve_artwork(
     State(state): State<ProxyState>,
+    method: Method,
     Query(q): Query<ArtworkQuery>,
 ) -> impl IntoResponse {
     let Ok(parsed) = Url::parse(&q.url) else {
@@ -985,9 +1007,9 @@ async fn serve_artwork(
         return cors_error(StatusCode::FORBIDDEN, "Disallowed artwork host");
     }
 
-    // Fast path: 0ms loopback hit for recently loaded 120px thumbnails (Living Album Mesh + Chameleon)
+    // Fast path: 0ms loopback LRU hit for recently loaded thumbnails (Living Album Mesh + Chameleon)
     let cache_key = parsed.as_str().to_string();
-    if let Some((ct, bytes)) = state.artwork_cache.read().await.get(&cache_key) {
+    if let Some((ct, bytes)) = state.artwork_cache.write().await.get(&cache_key) {
         let mut out = cors_headers();
         if let Ok(hv) = HeaderValue::from_str(&ct) {
             out.insert(header::CONTENT_TYPE, hv);
@@ -999,12 +1021,20 @@ async fn serve_artwork(
             header::CACHE_CONTROL,
             HeaderValue::from_static("public, max-age=86400"),
         );
-        return (StatusCode::OK, out, Body::from(bytes)).into_response();
+        let body = if method == Method::HEAD {
+            Body::empty()
+        } else {
+            Body::from(bytes)
+        };
+        return (StatusCode::OK, out, body).into_response();
     }
 
-    let Ok(upstream) = state
-        .client
-        .get(parsed.as_str())
+    let req = if method == Method::HEAD {
+        state.client.head(parsed.as_str())
+    } else {
+        state.client.get(parsed.as_str())
+    };
+    let Ok(mut upstream) = req
         .timeout(std::time::Duration::from_secs(14))
         .header(reqwest::header::USER_AGENT, "Cadence/1.0")
         .send()
@@ -1036,6 +1066,9 @@ async fn serve_artwork(
         .get(reqwest::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<usize>().ok());
+    if cl_num.map(|n| n > MAX_ARTWORK_STREAM_BYTES).unwrap_or(false) {
+        return cors_error(StatusCode::PAYLOAD_TOO_LARGE, "Artwork exceeds size limit");
+    }
 
     let mut out = cors_headers();
     if let Ok(hv) = HeaderValue::from_str(&ct) {
@@ -1046,23 +1079,41 @@ async fn serve_artwork(
         HeaderValue::from_static("public, max-age=86400"),
     );
 
-    // Cache compact thumbnails (<= 48 KB) in the 8-entry LRU; stream larger covers directly
-    if cl_num.map(|n| n <= MAX_ARTWORK_ENTRY_BYTES).unwrap_or(false) {
-        if let Ok(bytes) = upstream.bytes().await {
-            let vec = bytes.to_vec();
-            if let Ok(hv) = HeaderValue::from_str(&vec.len().to_string()) {
+    if method == Method::HEAD {
+        if let Some(len) = cl_num {
+            if let Ok(hv) = HeaderValue::from_str(&len.to_string()) {
                 out.insert(header::CONTENT_LENGTH, hv);
             }
-            if vec.len() <= MAX_ARTWORK_ENTRY_BYTES {
-                state
-                    .artwork_cache
-                    .write()
-                    .await
-                    .insert(cache_key, ct, vec.clone());
-            }
-            return (StatusCode::OK, out, Body::from(vec)).into_response();
         }
-        return cors_error(StatusCode::BAD_GATEWAY, "Artwork read failed");
+        return (StatusCode::OK, out, Body::empty()).into_response();
+    }
+
+    // Cache compact thumbnails (<= 48 KB) and enforce hard 5 MB cap even when Content-Length is omitted
+    if cl_num.map(|n| n <= MAX_ARTWORK_ENTRY_BYTES).unwrap_or(true) {
+        let mut vec = Vec::with_capacity(cl_num.unwrap_or(16 * 1024).min(MAX_ARTWORK_STREAM_BYTES));
+        loop {
+            match upstream.chunk().await {
+                Ok(Some(chunk)) => {
+                    if vec.len() + chunk.len() > MAX_ARTWORK_STREAM_BYTES {
+                        return cors_error(StatusCode::PAYLOAD_TOO_LARGE, "Artwork exceeds size limit");
+                    }
+                    vec.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(_) => return cors_error(StatusCode::BAD_GATEWAY, "Artwork read failed"),
+            }
+        }
+        if let Ok(hv) = HeaderValue::from_str(&vec.len().to_string()) {
+            out.insert(header::CONTENT_LENGTH, hv);
+        }
+        if vec.len() <= MAX_ARTWORK_ENTRY_BYTES {
+            state
+                .artwork_cache
+                .write()
+                .await
+                .insert(cache_key, ct, vec.clone());
+        }
+        return (StatusCode::OK, out, Body::from(vec)).into_response();
     }
 
     if let Some(len) = cl_num {
@@ -1076,10 +1127,15 @@ async fn serve_artwork(
 #[cfg(test)]
 pub(crate) fn test_artwork_lru_helper() -> (usize, bool) {
     let mut cache = ArtworkCache::new();
-    for i in 0..12 {
+    for i in 0..MAX_ARTWORK_CACHE_ENTRIES {
         cache.insert(format!("https://img.example/{i}.jpg"), "image/jpeg".into(), vec![1u8; 1024]);
     }
+    // Touch key 0 so it becomes MRU, then insert one more — key 1 must evict while key 0 survives
+    let _ = cache.get("https://img.example/0.jpg");
+    cache.insert("https://img.example/new.jpg".into(), "image/jpeg".into(), vec![1u8; 1024]);
+    let lru_preserved = cache.get("https://img.example/0.jpg").is_some()
+        && cache.get("https://img.example/1.jpg").is_none();
     // Oversized image (> 48 KB) must be ignored
     cache.insert("https://img.example/huge.jpg".into(), "image/jpeg".into(), vec![2u8; MAX_ARTWORK_ENTRY_BYTES + 1]);
-    (cache.map.len(), cache.get("https://img.example/huge.jpg").is_none())
+    (cache.map.len(), lru_preserved && cache.get("https://img.example/huge.jpg").is_none())
 }

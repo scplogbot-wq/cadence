@@ -100,8 +100,10 @@ export class ShaderEngine {
   private colorsUniformDirty = true;
   private slowFrameStreak = 0;
   private fastFrameStreak = 0;
+  private frameDeltaEmaMs = 16.7;
   private adaptiveScale = 1.0;
   private onDirty?: () => void;
+  private onContextRestored?: () => void;
 
   private fallbackHandler?: () => void;
   private handleContextLost: (e: Event) => void;
@@ -133,6 +135,7 @@ export class ShaderEngine {
         this.resize(w, h, s);
       }
       this.onDirty?.();
+      this.onContextRestored?.();
     };
     this.canvas.addEventListener("webglcontextlost", this.handleContextLost);
     this.canvas.addEventListener("webglcontextrestored", this.handleContextRestored);
@@ -198,6 +201,45 @@ export class ShaderEngine {
 
   setOnDirty(cb?: () => void): void {
     this.onDirty = cb;
+  }
+
+  setOnContextRestored(cb?: () => void): void {
+    this.onContextRestored = cb;
+  }
+
+  /**
+   * Feeds actual rAF inter-frame delta (ms) from uncapped render loops so the adaptive
+   * fill-rate governor reacts to real GPU presentation stalls rather than synchronous JS submit time.
+   */
+  reportFrameDeltaMs(dtMs: number): void {
+    if (this.paused || this.contextLost || this.backbufferSuspended) return;
+    if (!Number.isFinite(dtMs) || dtMs <= 0 || dtMs > 250) return;
+    this.frameDeltaEmaMs = this.frameDeltaEmaMs * 0.88 + dtMs * 0.12;
+    if (this.frameDeltaEmaMs > 26) {
+      this.fastFrameStreak = 0;
+      this.slowFrameStreak += 1;
+      if (this.slowFrameStreak >= 18 && this.adaptiveScale > 0.72) {
+        this.adaptiveScale = Math.max(0.72, Number((this.adaptiveScale * 0.84).toFixed(2)));
+        this.slowFrameStreak = 0;
+        if (this.lastResizeArgs) {
+          const [w, h, s] = this.lastResizeArgs;
+          this.resize(w, h, s);
+        }
+      }
+    } else if (this.frameDeltaEmaMs < 19.5 && this.adaptiveScale < 1.0) {
+      this.slowFrameStreak = 0;
+      this.fastFrameStreak += 1;
+      if (this.fastFrameStreak >= 180) {
+        this.adaptiveScale = 1.0;
+        this.fastFrameStreak = 0;
+        if (this.lastResizeArgs) {
+          const [w, h, s] = this.lastResizeArgs;
+          this.resize(w, h, s);
+        }
+      }
+    } else {
+      this.slowFrameStreak = 0;
+    }
   }
 
   isStaticIdle(reducedMotion: boolean): boolean {
@@ -513,7 +555,6 @@ export class ShaderEngine {
     const compiled = this.getOrCompileProgram(this.activeId);
     if (!compiled) return;
 
-    const frameStart = performance.now();
     const clampedDt = Math.min(Math.max(dtSeconds, 0), 0.1);
     if (!staticMode) {
       this.time += clampedDt * this.speed;
@@ -659,36 +700,6 @@ export class ShaderEngine {
 
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     this.dirty = false;
-
-    // Dynamic GPU frame-time governor: smoothly downscale fill-rate on integrated GPUs when frames exceed 12ms
-    if (!staticMode) {
-      const elapsed = performance.now() - frameStart;
-      if (elapsed > 12) {
-        this.fastFrameStreak = 0;
-        this.slowFrameStreak += 1;
-        if (this.slowFrameStreak >= 6 && this.adaptiveScale > 0.72) {
-          this.adaptiveScale = Math.max(0.72, Number((this.adaptiveScale * 0.84).toFixed(2)));
-          this.slowFrameStreak = 0;
-          if (this.lastResizeArgs) {
-            const [w, h, s] = this.lastResizeArgs;
-            this.resize(w, h, s);
-          }
-        }
-      } else if (elapsed < 5 && this.adaptiveScale < 1.0) {
-        this.slowFrameStreak = 0;
-        this.fastFrameStreak += 1;
-        if (this.fastFrameStreak >= 120) {
-          this.adaptiveScale = 1.0;
-          this.fastFrameStreak = 0;
-          if (this.lastResizeArgs) {
-            const [w, h, s] = this.lastResizeArgs;
-            this.resize(w, h, s);
-          }
-        }
-      } else {
-        this.slowFrameStreak = 0;
-      }
-    }
   }
 
   dispose(): void {
