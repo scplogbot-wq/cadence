@@ -40,6 +40,12 @@ cargo test
 cargo build --release --features custom-protocol
 ```
 
+### Install Via Winget
+
+```bash
+winget install scplogbot-wq.Cadence
+```
+
 > **Windows MinGW / Low-Memory Tip:** If building with `x86_64-pc-windows-gnu`, create `src-tauri/.cargo/config.toml` with `jobs = 2`, `target = "x86_64-pc-windows-gnu"`, and a space-free `target-dir` outside OneDrive paths so `windres` handles include directories cleanly.
 
 ## Website
