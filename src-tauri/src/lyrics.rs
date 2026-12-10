@@ -1,13 +1,14 @@
 use reqwest::Client;
 use serde_json::Value;
 use std::cmp::Reverse;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::models::LyricsData;
 
-const LRCLIB_TIMEOUT: Duration = Duration::from_millis(10000);
+const LRCLIB_TIMEOUT: Duration = Duration::from_secs(18);
 const LRCLIB_GET_GRACE: Duration = Duration::from_millis(350);
-const LYRICS_OVH_TIMEOUT: Duration = Duration::from_millis(5000);
+const LYRICS_OVH_TIMEOUT: Duration = Duration::from_secs(10);
+const LYRICS_TOTAL_BUDGET: Duration = Duration::from_secs(26);
 const LRCLIB_UA: &str = "Cadence/2.0 (https://cadence.app)";
 pub const LYRICS_NOT_FOUND_PREFIX: &str = "LYRICS_NOT_FOUND:";
 
@@ -146,7 +147,9 @@ pub(crate) fn primary_artist_name(artist: &str) -> String {
     let mut s = artist.trim().to_string();
     for sep in [",", " & ", " feat.", " ft.", " feat ", " ft ", " x ", " / "] {
         if let Some(idx) = s.to_ascii_lowercase().find(sep) {
-            s.truncate(idx);
+            if idx > 0 {
+                s.truncate(idx);
+            }
         }
     }
     s.trim().to_string()
@@ -378,9 +381,12 @@ async fn send_lrclib_with_retry(
     {
         Ok(r) => Ok(r),
         Err(first_err) => {
-            // Fast fail on connection-refused/dead loopback so offline tests stay instant;
-            // retry once on transient TCP handshake timeouts/resets.
-            if first_err.is_connect() && !first_err.is_timeout() {
+            // Fast fail on timeout or connection-refused so slow networks don't double-burn 24s on one endpoint;
+            // retry once only on transient keep-alive resets/broken pipes.
+            if first_err.is_timeout() {
+                return Err(format!("{label}: {first_err}"));
+            }
+            if first_err.is_connect() {
                 let err_txt = format!("{first_err:?}").to_ascii_lowercase();
                 if err_txt.contains("refused") {
                     return Err(format!("{label}: {first_err}"));
@@ -527,6 +533,7 @@ pub async fn fetch_lyrics(
     if clean_t.is_empty() {
         return Err(format!("{LYRICS_NOT_FOUND_PREFIX} Empty track title."));
     }
+    let deadline = Instant::now() + LYRICS_TOTAL_BUDGET;
 
     let q = if primary_artist.is_empty() {
         clean_t.clone()
@@ -590,7 +597,10 @@ pub async fn fetch_lyrics(
     // Step 2: Base-title artist-verified fallback for remixes/remasters/live/acoustic editions
     // (e.g. "The Weekend (Funk Wav Remix)" -> "The Weekend" by SZA)
     let base_t = base_title_without_version(&clean_t);
-    if !base_t.is_empty() && base_t.to_ascii_lowercase() != clean_t.to_ascii_lowercase() {
+    if Instant::now() < deadline
+        && !base_t.is_empty()
+        && base_t.to_ascii_lowercase() != clean_t.to_ascii_lowercase()
+    {
         let base_q = if primary_artist.is_empty() {
             base_t.clone()
         } else {
@@ -615,7 +625,7 @@ pub async fn fetch_lyrics(
     }
 
     // Step 3: Title-only fallback (strictly rejects generic wrong-artist hits)
-    if !primary_artist.is_empty() && had_authoritative_ok {
+    if Instant::now() < deadline && !primary_artist.is_empty() && had_authoritative_ok {
         match fetch_lrclib_search(client, &clean_t, &clean_t, artist, duration_ms, false).await {
             Ok(Some((data, _))) => return Ok(data),
             Ok(None) => had_authoritative_ok = true,
@@ -626,7 +636,10 @@ pub async fn fetch_lyrics(
     // Step 4: Plain-lyrics fallback via lyrics.ovh when LRCLIB returned Not Found or timed out.
     // Note: if lyrics.ovh misses, it NEVER flips `had_authoritative_ok` so transient LRCLIB errors
     // still surface without poisoning the 15-minute not-found cache.
-    if !primary_artist.is_empty() && (had_authoritative_ok || !last_err.to_ascii_lowercase().contains("refused")) {
+    if Instant::now() < deadline
+        && !primary_artist.is_empty()
+        && (had_authoritative_ok || !last_err.to_ascii_lowercase().contains("refused"))
+    {
         let lookup_title = if !base_t.is_empty() { &base_t } else { &clean_t };
         if let Some(ovh) = fetch_lyrics_ovh_fallback(client, lookup_title, &primary_artist).await {
             return Ok(ovh);

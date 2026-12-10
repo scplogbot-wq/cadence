@@ -27,6 +27,7 @@ pub async fn search(
     );
     let resp = client
         .get(&url)
+        .timeout(std::time::Duration::from_secs(14))
         .header("User-Agent", "Cadence/1.0")
         .send()
         .await
@@ -106,7 +107,7 @@ pub async fn resolve_audio_stream(
     crate::stream_proxy::validate_public_http_url(audio_url)?;
     let resp = client
         .get(audio_url)
-        .timeout(std::time::Duration::from_secs(8))
+        .timeout(std::time::Duration::from_secs(14))
         .header("User-Agent", "Cadence/1.0")
         .header("Range", "bytes=0-1")
         .send()

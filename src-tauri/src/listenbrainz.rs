@@ -35,6 +35,7 @@ pub async fn fetch_recent_listens(client: &Client, username: &str, count: usize)
     let url = format!("{BASE_URL}/user/{enc_user}/listens?count={count}");
     let resp = client
         .get(&url)
+        .timeout(std::time::Duration::from_secs(14))
         .header("User-Agent", "Cadence/1.0 (ListenBrainz reader)")
         .header("Accept", "application/json")
         .send()
@@ -57,7 +58,7 @@ pub async fn fetch_recent_listens(client: &Client, username: &str, count: usize)
         .unwrap_or_default();
 
     let mut tracks = Vec::with_capacity(listens.len());
-    for (idx, item) in listens.iter().enumerate() {
+    for item in &listens {
         let meta = item.get("track_metadata").unwrap_or(&Value::Null);
         let extra = meta.get("additional_info").unwrap_or(&Value::Null);
 
@@ -89,8 +90,13 @@ pub async fn fetch_recent_listens(client: &Client, username: &str, count: usize)
             .and_then(|v| v.as_i64())
             .map(unix_secs_to_iso8601);
 
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in format!("{}\0{}", artist.to_ascii_lowercase(), title.to_ascii_lowercase()).bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
         tracks.push(Track {
-            id: format!("lb-{user}-{idx}-{}", title.len()),
+            id: format!("lb-{user}-{h:016x}"),
             title: title.clone(),
             artist: artist.clone(),
             album,

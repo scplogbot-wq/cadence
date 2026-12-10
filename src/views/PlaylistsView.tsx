@@ -1,4 +1,4 @@
-import { FormEvent, memo, useState } from "react";
+import { FormEvent, memo, useCallback, useState } from "react";
 import { Download, Heart, ListMusic, Play, Plus, Trash2 } from "lucide-react";
 import { Playlist, Track } from "../api/bridge";
 import { TrackList } from "../components/TrackList";
@@ -42,6 +42,14 @@ export const PlaylistsView = memo(function PlaylistsView({
   const activePlaylist = playlists.find((p) => p.id === selectedId);
   const effectiveSelectedId = selectedId === "favorites" || activePlaylist ? selectedId : "favorites";
   const shownTracks = effectiveSelectedId === "favorites" ? favorites : activePlaylist?.tracks ?? [];
+  const activePlaylistId = activePlaylist?.id ?? null;
+
+  const handleRemoveTrackFromActive = useCallback(
+    (_track: Track, idx: number) => {
+      if (activePlaylistId) onRemoveFromPlaylist(activePlaylistId, idx);
+    },
+    [activePlaylistId, onRemoveFromPlaylist],
+  );
 
   const handleCreate = (e: FormEvent) => {
     e.preventDefault();
@@ -205,11 +213,7 @@ export const PlaylistsView = memo(function PlaylistsView({
         onPlayTrack={onPlayTrack}
         onAddToQueue={onAddToQueue}
         onToggleFavorite={onToggleFavorite}
-        onRemoveTrack={
-          activePlaylist
-            ? (_track, idx) => onRemoveFromPlaylist(activePlaylist.id, idx)
-            : undefined
-        }
+        onRemoveTrack={activePlaylistId ? handleRemoveTrackFromActive : undefined}
         emptyTitle={
           effectiveSelectedId === "favorites" ? "No favorites saved yet" : "This playlist is empty"
         }

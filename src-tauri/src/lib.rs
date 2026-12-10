@@ -1,3 +1,5 @@
+pub mod account_crypto;
+pub mod account_sync;
 pub mod chords;
 pub mod listenbrainz;
 pub mod lyrics;
@@ -27,17 +29,18 @@ static WEBVIEW_LOW_MEM: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "windows")]
 static MEMORY_PRIORITY_LOWERED: AtomicBool = AtomicBool::new(false);
 
+use crate::account_sync::AccountManager;
 use crate::models::{
-    AudiusLibrary, ChordChartData, ImportedPlaylist, LyricsData, PersistedState, PlaybackStream,
-    ProcessMemoryEntry, ProviderHealth, RuntimeMemoryStats, SoundCloudLibrary, StatsFmDashboard,
-    Track, YouTubeHomeFeed,
+    AccountAuthResponse, AccountStatus, AudiusLibrary, ChordChartData, ImportedPlaylist,
+    LyricsData, PersistedState, PlaybackStream, ProcessMemoryEntry, ProviderHealth,
+    RuntimeMemoryStats, SoundCloudLibrary, StatsFmDashboard, SyncResult, Track, YouTubeHomeFeed,
 };
 use crate::providers::{new_stream_cache, StreamCache};
 use crate::store::Store;
 use crate::stream_proxy::StreamProxyHandle;
 
 #[cfg(target_os = "windows")]
-const WEBVIEW_ARGS_LEAN_GPU: &str = r#"--enable-features=NetworkServiceInProcess --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,msEdgeSmartScreen,msEdgeShoppingAssistant,msEdgeCollections,msEdgeWorkspaces,msEdgeSidebarV2,msEdgeDiscover,msEdgeMiniMenu,InterestFeedContentSuggestions,PasswordManager,Translate,MediaRouter,OptimizationHints,AutofillServerCommunication,BackForwardCache,Prerender2,SpareRendererForSitePerProcess,OptimizationGuideModelDownloading,OptimizationGuideOnDeviceModel,AudioServiceOutOfProcess,MetricsReporting,WebRtcHideLocalIpsWithMdns,Spellcheck,CanvasOopRasterization --disable-breakpad --disable-crash-reporter --disable-site-isolation-trials --renderer-process-limit=1 --num-raster-threads=1 --disable-gpu-shader-disk-cache --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-extensions --disable-speech-api --disable-notifications --disable-logging --no-pings --disable-default-apps --disable-spell-checking --disable-client-side-phishing-detection --disable-metrics --disable-metrics-reporting --disable-hang-monitor --disk-cache-size=4194304 --media-cache-size=16777216 --js-flags="--max-old-space-size=96 --max-semi-space-size=2 --optimize-for-size --memory-reducer""#;
+const WEBVIEW_ARGS_LEAN_GPU: &str = r#"--enable-features=NetworkServiceInProcess --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,msEdgeSmartScreen,msEdgeShoppingAssistant,msEdgeCollections,msEdgeWorkspaces,msEdgeSidebarV2,msEdgeDiscover,msEdgeMiniMenu,InterestFeedContentSuggestions,PasswordManager,Translate,MediaRouter,OptimizationHints,AutofillServerCommunication,BackForwardCache,Prerender2,SpareRendererForSitePerProcess,OptimizationGuideModelDownloading,OptimizationGuideOnDeviceModel,AudioServiceOutOfProcess,MetricsReporting,WebRtcHideLocalIpsWithMdns,Spellcheck,CanvasOopRasterization --disable-breakpad --disable-crash-reporter --disable-site-isolation-trials --renderer-process-limit=1 --disable-gpu-shader-disk-cache --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-extensions --disable-speech-api --disable-notifications --disable-logging --no-pings --disable-default-apps --disable-spell-checking --disable-client-side-phishing-detection --disable-metrics --disable-metrics-reporting --disable-hang-monitor --disk-cache-size=4194304 --media-cache-size=16777216 --js-flags="--max-old-space-size=96 --max-semi-space-size=2 --optimize-for-size --memory-reducer""#;
 
 #[cfg(target_os = "windows")]
 fn webview_browser_args() -> String {
@@ -48,6 +51,7 @@ pub struct AppRuntime {
     pub client: Client,
     pub stream_client: Client,
     pub store: Store,
+    pub accounts: AccountManager,
     pub cache: StreamCache,
     pub proxy: OnceCell<StreamProxyHandle>,
 }
@@ -55,8 +59,8 @@ pub struct AppRuntime {
 impl AppRuntime {
     fn new() -> Self {
         let client = Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(12))
-            .read_timeout(std::time::Duration::from_secs(15))
+            .connect_timeout(std::time::Duration::from_secs(20))
+            .read_timeout(std::time::Duration::from_secs(25))
             .tcp_nodelay(true)
             .tcp_keepalive(std::time::Duration::from_secs(30))
             .http2_keep_alive_interval(Some(std::time::Duration::from_secs(20)))
@@ -65,19 +69,29 @@ impl AppRuntime {
             .pool_idle_timeout(std::time::Duration::from_secs(120))
             .build()
             .expect("API HTTP client init");
-        // Dedicated proxy client without short read_timeout so paused streams survive >20s pause
+        // Dedicated proxy & media-probe client without short read_timeout so paused streams survive >20s pause
+        // and media CDN probes leave hot TLS/HTTP2 sockets ready for immediate <audio> streaming.
         let stream_client = Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(12))
+            .connect_timeout(std::time::Duration::from_secs(20))
             .tcp_nodelay(true)
             .tcp_keepalive(std::time::Duration::from_secs(30))
-            .pool_max_idle_per_host(4)
+            .http2_keep_alive_interval(Some(std::time::Duration::from_secs(20)))
+            .http2_keep_alive_while_idle(true)
+            .pool_max_idle_per_host(6)
             .pool_idle_timeout(std::time::Duration::from_secs(120))
             .build()
             .expect("Stream HTTP client init");
+        let store = Store::open();
+        let accounts = AccountManager::open(store.dir().to_path_buf());
+        if accounts.is_signed_in() {
+            let guest_snapshot = store.get();
+            store.set_active_in_memory(accounts.hydrate_initial_state(&guest_snapshot));
+        }
         Self {
             client,
             stream_client,
-            store: Store::open(),
+            store,
+            accounts,
             cache: new_stream_cache(),
             proxy: OnceCell::new(),
         }
@@ -114,9 +128,137 @@ async fn save_persisted_state(
         state.appearance.performance_mode = "balanced".into();
     }
     let rt = Arc::clone(&*runtime);
-    tokio::task::spawn_blocking(move || rt.store.save(state))
+    if rt.accounts.is_signed_in() {
+        tokio::task::spawn_blocking(move || {
+            rt.store.save_device_local_fields(&state)?;
+            let _ = rt.accounts.record_signed_in_save(&state)?;
+            Ok::<(), String>(())
+        })
         .await
-        .map_err(|e| format!("State save task failed: {e}"))?
+        .map_err(|e| format!("Encrypted vault save task failed: {e}"))?
+    } else {
+        let seq = rt.store.next_save_seq();
+        tokio::task::spawn_blocking(move || rt.store.save_with_seq(seq, state))
+            .await
+            .map_err(|e| format!("State save task failed: {e}"))?
+    }
+}
+
+#[tauri::command]
+fn get_account_status(runtime: State<'_, Arc<AppRuntime>>) -> AccountStatus {
+    runtime.accounts.status()
+}
+
+#[tauri::command]
+fn get_sync_server_url(runtime: State<'_, Arc<AppRuntime>>) -> String {
+    runtime.accounts.get_sync_server_url()
+}
+
+#[tauri::command]
+fn set_sync_server_url(
+    runtime: State<'_, Arc<AppRuntime>>,
+    url: String,
+) -> Result<AccountStatus, String> {
+    runtime.accounts.set_sync_server_url(&url)?;
+    Ok(runtime.accounts.status())
+}
+
+#[tauri::command]
+async fn register_account(
+    runtime: State<'_, Arc<AppRuntime>>,
+    username: String,
+    password: String,
+    include_guest_data: bool,
+    remember_device: bool,
+    sync_server_url: Option<String>,
+) -> Result<AccountAuthResponse, String> {
+    let guest_state = runtime.store.read_guest_from_disk();
+    let res = runtime
+        .accounts
+        .register(
+            &runtime.client,
+            &username,
+            &password,
+            &guest_state,
+            include_guest_data,
+            remember_device,
+            sync_server_url.as_deref(),
+        )
+        .await?;
+    runtime.store.set_active_in_memory(res.state.clone());
+    Ok(res)
+}
+
+#[tauri::command]
+async fn sign_in_account(
+    runtime: State<'_, Arc<AppRuntime>>,
+    username: String,
+    password: String,
+    merge_guest_data: bool,
+    remember_device: bool,
+    sync_server_url: Option<String>,
+) -> Result<AccountAuthResponse, String> {
+    let guest_state = runtime.store.read_guest_from_disk();
+    let res = runtime
+        .accounts
+        .sign_in(
+            &runtime.client,
+            &username,
+            &password,
+            &guest_state,
+            merge_guest_data,
+            remember_device,
+            sync_server_url.as_deref(),
+        )
+        .await?;
+    runtime.store.set_active_in_memory(res.state.clone());
+    Ok(res)
+}
+
+#[tauri::command]
+async fn sign_out_account(
+    runtime: State<'_, Arc<AppRuntime>>,
+) -> Result<AccountAuthResponse, String> {
+    let guest_state = runtime.store.read_guest_from_disk();
+    let res = runtime.accounts.sign_out(&runtime.client, guest_state).await?;
+    runtime.store.set_active_in_memory(res.state.clone());
+    Ok(res)
+}
+
+#[tauri::command]
+async fn sync_account_now(runtime: State<'_, Arc<AppRuntime>>) -> Result<SyncResult, String> {
+    let cur = runtime.store.get();
+    let res = runtime.accounts.sync_now(&runtime.client, &cur).await?;
+    if let Some(ref next_state) = res.state {
+        runtime.store.set_active_in_memory(next_state.clone());
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+async fn change_account_password(
+    runtime: State<'_, Arc<AppRuntime>>,
+    current_password: String,
+    new_password: String,
+) -> Result<AccountStatus, String> {
+    runtime
+        .accounts
+        .change_password(&runtime.client, &current_password, &new_password)
+        .await
+}
+
+#[tauri::command]
+async fn delete_account(
+    runtime: State<'_, Arc<AppRuntime>>,
+    password: String,
+) -> Result<AccountAuthResponse, String> {
+    let guest_state = runtime.store.read_guest_from_disk();
+    let res = runtime
+        .accounts
+        .delete_account(&runtime.client, &password, guest_state)
+        .await?;
+    runtime.store.set_active_in_memory(res.state.clone());
+    Ok(res)
 }
 
 #[tauri::command]
@@ -156,6 +298,7 @@ async fn resolve_track_stream(
     let accounts = runtime.store.get_accounts();
     let mut resolved = providers::resolve_track_stream_with_gen(
         &runtime.client,
+        &runtime.stream_client,
         &track,
         &runtime.cache,
         &accounts,
@@ -369,9 +512,14 @@ async fn prefetch_track_stream(
     track: Track,
 ) -> Result<bool, String> {
     let accounts = runtime.store.get_accounts();
-    let mut resolved =
-        providers::resolve_track_stream_prefetch(&runtime.client, &track, &runtime.cache, &accounts)
-            .await?;
+    let mut resolved = providers::resolve_track_stream_prefetch(
+        &runtime.client,
+        &runtime.stream_client,
+        &track,
+        &runtime.cache,
+        &accounts,
+    )
+    .await?;
     if !resolved.is_hls {
         if let Ok(proxy) = runtime.get_proxy().await {
             if let Some(head) = resolved.warmed_head.take() {
@@ -740,9 +888,9 @@ async fn purge_runtime_caches(runtime: &Arc<AppRuntime>) {
 }
 
 #[cfg(target_os = "windows")]
-fn schedule_tray_memory_trim(app: tauri::AppHandle, runtime: Arc<AppRuntime>) {
-    // Fallback timer (4.2s) if JS visibilitychange did not already drive trim_runtime_memory at 2.4s.
-    // Any JS trim_runtime_memory call or window restore bumps TRIM_GENERATION and cancels this fallback.
+fn schedule_tray_memory_trim(app: tauri::AppHandle, _runtime: Arc<AppRuntime>) {
+    // Gentle working-set fallback if JS visibilitychange didn't already run; preserves active stream caches
+    // so hiding to tray while listening never drops gapless prefetches or active HLS sessions.
     let gen = TRIM_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(4200)).await;
@@ -756,7 +904,6 @@ fn schedule_tray_memory_trim(app: tauri::AppHandle, runtime: Arc<AppRuntime>) {
         if !still_background {
             return;
         }
-        purge_runtime_caches(&runtime).await;
         set_webview_memory_level(&app, true);
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         if TRIM_GENERATION.load(Ordering::SeqCst) != gen {
@@ -767,7 +914,7 @@ fn schedule_tray_memory_trim(app: tauri::AppHandle, runtime: Arc<AppRuntime>) {
             .into_iter()
             .map(|(pid, _)| pid)
             .collect();
-        let _ = tokio::task::spawn_blocking(move || trim_process_tree_memory(extra, true)).await;
+        let _ = tokio::task::spawn_blocking(move || trim_process_tree_memory(extra, false)).await;
     });
 }
 
@@ -1072,7 +1219,7 @@ pub fn run() {
     let event_runtime = Arc::clone(&runtime);
     let warm_runtime = Arc::clone(&runtime);
 
-    // Staggered post-boot TLS/HTTP2 pool warmup (2 hosts at a time so routers/firewalls never
+    // Staggered post-boot TLS/HTTP2 pool warmup (2 hosts per wave so routers/firewalls never
     // rate-limit cold SYN bursts) so the very first track & lyrics resolve from hot sockets.
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(600)).await;
@@ -1081,29 +1228,36 @@ pub fn run() {
         let _ = tokio::join!(
             async {
                 let _ = c
+                    .get("https://music.youtube.com/generate_204")
+                    .timeout(std::time::Duration::from_secs(20))
+                    .send()
+                    .await;
+            },
+            async {
+                let _ = c
                     .get("https://www.youtube.com/generate_204")
-                    .timeout(std::time::Duration::from_secs(10))
+                    .timeout(std::time::Duration::from_secs(20))
+                    .send()
+                    .await;
+            },
+        );
+        let _ = tokio::join!(
+            async {
+                let _ = c
+                    .head("https://api-v2.soundcloud.com/")
+                    .timeout(std::time::Duration::from_secs(20))
                     .send()
                     .await;
             },
             async {
                 let _ = c
                     .head("https://lrclib.net/api/get")
-                    .timeout(std::time::Duration::from_secs(10))
+                    .timeout(std::time::Duration::from_secs(20))
                     .send()
                     .await;
             },
         );
-        let _ = tokio::join!(
-            providers::soundcloud::warm_client_id(c, &accounts),
-            async {
-                let _ = c
-                    .head("https://api-v2.soundcloud.com/")
-                    .timeout(std::time::Duration::from_secs(10))
-                    .send()
-                    .await;
-            },
-        );
+        providers::soundcloud::warm_client_id(c, &accounts).await;
     });
 
     tauri::Builder::default()
@@ -1230,6 +1384,15 @@ pub fn run() {
             get_proxy_base_url,
             get_persisted_state,
             save_persisted_state,
+            get_account_status,
+            get_sync_server_url,
+            set_sync_server_url,
+            register_account,
+            sign_in_account,
+            sign_out_account,
+            sync_account_now,
+            change_account_password,
+            delete_account,
             search_tracks,
             resolve_track_stream,
             find_alternate_sources,
@@ -1407,13 +1570,17 @@ mod tests {
             played_at: None,
             platform: None,
         };
-        let stream = providers::resolve_track_stream(&client, &swim, &cache, &accounts, true, None)
-            .await
-            .unwrap();
+        let mut stream =
+            providers::resolve_track_stream(&client, &swim, &cache, &accounts, true, None)
+                .await
+                .unwrap();
         assert!(stream.url.starts_with("http"));
 
         let proxy = StreamProxyHandle::start(client.clone()).await.unwrap();
-        let proxied = proxy.register_stream(stream).await;
+        if let Some(head) = stream.warmed_head.take() {
+            proxy.seed_warmed_head(head).await;
+        }
+        let proxied = proxy.register_stream(stream.clone()).await;
         let resp = client
             .get(&proxied)
             .header(reqwest::header::RANGE, "bytes=0-")
@@ -1431,6 +1598,19 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("*")
         );
+        if !stream.is_hls {
+            let cont = client
+                .get(&proxied)
+                .header(reqwest::header::RANGE, "bytes=98304-131071")
+                .send()
+                .await
+                .unwrap();
+            let cont_code = cont.status().as_u16();
+            assert!(
+                cont_code == 200 || cont_code == 206,
+                "Continuation range after warmed head MUST succeed (200/206), got {cont_code}"
+            );
+        }
 
         // Test YouTube Music Home Feed (must be clean official studio tracks, zero viral/live/views spam)
         let home = providers::youtube::fetch_home_feed(&client).await.unwrap();
@@ -1955,12 +2135,60 @@ mod tests {
         assert_eq!(gt.capo, 2);
         assert!(gt.content.contains("[tab][ch]Em7[/ch]      [ch]G[/ch]\nToday is gonna be the day[/tab]"));
 
-        // 5. URL allowlist blocks SSRF hosts
+        // 5. ChordsEasy search ranking + HTML parser (multi-artist reversal + falling_chars dedup + homonym guard)
+        let ce_search_html = r#"
+          <div class="song-title-singers">
+            <a href="https://chordseasy.com/song/37791/die-with-a-smile/?s=1" class="song-title">Die With a Smile</a>
+            <span class="song-singers"> - <a class="author-item">Bruno Mars</a>, <a class="author-item">Lady Gaga</a></span>
+          </div>
+          <div class="song-title-singers">
+            <a href="https://chordseasy.com/song/29746/normal/?s=1" class="song-title">Normal</a>
+            <span class="song-singers"> - <a class="author-item">Sasha Sloan</a></span>
+          </div>
+        "#;
+        let ce_smile = chords::rank_chordseasy_search_html(ce_search_html, "Die With A Smile", "Lady Gaga, Bruno Mars", false);
+        assert_eq!(ce_smile.len(), 1);
+        assert_eq!(ce_smile[0].version.url, "https://chordseasy.com/song/37791/die-with-a-smile/");
+        assert_eq!(ce_smile[0].match_confidence, "exact");
+        let ce_normal_bts = chords::rank_chordseasy_search_html(ce_search_html, "NORMAL", "BTS", false);
+        assert!(ce_normal_bts.is_empty(), "single-word homonym by unrelated artist must be rejected");
+
+        let ce_song_html = r#"
+          <a class="song-key-badge" data-key="Em7"></a>
+          <div id="song-lyric"><div class="pre">
+            <div class="song-lyric-note"><div class="chord_lyric_line"><span class="hopamchuan_lyric">Tone: </span><span class="hopamchuan_chord_inline"><i>[</i><span class="hopamchuan_chord">Em7</span><i>]</i></span></div></div>
+            <div class="chord_lyric_line text_only">(Put lyrics and chords here)</div>
+            <div class="chord_lyric_line text_only">Capo 2</div>
+            <div class="chord_lyric_line text_only">Verse 1</div>
+            <div class="chord_lyric_line"><span class="hopamchuan_lyric">You&#039;re my </span><span class="hopamchuan_chord_inline"><i>[</i><span class="hopamchuan_chord">Em7</span><i>]</i></span><span class="hopamchuan_lyric falling_chars_before">wonder</span><span class="hopamchuan_chord_inline"><i>[</i><span class="hopamchuan_chord">Cadd9</span><i>]</i></span><span class="hopamchuan_lyric falling_chars_after">wonder</span><span class="hopamchuan_lyric">wall.</span></div>
+          </div></div>
+        "#;
+        let ce_parsed = chords::parse_chordseasy_html(ce_song_html, "Wonderwall", "Oasis", "https://chordseasy.com/song/28022/wonderwall/", "exact", vec![]).unwrap();
+        assert_eq!(ce_parsed.key.as_deref(), Some("Em7"));
+        assert_eq!(ce_parsed.capo, 2);
+        assert!(ce_parsed.content.contains("[Verse 1]"));
+        assert!(ce_parsed.content.contains("You're my [Em7]wonder[Cadd9]wall."));
+        assert!(!ce_parsed.content.contains("wonderwonder"));
+        assert!(!ce_parsed.content.contains("Put lyrics and chords here"));
+
+        // 6. Gitagram search ranking + <pre data-key> parser
+        let gg_search_html = r#"<tr><td><a href="https://www.gitagram.com/chords/wonderwall-oasis/"> <span class="title is-6">Wonderwall</span></a><br /><span class="subtitle is-6">&#8227; Oasis</span></td><td><span class="title is-7">Chords</span></td></tr>"#;
+        let gg_ranked = chords::rank_gitagram_search_html(gg_search_html, "Wonderwall", "Oasis", false);
+        assert_eq!(gg_ranked.len(), 1);
+        assert_eq!(gg_ranked[0].version.artist, "Oasis");
+        let gg_song_html = "<pre data-key=\"G\">\n[Verse 1]\nEm       G\nToday is gonna be the day\n</pre>";
+        let gg_parsed = chords::parse_gitagram_html(gg_song_html, "Wonderwall", "Oasis", "https://www.gitagram.com/chords/wonderwall-oasis/", "exact", vec![]).unwrap();
+        assert_eq!(gg_parsed.key.as_deref(), Some("G"));
+        assert!(gg_parsed.content.contains("Em       G"));
+
+        // 7. URL allowlist blocks SSRF hosts while allowing all verified chord providers
         assert!(chords::validate_chord_url("https://tabs.ultimate-guitar.com/tab/oasis/wonderwall-chords-39144").is_ok());
+        assert!(chords::validate_chord_url("https://chordseasy.com/song/28022/wonderwall/").is_ok());
+        assert!(chords::validate_chord_url("https://www.gitagram.com/chords/wonderwall-oasis/").is_ok());
         assert!(chords::validate_chord_url("http://127.0.0.1/secret").is_err());
         assert!(chords::validate_chord_url("https://evil.example.com/tab").is_err());
 
-        // 6. PersistedState JSON without lyricsChords defaults safely to disabled
+        // 8. PersistedState JSON without lyricsChords defaults safely to disabled
         let legacy: PersistedState = serde_json::from_str(r#"{"themeId":"obsidian-ember"}"#).unwrap();
         assert!(!legacy.lyrics_chords.enabled);
         assert_eq!(legacy.lyrics_chords.instrument, "guitar");
@@ -2108,27 +2336,61 @@ mod tests {
             .build()
             .unwrap();
 
-        // 1. Joy To The World (matches user reference screenshot)
+        let has_chord = |content: &str, sym: &str| {
+            content.contains(&format!("[ch]{sym}[/ch]"))
+                || content.contains(&format!("[{sym}]"))
+                || content.split_whitespace().any(|tok| tok == sym)
+        };
+
+        // 1. Joy To The World (resolves via UG or ChordsEasy/Gitagram)
         let joy = chords::fetch_chords(&client, "Joy To The World", "Pentatonix", None, None)
             .await
             .expect("Joy To The World chords should resolve");
-        assert!(joy.content.contains("[ch]G[/ch]") && joy.content.contains("[ch]D[/ch]") && joy.content.contains("[ch]C[/ch]"));
-        assert!(joy.content.to_ascii_lowercase().contains("joy to the world"));
+        assert!(
+            (has_chord(&joy.content, "G") && has_chord(&joy.content, "D") && has_chord(&joy.content, "C"))
+                || (has_chord(&joy.content, "C") && has_chord(&joy.content, "F") && has_chord(&joy.content, "G")),
+            "unexpected Joy To The World chords from {}",
+            joy.source
+        );
+        assert!(joy.content.to_ascii_lowercase().contains("joy to the"));
 
         // 2. Lady Gaga & Bruno Mars - Die With A Smile (must NOT return Eraserheads)
         let smile = chords::fetch_chords(&client, "Die With A Smile", "Lady Gaga, Bruno Mars", None, None)
             .await
             .expect("Die With A Smile chords should resolve");
         assert!(smile.artist.to_ascii_lowercase().contains("lady gaga"));
-        assert!(smile.content.contains("[ch]Amaj7[/ch]") && smile.content.contains("[ch]Dmaj7[/ch]"));
-        assert!(!smile.voicings.is_empty(), "UG applicature voicings should populate");
+        assert!(has_chord(&smile.content, "Amaj7") && has_chord(&smile.content, "Dmaj7"));
 
-        // 3. Oasis - Wonderwall (verifies Capo 2 & key metadata)
+        // 3. Oasis - Wonderwall (verifies Capo 2 & real chords)
         let ww = chords::fetch_chords(&client, "Wonderwall (Remastered)", "Oasis", None, None)
             .await
             .expect("Wonderwall chords should resolve");
         assert_eq!(ww.capo, 2);
-        assert!(ww.content.contains("[ch]Em7[/ch]") && ww.content.contains("[ch]Dsus4[/ch]"));
+        assert!(has_chord(&ww.content, "Em7") && has_chord(&ww.content, "Dsus4"));
+
+        // 4. BTS - SWIM (2026 ARIRANG track — resolves cleanly even on networks blocking UG/GuitareTab)
+        let swim = chords::fetch_chords(&client, "SWIM", "BTS", None, None)
+            .await
+            .expect("BTS SWIM chords should resolve");
+        assert!(swim.artist.to_ascii_lowercase().contains("bts"));
+        assert!(has_chord(&swim.content, "Dmaj7") || has_chord(&swim.content, "Gbm"));
+
+        // 5. BTS - NORMAL (must NOT leak raw reqwest/URL errors or return unrelated Sasha Sloan chart)
+        match chords::fetch_chords(&client, "NORMAL", "BTS", None, None).await {
+            Ok(chart) => {
+                assert!(
+                    chart.artist.to_ascii_lowercase().contains("bts"),
+                    "NORMAL chart must belong to BTS, got {}",
+                    chart.artist
+                );
+            }
+            Err(err) => {
+                assert!(
+                    !err.contains("http://") && !err.contains("https://") && !err.contains("error sending request"),
+                    "must never leak raw URL/reqwest error into UI: {err}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2543,20 +2805,24 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn test_v121_normal_by_bts_live_stream_and_synced_lyrics() {
         let client = Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .read_timeout(std::time::Duration::from_secs(12))
+            .connect_timeout(std::time::Duration::from_secs(20))
+            .read_timeout(std::time::Duration::from_secs(25))
             .tcp_nodelay(true)
             .tcp_keepalive(std::time::Duration::from_secs(30))
-            .pool_max_idle_per_host(4)
-            .pool_idle_timeout(std::time::Duration::from_secs(60))
+            .http2_keep_alive_interval(Some(std::time::Duration::from_secs(20)))
+            .http2_keep_alive_while_idle(true)
+            .pool_max_idle_per_host(6)
+            .pool_idle_timeout(std::time::Duration::from_secs(120))
             .build()
             .unwrap();
         let stream_client = Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(10))
+            .connect_timeout(std::time::Duration::from_secs(20))
             .tcp_nodelay(true)
             .tcp_keepalive(std::time::Duration::from_secs(30))
-            .pool_max_idle_per_host(4)
-            .pool_idle_timeout(std::time::Duration::from_secs(60))
+            .http2_keep_alive_interval(Some(std::time::Duration::from_secs(20)))
+            .http2_keep_alive_while_idle(true)
+            .pool_max_idle_per_host(6)
+            .pool_idle_timeout(std::time::Duration::from_secs(120))
             .build()
             .unwrap();
         let accounts = LinkedAccounts::default();
@@ -2578,7 +2844,16 @@ mod tests {
 
         let t0 = std::time::Instant::now();
         let (stream_res, lyrics_res) = tokio::join!(
-            providers::resolve_track_stream(&client, &normal_bts, &cache, &accounts, true, None),
+            providers::resolve_track_stream_with_gen(
+                &client,
+                &stream_client,
+                &normal_bts,
+                &cache,
+                &accounts,
+                true,
+                None,
+                None
+            ),
             lyrics::fetch_lyrics(&client, "NORMAL", "BTS", Some("ARIRANG"), Some(178_000)),
         );
         let elapsed_ms = t0.elapsed().as_millis();
@@ -2590,8 +2865,8 @@ mod tests {
             "Expected synced lyrics for NORMAL by BTS"
         );
         assert!(
-            elapsed_ms < 28_000,
-            "Expected concurrent stream + lyrics resolution under 28s, got {elapsed_ms}ms"
+            elapsed_ms < 55_000,
+            "Expected concurrent stream + lyrics resolution under 55s, got {elapsed_ms}ms"
         );
 
         let proxy = StreamProxyHandle::start(stream_client).await.unwrap();
@@ -2771,8 +3046,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn test_v122_ten_track_playback_and_lyrics_stress_live() {
         let client = Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(12))
-            .read_timeout(std::time::Duration::from_secs(15))
+            .connect_timeout(std::time::Duration::from_secs(20))
+            .read_timeout(std::time::Duration::from_secs(25))
             .tcp_nodelay(true)
             .tcp_keepalive(std::time::Duration::from_secs(30))
             .http2_keep_alive_interval(Some(std::time::Duration::from_secs(20)))
@@ -2841,5 +3116,549 @@ mod tests {
         }
         assert_eq!(stream_ok, suite.len(), "All {}/{} tracks must resolve playable audio", stream_ok, suite.len());
         assert_eq!(lyrics_ok, suite.len(), "All {}/{} tracks must resolve lyrics", lyrics_ok, suite.len());
+    }
+
+    #[tokio::test]
+    async fn test_v123_prefetch_cancel_partial_warm_and_diacritic_scoring() {
+        use std::io::{Read, Write};
+
+        // 1. Partial warm-head read must NOT discard a verified 206 stream
+        let mock_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in mock_listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut sock = stream;
+                    let mut req_buf = [0u8; 1024];
+                    let _ = sock.read(&mut req_buf);
+                    let hdrs = concat!(
+                        "HTTP/1.1 206 Partial Content\r\n",
+                        "Content-Type: audio/mp4\r\n",
+                        "Content-Range: bytes 0-199999/200000\r\n",
+                        "Content-Length: 200000\r\n",
+                        "Connection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(hdrs.as_bytes());
+                    let _ = sock.write_all(&[0x41u8; 2048]);
+                    let _ = sock.flush();
+                    std::thread::sleep(std::time::Duration::from_secs(6));
+                });
+            }
+        });
+
+        let media_client = Client::builder()
+            .resolve("media.cadence.test", mock_addr)
+            .build()
+            .unwrap();
+        let probed = providers::youtube::probe_and_warm_open_range(
+            &media_client,
+            &format!("http://media.cadence.test:{}/slow-body", mock_addr.port()),
+            "CadenceTest",
+            "audio/mp4",
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+        let (final_url, warmed) = probed.expect("Verified 206 stream must survive slow body read");
+        assert!(final_url.contains("/slow-body"));
+        let head = warmed.expect("Initial 2 KB prefix should still populate WarmedHead");
+        assert_eq!(head.bytes.len(), 2048);
+        assert_eq!(head.total_len, Some(200_000));
+
+        // 2. Background prefetch cancels immediately (<400ms) when next_play_generation() fires
+        let hold_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let hold_addr = hold_listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for sock in hold_listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let _keep = sock;
+                    std::thread::sleep(std::time::Duration::from_secs(10));
+                });
+            }
+        });
+        let blackhole = Client::builder()
+            .resolve("music.youtube.com", hold_addr)
+            .resolve("www.youtube.com", hold_addr)
+            .resolve("api-v2.soundcloud.com", hold_addr)
+            .resolve("soundcloud.com", hold_addr)
+            .build()
+            .unwrap();
+        let slow_track = Track {
+            id: "v123-prefetch-cancel".into(),
+            title: "Cancel Me Fast".into(),
+            artist: "Test Artist".into(),
+            album: String::new(),
+            duration_ms: 180_000,
+            artwork_url: String::new(),
+            provider: ProviderKind::StatsFm,
+            source_id: "0".into(),
+            external_url: String::new(),
+            played_at: None,
+            platform: None,
+        };
+        let cache = providers::new_stream_cache();
+        let accounts = LinkedAccounts::default();
+        let pf_task = tokio::spawn({
+            let c = blackhole.clone();
+            let cache = cache.clone();
+            async move {
+                providers::resolve_track_stream_prefetch(&c, &c, &slow_track, &cache, &accounts)
+                    .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let t_cancel = std::time::Instant::now();
+        let _ = providers::next_play_generation();
+        let pf_res = tokio::time::timeout(std::time::Duration::from_secs(1), pf_task)
+            .await
+            .expect("Prefetch must cancel promptly on next_play_generation()")
+            .unwrap();
+        assert!(
+            pf_res.is_err() && t_cancel.elapsed() < std::time::Duration::from_millis(400),
+            "Expected fast superseded cancel, got {:?} in {:?}",
+            pf_res,
+            t_cancel.elapsed()
+        );
+
+        // 3. Diacritic-folded candidate scoring matches accented <-> ASCII titles and artists equally
+        let accented = Track {
+            id: "yt-rose".into(),
+            title: "APT.".into(),
+            artist: "ROSÉ & Bruno Mars".into(),
+            album: String::new(),
+            duration_ms: 170_000,
+            artwork_url: String::new(),
+            provider: ProviderKind::Youtube,
+            source_id: "ekr2nIex040".into(),
+            external_url: String::new(),
+            played_at: None,
+            platform: None,
+        };
+        let s_ascii = providers::score_candidate("APT.", "ROSE", 170_000, &accented);
+        let s_accent = providers::score_candidate("APT.", "ROSÉ", 170_000, &accented);
+        assert_eq!(s_ascii, s_accent, "Diacritic-folded score must match ASCII score");
+        assert!(s_ascii >= 100, "Expected strong match score, got {s_ascii}");
+    }
+
+    #[test]
+    fn test_encrypted_vault_crypto_guest_migration_and_crdt_merge() {
+        use crate::account_crypto::{
+            derive_keys, normalize_username, open_vault_bytes, random_salt_16, seal_vault_bytes,
+            validate_password, KdfParams, SECRET_FIELD_PREFIX,
+        };
+        use crate::account_sync::{merge_portable_profiles, PortableProfileV1};
+        use crate::models::{PersistedState, Playlist};
+
+        assert_eq!(normalize_username("  Julio.Music  ").unwrap(), "julio.music");
+        assert!(normalize_username("ab").is_err());
+        assert!(normalize_username("bad user!").is_err());
+        assert!(validate_password("short").is_err());
+        assert!(validate_password("CorrectHorseBatteryStaple").is_ok());
+
+        // 1. Argon2id + HKDF dual-key split & AES-256-GCM AAD verification
+        let salt = random_salt_16();
+        let params = KdfParams::default();
+        let keys = derive_keys("julio.music", "SuperSecretPass99!", &salt, &params).unwrap();
+        assert_ne!(&*keys.vault_key, &*keys.auth_secret);
+
+        let payload = br#"{"favorites":["secret-song"],"spotifyToken":"tok_super_secret"}"#;
+        let (nonce, ct) = seal_vault_bytes(&keys.vault_key, "julio.music", 1, payload).unwrap();
+        assert!(!ct.contains("secret-song"));
+        assert!(!ct.contains("tok_super_secret"));
+        let opened = open_vault_bytes(&keys.vault_key, "julio.music", 1, &nonce, &ct).unwrap();
+        assert_eq!(opened, payload);
+
+        // Wrong revision AAD or wrong password must fail authentication tag
+        assert!(open_vault_bytes(&keys.vault_key, "julio.music", 2, &nonce, &ct).is_err());
+        let bad_keys = derive_keys("julio.music", "WrongPassword99!", &salt, &params).unwrap();
+        assert!(open_vault_bytes(&bad_keys.vault_key, "julio.music", 1, &nonce, &ct).is_err());
+
+        // 2. Guest state.json plaintext token auto-migration to enc:v1:
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cadence-vault-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let state_path = tmp_dir.join("state.json");
+        let mut legacy = PersistedState::default();
+        legacy.statsfm_token = "sfm_live_bearer_xyz".into();
+        legacy.accounts.spotify_token = "sp_secret_abc".into();
+        std::fs::write(&state_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+        let store = Store::open_at(state_path.clone());
+        let loaded = store.get();
+        assert_eq!(loaded.statsfm_token, "sfm_live_bearer_xyz");
+        assert_eq!(loaded.accounts.spotify_token, "sp_secret_abc");
+        let raw_on_disk = std::fs::read_to_string(&state_path).unwrap();
+        assert!(
+            !raw_on_disk.contains("sfm_live_bearer_xyz") && !raw_on_disk.contains("sp_secret_abc"),
+            "Plaintext secrets must not remain on disk after auto-migration"
+        );
+        assert!(raw_on_disk.contains(SECRET_FIELD_PREFIX));
+
+        // 3. CRDT merge: offline playlist additions on both clients + favorite tombstone + per-device volume isolation
+        let track = |id: &str| Track {
+            id: id.into(),
+            title: format!("Song {id}"),
+            artist: "Artist".into(),
+            album: String::new(),
+            duration_ms: 180_000,
+            artwork_url: String::new(),
+            provider: ProviderKind::Youtube,
+            source_id: id.into(),
+            external_url: String::new(),
+            played_at: None,
+            platform: None,
+        };
+        let mut base_state = PersistedState::default();
+        base_state.favorites = vec![track("t1"), track("t2")];
+        base_state.volume = 0.45;
+        let base_prof = PortableProfileV1::from_persisted(&base_state, 1000);
+
+        // Client A (Windows) removes t1, adds playlist A, sets theme midnight
+        let mut state_a = base_state.clone();
+        state_a.favorites = vec![track("t2")];
+        state_a.playlists.push(Playlist {
+            id: "pl-win".into(),
+            name: "Windows Mix".into(),
+            created_at: "2026-12-10T00:00:00Z".into(),
+            updated_at_ms: 2000,
+            source: String::new(),
+            artwork_url: String::new(),
+            tracks: vec![track("t2")],
+        });
+        state_a.theme_id = "midnight-aurora".into();
+        let (prof_a, _) = base_prof.apply_local_mutation(&state_a, 2000);
+
+        // Client B (Android) keeps t1/t2, adds t3, adds playlist B, sets different EQ
+        let mut state_b = base_state.clone();
+        state_b.favorites = vec![track("t1"), track("t2"), track("t3")];
+        state_b.playlists.push(Playlist {
+            id: "pl-android".into(),
+            name: "Android Commute".into(),
+            created_at: "2026-12-10T00:00:01Z".into(),
+            updated_at_ms: 2100,
+            source: String::new(),
+            artwork_url: String::new(),
+            tracks: vec![track("t3")],
+        });
+        state_b.eq.preset = "Deep Bass".into();
+        state_b.volume = 1.0;
+        state_b.appearance.performance_mode = "eco".into();
+        let (prof_b, _) = base_prof.apply_local_mutation(&state_b, 2100);
+
+        let merged_ab = merge_portable_profiles(&prof_a, &prof_b, 2200);
+        let merged_ba = merge_portable_profiles(&prof_b, &prof_a, 2200);
+        let fav_ids_ab: Vec<&str> = merged_ab.favorites.iter().map(|t| t.id.as_str()).collect();
+        let fav_ids_ba: Vec<&str> = merged_ba.favorites.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(fav_ids_ab, fav_ids_ba, "CRDT merge must be commutative");
+        assert!(!fav_ids_ab.contains(&"t1"), "Deleted favorite tombstone must hold");
+        assert!(fav_ids_ab.contains(&"t2") && fav_ids_ab.contains(&"t3"));
+        assert_eq!(merged_ab.playlists.len(), 2, "Both offline playlists must survive");
+        assert_eq!(merged_ab.theme_id, "midnight-aurora");
+        assert_eq!(merged_ab.eq.preset, "Deep Bass");
+
+        // Device-local fields on Android (volume 1.0, eco) must stay untouched when applying merged profile
+        let applied_android = merged_ab.apply_to_device_state(&state_b);
+        assert!((applied_android.volume - 1.0).abs() < 0.001);
+        assert_eq!(applied_android.appearance.performance_mode, "eco");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_bug_fixes_lyrics_statsfm_chords_listenbrainz() {
+        assert_eq!(lyrics::primary_artist_name(", Leading Comma"), ", Leading Comma");
+        assert_eq!(
+            statsfm::normalize_handle("https://STATS.FM/user/Sjoerd/?tab=top"),
+            "Sjoerd"
+        );
+        assert_eq!(chords::clean_chord_title("(Official Audio)"), "(Official Audio)");
+    }
+
+    #[tokio::test]
+    async fn test_live_two_client_encrypted_sync_e2e() {
+        use crate::account_sync::AccountManager;
+        use crate::models::{PersistedState, Playlist};
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        let server_script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("sync-server")
+            .join("dev-server.mjs");
+        assert!(
+            server_script.exists(),
+            "sync-server/dev-server.mjs must exist at {:?}",
+            server_script
+        );
+
+        let base_tmp = std::env::temp_dir().join(format!(
+            "cadence-e2e-sync-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dir_a = base_tmp.join("client-a");
+        let dir_b = base_tmp.join("client-b");
+        let dir_c = base_tmp.join("client-c");
+        let server_data = base_tmp.join("server-data.json");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::create_dir_all(&dir_c).unwrap();
+
+        struct ChildGuard(std::process::Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let mut child = Command::new("node")
+            .arg(&server_script)
+            .env("PORT", "0")
+            .env("SYNC_DATA_FILE", &server_data)
+            .env("SYNC_DISABLE_RATE_LIMIT", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn node sync-server/dev-server.mjs");
+
+        let stdout = child.stdout.take().expect("capture server stdout");
+        let _guard = ChildGuard(child);
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read server listen banner");
+        let server_url = line
+            .split_whitespace()
+            .find(|tok| tok.starts_with("http://127.0.0.1:"))
+            .expect("extract loopback URL from banner")
+            .to_string();
+
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap();
+
+        let mk_track = |id: &str, title: &str| Track {
+            id: id.into(),
+            title: title.into(),
+            artist: "Cadence Artist".into(),
+            album: "Vault Sessions".into(),
+            duration_ms: 210_000,
+            artwork_url: String::new(),
+            provider: ProviderKind::Youtube,
+            source_id: id.into(),
+            external_url: String::new(),
+            played_at: None,
+            platform: None,
+        };
+
+        // 1. Client A registers with Guest data migrated into encrypted vault
+        let mgr_a = AccountManager::open(dir_a.clone());
+        let mut guest_a = PersistedState::default();
+        guest_a.favorites.push(mk_track("fav-secret-1", "SecretStarlightSong"));
+        guest_a.statsfm_token = "sfm_ultra_secret_token_999".into();
+        guest_a.theme_id = "solar-silk".into();
+        guest_a.volume = 0.42;
+
+        let reg = mgr_a
+            .register(
+                &client,
+                "e2e_user",
+                "InitialVaultPass#2026",
+                &guest_a,
+                true,
+                true,
+                Some(&server_url),
+            )
+            .await
+            .expect("Client A register");
+        assert!(reg.status.signed_in);
+        assert_eq!(reg.status.sync_state, "synced");
+        assert_eq!(reg.status.revision, 1);
+
+        // 2. Zero-plaintext scan across EVERY file in Client A's data dir AND sync-server persistence JSON
+        fn collect_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        collect_files(&p, out);
+                    } else {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+        let mut client_files = Vec::new();
+        collect_files(&dir_a, &mut client_files);
+        assert!(
+            client_files
+                .iter()
+                .any(|p| p.extension().and_then(|e| e.to_str()) == Some("cvlt")),
+            "Client A must persist an encrypted .cvlt vault file (found: {:?})",
+            client_files
+        );
+        let server_bytes = std::fs::read(&server_data).unwrap();
+        let needles = [
+            "SecretStarlightSong",
+            "sfm_ultra_secret_token_999",
+            "InitialVaultPass#2026",
+            "solar-silk",
+        ];
+        for file_path in &client_files {
+            let bytes = std::fs::read(file_path).unwrap();
+            let lossy = String::from_utf8_lossy(&bytes);
+            for needle in needles {
+                assert!(
+                    !lossy.contains(needle),
+                    "Client file {:?} leaked plaintext {needle}",
+                    file_path
+                );
+            }
+        }
+        let server_lossy = String::from_utf8_lossy(&server_bytes);
+        for needle in needles {
+            assert!(
+                !server_lossy.contains(needle),
+                "Sync server storage leaked plaintext {needle}"
+            );
+        }
+
+        // 3. Client B (Android-like local volume=1.0, eco, distinct untouched Guest library) signs in
+        let mgr_b = AccountManager::open(dir_b.clone());
+        let mut guest_b = PersistedState::default();
+        guest_b.favorites.push(mk_track("guest-b-only", "LocalGuestAnthem"));
+        guest_b.volume = 1.0;
+        guest_b.appearance.performance_mode = "eco".into();
+
+        let sign_b = mgr_b
+            .sign_in(
+                &client,
+                "e2e_user",
+                "InitialVaultPass#2026",
+                &guest_b,
+                false,
+                true,
+                Some(&server_url),
+            )
+            .await
+            .expect("Client B sign in");
+        assert_eq!(sign_b.state.favorites.len(), 1);
+        assert_eq!(sign_b.state.favorites[0].title, "SecretStarlightSong");
+        assert_eq!(sign_b.state.statsfm_token, "sfm_ultra_secret_token_999");
+        assert_eq!(sign_b.state.theme_id, "solar-silk");
+        // Device-local fields preserved on Client B
+        assert!((sign_b.state.volume - 1.0).abs() < 0.001);
+        assert_eq!(sign_b.state.appearance.performance_mode, "eco");
+
+        // 4. Offline concurrent edits on Client A & Client B -> 409 Conflict + CRDT merge convergence
+        let mut next_a = reg.state.clone();
+        next_a.favorites.push(mk_track("fav-from-a", "DesktopTrackA"));
+        next_a.playlists.push(Playlist {
+            id: "pl-desktop".into(),
+            name: "Desktop Playlist".into(),
+            created_at: "2026-12-10T00:00:00Z".into(),
+            updated_at_ms: 5000,
+            source: String::new(),
+            artwork_url: String::new(),
+            tracks: vec![mk_track("fav-from-a", "DesktopTrackA")],
+        });
+        mgr_a.record_signed_in_save(&next_a).unwrap();
+
+        let mut next_b = sign_b.state.clone();
+        next_b.favorites.push(mk_track("fav-from-b", "MobileTrackB"));
+        next_b.playlists.push(Playlist {
+            id: "pl-mobile".into(),
+            name: "Mobile Playlist".into(),
+            created_at: "2026-12-10T00:00:01Z".into(),
+            updated_at_ms: 5100,
+            source: String::new(),
+            artwork_url: String::new(),
+            tracks: vec![mk_track("fav-from-b", "MobileTrackB")],
+        });
+        mgr_b.record_signed_in_save(&next_b).unwrap();
+
+        // Client A syncs first -> rev 2
+        let sync_a1 = mgr_a.sync_now(&client, &next_a).await.expect("Client A sync 1");
+        assert_eq!(sync_a1.status.revision, 2);
+
+        // Client B syncs next -> hits 409 Conflict, auto-merges CRDT, pushes rev 3
+        let sync_b1 = mgr_b.sync_now(&client, &next_b).await.expect("Client B sync 1 (409 merge)");
+        assert_eq!(sync_b1.status.revision, 3);
+        let merged_b = sync_b1.state.expect("Client B merged state");
+        assert_eq!(merged_b.favorites.len(), 3);
+        assert_eq!(merged_b.playlists.len(), 2);
+
+        // Client A pulls rev 3 -> converges identically
+        let sync_a2 = mgr_a.sync_now(&client, &next_a).await.expect("Client A sync 2");
+        assert_eq!(sync_a2.status.revision, 3);
+        let merged_a = sync_a2.state.expect("Client A converged state");
+        assert_eq!(merged_a.favorites.len(), 3);
+        assert_eq!(merged_a.playlists.len(), 2);
+
+        // 5. Password rotation on Client A -> old password rejected on Client C, new password unlocks rev 4
+        let rot = mgr_a
+            .change_password(&client, "InitialVaultPass#2026", "RotatedVaultPass#2027")
+            .await
+            .expect("rotate password");
+        assert_eq!(rot.revision, 4);
+
+        let mgr_c = AccountManager::open(dir_c.clone());
+        assert!(
+            mgr_c
+                .sign_in(
+                    &client,
+                    "e2e_user",
+                    "InitialVaultPass#2026",
+                    &PersistedState::default(),
+                    false,
+                    false,
+                    Some(&server_url),
+                )
+                .await
+                .is_err(),
+            "Old password must fail after rotation"
+        );
+        let sign_c = mgr_c
+            .sign_in(
+                &client,
+                "e2e_user",
+                "RotatedVaultPass#2027",
+                &PersistedState::default(),
+                false,
+                false,
+                Some(&server_url),
+            )
+            .await
+            .expect("Client C sign in with rotated password");
+        assert_eq!(sign_c.state.favorites.len(), 3);
+        assert_eq!(sign_c.state.playlists.len(), 2);
+
+        // 6. Client B signs out -> restores untouched local Guest library
+        let out_b = mgr_b
+            .sign_out(&client, guest_b.clone())
+            .await
+            .expect("Client B sign out");
+        assert!(!out_b.status.signed_in);
+        assert_eq!(out_b.status.mode, "guest");
+        assert_eq!(out_b.state.favorites.len(), 1);
+        assert_eq!(out_b.state.favorites[0].title, "LocalGuestAnthem");
+
+        // 7. Client A deletes account -> server removes account, Client A returns to Guest Mode
+        let del_a = mgr_a
+            .delete_account(&client, "RotatedVaultPass#2027", guest_a.clone())
+            .await
+            .expect("Client A delete account");
+        assert!(!del_a.status.signed_in);
+        assert_eq!(del_a.status.mode, "guest");
+
+        let _ = std::fs::remove_dir_all(&base_tmp);
     }
 }

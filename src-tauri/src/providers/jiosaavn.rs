@@ -58,15 +58,18 @@ pub async fn search(client: &Client, query: &str, limit: usize) -> Result<Vec<Tr
 
     let res = match client
         .get(&url)
-        .timeout(std::time::Duration::from_secs(8))
+        .timeout(std::time::Duration::from_secs(20))
         .header("User-Agent", UA_WEB)
         .send()
         .await
     {
         Ok(r) => r,
+        Err(first_err) if first_err.is_timeout() => {
+            return Err(format!("JioSaavn search timed out: {first_err}"));
+        }
         Err(_) => client
             .get(&url)
-            .timeout(std::time::Duration::from_secs(8))
+            .timeout(std::time::Duration::from_secs(20))
             .header("User-Agent", UA_WEB)
             .send()
             .await
@@ -188,13 +191,18 @@ pub async fn resolve_audio_stream(
         }
     }
 
-    for (url, bitrate, label) in candidates {
+    for (idx, (url, bitrate, label)) in candidates.into_iter().enumerate() {
         if crate::stream_proxy::validate_public_http_url(&url).is_err() {
             continue;
         }
+        let probe_timeout = if idx == 0 {
+            std::time::Duration::from_secs(18)
+        } else {
+            std::time::Duration::from_secs(10)
+        };
         if let Ok(resp) = client
             .get(&url)
-            .timeout(std::time::Duration::from_secs(5))
+            .timeout(probe_timeout)
             .header("User-Agent", UA_WEB)
             .header("Range", "bytes=0-1")
             .send()
@@ -215,7 +223,7 @@ pub async fn resolve_audio_stream(
             {
                 if code == 206 {
                     let _ = tokio::time::timeout(
-                        std::time::Duration::from_secs(3),
+                        std::time::Duration::from_secs(5),
                         resp.bytes(),
                     )
                     .await;

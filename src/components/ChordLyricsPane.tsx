@@ -146,6 +146,8 @@ export const ChordLyricsPane = memo(function ChordLyricsPane({
   const [userTranspose, setUserTranspose] = useState(0);
   const [viewOverride, setViewOverride] = useState<"synced" | "sheet" | null>(null);
   const [popover, setPopover] = useState<ActiveChordPopover | null>(null);
+  const popoverRef = useRef<ActiveChordPopover | null>(null);
+  popoverRef.current = popover;
   const [versionMenuOpen, setVersionMenuOpen] = useState(false);
   const [versionMenuPos, setVersionMenuPos] = useState<{ left: number; top: number } | null>(null);
   const [customQuery, setCustomQuery] = useState("");
@@ -249,8 +251,11 @@ export const ChordLyricsPane = memo(function ChordLyricsPane({
       e.stopPropagation();
       const rect = e.currentTarget.getBoundingClientRect();
       setVersionMenuOpen(false);
-      setPopover((prev) => (prev && prev.symbol === symbol ? null : { symbol, rect }));
-      previewChordAudio(symbol, config.instrument);
+      const closingSame = popoverRef.current?.symbol === symbol;
+      setPopover(closingSame ? null : { symbol, rect });
+      if (!closingSame) {
+        previewChordAudio(symbol, config.instrument);
+      }
     },
     [config.instrument],
   );
@@ -271,10 +276,14 @@ export const ChordLyricsPane = memo(function ChordLyricsPane({
     setVersionMenuOpen(true);
   };
 
+  const isChordNetworkError = Boolean(
+    chordError && /\b(reach|network|connection|timed out|offline)\b/i.test(chordError),
+  );
+
   const handleCustomSearchSubmit = (e: FormEvent) => {
     e.preventDefault();
     const q = customQuery.trim();
-    if (!q) return;
+    if (!q && !isChordNetworkError) return;
     setVersionMenuOpen(false);
     onSearchCustomChart(q);
   };
@@ -454,12 +463,14 @@ export const ChordLyricsPane = memo(function ChordLyricsPane({
         </div>
       )}
 
-      {/* Unmatched Notice (honest fallback — never fabricates chords) */}
+      {/* Unmatched or Network-Unreachable Notice (honest fallback — never fabricates chords) */}
       {!chordLoading && !lyricsLoading && !chordChart && trackTitle && (
         <div className="chord-empty-banner stage-interactive">
           <div className="chord-empty-banner__copy">
             <div className="chord-empty-banner__title">
-              No verified chord chart matched &ldquo;{trackTitle}&rdquo;
+              {isChordNetworkError
+                ? "Chord sources couldn’t be reached"
+                : <>No verified chord chart matched &ldquo;{trackTitle}&rdquo;</>}
             </div>
             <div className="chord-empty-banner__sub">
               {chordError || "Try searching by the original song title without remix or live labels."}
@@ -474,9 +485,22 @@ export const ChordLyricsPane = memo(function ChordLyricsPane({
               placeholder={`${trackTitle}${trackArtist ? ` ${trackArtist}` : ""}`}
               aria-label="Search chord chart by song title"
             />
-            <button type="submit" className="chord-search-btn" disabled={!customQuery.trim()}>
-              <Search size={13} />
-              <span>Search</span>
+            <button
+              type="submit"
+              className="chord-search-btn"
+              disabled={!customQuery.trim() && !isChordNetworkError}
+            >
+              {!customQuery.trim() && isChordNetworkError ? (
+                <>
+                  <RotateCcw size={13} />
+                  <span>Retry</span>
+                </>
+              ) : (
+                <>
+                  <Search size={13} />
+                  <span>Search</span>
+                </>
+              )}
             </button>
           </form>
         </div>

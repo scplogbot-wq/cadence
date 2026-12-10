@@ -1,6 +1,12 @@
 {
   "cleanUrls": true,
   "trailingSlash": false,
+  "rewrites": [
+    {
+      "source": "/api/sync/:path*",
+      "destination": "/api/sync?__route=:path*"
+    }
+  ],
   "headers": [
     {
       "source": "/downloads/(.*\\.exe)",

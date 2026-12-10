@@ -215,6 +215,8 @@ export const FullscreenStage = memo(function FullscreenStage({
   const scrubRef = useRef<HTMLDivElement | null>(null);
   const scrubFillRef = useRef<HTMLDivElement | null>(null);
   const scrubThumbRef = useRef<HTMLDivElement | null>(null);
+  const scrubTooltipRef = useRef<HTMLDivElement | null>(null);
+  const hairlineInkRef = useRef<string>("#ffffff");
   const elapsedRef = useRef<HTMLSpanElement | null>(null);
   const endClockRef = useRef<HTMLSpanElement | null>(null);
   const volRef = useRef<HTMLDivElement | null>(null);
@@ -254,8 +256,7 @@ export const FullscreenStage = memo(function FullscreenStage({
   const [introWaiting, setIntroWaiting] = useState(false);
   const [userScrolledLyrics, setUserScrolledLyrics] = useState(false);
   const [copiedLineIdx, setCopiedLineIdx] = useState<number | null>(null);
-  const [scrubDragPct, setScrubDragPct] = useState<number | null>(null);
-  const [scrubHoverPct, setScrubHoverPct] = useState<number | null>(null);
+  const [scrubDragging, setScrubDragging] = useState(false);
   const [queueRange, setQueueRange] = useState<{ start: number; end: number }>({
     start: 0,
     end: Math.min(queue.length, 24),
@@ -642,6 +643,13 @@ export const FullscreenStage = memo(function FullscreenStage({
     springScrollToActiveLyric();
   }, [rendered, isLyricsVisible, stageMode, activeLyricIdx, userScrolledLyrics, springScrollToActiveLyric]);
 
+  // Cache hairline visualizer color whenever theme changes instead of polling getComputedStyle in rAF
+  useEffect(() => {
+    if (!rendered) return;
+    hairlineInkRef.current =
+      getComputedStyle(document.documentElement).getPropertyValue("--ink").trim() || "#ffffff";
+  }, [rendered, activeThemeName]);
+
   // Unified single-rAF 60fps visual tick: smooth scrub + word-by-word sweep + subtle cover breathing + optional hairline canvas viz
   useEffect(() => {
     if (!rendered || !playing) {
@@ -655,8 +663,6 @@ export const FullscreenStage = memo(function FullscreenStage({
     }
 
     let lastArtScale = "";
-    let accentColorCache = "";
-    let frameCounter = 0;
 
     registerVisualTick((frame) => {
       const t = audio.getCurrentTime();
@@ -703,16 +709,11 @@ export const FullscreenStage = memo(function FullscreenStage({
             canvas.height = targetH;
           }
           ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-          if (!accentColorCache || (frameCounter & 63) === 0) {
-            accentColorCache =
-              getComputedStyle(document.documentElement).getPropertyValue("--ink").trim() || "#ffffff";
-          }
-          frameCounter += 1;
           ctx.clearRect(0, 0, w, h);
           const bars = 28;
           const gap = 3;
           const barW = (w - gap * (bars - 1)) / bars;
-          ctx.fillStyle = accentColorCache;
+          ctx.fillStyle = hairlineInkRef.current;
           for (let i = 0; i < bars; i++) {
             const bin = Math.min(63, Math.floor((i / bars) * 40));
             const mag = frame.fft[bin] / 255;
@@ -882,6 +883,19 @@ export const FullscreenStage = memo(function FullscreenStage({
   const pctFromClientX = (el: HTMLElement, clientX: number) => {
     const rect = el.getBoundingClientRect();
     return rect.width > 0 ? Math.min(1, Math.max(0, (clientX - rect.left) / rect.width)) : 0;
+  };
+
+  const paintStageTooltip = (pct: number | null) => {
+    const tip = scrubTooltipRef.current;
+    if (!tip) return;
+    const dur = totalSecRef.current;
+    if (pct === null || dur <= 0) {
+      tip.style.display = "none";
+      return;
+    }
+    tip.style.display = "";
+    tip.style.left = `${(pct * 100).toFixed(2)}%`;
+    tip.textContent = formatClock(pct * dur, false);
   };
 
   const pauseAutoLyricScroll = () => {
@@ -1350,7 +1364,7 @@ export const FullscreenStage = memo(function FullscreenStage({
               <div className="stage-scrub-block">
                 <div
                   ref={scrubRef}
-                  className={`scrub-track stage-scrub-track ${scrubDragPct !== null ? "scrub-track--dragging" : ""}`}
+                  className={`scrub-track stage-scrub-track ${scrubDragging ? "scrub-track--dragging" : ""}`}
                   role="slider"
                   tabIndex={0}
                   aria-label="Seek stage position"
@@ -1362,16 +1376,16 @@ export const FullscreenStage = memo(function FullscreenStage({
                     scrubRef.current.setPointerCapture(e.pointerId);
                     const next = pctFromClientX(scrubRef.current, e.clientX);
                     dragPctRef.current = next;
-                    setScrubDragPct(next);
+                    setScrubDragging(true);
+                    paintStageTooltip(next);
                     paintStageProgress(audio.getCurrentTime(), next);
                   }}
                   onPointerMove={(e) => {
                     if (!scrubRef.current) return;
                     const next = pctFromClientX(scrubRef.current, e.clientX);
-                    setScrubHoverPct(next);
+                    paintStageTooltip(next);
                     if (dragPctRef.current !== null) {
                       dragPctRef.current = next;
-                      setScrubDragPct(next);
                       paintStageProgress(audio.getCurrentTime(), next);
                     }
                   }}
@@ -1379,7 +1393,8 @@ export const FullscreenStage = memo(function FullscreenStage({
                     if (!scrubRef.current || dragPctRef.current === null) return;
                     const next = pctFromClientX(scrubRef.current, e.clientX);
                     dragPctRef.current = null;
-                    setScrubDragPct(null);
+                    setScrubDragging(false);
+                    paintStageTooltip(null);
                     onSeek(next * totalSec);
                     paintStageProgress(next * totalSec, null);
                     if (scrubRef.current.hasPointerCapture(e.pointerId)) {
@@ -1388,13 +1403,16 @@ export const FullscreenStage = memo(function FullscreenStage({
                   }}
                   onPointerCancel={(e) => {
                     dragPctRef.current = null;
-                    setScrubDragPct(null);
+                    setScrubDragging(false);
+                    paintStageTooltip(null);
                     paintStageProgress(audio.getCurrentTime(), null);
                     if (scrubRef.current?.hasPointerCapture(e.pointerId)) {
                       scrubRef.current.releasePointerCapture(e.pointerId);
                     }
                   }}
-                  onPointerLeave={() => setScrubHoverPct(null)}
+                  onPointerLeave={() => {
+                    if (dragPctRef.current === null) paintStageTooltip(null);
+                  }}
                   onKeyDown={(e) => {
                     if (totalSec <= 0) return;
                     const cur = audio.getCurrentTime();
@@ -1421,14 +1439,7 @@ export const FullscreenStage = memo(function FullscreenStage({
                     <div ref={scrubFillRef} className="stage-scrub-fill" />
                   </div>
                   <div ref={scrubThumbRef} className="stage-scrub-thumb" />
-                  {(scrubDragPct !== null || scrubHoverPct !== null) && totalSec > 0 && (
-                    <div
-                      className="scrub-tooltip"
-                      style={{ left: `${((scrubDragPct ?? scrubHoverPct ?? 0) * 100).toFixed(2)}%` }}
-                    >
-                      {formatClock((scrubDragPct ?? scrubHoverPct ?? 0) * totalSec, false)}
-                    </div>
-                  )}
+                  <div ref={scrubTooltipRef} className="scrub-tooltip" style={{ display: "none" }} />
                 </div>
 
                 <div className="stage-scrub-times">

@@ -92,8 +92,8 @@ void main() {
     vec3 nrm = calcNormal(pos, t, react, fftDisp, baseRad);
     vec3 lightDir = normalize(vec3(0.6, 0.75, 0.9));
     float diff = max(dot(nrm, lightDir), 0.0);
-    float fresnel = pow(clamp(1.0 - max(dot(nrm, -rd), 0.0), 0.0, 1.0), 2.4);
-    float spec = pow(max(dot(reflect(-lightDir, nrm), -rd), 0.0), 24.0);
+    float fresnel = pow(clamp(1.0 - max(dot(nrm, -rd), 0.0), 1e-4, 1.0), 2.4);
+    float spec = pow(max(dot(reflect(-lightDir, nrm), -rd), 1e-4), 24.0);
 
     vec3 orbCol = mix(uColor1, uColor2, diff * 0.72 + 0.15);
     orbCol += uColor3 * fresnel * (0.85 + uTreble * react * 0.65);

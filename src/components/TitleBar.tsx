@@ -1,4 +1,4 @@
-import { FormEvent, memo, RefObject, useEffect, useState } from "react";
+import { FormEvent, memo, RefObject, useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   AudioLines,
@@ -61,24 +61,29 @@ export const TitleBar = memo(function TitleBar({
   onOpenPalette,
 }: TitleBarProps) {
   const [maximized, setMaximized] = useState(false);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
-    if (!isTauriRuntime()) return;
+    mountedRef.current = true;
+    if (!isTauriRuntime()) {
+      return () => {
+        mountedRef.current = false;
+      };
+    }
     const win = getCurrentWindow();
-    let mounted = true;
     const syncMax = () => {
       void win.isMaximized().then((m) => {
-        if (mounted) setMaximized(m);
+        if (mountedRef.current) setMaximized(m);
       });
     };
     syncMax();
     let unlisten: (() => void) | undefined;
     void win.onResized(syncMax).then((fn) => {
-      if (mounted) unlisten = fn;
+      if (mountedRef.current) unlisten = fn;
       else fn();
     });
     return () => {
-      mounted = false;
+      mountedRef.current = false;
       unlisten?.();
     };
   }, []);
@@ -96,7 +101,12 @@ export const TitleBar = memo(function TitleBar({
   const handleMaximize = () => {
     if (isTauriRuntime()) {
       const win = getCurrentWindow();
-      void win.toggleMaximize().then(() => win.isMaximized()).then(setMaximized);
+      void win
+        .toggleMaximize()
+        .then(() => win.isMaximized())
+        .then((m) => {
+          if (mountedRef.current) setMaximized(m);
+        });
     }
   };
 

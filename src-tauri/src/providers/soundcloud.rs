@@ -46,10 +46,7 @@ fn auth_header(accounts: &LinkedAccounts) -> Option<String> {
 const SC_CLIENT_ID_TTL_SECS: u64 = 24 * 60 * 60;
 
 fn client_id_cache_path() -> std::path::PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("Cadence")
-        .join("sc_client_id.txt")
+    crate::store::data_dir().join("sc_client_id.txt")
 }
 
 fn read_disk_client_id() -> Option<String> {
@@ -68,7 +65,13 @@ fn write_disk_client_id(cid: &str) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = std::fs::write(path, format!("{}:{cid}", epoch_now()));
+    let tmp = path.with_extension("txt.tmp");
+    if std::fs::write(&tmp, format!("{}:{cid}", epoch_now())).is_ok() {
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
 }
 
 pub async fn get_client_id(
@@ -101,7 +104,7 @@ pub async fn get_client_id(
     }
 
     let html = tokio::time::timeout(
-        Duration::from_secs(8),
+        Duration::from_secs(18),
         client.get("https://soundcloud.com").header("User-Agent", UA_WEB).send(),
     )
     .await
@@ -126,13 +129,13 @@ pub async fn get_client_id(
             let u = script_url.clone();
             set.spawn(async move {
                 let resp = tokio::time::timeout(
-                    Duration::from_secs(5),
+                    Duration::from_secs(16),
                     c.get(&u).header("User-Agent", UA_WEB).send(),
                 )
                 .await
                 .ok()?
                 .ok()?;
-                let js = tokio::time::timeout(Duration::from_secs(4), resp.text())
+                let js = tokio::time::timeout(Duration::from_secs(8), resp.text())
                     .await
                     .ok()?
                     .ok()?;
@@ -155,6 +158,17 @@ pub async fn get_client_id(
 }
 
 pub async fn warm_client_id(client: &Client, accounts: &LinkedAccounts) {
+    if !accounts.soundcloud_client_id.trim().is_empty() {
+        return;
+    }
+    if CLIENT_ID.read().await.is_some() {
+        return;
+    }
+    // Load valid cached client_id from disk without taking the refresh lock over network I/O
+    if let Ok(Some(disk_id)) = tokio::task::spawn_blocking(read_disk_client_id).await {
+        *CLIENT_ID.write().await = Some(disk_id);
+        return;
+    }
     let _ = get_client_id(client, accounts, false).await;
 }
 
@@ -243,13 +257,16 @@ where
     let cid = get_client_id(client, accounts, false).await?;
     let url = build_url(&cid);
     let res = match sc_request(client, &url, accounts)
-        .timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(18))
         .send()
         .await
     {
         Ok(r) => r,
+        Err(first_err) if first_err.is_timeout() => {
+            return Err(format!("SoundCloud request timed out: {first_err}"));
+        }
         Err(_) => sc_request(client, &url, accounts)
-            .timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(18))
             .send()
             .await
             .map_err(|e| format!("SoundCloud request failed: {e}"))?,
@@ -259,7 +276,7 @@ where
         let fresh = get_client_id(client, accounts, true).await?;
         let retry_url = build_url(&fresh);
         let retry_res = sc_request(client, &retry_url, accounts)
-            .timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(18))
             .send()
             .await
             .map_err(|e| format!("SoundCloud retry failed: {e}"))?;
@@ -346,6 +363,15 @@ pub async fn resolve_audio_stream(
     source_id: &str,
     accounts: &LinkedAccounts,
 ) -> Result<ResolvedStream, String> {
+    resolve_audio_stream_with_media(client, client, source_id, accounts).await
+}
+
+pub async fn resolve_audio_stream_with_media(
+    client: &Client,
+    media_client: &Client,
+    source_id: &str,
+    accounts: &LinkedAccounts,
+) -> Result<ResolvedStream, String> {
     let track_id = source_id
         .trim_start_matches("id:")
         .trim_start_matches("sc-");
@@ -423,7 +449,7 @@ pub async fn resolve_audio_stream(
 
         let mut req = client
             .get(&full)
-            .timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(16))
             .header("User-Agent", UA_WEB)
             .header("Origin", "https://soundcloud.com")
             .header("Referer", "https://soundcloud.com/");
@@ -445,17 +471,17 @@ pub async fn resolve_audio_stream(
         };
 
         if is_hls {
-            // Verify HLS playlist is reachable and has at least 1 segment
-            if let Ok(m3u_resp) = client
+            // Verify HLS playlist on media_client so hls.js reuses the already-warmed CDN TLS socket
+            if let Ok(m3u_resp) = media_client
                 .get(stream_url)
-                .timeout(Duration::from_secs(8))
+                .timeout(Duration::from_secs(18))
                 .header("User-Agent", UA_WEB)
                 .send()
                 .await
             {
                 if m3u_resp.status().is_success() {
                     if let Ok(Ok(m3u_txt)) =
-                        tokio::time::timeout(Duration::from_secs(5), m3u_resp.text()).await
+                        tokio::time::timeout(Duration::from_secs(8), m3u_resp.text()).await
                     {
                         let has_segment = m3u_txt
                             .lines()
@@ -487,10 +513,10 @@ pub async fn resolve_audio_stream(
                 }
             }
         } else {
-            // Verify direct progressive stream responds 200/206 and drain 2 bytes on 206 for TLS socket reuse
-            if let Ok(probe) = client
+            // Verify direct progressive stream on media_client and drain 2 bytes on 206 for TLS socket reuse
+            if let Ok(probe) = media_client
                 .get(stream_url)
-                .timeout(Duration::from_secs(8))
+                .timeout(Duration::from_secs(18))
                 .header("User-Agent", UA_WEB)
                 .header("Referer", "https://soundcloud.com/")
                 .header("Range", "bytes=0-1")
@@ -500,7 +526,7 @@ pub async fn resolve_audio_stream(
                 let code = probe.status().as_u16();
                 if code == 200 || code == 206 {
                     if code == 206 {
-                        let _ = tokio::time::timeout(Duration::from_secs(5), probe.bytes()).await;
+                        let _ = tokio::time::timeout(Duration::from_secs(6), probe.bytes()).await;
                     }
                     return Ok(ResolvedStream {
                         url: stream_url.to_string(),
@@ -551,30 +577,40 @@ async fn hydrate_track_stubs(
     }
 
     // Batch-fetch stub IDs in chunks of 45 (SoundCloud /tracks?ids=... limit is 50)
+    let mut active_cid = cid.to_string();
     for chunk in missing_ids.chunks(45) {
         let id_csv = chunk
             .iter()
             .map(|id| id.to_string())
             .collect::<Vec<_>>()
             .join(",");
-        let url = format!("https://api-v2.soundcloud.com/tracks?ids={id_csv}&client_id={cid}");
-        let mut req = client
-            .get(&url)
-            .timeout(Duration::from_secs(8))
-            .header("User-Agent", UA_WEB)
-            .header("Origin", "https://soundcloud.com")
-            .header("Referer", "https://soundcloud.com/");
-        if let Some(auth) = auth_header(accounts) {
-            req = req.header("Authorization", auth);
-        }
-        if let Ok(resp) = req.send().await {
-            if let Ok(arr) = resp.json::<Vec<Value>>().await {
-                for item in arr {
-                    if let Some(t) = parse_track_item(&item) {
-                        hydrated.push(t);
+        for attempt in 0..2 {
+            let url = format!("https://api-v2.soundcloud.com/tracks?ids={id_csv}&client_id={active_cid}");
+            let mut req = client
+                .get(&url)
+                .timeout(Duration::from_secs(18))
+                .header("User-Agent", UA_WEB)
+                .header("Origin", "https://soundcloud.com")
+                .header("Referer", "https://soundcloud.com/");
+            if let Some(auth) = auth_header(accounts) {
+                req = req.header("Authorization", auth);
+            }
+            if let Ok(resp) = req.send().await {
+                if resp.status().as_u16() == 401 && attempt == 0 {
+                    if let Ok(fresh) = get_client_id(client, accounts, true).await {
+                        active_cid = fresh;
+                        continue;
+                    }
+                }
+                if let Ok(arr) = resp.json::<Vec<Value>>().await {
+                    for item in arr {
+                        if let Some(t) = parse_track_item(&item) {
+                            hydrated.push(t);
+                        }
                     }
                 }
             }
+            break;
         }
     }
 
@@ -636,9 +672,9 @@ pub async fn fetch_user_library(
         format!("https://api-v2.soundcloud.com/users/{uid}/playlists?client_id={cid}&limit=16");
 
     let (likes_res, tracks_res, sets_res) = tokio::join!(
-        sc_request(client, &likes_url, accounts).timeout(Duration::from_secs(8)).send(),
-        sc_request(client, &tracks_url, accounts).timeout(Duration::from_secs(8)).send(),
-        sc_request(client, &sets_url, accounts).timeout(Duration::from_secs(8)).send(),
+        sc_request(client, &likes_url, accounts).timeout(Duration::from_secs(18)).send(),
+        sc_request(client, &tracks_url, accounts).timeout(Duration::from_secs(18)).send(),
+        sc_request(client, &sets_url, accounts).timeout(Duration::from_secs(18)).send(),
     );
 
     let mut likes = Vec::new();

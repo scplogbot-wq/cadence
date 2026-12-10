@@ -1,10 +1,13 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { Radio, X } from "lucide-react";
 import {
+  AccountAuthResponse,
+  AccountStatus,
   AppearanceConfig,
   ChordChartData,
   CustomThemePreset,
+  DEFAULT_ACCOUNT_STATUS,
   DEFAULT_PERSISTED_STATE,
   FeedShelf,
   fetchAudiusTrending,
@@ -16,6 +19,7 @@ import {
   fetchYouTubeHomeFeed,
   fetchYouTubeUpNext,
   findAlternateSources,
+  getAccountStatus,
   getProxyBaseUrl,
   ImportedPlaylist,
   importPlaylistUrl,
@@ -34,12 +38,16 @@ import {
   resolveTrackStream,
   savePersistedState,
   searchTracks,
+  signOutAccount,
   StatsFmDashboard,
+  syncAccountNow,
+  SyncResult,
   Track,
   trimRuntimeMemory,
 } from "./api/bridge";
 import { AudioAnalysisFrame, AudioEngine } from "./audio/AudioEngine";
-import { setChordPreviewAudioPrefs } from "./chords/theory";
+import { closeChordPreviewAudio, setChordPreviewAudioPrefs } from "./chords/theory";
+import type { AccountModalTab } from "./components/AccountModal";
 import { NavSection, SidebarRail } from "./components/SidebarRail";
 import { TitleBar } from "./components/TitleBar";
 import { TransportDock } from "./components/TransportDock";
@@ -62,7 +70,10 @@ import type { StatsRange } from "./views/StatsFmView";
 import type { PaletteAction } from "./components/CommandPalette";
 import type { StageBackdropMode } from "./components/FullscreenStage";
 
-// Code-split secondary views, stage sheet & command palette so startup JS stays minimal
+// Code-split secondary views, account modal, stage sheet & command palette so Guest Mode startup JS stays minimal
+const AccountModal = lazy(() =>
+  import("./components/AccountModal").then((m) => ({ default: m.AccountModal })),
+);
 const CommandPalette = lazy(() =>
   import("./components/CommandPalette").then((m) => ({ default: m.CommandPalette })),
 );
@@ -262,9 +273,13 @@ async function fetchChordsCached(
   track: Track,
   preferredUrl?: string,
   queryOverride?: string,
+  forceRefresh = false,
 ): Promise<{ data: ChordChartData | null; error: string | null }> {
   if (track.provider === "radio") return { data: null, error: null };
   const key = chordsCacheKey(track, preferredUrl, queryOverride);
+  if (forceRefresh) {
+    chordsCache.delete(key);
+  }
   const hit = chordsCache.get(key);
   if (hit) {
     if (hit.data !== null || Date.now() - hit.ts < CHORDS_MISS_TTL_MS) {
@@ -351,6 +366,16 @@ export default function App() {
       : DEFAULT_PERSISTED_STATE;
   });
   const [hydrated, setHydrated] = useState(false);
+  const [accountStatus, setAccountStatus] = useState<AccountStatus>(DEFAULT_ACCOUNT_STATUS);
+  const [accountSyncing, setAccountSyncing] = useState(false);
+  const [accountModalOpen, setAccountModalOpen] = useState(false);
+  const [accountModalTab, setAccountModalTab] = useState<AccountModalTab>("signin");
+  const accountStatusRef = useRef<AccountStatus>(DEFAULT_ACCOUNT_STATUS);
+  accountStatusRef.current = accountStatus;
+  const accountSyncInFlightRef = useRef(false);
+  const lastAutoSyncMsRef = useRef(0);
+  const syncDebounceTimerRef = useRef<number | null>(null);
+  const skipNextAutoSyncRef = useRef(false);
   const [proxyBase, setProxyBase] = useState("");
   const [activeNav, setActiveNav] = useState<NavSection>("discover");
   const [discoverFeedTab, setDiscoverFeedTab] = useState<DiscoverFeedTab>("home");
@@ -380,6 +405,8 @@ export default function App() {
   const [lyricsError, setLyricsError] = useState<string | null>(null);
   const lyricsReqIdRef = useRef(0);
   const [chordChart, setChordChart] = useState<ChordChartData | null>(null);
+  const chordVersionsRef = useRef<ChordChartData["versions"]>([]);
+  chordVersionsRef.current = chordChart?.versions ?? [];
   const [chordLoading, setChordLoading] = useState(false);
   const [chordError, setChordError] = useState<string | null>(null);
   const chordReqIdRef = useRef(0);
@@ -388,6 +415,8 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState("");
   const [submittedQuery, setSubmittedQuery] = useState("");
   const [providerFilter, setProviderFilter] = useState<ProviderKind | "all">("all");
+  const providerFilterRef = useRef<ProviderKind | "all">("all");
+  providerFilterRef.current = providerFilter;
   const [searchResults, setSearchResults] = useState<Track[]>([]);
   const [searchLoading, setSearchLoading] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
@@ -419,7 +448,7 @@ export default function App() {
   );
   const [statsLoading, setStatsLoading] = useState(false);
   const [statsError, setStatsError] = useState<string | null>(null);
-  const statsBootFetchedRef = useRef(false);
+  const statsFetchedHandleRef = useRef<string>("");
 
   // Chameleon live theme override, Stage Backdrop Mode, Sleep Timer, Command Palette
   const [chameleonTheme, setChameleonTheme] = useState<ThemeWorld | null>(null);
@@ -439,7 +468,6 @@ export default function App() {
   const midSongRecoveryRef = useRef<{ trackId: string; count: number }>({ trackId: "", count: 0 });
   const playRequestIdRef = useRef(0);
   const resolvingIdRef = useRef<string | null>(null);
-  resolvingIdRef.current = resolvingId;
   const resolvingStartedAtRef = useRef(0);
   const searchReqIdRef = useRef(0);
   const searchDebounceRef = useRef<number | null>(null);
@@ -456,9 +484,12 @@ export default function App() {
   const discoverFeedTabRef = useRef<DiscoverFeedTab>(discoverFeedTab);
   discoverFeedTabRef.current = discoverFeedTab;
   const queueRef = useRef(queue);
-  queueRef.current = queue;
   const queueIndexRef = useRef(queueIndex);
-  queueIndexRef.current = queueIndex;
+  useLayoutEffect(() => {
+    resolvingIdRef.current = resolvingId;
+    queueRef.current = queue;
+    queueIndexRef.current = queueIndex;
+  }, [resolvingId, queue, queueIndex]);
   const autoRadioInFlightRef = useRef(false);
   const stageOpenRef = useRef(stageOpen);
   stageOpenRef.current = stageOpen;
@@ -604,6 +635,134 @@ export default function App() {
     ].filter((v) => Boolean(v && v.trim())).length;
   }, [state.statsfmHandle, state.accounts]);
 
+  const hasGuestData = useMemo(
+    () =>
+      state.favorites.length > 0 ||
+      state.playlists.length > 0 ||
+      linkedAccountsCount > 0 ||
+      state.appearance.customThemes.length > 0,
+    [
+      state.favorites.length,
+      state.playlists.length,
+      linkedAccountsCount,
+      state.appearance.customThemes.length,
+    ],
+  );
+
+  const applyLoadedState = useCallback(
+    (next: PersistedState, fromRemote = false) => {
+      const prev = stateRef.current;
+      const statsChanged =
+        prev.statsfmHandle !== next.statsfmHandle || prev.statsfmToken !== next.statsfmToken;
+      if (fromRemote) {
+        skipNextAutoSyncRef.current = true;
+      }
+      stateRef.current = next;
+      setState(next);
+      saveBootSnapshot(next.themeId, next.shader, next.appearance);
+      audio.setVolume(next.volume, next.muted);
+      audio.setEq(next.eq.enabled, next.eq.bands);
+      audio.setDspOptions({
+        limiter: next.eq.limiter,
+        spatialWidth: next.eq.spatialWidth,
+        playbackRate: next.eq.playbackRate,
+        preservesPitch: next.eq.preservesPitch,
+        crossfadeSec: next.eq.crossfadeSec,
+      });
+      if (statsChanged) {
+        statsReqIdRef.current += 1;
+        statsFetchedHandleRef.current = "";
+        setStatsDashboard(null);
+        setStatsError(null);
+        if (!next.statsfmHandle) {
+          setCachedStatsProfile(null);
+          saveCachedStatsFmProfile("", null);
+        }
+      }
+    },
+    [audio],
+  );
+
+  const applySyncResult = useCallback(
+    (res: SyncResult, silent = true) => {
+      accountStatusRef.current = res.status;
+      setAccountStatus(res.status);
+      if (res.state) {
+        applyLoadedState(res.state, true);
+      }
+      if (!silent) {
+        if (res.status.lastError) {
+          showToast(`Sync issue: ${res.status.lastError}`);
+        } else if (res.changed) {
+          showToast(`Synced @${res.status.username} · Vault updated`);
+        } else {
+          showToast(`Synced @${res.status.username} · Up to date`);
+        }
+      }
+    },
+    [applyLoadedState, showToast],
+  );
+
+  const runAccountSync = useCallback(
+    async (silent = true) => {
+      const cur = accountStatusRef.current;
+      if (!cur.signedIn || !cur.syncServerUrl || accountSyncInFlightRef.current) return;
+      accountSyncInFlightRef.current = true;
+      setAccountSyncing(true);
+      try {
+        const res = await syncAccountNow();
+        lastAutoSyncMsRef.current = Date.now();
+        applySyncResult(res, silent);
+      } catch (err) {
+        if (!silent) {
+          showToast(err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        accountSyncInFlightRef.current = false;
+        setAccountSyncing(false);
+      }
+    },
+    [applySyncResult, showToast],
+  );
+
+  const handleOpenAccount = useCallback((tab: AccountModalTab = "signin") => {
+    setAccountModalTab(tab);
+    setAccountModalOpen(true);
+  }, []);
+
+  const handleCloseAccount = useCallback(() => setAccountModalOpen(false), []);
+
+  const handleAccountAuthComplete = useCallback(
+    (res: AccountAuthResponse, message: string) => {
+      accountStatusRef.current = res.status;
+      setAccountStatus(res.status);
+      lastAutoSyncMsRef.current = Date.now();
+      applyLoadedState(res.state, true);
+      showToast(message);
+    },
+    [applyLoadedState, showToast],
+  );
+
+  const handleAccountStatusChange = useCallback(
+    (nextStatus: AccountStatus, message?: string) => {
+      accountStatusRef.current = nextStatus;
+      setAccountStatus(nextStatus);
+      if (message) showToast(message);
+    },
+    [showToast],
+  );
+
+  const handleSyncAccountNow = useCallback(() => runAccountSync(false), [runAccountSync]);
+
+  const handleSignOutFromSettings = useCallback(async () => {
+    try {
+      const res = await signOutAccount();
+      handleAccountAuthComplete(res, "Returned to Guest Mode");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
+    }
+  }, [handleAccountAuthComplete, showToast]);
+
   const loadAudiusFeed = useCallback((force = false) => {
     if (!force && audiusFetchedRef.current) return;
     audiusFetchedRef.current = true;
@@ -677,24 +836,23 @@ export default function App() {
     refreshDiscoverFeeds(false);
   }, [refreshDiscoverFeeds]);
 
-  // 1. Hydrate persisted state and stale-while-revalidate Discover feeds (lazy proxy startup!)
+  // 1. Hydrate persisted state & optional account status (Guest Mode = zero sync network calls)
   useEffect(() => {
     let active = true;
+    let bootSyncTimer = 0;
     (async () => {
       try {
-        const saved = await loadPersistedState();
+        const [saved, accStatus] = await Promise.all([loadPersistedState(), getAccountStatus()]);
         if (!active) return;
-        setState(saved);
-        audio.setVolume(saved.volume, saved.muted);
-        audio.setEq(saved.eq.enabled, saved.eq.bands);
-        audio.setDspOptions({
-          limiter: saved.eq.limiter,
-          spatialWidth: saved.eq.spatialWidth,
-          playbackRate: saved.eq.playbackRate,
-          preservesPitch: saved.eq.preservesPitch,
-          crossfadeSec: saved.eq.crossfadeSec,
-        });
+        accountStatusRef.current = accStatus;
+        setAccountStatus(accStatus);
+        applyLoadedState(saved, true);
         setHydrated(true);
+        if (accStatus.signedIn && accStatus.syncServerUrl) {
+          bootSyncTimer = window.setTimeout(() => {
+            if (active) void runAccountSync(true);
+          }, 900);
+        }
       } catch {
         if (active) setHydrated(true);
       }
@@ -704,8 +862,8 @@ export default function App() {
     const isFullAndFresh =
       cached !== null &&
       cached !== undefined &&
-      cached.charts.length >= 30 &&
-      cached.ytShelves.length >= 3 &&
+      cached.charts.length >= 12 &&
+      cached.ytShelves.length >= 2 &&
       Date.now() - cached.ts < DISCOVER_FRESH_MS;
     if (!isFullAndFresh) {
       refreshDiscoverFeeds(Boolean(cached && cached.charts.length > 0));
@@ -713,16 +871,19 @@ export default function App() {
 
     return () => {
       active = false;
+      if (bootSyncTimer !== 0) window.clearTimeout(bootSyncTimer);
     };
-  }, [audio, refreshDiscoverFeeds]);
+  }, [applyLoadedState, refreshDiscoverFeeds, runAccountSync]);
 
   // 1b. Defer 6-request stats.fm dashboard hydration until idle (2.5s) or immediately when stats.fm tab opens
   useEffect(() => {
-    if (!hydrated || !state.statsfmHandle || statsDashboard || statsBootFetchedRef.current) return;
+    const handleKey = state.statsfmHandle ? `${state.statsfmHandle}::${state.statsfmToken}` : "";
+    if (!hydrated || !handleKey) return;
+    if (statsFetchedHandleRef.current === handleKey && statsDashboard) return;
     let cancelled = false;
     const runFetch = () => {
-      if (cancelled || statsBootFetchedRef.current) return;
-      statsBootFetchedRef.current = true;
+      if (cancelled || (statsFetchedHandleRef.current === handleKey && statsDashboard)) return;
+      statsFetchedHandleRef.current = handleKey;
       setStatsLoading(true);
       fetchStatsFmDashboard(state.statsfmHandle, statsRange, state.statsfmToken)
         .then((dash) => {
@@ -732,7 +893,7 @@ export default function App() {
           saveCachedStatsFmProfile(state.statsfmHandle, dash.profile);
         })
         .catch((err) => {
-          statsBootFetchedRef.current = false;
+          if (statsFetchedHandleRef.current === handleKey) statsFetchedHandleRef.current = "";
           if (!cancelled) setStatsError(err instanceof Error ? err.message : String(err));
         })
         .finally(() => {
@@ -752,18 +913,38 @@ export default function App() {
     };
   }, [hydrated, state.statsfmHandle, state.statsfmToken, statsRange, activeNav, statsDashboard]);
 
-  // 2. Debounced persistence write + boot snapshot + flush on window close
+  // 2. Debounced persistence write + boot snapshot + debounced encrypted cloud sync + flush on window close
   useEffect(() => {
     if (!hydrated) return;
     const id = window.setTimeout(() => {
       saveBootSnapshot(state.themeId, state.shader, state.appearance);
-      void savePersistedState(state);
+      void savePersistedState(state).then(() => {
+        if (skipNextAutoSyncRef.current) {
+          skipNextAutoSyncRef.current = false;
+          return;
+        }
+        const curAcc = accountStatusRef.current;
+        if (curAcc.signedIn && curAcc.syncServerUrl) {
+          if (syncDebounceTimerRef.current !== null) {
+            window.clearTimeout(syncDebounceTimerRef.current);
+          }
+          syncDebounceTimerRef.current = window.setTimeout(() => {
+            syncDebounceTimerRef.current = null;
+            void runAccountSync(true);
+          }, 2500);
+        }
+      });
     }, 800);
     return () => window.clearTimeout(id);
-  }, [state, hydrated]);
+  }, [state, hydrated, runAccountSync]);
 
   useEffect(() => {
     const handleUnload = () => {
+      if (syncDebounceTimerRef.current !== null) {
+        window.clearTimeout(syncDebounceTimerRef.current);
+        syncDebounceTimerRef.current = null;
+      }
+      closeChordPreviewAudio();
       audio.stop();
       if (hydratedRef.current) {
         const cur = stateRef.current;
@@ -1007,37 +1188,57 @@ export default function App() {
       });
   }, [state.lyricsChords.enabled, currentTrack]);
 
-  // 5c. Visibility & tray memory governor (deduplicated with Rust 4.2s fallback timer)
+  // 5c. Visibility & tray memory governor (preserves active playback caches on brief minimize)
   useEffect(() => {
-    let hiddenTimer = 0;
+    let gpuTimer = 0;
+    let idlePurgeTimer = 0;
     const onVisibility = () => {
       if (document.hidden) {
         audio.setVisualsActive(false);
+        closeChordPreviewAudio();
         if (hydratedRef.current) {
           const cur = stateRef.current;
           saveBootSnapshot(cur.themeId, cur.shader, cur.appearance);
           void savePersistedState(cur);
         }
-        if (hiddenTimer !== 0) window.clearTimeout(hiddenTimer);
-        hiddenTimer = window.setTimeout(() => {
-          hiddenTimer = 0;
+        if (gpuTimer !== 0) window.clearTimeout(gpuTimer);
+        if (idlePurgeTimer !== 0) window.clearTimeout(idlePurgeTimer);
+        gpuTimer = window.setTimeout(() => {
+          gpuTimer = 0;
           if (document.hidden) {
             shaderEngineRef.current?.suspendBackbuffer();
-            const activeTrack =
-              queueIndexRef.current >= 0 && queueIndexRef.current < queueRef.current.length
-                ? queueRef.current[queueIndexRef.current]
-                : null;
-            purgeFrontendCaches(activeTrack, false);
-            void trimRuntimeMemory(true, !audio.isPlaying(), true);
+            void trimRuntimeMemory(true, !audio.isPlaying(), false);
           }
         }, 2400);
+        idlePurgeTimer = window.setTimeout(() => {
+          idlePurgeTimer = 0;
+          if (!document.hidden || audio.isPlaying()) return;
+          const activeTrack =
+            queueIndexRef.current >= 0 && queueIndexRef.current < queueRef.current.length
+              ? queueRef.current[queueIndexRef.current]
+              : null;
+          purgeFrontendCaches(activeTrack, false);
+          void trimRuntimeMemory(true, true, true);
+        }, 45_000);
       } else {
-        if (hiddenTimer !== 0) {
-          window.clearTimeout(hiddenTimer);
-          hiddenTimer = 0;
+        if (gpuTimer !== 0) {
+          window.clearTimeout(gpuTimer);
+          gpuTimer = 0;
+        }
+        if (idlePurgeTimer !== 0) {
+          window.clearTimeout(idlePurgeTimer);
+          idlePurgeTimer = 0;
         }
         void trimRuntimeMemory(false, false, false);
         audio.setVisualsActive(!shaderPausedRef.current || stageOpenRef.current);
+        const curAcc = accountStatusRef.current;
+        if (
+          curAcc.signedIn &&
+          curAcc.syncServerUrl &&
+          Date.now() - lastAutoSyncMsRef.current >= 60_000
+        ) {
+          void runAccountSync(true);
+        }
         if (activeNavRef.current === "discover") {
           if (discoverFeedTabRef.current === "audius" && !audiusFetchedRef.current) {
             loadAudiusFeed();
@@ -1049,10 +1250,11 @@ export default function App() {
     };
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
-      if (hiddenTimer !== 0) window.clearTimeout(hiddenTimer);
+      if (gpuTimer !== 0) window.clearTimeout(gpuTimer);
+      if (idlePurgeTimer !== 0) window.clearTimeout(idlePurgeTimer);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [audio, purgeFrontendCaches, loadAudiusFeed, loadRadioFeed]);
+  }, [audio, purgeFrontendCaches, loadAudiusFeed, loadRadioFeed, runAccountSync]);
 
   // 6. Hardware WebGL2 Shader Scheduler + Unified Stage 60fps Ticker (canvas stays mounted on pause)
   useEffect(() => {
@@ -1095,7 +1297,9 @@ export default function App() {
       let lastBassStr = "0";
       let slowDrawStreak = 0;
       let fastDrawStreak = 0;
+      let frameDeltaEmaMs = 16.7;
       let throttled30 = false;
+      let lastScheduledUncapped = false;
 
       let playCapEl: HTMLElement | null = null;
       let dockArtEl: HTMLElement | null = null;
@@ -1196,11 +1400,13 @@ export default function App() {
 
         // Fullscreen Stage karaoke sweep, smooth scrub & hairline spectrum stay 60fps even if shader motion is paused
         if (stageTickActive()) {
+          lastScheduledUncapped = true;
           rafId = requestAnimationFrame(frameLoop);
           return;
         }
 
         if (engine.isStaticIdle(mediaReduce.matches)) {
+          lastScheduledUncapped = false;
           if (!audio.isPlaying()) resetBeatVars();
           return;
         }
@@ -1209,6 +1415,7 @@ export default function App() {
         const transitioning = engine.isTransitioning();
 
         if (!windowFocused) {
+          lastScheduledUncapped = false;
           if (!playing && !transitioning) {
             resetBeatVars();
             return;
@@ -1227,11 +1434,14 @@ export default function App() {
             (mode === "eco" && !stageActive && !transitioning && idleAge >= 850) ||
             (throttled30 && !transitioning);
           if (cap30) {
+            lastScheduledUncapped = false;
             timerId = window.setTimeout(scheduleRaf, 33);
           } else {
+            lastScheduledUncapped = true;
             rafId = requestAnimationFrame(frameLoop);
           }
         } else if (mode === "balanced") {
+          lastScheduledUncapped = false;
           // Maintain smooth gentle ambient motion while focused & unpaused in Balanced mode
           if (idleAge < 2600) {
             timerId = window.setTimeout(scheduleRaf, 33);
@@ -1240,8 +1450,10 @@ export default function App() {
             timerId = window.setTimeout(scheduleRaf, stageActive ? 42 : 50);
           }
         } else if (idleAge < 2600) {
+          lastScheduledUncapped = false;
           timerId = window.setTimeout(scheduleRaf, 56);
         } else {
+          lastScheduledUncapped = false;
           resetBeatVars();
         }
       };
@@ -1294,24 +1506,27 @@ export default function App() {
           const t = Math.min(1, (idleAge - 850) / 1750);
           dtScale = mode === "balanced" ? 1.0 - 0.45 * t : (1 - t) * (1 - t);
         }
-        const drawT0 = performance.now();
         engine.render(rawDt * dtScale, audioFrame, mediaReduce.matches);
-        const drawMs = performance.now() - drawT0;
-        if (audio.isPlaying() && !shaderPausedRef.current) {
-          if (drawMs > 12) {
-            fastDrawStreak = 0;
-            if (++slowDrawStreak >= 8) {
-              throttled30 = true;
+        if (lastScheduledUncapped && windowFocused && audio.isPlaying() && !shaderPausedRef.current) {
+          const dtMs = rawDt * 1000;
+          if (dtMs > 4 && dtMs < 250) {
+            engine.reportFrameDeltaMs(dtMs);
+            frameDeltaEmaMs = frameDeltaEmaMs * 0.88 + dtMs * 0.12;
+            if (frameDeltaEmaMs > 28) {
+              fastDrawStreak = 0;
+              if (++slowDrawStreak >= 18) {
+                throttled30 = true;
+                slowDrawStreak = 0;
+              }
+            } else if (throttled30 && frameDeltaEmaMs < 19.5) {
+              slowDrawStreak = 0;
+              if (++fastDrawStreak >= 120) {
+                throttled30 = false;
+                fastDrawStreak = 0;
+              }
+            } else {
               slowDrawStreak = 0;
             }
-          } else if (throttled30 && drawMs < 6) {
-            slowDrawStreak = 0;
-            if (++fastDrawStreak >= 60) {
-              throttled30 = false;
-              fastDrawStreak = 0;
-            }
-          } else {
-            slowDrawStreak = 0;
           }
         }
         if (stageOpenRef.current && stageVisualTickRef.current) {
@@ -1340,10 +1555,16 @@ export default function App() {
         scheduleNext(now);
       };
 
-      // Register setOnDirty BEFORE setActiveShader so initial async GLSL import always wakes rendering
+      // Register setOnDirty & setOnContextRestored BEFORE setActiveShader so initial async GLSL import and GPU restores always recover
       engine.setOnDirty(() => {
         lastInteractionMs = performance.now();
         wakeLoop();
+      });
+      engine.setOnContextRestored(() => {
+        if (!disposed) {
+          setShaderReadySeq((s) => s + 1);
+          wakeLoop();
+        }
       });
 
       const curShader = stateRef.current.shader;
@@ -1389,6 +1610,14 @@ export default function App() {
       const handleFocus = () => {
         windowFocused = true;
         markInteraction();
+        const curAcc = accountStatusRef.current;
+        if (
+          curAcc.signedIn &&
+          curAcc.syncServerUrl &&
+          Date.now() - lastAutoSyncMsRef.current >= 60_000
+        ) {
+          void runAccountSync(true);
+        }
       };
       const handleBlur = () => {
         windowFocused = false;
@@ -1434,6 +1663,7 @@ export default function App() {
         resetBeatVars();
         unsubAudioWake();
         engine.setOnDirty(undefined);
+        engine.setOnContextRestored(undefined);
         mediaReduce.removeEventListener("change", handleReduceMotionChange);
         document.removeEventListener("visibilitychange", handleVisibilityShader);
         window.removeEventListener("focus", handleFocus);
@@ -1453,7 +1683,7 @@ export default function App() {
       cleanupInner?.();
       cleanupInner = null;
     };
-  }, [audio, showToast]);
+  }, [audio, showToast, runAccountSync]);
 
   // 6a. Fallback 60fps Stage visual ticker ONLY when WebGL2 is unavailable
   useEffect(() => {
@@ -1630,7 +1860,7 @@ export default function App() {
       resolvingStartedAtRef.current = Date.now();
       setResolvingId(target.id);
       setActiveQualityLabel("");
-      audio.abortActiveLoad();
+      audio.abortActiveLoad(true);
 
       const artUrl = resolveArtworkUrl(target.artworkUrl, "", "thumb");
       audio.setMetadata({
@@ -1663,8 +1893,8 @@ export default function App() {
         try {
           stream = await withTimeout(
             resolveTrackStream(target, refresh, prov),
-            58_000,
-            "Stream resolution timed out after 58s",
+            95_000,
+            "Stream resolution timed out after 95s",
           );
         } catch (err) {
           return {
@@ -1799,7 +2029,11 @@ export default function App() {
       if (curQueue.length === 0) return;
       if (allowRepeatOne && curState.repeat === "one") {
         audio.seek(0);
-        void audio.resume();
+        void audio.resume().then((ok) => {
+          if (!ok && curIdx >= 0 && curIdx < queueRef.current.length) {
+            void playFromQueueIndex(curIdx, undefined, true);
+          }
+        });
         return;
       }
       if (curState.shuffle && curQueue.length > 1) {
@@ -1825,7 +2059,10 @@ export default function App() {
   );
 
   const handleNext = useCallback(() => advanceQueue(false), [advanceQueue]);
-  const handleTrackEnded = useCallback(() => advanceQueue(true), [advanceQueue]);
+  const handleTrackEnded = useCallback(() => {
+    midSongRecoveryRef.current = { trackId: "", count: 0 };
+    advanceQueue(true);
+  }, [advanceQueue]);
 
   const handlePrev = useCallback(() => {
     if (audio.getCurrentTime() > 4) {
@@ -1960,6 +2197,7 @@ export default function App() {
             id,
             name: imported.name,
             createdAt: new Date().toISOString(),
+            updatedAtMs: Date.now(),
             source: imported.source,
             artworkUrl: imported.artworkUrl,
             tracks: imported.tracks,
@@ -2032,9 +2270,12 @@ export default function App() {
         handleClearSearch();
         return;
       }
-      const effFilter = filterOverride ?? providerFilter;
+      const effFilter = filterOverride ?? providerFilterRef.current;
       const reqId = ++searchReqIdRef.current;
-      if (filterOverride) setProviderFilter(filterOverride);
+      if (filterOverride) {
+        providerFilterRef.current = filterOverride;
+        setProviderFilter(filterOverride);
+      }
       if (!keepInput) setSearchQuery(q);
       setSubmittedQuery(q);
       setActiveNav("discover");
@@ -2073,7 +2314,7 @@ export default function App() {
         if (reqId === searchReqIdRef.current) setSearchLoading(false);
       }
     },
-    [providerFilter, handleClearSearch],
+    [handleClearSearch],
   );
 
   const handleQueryInput = useCallback(
@@ -2138,11 +2379,14 @@ export default function App() {
 
   const handleUpdateAccounts = useCallback(async (nextAccounts: LinkedAccounts): Promise<void> => {
     searchCacheRef.current.clear();
-    const nextState: PersistedState = { ...stateRef.current, accounts: nextAccounts };
-    stateRef.current = nextState;
-    setState(nextState);
+    let committed: PersistedState | null = null;
+    setState((prev) => {
+      committed = { ...prev, accounts: nextAccounts };
+      stateRef.current = committed;
+      return committed;
+    });
     try {
-      await savePersistedState(nextState);
+      await savePersistedState(committed ?? { ...stateRef.current, accounts: nextAccounts });
     } catch {
       // Debounced write will retry
     }
@@ -2150,15 +2394,18 @@ export default function App() {
 
   const handleToggleFavorite = useCallback(
     (track: Track) => {
-      const exists = stateRef.current.favorites.some((f) => f.id === track.id);
-      setState((prev) => ({
-        ...prev,
-        favorites: exists
-          ? prev.favorites.filter((f) => f.id !== track.id)
-          : [track, ...prev.favorites.filter((f) => f.id !== track.id)],
-      }));
+      let removed = false;
+      setState((prev) => {
+        removed = prev.favorites.some((f) => f.id === track.id);
+        return {
+          ...prev,
+          favorites: removed
+            ? prev.favorites.filter((f) => f.id !== track.id)
+            : [track, ...prev.favorites.filter((f) => f.id !== track.id)],
+        };
+      });
       showToast(
-        exists ? `Removed "${track.title}" from Favorites` : `Saved "${track.title}" to Favorites`,
+        removed ? `Removed "${track.title}" from Favorites` : `Saved "${track.title}" to Favorites`,
       );
     },
     [showToast],
@@ -2166,30 +2413,35 @@ export default function App() {
 
   const handleAddToPlaylist = useCallback(
     (track: Track) => {
-      const curPlaylists = stateRef.current.playlists;
-      if (curPlaylists.length === 0) {
-        const created = {
-          id: nextPlaylistId(),
-          name: "Saved Mix",
-          createdAt: new Date().toISOString(),
-          tracks: [track],
+      let toastMsg = "";
+      setState((prev) => {
+        if (prev.playlists.length === 0) {
+          const nowIso = new Date().toISOString();
+          const created = {
+            id: nextPlaylistId(),
+            name: "Saved Mix",
+            createdAt: nowIso,
+            updatedAtMs: Date.now(),
+            tracks: [track],
+          };
+          toastMsg = `Added "${track.title}" to Saved Mix`;
+          return { ...prev, playlists: [created] };
+        }
+        const first = prev.playlists[0];
+        if (first.tracks.some((t) => t.id === track.id)) {
+          toastMsg = `Already in "${first.name}"`;
+          return prev;
+        }
+        toastMsg = `Added "${track.title}" to ${first.name}`;
+        const nowMs = Date.now();
+        return {
+          ...prev,
+          playlists: prev.playlists.map((pl) =>
+            pl.id === first.id ? { ...pl, updatedAtMs: nowMs, tracks: [...pl.tracks, track] } : pl,
+          ),
         };
-        setState((prev) => ({ ...prev, playlists: [created, ...prev.playlists] }));
-        showToast(`Added "${track.title}" to Saved Mix`);
-        return;
-      }
-      const first = curPlaylists[0];
-      if (first.tracks.some((t) => t.id === track.id)) {
-        showToast(`Already in "${first.name}"`);
-        return;
-      }
-      setState((prev) => ({
-        ...prev,
-        playlists: prev.playlists.map((pl) =>
-          pl.id === first.id ? { ...pl, tracks: [...pl.tracks, track] } : pl,
-        ),
-      }));
-      showToast(`Added "${track.title}" to ${first.name}`);
+      });
+      if (toastMsg) showToast(toastMsg);
     },
     [nextPlaylistId, showToast],
   );
@@ -2289,7 +2541,7 @@ export default function App() {
   );
   const handleUnlinkStatsFm = useCallback(() => {
     statsReqIdRef.current += 1;
-    statsBootFetchedRef.current = false;
+    statsFetchedHandleRef.current = "";
     setStatsDashboard(null);
     setCachedStatsProfile(null);
     saveCachedStatsFmProfile("", null);
@@ -2319,7 +2571,7 @@ export default function App() {
       setState((prev) => ({
         ...prev,
         playlists: [
-          { id, name, createdAt: new Date().toISOString(), tracks: [] },
+          { id, name, createdAt: new Date().toISOString(), updatedAtMs: Date.now(), tracks: [] },
           ...prev.playlists,
         ],
       }));
@@ -2339,11 +2591,12 @@ export default function App() {
     [showToast],
   );
   const handleRemoveFromPlaylist = useCallback((playlistId: string, trackIndex: number) => {
+    const nowMs = Date.now();
     setState((prev) => ({
       ...prev,
       playlists: prev.playlists.map((pl) =>
         pl.id === playlistId
-          ? { ...pl, tracks: pl.tracks.filter((_, idx) => idx !== trackIndex) }
+          ? { ...pl, updatedAtMs: nowMs, tracks: pl.tracks.filter((_, idx) => idx !== trackIndex) }
           : pl,
       ),
     }));
@@ -2530,7 +2783,7 @@ export default function App() {
           : null;
       if (!track) return;
       const reqId = ++chordReqIdRef.current;
-      const existingVersions = chordChart?.versions ?? [];
+      const existingVersions = chordVersionsRef.current;
       setChordLoading(true);
       setChordError(null);
       fetchChordsCached(track, url)
@@ -2552,7 +2805,7 @@ export default function App() {
           if (reqId === chordReqIdRef.current) setChordLoading(false);
         });
     },
-    [chordChart?.versions, showToast],
+    [showToast],
   );
 
   const handleSearchCustomChordChart = useCallback(
@@ -2561,11 +2814,12 @@ export default function App() {
         queueIndexRef.current >= 0 && queueIndexRef.current < queueRef.current.length
           ? queueRef.current[queueIndexRef.current]
           : null;
-      if (!track || !query.trim()) return;
+      if (!track) return;
+      const trimmed = query.trim();
       const reqId = ++chordReqIdRef.current;
       setChordLoading(true);
       setChordError(null);
-      fetchChordsCached(track, undefined, query.trim())
+      fetchChordsCached(track, undefined, trimmed || undefined, true)
         .then((res) => {
           if (reqId !== chordReqIdRef.current) return;
           setChordChart(res.data);
@@ -2604,14 +2858,15 @@ export default function App() {
       }
 
       if (e.key === "Escape") {
-        if (paletteOpen) setPaletteOpen(false);
+        if (accountModalOpen) setAccountModalOpen(false);
+        else if (paletteOpen) setPaletteOpen(false);
         else if (sourcePickerOpen) setSourcePickerOpen(false);
         else if (stageOpen) setStageOpen(false);
         return;
       }
 
       // Don't fire background transport/navigation shortcuts while a modal dialog is open
-      if (paletteOpen || sourcePickerOpen) return;
+      if (accountModalOpen || paletteOpen || sourcePickerOpen) return;
       if (e.ctrlKey || e.metaKey || e.altKey) return;
 
       const lower = e.key.toLowerCase();
@@ -2632,22 +2887,33 @@ export default function App() {
         handleNext();
       } else if (lower === "p") {
         handlePrev();
-      } else if (e.key === "ArrowRight") {
+      } else if (
+        e.key === "ArrowRight" ||
+        e.key === "ArrowLeft" ||
+        e.key === "ArrowUp" ||
+        e.key === "ArrowDown"
+      ) {
+        if (targetEl?.closest("[role='slider'], [role='listbox'], [role='menu'], [role='radiogroup']")) {
+          return;
+        }
         e.preventDefault();
-        audio.seek(audio.getCurrentTime() + 5);
-      } else if (e.key === "ArrowLeft") {
-        e.preventDefault();
-        audio.seek(Math.max(0, audio.getCurrentTime() - 5));
-      } else if (e.key === "ArrowUp") {
-        e.preventDefault();
-        const nextVol = Math.min(1, stateRef.current.volume + 0.05);
-        audio.setVolume(nextVol, false);
-        setState((prev) => ({ ...prev, volume: nextVol, muted: false }));
-      } else if (e.key === "ArrowDown") {
-        e.preventDefault();
-        const nextVol = Math.max(0, stateRef.current.volume - 0.05);
-        audio.setVolume(nextVol, stateRef.current.muted);
-        setState((prev) => ({ ...prev, volume: nextVol }));
+        if (e.key === "ArrowRight") {
+          audio.seek(audio.getCurrentTime() + 5);
+        } else if (e.key === "ArrowLeft") {
+          audio.seek(Math.max(0, audio.getCurrentTime() - 5));
+        } else if (e.key === "ArrowUp") {
+          setState((prev) => {
+            const nextVol = Math.min(1, prev.volume + 0.05);
+            audio.setVolume(nextVol, false);
+            return { ...prev, volume: nextVol, muted: false };
+          });
+        } else {
+          setState((prev) => {
+            const nextVol = Math.max(0, prev.volume - 0.05);
+            audio.setVolume(nextVol, false);
+            return { ...prev, volume: nextVol, muted: false };
+          });
+        }
       } else if (lower === "m") {
         handleToggleMute();
       } else if (lower === "f") {
@@ -2672,6 +2938,7 @@ export default function App() {
     stageOpen,
     sourcePickerOpen,
     paletteOpen,
+    accountModalOpen,
   ]);
 
   const paletteActions = useMemo<PaletteAction[]>(() => {
@@ -2693,6 +2960,39 @@ export default function App() {
         category: "Navigate",
         run: () => setActiveNav(n.id),
       })),
+      {
+        id: "account-open",
+        label: accountStatus.signedIn
+          ? `Manage Cadence Account (@${accountStatus.username})`
+          : "Sign In or Create Encrypted Cadence Account",
+        category: "Account",
+        hint: accountStatus.signedIn
+          ? "Encrypted vault status, sync server & password"
+          : "Optional · Guest Mode stays active if skipped",
+        run: () => handleOpenAccount("signin"),
+      },
+      ...(accountStatus.signedIn && accountStatus.syncServerUrl
+        ? [
+            {
+              id: "account-sync-now",
+              label: "Sync Encrypted Account Now",
+              category: "Account",
+              hint: "Push and merge latest favorites, playlists, themes & EQ",
+              run: () => void runAccountSync(false),
+            },
+          ]
+        : []),
+      ...(accountStatus.signedIn
+        ? [
+            {
+              id: "account-sign-out",
+              label: "Sign Out to Guest Mode",
+              category: "Account",
+              hint: "Restores your untouched local Guest library",
+              run: () => void handleSignOutFromSettings(),
+            },
+          ]
+        : []),
       {
         id: "act-chords",
         label: stateRef.current.lyricsChords.enabled
@@ -2793,15 +3093,37 @@ export default function App() {
         category: "App",
         hint: "Exit completely from system tray",
         run: () => {
-          if (hydratedRef.current) {
-            void savePersistedState(stateRef.current);
-          }
-          void quitApp();
+          void (async () => {
+            try {
+              if (hydratedRef.current) {
+                const cur = stateRef.current;
+                saveBootSnapshot(cur.themeId, cur.shader, cur.appearance);
+                await savePersistedState(cur);
+              }
+              if (accountStatusRef.current.signedIn && accountStatusRef.current.syncServerUrl) {
+                await withTimeout(syncAccountNow(), 2500, "sync flush timed out").catch(() => {});
+              }
+            } finally {
+              await quitApp();
+            }
+          })();
         },
       },
     ];
     return items;
-  }, [paletteOpen, state.appearance.customThemes, audio, handleOpenStage, handleChangeLyricsChords, setSleepTimerMinutes, showToast]);
+  }, [
+    paletteOpen,
+    accountStatus,
+    state.appearance.customThemes,
+    audio,
+    handleOpenAccount,
+    handleSignOutFromSettings,
+    runAccountSync,
+    handleOpenStage,
+    handleChangeLyricsChords,
+    setSleepTimerMinutes,
+    showToast,
+  ]);
 
   const handleOpenPalette = useCallback(() => setPaletteOpen(true), []);
 
@@ -2855,6 +3177,9 @@ export default function App() {
           statsfmCurrent={statsDashboard?.currentlyPlaying ?? null}
           linkedHandle={state.statsfmHandle}
           proxyBase={proxyBase}
+          accountStatus={accountStatus}
+          accountSyncing={accountSyncing}
+          onOpenAccount={handleOpenAccount}
         />
 
         <main className="glass-panel main-stage">
@@ -3015,6 +3340,11 @@ export default function App() {
                   onChangePerformanceMode={handleChangePerformanceMode}
                   onTrimMemoryNow={handleTrimMemoryNow}
                   onNavigate={setActiveNav}
+                  accountStatus={accountStatus}
+                  accountSyncing={accountSyncing}
+                  onOpenAccount={handleOpenAccount}
+                  onSyncAccountNow={handleSyncAccountNow}
+                  onSignOutAccount={handleSignOutFromSettings}
                 />
               )}
             </Suspense>
@@ -3059,6 +3389,22 @@ export default function App() {
             open={paletteOpen}
             onClose={handleClosePalette}
             actions={paletteActions}
+          />
+        </Suspense>
+      )}
+
+      {accountModalOpen && (
+        <Suspense fallback={null}>
+          <AccountModal
+            open={accountModalOpen}
+            initialTab={accountModalTab}
+            status={accountStatus}
+            hasGuestData={hasGuestData}
+            syncing={accountSyncing}
+            onClose={handleCloseAccount}
+            onAuthComplete={handleAccountAuthComplete}
+            onSyncComplete={applySyncResult}
+            onStatusChange={handleAccountStatusChange}
           />
         </Suspense>
       )}
@@ -3180,7 +3526,7 @@ export default function App() {
                   style={{ minHeight: 32, padding: "5px 12px", fontSize: 12 }}
                   onClick={() => {
                     setSourcePickerOpen(false);
-                    void playFromQueueIndex(queueIndex, undefined, true, prov);
+                    void playFromQueueIndex(queueIndexRef.current, undefined, true, prov);
                   }}
                 >
                   <Radio size={12} />

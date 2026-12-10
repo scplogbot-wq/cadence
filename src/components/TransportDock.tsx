@@ -87,6 +87,7 @@ export const TransportDock = memo(function TransportDock({
   const scrubRef = useRef<HTMLDivElement | null>(null);
   const scrubFillRef = useRef<HTMLDivElement | null>(null);
   const scrubThumbRef = useRef<HTMLDivElement | null>(null);
+  const scrubTooltipRef = useRef<HTMLDivElement | null>(null);
   const elapsedRef = useRef<HTMLSpanElement | null>(null);
   const volRef = useRef<HTMLDivElement | null>(null);
   const volFillRef = useRef<HTMLDivElement | null>(null);
@@ -96,12 +97,24 @@ export const TransportDock = memo(function TransportDock({
   const dragPctRef = useRef<number | null>(null);
   const lastWholeSecRef = useRef(-1);
 
-  const [dragPct, setDragPct] = useState<number | null>(null);
-  const [hoverPct, setHoverPct] = useState<number | null>(null);
+  const [scrubDragging, setScrubDragging] = useState(false);
 
   const totalSec = duration > 0 ? duration : currentTrack ? currentTrack.durationMs / 1000 : 0;
   const totalSecRef = useRef(totalSec);
   totalSecRef.current = totalSec;
+
+  const paintScrubTooltip = (pct: number | null) => {
+    const tip = scrubTooltipRef.current;
+    if (!tip) return;
+    const dur = totalSecRef.current;
+    if (pct === null || dur <= 0) {
+      tip.style.display = "none";
+      return;
+    }
+    tip.style.display = "";
+    tip.style.left = `${(pct * 100).toFixed(2)}%`;
+    tip.textContent = formatClock(pct * dur, false);
+  };
 
   const paintProgress = (timeSec: number, pctOverride: number | null, forceThumb = false) => {
     const dur = totalSecRef.current;
@@ -158,7 +171,8 @@ export const TransportDock = memo(function TransportDock({
     scrubRef.current.setPointerCapture(e.pointerId);
     const pct = pctFromClientX(scrubRef.current, e.clientX);
     dragPctRef.current = pct;
-    setDragPct(pct);
+    setScrubDragging(true);
+    paintScrubTooltip(pct);
     paintProgress(audio.getCurrentTime(), pct, true);
   };
 
@@ -166,10 +180,9 @@ export const TransportDock = memo(function TransportDock({
     if (!scrubRef.current) return;
     const pct = pctFromClientX(scrubRef.current, e.clientX);
     hoveringScrubRef.current = true;
-    setHoverPct(pct);
+    paintScrubTooltip(pct);
     if (dragPctRef.current !== null) {
       dragPctRef.current = pct;
-      setDragPct(pct);
       paintProgress(audio.getCurrentTime(), pct, true);
     } else if (scrubThumbRef.current) {
       const curPct = totalSec > 0 ? Math.min(1, Math.max(0, audio.getCurrentTime() / totalSec)) : 0;
@@ -181,7 +194,8 @@ export const TransportDock = memo(function TransportDock({
     if (!scrubRef.current || dragPctRef.current === null) return;
     const pct = pctFromClientX(scrubRef.current, e.clientX);
     dragPctRef.current = null;
-    setDragPct(null);
+    setScrubDragging(false);
+    if (!hoveringScrubRef.current) paintScrubTooltip(null);
     onSeek(pct * totalSec);
     paintProgress(pct * totalSec, null, true);
     if (scrubRef.current.hasPointerCapture(e.pointerId)) {
@@ -191,7 +205,8 @@ export const TransportDock = memo(function TransportDock({
 
   const handleScrubCancel = (e: React.PointerEvent<HTMLDivElement>) => {
     dragPctRef.current = null;
-    setDragPct(null);
+    setScrubDragging(false);
+    paintScrubTooltip(null);
     paintProgress(audio.getCurrentTime(), null, true);
     if (scrubRef.current?.hasPointerCapture(e.pointerId)) {
       scrubRef.current.releasePointerCapture(e.pointerId);
@@ -377,7 +392,7 @@ export const TransportDock = memo(function TransportDock({
           <span ref={elapsedRef} className="scrub-time">0:00</span>
           <div
             ref={scrubRef}
-            className={`scrub-track ${dragPct !== null ? "scrub-track--dragging" : ""}`}
+            className={`scrub-track ${scrubDragging ? "scrub-track--dragging" : ""}`}
             role="slider"
             tabIndex={0}
             aria-label="Seek track position"
@@ -390,7 +405,7 @@ export const TransportDock = memo(function TransportDock({
             onPointerCancel={handleScrubCancel}
             onPointerLeave={() => {
               hoveringScrubRef.current = false;
-              setHoverPct(null);
+              if (dragPctRef.current === null) paintScrubTooltip(null);
             }}
             onKeyDown={(e) => {
               if (totalSec <= 0) return;
@@ -418,14 +433,7 @@ export const TransportDock = memo(function TransportDock({
               <div ref={scrubFillRef} className="scrub-fill" />
             </div>
             <div ref={scrubThumbRef} className="scrub-thumb" />
-            {(dragPct !== null || hoverPct !== null) && totalSec > 0 && (
-              <div
-                className="scrub-tooltip"
-                style={{ left: `${((dragPct ?? hoverPct ?? 0) * 100).toFixed(2)}%` }}
-              >
-                {formatClock((dragPct ?? hoverPct ?? 0) * totalSec, false)}
-              </div>
-            )}
+            <div ref={scrubTooltipRef} className="scrub-tooltip" style={{ display: "none" }} />
           </div>
           <span className="scrub-time scrub-time--end">
             {totalSec > 0 ? formatClock(totalSec, false) : currentTrack?.provider === "radio" ? "LIVE" : "0:00"}

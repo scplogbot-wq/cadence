@@ -270,6 +270,17 @@ export function setChordPreviewAudioPrefs(volume: number, muted: boolean): void 
   previewMuted = muted;
 }
 
+export function closeChordPreviewAudio(): void {
+  if (previewSuspendTimer !== null) {
+    window.clearTimeout(previewSuspendTimer);
+    previewSuspendTimer = null;
+  }
+  if (previewCtx && previewCtx.state !== "closed") {
+    void previewCtx.close().catch(() => {});
+  }
+  previewCtx = null;
+}
+
 export function previewChordAudio(symbol: string, instrument: ChordInstrument): void {
   if (typeof window === "undefined" || /^N\.?C\.?$/i.test(symbol.trim())) return;
   if (previewMuted || previewVolume <= 0.001) return;
@@ -280,39 +291,47 @@ export function previewChordAudio(symbol: string, instrument: ChordInstrument): 
   if (!previewCtx || previewCtx.state === "closed") {
     previewCtx = new AudioCtx();
   }
-  if (previewCtx.state === "suspended") void previewCtx.resume();
   const ctx = previewCtx;
-  const now = ctx.currentTime;
-  const midiNotes = getChordMidiNotes(symbol, instrument === "ukulele" ? 60 : 48);
-  const stagger = instrument === "piano" ? 0.008 : 0.024;
-  const peakGain = (0.11 / Math.sqrt(midiNotes.length)) * previewVolume;
+  const schedule = () => {
+    if (ctx.state === "closed") return;
+    const now = ctx.currentTime;
+    const midiNotes = getChordMidiNotes(symbol, instrument === "ukulele" ? 60 : 48);
+    const stagger = instrument === "piano" ? 0.008 : 0.024;
+    const peakGain = (0.11 / Math.sqrt(midiNotes.length)) * previewVolume;
 
-  midiNotes.forEach((midi, idx) => {
-    const freq = 440 * Math.pow(2, (midi - 69) / 12);
-    const osc = ctx.createOscillator();
-    const filter = ctx.createBiquadFilter();
-    const gain = ctx.createGain();
-    osc.type = instrument === "piano" ? "triangle" : "sawtooth";
-    osc.frequency.value = freq;
-    filter.type = "lowpass";
-    filter.frequency.setValueAtTime(instrument === "piano" ? 2400 : 1800, now + idx * stagger);
-    filter.frequency.exponentialRampToValueAtTime(420, now + idx * stagger + 1.1);
+    midiNotes.forEach((midi, idx) => {
+      const freq = 440 * Math.pow(2, (midi - 69) / 12);
+      const osc = ctx.createOscillator();
+      const filter = ctx.createBiquadFilter();
+      const gain = ctx.createGain();
+      osc.type = instrument === "piano" ? "triangle" : "sawtooth";
+      osc.frequency.value = freq;
+      filter.type = "lowpass";
+      filter.frequency.setValueAtTime(instrument === "piano" ? 2400 : 1800, now + idx * stagger);
+      filter.frequency.exponentialRampToValueAtTime(420, now + idx * stagger + 1.1);
 
-    const start = now + idx * stagger;
-    gain.gain.setValueAtTime(0.0001, start);
-    gain.gain.linearRampToValueAtTime(Math.max(0.0002, peakGain), start + 0.014);
-    gain.gain.exponentialRampToValueAtTime(0.0001, start + 1.35);
+      const start = now + idx * stagger;
+      gain.gain.setValueAtTime(0.0001, start);
+      gain.gain.linearRampToValueAtTime(Math.max(0.0002, peakGain), start + 0.014);
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + 1.35);
 
-    osc.connect(filter);
-    filter.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start(start);
-    osc.stop(start + 1.4);
-  });
+      osc.connect(filter);
+      filter.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(start);
+      osc.stop(start + 1.4);
+    });
 
-  if (previewSuspendTimer !== null) window.clearTimeout(previewSuspendTimer);
-  previewSuspendTimer = window.setTimeout(() => {
-    previewSuspendTimer = null;
-    if (previewCtx && previewCtx.state === "running") void previewCtx.suspend();
-  }, 3000);
+    if (previewSuspendTimer !== null) window.clearTimeout(previewSuspendTimer);
+    previewSuspendTimer = window.setTimeout(() => {
+      previewSuspendTimer = null;
+      if (previewCtx && previewCtx.state === "running") void previewCtx.suspend();
+    }, 3000);
+  };
+
+  if (ctx.state === "suspended") {
+    void ctx.resume().then(schedule).catch(() => {});
+  } else {
+    schedule();
+  }
 }

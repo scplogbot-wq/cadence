@@ -67,6 +67,7 @@ pub async fn search(client: &Client, query: &str, limit: usize) -> Result<Vec<Tr
     let url = format!("https://api.deezer.com/search?q={enc}&limit={limit}");
     let resp = client
         .get(&url)
+        .timeout(std::time::Duration::from_secs(14))
         .header("Accept", "application/json")
         .send()
         .await
@@ -98,6 +99,7 @@ pub async fn import_deezer_url(client: &Client, raw_url: &str) -> Result<Importe
     let url = format!("https://api.deezer.com/{kind}/{id}");
     let resp = client
         .get(&url)
+        .timeout(std::time::Duration::from_secs(14))
         .header("Accept", "application/json")
         .send()
         .await

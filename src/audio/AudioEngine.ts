@@ -21,7 +21,7 @@ export const EQ_PRESETS: Record<string, number[]> = {
   Acoustic: [1.5, 2.0, 1.5, 0.5, 0.5, 1.0, 2.0, 2.5, 3.0, 2.0],
 };
 
-const PLAY_START_TIMEOUT_MS = 14_000;
+const PLAY_START_TIMEOUT_MS = 24_000;
 
 export interface AudioStateSnapshot {
   playing: boolean;
@@ -147,7 +147,8 @@ export class AudioEngine {
       this.applyPlaybackRateToElement();
     }, { signal });
     el.addEventListener("pause", () => {
-      if (!this._switching && !this._buffering) {
+      if (this._switching) return;
+      if (!this._buffering) {
         this.scheduleIdleSuspend();
       }
       this.updatePlaybackState("paused");
@@ -303,8 +304,18 @@ export class AudioEngine {
     }
   }
 
-  abortActiveLoad(): void {
-    this.stop();
+  abortActiveLoad(keepMetadata = false): void {
+    this.stop(keepMetadata);
+  }
+
+  private async ensureContextRunning(): Promise<void> {
+    if (this.ctx && this.ctx.state === "suspended") {
+      try {
+        await this.ctx.resume();
+      } catch {
+        // Ignore resume failure
+      }
+    }
   }
 
   private ensureGraph(): void {
@@ -773,6 +784,12 @@ export class AudioEngine {
             maxBufferLength: 10,
             maxMaxBufferLength: 16,
             maxBufferSize: 4 * 1024 * 1024,
+            startPosition: seekToSec > 1 ? seekToSec : -1,
+            manifestLoadingTimeOut: 20_000,
+            levelLoadingTimeOut: 20_000,
+            fragLoadingTimeOut: 24_000,
+            manifestLoadingMaxRetry: 3,
+            fragLoadingMaxRetry: 3,
           });
           this.hls = hls;
 
@@ -780,10 +797,21 @@ export class AudioEngine {
           let mediaRecoveryAttempts = 0;
           let netRecoveryAttempts = 0;
           let watchdog: number | null = null;
+          const onHlsMeta = () => {
+            if (seq === this._playSeq && seekToSec > 1 && this.audio.currentTime < 1) {
+              applyInitialSeek();
+            }
+          };
+          if (seekToSec > 1) {
+            this.audio.addEventListener("loadedmetadata", onHlsMeta, { once: true });
+          }
           const clearWatchdog = () => {
             if (watchdog !== null) {
               window.clearTimeout(watchdog);
               watchdog = null;
+            }
+            if (seekToSec > 1) {
+              this.audio.removeEventListener("loadedmetadata", onHlsMeta);
             }
           };
           const finishOk = () => {
@@ -811,11 +839,12 @@ export class AudioEngine {
               finishOk();
               return;
             }
+            if (this._abortPendingHls === finishOk) this._abortPendingHls = null;
             this.destroyHls();
             this.audio.pause();
             this.audio.removeAttribute("src");
             this.audio.load();
-            finishErr("HLS playback timed out after 14s");
+            finishErr(`HLS playback timed out after ${Math.round(PLAY_START_TIMEOUT_MS / 1000)}s`);
           }, PLAY_START_TIMEOUT_MS);
 
           hls.on(Hls.Events.MANIFEST_PARSED, () => {
@@ -824,23 +853,32 @@ export class AudioEngine {
               return;
             }
             this.applyPlaybackRateToElement();
-            applyInitialSeek();
-            this.audio
-              .play()
-              .then(finishOk)
-              .catch((err) => {
-                if (seq !== this._playSeq) {
-                  finishOk();
-                  return;
-                }
-                const message = err instanceof Error ? err.message : String(err);
-                if (message.toLowerCase().includes("abort") && !this.audio.paused) {
-                  finishOk();
-                } else {
-                  this.destroyHls();
-                  finishErr(message);
-                }
-              });
+            if (this.audio.readyState >= 1 && Number.isFinite(this.audio.duration)) {
+              applyInitialSeek();
+            }
+            void this.ensureContextRunning().then(() => {
+              if (seq !== this._playSeq) {
+                finishOk();
+                return;
+              }
+              return this.audio
+                .play()
+                .then(finishOk)
+                .catch((err) => {
+                  if (seq !== this._playSeq) {
+                    finishOk();
+                    return;
+                  }
+                  const message = err instanceof Error ? err.message : String(err);
+                  if (message.toLowerCase().includes("abort") && !this.audio.paused) {
+                    finishOk();
+                  } else {
+                    if (this._abortPendingHls === finishOk) this._abortPendingHls = null;
+                    this.destroyHls();
+                    finishErr(message);
+                  }
+                });
+            });
           });
 
           hls.on(Hls.Events.ERROR, (_ev, data) => {
@@ -851,6 +889,7 @@ export class AudioEngine {
             if (!data.fatal) return;
 
             if (!settled) {
+              if (this._abortPendingHls === finishOk) this._abortPendingHls = null;
               this.destroyHls();
               finishErr(`HLS stream error: ${data.details || data.type}`);
               return;
@@ -932,13 +971,19 @@ export class AudioEngine {
           this.audio.pause();
           this.audio.removeAttribute("src");
           this.audio.load();
-          fail(new Error("Stream playback timed out after 14s"));
+          fail(new Error(`Stream playback timed out after ${Math.round(PLAY_START_TIMEOUT_MS / 1000)}s`));
         }, PLAY_START_TIMEOUT_MS);
 
-        this.audio
-          .play()
-          .then(ok)
-          .catch((err) => fail(err instanceof Error ? err : new Error(String(err))));
+        void this.ensureContextRunning().then(() => {
+          if (seq !== this._playSeq) {
+            ok();
+            return;
+          }
+          return this.audio
+            .play()
+            .then(ok)
+            .catch((err) => fail(err instanceof Error ? err : new Error(String(err))));
+        });
       });
     } catch (err) {
       if (seq !== this._playSeq) return;
@@ -961,9 +1006,8 @@ export class AudioEngine {
   async resume(): Promise<boolean> {
     if (this.needsWebAudioGraph()) {
       this.ensureGraph();
-    } else if (this.ctx && this.ctx.state === "suspended") {
-      void this.ctx.resume();
     }
+    await this.ensureContextRunning();
     if (!this._hasActiveSrc) return false;
     this.applyPlaybackRateToElement();
     try {
@@ -985,7 +1029,7 @@ export class AudioEngine {
     this.audio.pause();
   }
 
-  stop(): void {
+  stop(keepMetadata = false): void {
     ++this._playSeq;
     this._switching = true;
     this._loadingStream = false;
@@ -999,7 +1043,10 @@ export class AudioEngine {
     this._switching = false;
     this._buffering = false;
     this._error = null;
-    this.updatePlaybackState("none");
+    if (!keepMetadata) {
+      this._lastTrackKey = "";
+      this.updatePlaybackState("none");
+    }
     this.notify();
     this.notifyTime();
   }

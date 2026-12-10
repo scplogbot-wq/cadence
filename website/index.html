@@ -4,10 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Cadence: desktop music player for Windows</title>
-<meta name="description" content="Play YouTube Music, SoundCloud, Audius and JioSaavn in one 4.17 MiB native Rust app for Windows with a 10-band equalizer and 16 WebGL2 shaders.">
+<meta name="description" content="Play YouTube Music, SoundCloud, Audius and JioSaavn in one 4.29 MiB native Rust app for Windows with optional Argon2id + AES-256-GCM encrypted account sync, a 10-band equalizer and 16 WebGL2 shaders.">
 <meta property="og:type" content="website">
-<meta property="og:title" content="Cadence: desktop music player for Windows">
-<meta property="og:description" content="Multi-source desktop music player for Windows with fast streaming search, 10-band equalizer and 16 WebGL2 shaders.">
+<meta property="og:title" content="Cadence 1.2.3: desktop music player for Windows">
+<meta property="og:description" content="Multi-source desktop music player with Guest-first optional encrypted sync, fast streaming search, 10-band equalizer and 16 WebGL2 shaders.">
 <meta property="og:image" content="share.jpg">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="mark.svg" type="image/svg+xml">
@@ -96,7 +96,7 @@
     </nav>
     <div class="nav__actions">
       <a class="nav__link" href="https://github.com/scplogbot-wq/cadence" target="_blank" rel="noreferrer">GitHub</a>
-      <a class="btn btn--primary" href="downloads/Cadence-1.2-Setup.exe" download>Download for Windows<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path class="m-arrow__stem" d="M1 6h8"/><path class="m-arrow__head" d="M4.5 2.5 8 6l-3.5 3.5"/></svg></a>
+      <a class="btn btn--primary" href="downloads/Cadence-1.2.3-Setup.exe" download>Download for Windows<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path class="m-arrow__stem" d="M1 6h8"/><path class="m-arrow__head" d="M4.5 2.5 8 6l-3.5 3.5"/></svg></a>
     </div>
     <button class="nav__toggle" type="button" aria-expanded="false" aria-label="Menu">
       <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><path d="M2 5h14M2 13h14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
@@ -111,17 +111,17 @@
       <div class="hero-text">
         <div class="hero__c">
           <h1 id="hero-h" aria-label="Desktop music player for Windows"><img class="cad-inline-mark" src="mark.svg" alt="" width="48" height="48"> Desktop music player for Windows</h1>
-          <p class="hero__lead">Play YouTube Music, SoundCloud, Audius and JioSaavn inside one 4.17 MiB Rust app. No Python runtime, yt-dlp or browser tabs.</p>
+          <p class="hero__lead">Play YouTube Music, SoundCloud, Audius and JioSaavn inside one 4.29 MiB Rust app. Starts directly in Guest Mode with optional Argon2id + AES-256-GCM encrypted sync across devices.</p>
           <div class="btn-row">
-            <a class="btn btn--primary" href="downloads/Cadence-1.2-Setup.exe" download>Download for Windows<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path class="m-arrow__stem" d="M1 6h8"/><path class="m-arrow__head" d="M4.5 2.5 8 6l-3.5 3.5"/></svg></a>
-            <a class="btn btn--secondary" href="https://github.com/scplogbot-wq/cadence" target="_blank" rel="noreferrer">View source on GitHub</a>
+            <a class="btn btn--primary" href="downloads/Cadence-1.2.3-Setup.exe" download>Download v1.2.3 for Windows<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path class="m-arrow__stem" d="M1 6h8"/><path class="m-arrow__head" d="M4.5 2.5 8 6l-3.5 3.5"/></svg></a>
+            <a class="btn btn--secondary" href="https://github.com/scplogbot-wq/cadence/releases/tag/v1.2.3" target="_blank" rel="noreferrer">Release notes on GitHub</a>
           </div>
         </div>
-        <div class="hero__window cad-hero-ground" data-fx="gradient-mesh" data-fx-seed="120" role="img" aria-label="Cadence 1.2 streaming search across YouTube Music, SoundCloud and Audius inside its Windows desktop window">
+        <div class="hero__window cad-hero-ground" data-fx="gradient-mesh" data-fx-seed="120" role="img" aria-label="Cadence 1.2.3 streaming search across YouTube Music, SoundCloud and Audius inside its Windows desktop window">
           <div class="ly-piece cad-win" aria-hidden="true">
             <div class="cad-win__bar">
               <span class="cad-win__dots"><i></i><i></i><i></i></span>
-              <span class="cad-win__title"><b>Cadence 1.2</b> · Discover</span>
+              <span class="cad-win__title"><b>Cadence 1.2.3</b> · Discover</span>
               <span class="cad-win__pill">Obsidian Ember</span>
               <span class="cad-win__meta">0 fps idle · 64-bin FFT</span>
             </div>
@@ -356,6 +356,10 @@
                   </div>
                   <ul class="ui-toggles__list">
                     <li class="ui-tg">
+                      <span class="ui-tg__text"><span class="ui-tg__label">Encrypted account sync</span><span class="ui-tg__sub">Optional Argon2id + AES-256-GCM vault</span></span>
+                      <button class="ui-switch is-on" type="button" role="switch" aria-checked="true" aria-label="Encrypted account sync"><i></i></button>
+                    </li>
+                    <li class="ui-tg">
                       <span class="ui-tg__text"><span class="ui-tg__label">stats.fm listening charts</span><span class="ui-tg__sub">Today, 4 weeks, 6 months, lifetime</span></span>
                       <button class="ui-switch is-on" type="button" role="switch" aria-checked="true" aria-label="stats.fm listening charts"><i></i></button>
                     </li>
@@ -368,12 +372,8 @@
                       <button class="ui-switch is-on" type="button" role="switch" aria-checked="true" aria-label="Chameleon cover accent"><i></i></button>
                     </li>
                     <li class="ui-tg">
-                      <span class="ui-tg__text"><span class="ui-tg__label">ListenBrainz feed import</span><span class="ui-tg__sub">Prefix search with listenbrainz:</span></span>
-                      <button class="ui-switch" type="button" role="switch" aria-checked="false" aria-label="ListenBrainz feed import"><i></i></button>
-                    </li>
-                    <li class="ui-tg">
-                      <span class="ui-tg__text"><span class="ui-tg__label">LRCLIB synced lyrics</span><span class="ui-tg__sub">Time-aligned verses in Up Next</span></span>
-                      <button class="ui-switch is-on" type="button" role="switch" aria-checked="true" aria-label="LRCLIB synced lyrics"><i></i></button>
+                      <span class="ui-tg__text"><span class="ui-tg__label">LRCLIB lyrics &amp; chords</span><span class="ui-tg__sub">Synced verses with guitar, piano &amp; uke charts</span></span>
+                      <button class="ui-switch is-on" type="button" role="switch" aria-checked="true" aria-label="LRCLIB lyrics and chords"><i></i></button>
                     </li>
                   </ul>
                 </div>
@@ -458,13 +458,13 @@
   <section class="section" id="install" aria-labelledby="install-h">
     <div class="wrap">
       <div class="section-head">
-        <h2 id="install-h">Install Cadence 1.2 on Windows</h2>
-        <p class="muted">Single per-user NSIS setup file with bundled Edge WebView2 bootstrapper and clean Windows uninstaller. Windows 10 and 11 64-bit only; no macOS or Linux build yet.</p>
+        <h2 id="install-h">Install Cadence 1.2.3 on Windows</h2>
+        <p class="muted">Single per-user NSIS setup file with bundled Edge WebView2 bootstrapper and clean Windows uninstaller. Source also includes native macOS (Apple Silicon / Intel) and Android Beta ports with encrypted cross-device sync.</p>
       </div>
 
       <div class="grid cad-proof-row" data-moment="counter-rolls">
         <div class="span-3 cad-metric">
-          <p class="t-stat">4.17 MiB</p>
+          <p class="t-stat">4.29 MiB</p>
           <p class="t-body muted">Single-file Windows installer</p>
         </div>
         <div class="span-3 cad-metric">
@@ -487,16 +487,16 @@
             <div class="cad-release-head">
               <img data-icon="windows" src="assets/icons/windows.svg" alt="" width="24" height="24">
               <div>
-                <h3>Cadence-1.2-Setup.exe</h3>
-                <p class="t-small muted mono">Version 1.2.2 · 4,377,130 bytes · x86_64</p>
+                <h3>Cadence-1.2.3-Setup.exe</h3>
+                <p class="t-small muted mono">Version 1.2.3 · 4,498,350 bytes · x86_64</p>
               </div>
             </div>
             <div class="cad-hash-block">
               <span class="t-label muted">SHA-256 checksum</span>
-              <code class="cad-hash mono" id="installer-sha">D69E8E9CAB08F9721FEF6755FA300890D6CAE1A47FF5CFD23AE65CDAFB089BEC</code>
+              <code class="cad-hash mono" id="installer-sha">CB2B8C5A024D2EFD805C3DB2EAEC1C375EDC51248065AFA0B4EBA57E1D8A89A5</code>
             </div>
             <div class="btn-row">
-              <a class="btn btn--secondary" href="downloads/Cadence-1.2-Setup.exe" download>Get Cadence-1.2-Setup.exe</a>
+              <a class="btn btn--secondary" href="downloads/Cadence-1.2.3-Setup.exe" download>Get Cadence-1.2.3-Setup.exe</a>
               <button class="btn btn--secondary" type="button" id="copy-sha-btn">Copy SHA-256</button>
             </div>
             <p class="t-small muted" id="copy-sha-status" role="status" aria-live="polite"></p>
@@ -505,9 +505,9 @@
 
         <div class="span-6 start-7">
           <ul class="rows rows--spec">
-            <li><span class="rows__name">Operating system</span><span class="rows__value">Windows 10 / 11 (64-bit)</span></li>
+            <li><span class="rows__name">Operating system</span><span class="rows__value">Windows 10 / 11 (64-bit) · macOS &amp; Android source</span></li>
             <li><span class="rows__name">Runtime requirements</span><span class="rows__value">Edge WebView2 (bundled)</span></li>
-            <li><span class="rows__name">External dependencies</span><span class="rows__value">Zero Python, yt-dlp or mpv</span></li>
+            <li><span class="rows__name">Account encryption</span><span class="rows__value">Optional · Argon2id + AES-256-GCM (Guest-first)</span></li>
             <li><span class="rows__name">Install scope</span><span class="rows__value">Per-user HKCU (no admin)</span></li>
             <li><span class="rows__name">Source repository</span><span class="rows__value"><a class="link" href="https://github.com/scplogbot-wq/cadence" target="_blank" rel="noreferrer">scplogbot-wq/cadence</a></span></li>
           </ul>
@@ -522,37 +522,37 @@
       <div class="grid grid--top">
         <div class="span-5 stack-4">
           <h2 id="faq-h">Questions</h2>
-          <p class="t-lead muted">Runtime details, verification steps and platform limits for version 1.2.</p>
+          <p class="t-lead muted">Runtime details, verification steps and encrypted sync for version 1.2.3.</p>
           <p><a class="link" href="https://github.com/scplogbot-wq/cadence/issues" target="_blank" rel="noreferrer">Open an issue on GitHub</a></p>
-          <div class="ui ui-panel cad-faq-visual" data-visual role="img" aria-label="PowerShell checksum verification for Cadence-1.2-Setup.exe showing matching SHA-256">
+          <div class="ui ui-panel cad-faq-visual" data-visual role="img" aria-label="PowerShell checksum verification for Cadence-1.2.3-Setup.exe showing matching SHA-256">
             <div class="cad-faq-term__head">
               <img data-icon="windows" src="assets/icons/windows.svg" alt="" width="16" height="16">
               <span>PowerShell · Verify setup</span>
               <span class="cad-faq-term__ok">SHA-256 OK</span>
             </div>
             <div class="cad-faq-term__body mono">
-              <div><span class="cad-faq-ps">&gt;</span> Get-FileHash Cadence-1.2-Setup.exe</div>
-              <div class="cad-faq-term__hash">D69E8E9C...FB089BEC · 4.17 MiB</div>
+              <div><span class="cad-faq-ps">&gt;</span> Get-FileHash Cadence-1.2.3-Setup.exe</div>
+              <div class="cad-faq-term__hash">CB2B8C5A...1D8A89A5 · 4.29 MiB</div>
             </div>
           </div>
         </div>
         <div class="span-6 start-7">
           <div class="faq">
             <div class="faq__item">
+              <h3>Does Cadence require an account?</h3>
+              <p>Never. Cadence always opens straight into full-featured offline Guest Mode. Optional encrypted accounts let you sync favorites, playlists, themes, shaders, EQ, and linked handles across devices with client-side Argon2id + AES-256-GCM encryption.</p>
+            </div>
+            <div class="faq__item">
               <h3>Does Cadence need Python, yt-dlp or mpv?</h3>
-              <p>No. Search, stream extraction, HLS proxying and lyrics lookup compile into one native Rust executable.</p>
+              <p>No. Search, stream extraction, HLS proxying, chord charts and lyrics lookup compile into one native Rust executable.</p>
             </div>
             <div class="faq__item">
               <h3>How do I verify the Windows installer SHA-256?</h3>
-              <p>Run <code class="mono">Get-FileHash Cadence-1.2-Setup.exe</code> in PowerShell and match the SHA-256 string listed above.</p>
+              <p>Run <code class="mono">Get-FileHash Cadence-1.2.3-Setup.exe</code> in PowerShell and match the SHA-256 string listed above.</p>
             </div>
             <div class="faq__item">
-              <h3>Does Cadence 1.2 run on macOS or Linux?</h3>
-              <p>Not yet. Cadence 1.2 targets Windows 10 and Windows 11 64-bit using Edge WebView2.</p>
-            </div>
-            <div class="faq__item">
-              <h3>How does Cadence 1.2 reach 0 fps idle?</h3>
-              <p>No account is required to play music, and after 2.6 seconds paused the WebGL2 canvas drops to 0 fps until input resumes.</p>
+              <h3>How does Cadence 1.2.3 reach 0 fps idle?</h3>
+              <p>After 2.6 seconds paused the WebGL2 canvas drops to 0 fps until input resumes, and minimizing suspends GPU backbuffers while keeping playback caches warm.</p>
             </div>
           </div>
         </div>
@@ -567,10 +567,10 @@
     <div class="closing__cta close--word">
       <div class="section-head--split">
         <div>
-          <h2 id="close-h">Download Cadence 1.2 for Windows</h2>
-          <p class="t-lead muted">Free and open source. 4.17 MiB single-file Windows installer.</p>
+          <h2 id="close-h">Download Cadence 1.2.3 for Windows</h2>
+          <p class="t-lead muted">Free and open source. 4.29 MiB single-file Windows installer.</p>
         </div>
-        <a class="btn btn--primary" href="downloads/Cadence-1.2-Setup.exe" download>Download for Windows<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path class="m-arrow__stem" d="M1 6h8"/><path class="m-arrow__head" d="M4.5 2.5 8 6l-3.5 3.5"/></svg></a>
+        <a class="btn btn--primary" href="downloads/Cadence-1.2.3-Setup.exe" download>Download for Windows<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path class="m-arrow__stem" d="M1 6h8"/><path class="m-arrow__head" d="M4.5 2.5 8 6l-3.5 3.5"/></svg></a>
       </div>
       <p class="close__word" aria-hidden="true">Cadence</p>
     </div>
@@ -611,7 +611,7 @@
         </div>
       </div>
       <div class="footer__legal">
-        <span>&copy; 2026 Cadence · Version 1.2.2 · Open source</span>
+        <span>&copy; 2026 Cadence · Version 1.2.3 · Open source</span>
         <div class="socials"></div>
         <span class="t-label muted">Product names and logos are trademarks of their owners.</span>
       </div>
@@ -620,7 +620,7 @@
 </footer>
 
 <nav class="actionbar" aria-label="Quick actions">
-  <a class="btn btn--primary" href="downloads/Cadence-1.2-Setup.exe" download>Download for Windows<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path class="m-arrow__stem" d="M1 6h8"/><path class="m-arrow__head" d="M4.5 2.5 8 6l-3.5 3.5"/></svg></a>
+  <a class="btn btn--primary" href="downloads/Cadence-1.2.3-Setup.exe" download>Download v1.2.3 for Windows<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path class="m-arrow__stem" d="M1 6h8"/><path class="m-arrow__head" d="M4.5 2.5 8 6l-3.5 3.5"/></svg></a>
 </nav>
 
 <script type="module" src="assets/system.js"></script>

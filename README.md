@@ -6,6 +6,7 @@ Zero-Python standalone Windows desktop music player built with **Tauri v2**, **R
 
 ## Features
 
+- **Optional Encrypted Accounts & Cross-Device Sync (Guest-Mode-First):** Opens directly in full offline Guest Mode with zero login walls. Optional Cadence accounts encrypt your favorites, playlists, themes, shaders, 10-band EQ, lyrics chord prefs, and linked handles client-side with **Argon2id + HKDF-SHA256 + AES-256-GCM** and sync conflict-free across Windows, macOS, and Android via a zero-knowledge sync server.
 - **Pure-Rust Multi-Provider Audio Engine & Failover:** Streams full-length tracks across **YouTube Music**, **SoundCloud (HLS proxy + `hls.js`)**, **JioSaavn (DES-ECB 320/160/96 kbps)**, **Audius (320 kbps MP3)**, **Deezer**, **Jamendo**, **Archive.org**, and **24/7 Live Radio (Radio-Browser)** with automatic provider fallback and a live Source Switcher.
 - **`stats.fm` & Account Linking Hub:** Link public or token-authenticated `stats.fm` profiles (Top Tracks, Recently Played, Artists, Albums, Global Charts), SoundCloud profiles (Likes, Uploads, Playlists), Spotify links/tokens, YouTube Music sessions/custom Invidious instances, Audius handles, Jamendo keys, and ListenBrainz feeds.
 - **Universal Playlist Importer:** Import playlists and albums directly from Spotify, YouTube Music, YouTube, SoundCloud sets/profiles, and Deezer URLs.

@@ -284,6 +284,7 @@ function isHeaderNoiseLine(rawLine: string, seenSectionOrLyric: boolean): boolea
       low.startsWith("tuning") ||
       low.startsWith("strumming") ||
       low.startsWith("key:") ||
+      low.startsWith("tone:") ||
       low.startsWith("- shown for") ||
       low.startsWith("- for easier") ||
       (low.includes("verse") && low.includes("chorus") && low.includes("pre-chorus"))

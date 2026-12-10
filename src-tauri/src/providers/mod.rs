@@ -26,18 +26,33 @@ const STREAM_TTL_SECS: u64 = 7_200; // 2 hours
 const MAX_STREAM_CACHE_ENTRIES: usize = 8;
 const SEARCH_CACHE_TTL_SECS: u64 = 180; // 3 minutes
 const MAX_SEARCH_CACHE_ENTRIES: usize = 10;
-const FULL_CASCADE_BUDGET: Duration = Duration::from_secs(54);
-const YT_DIRECT_BUDGET: Duration = Duration::from_secs(14);
-const YT_PROVIDER_BUDGET: Duration = Duration::from_secs(18);
-const SC_PROVIDER_BUDGET: Duration = Duration::from_secs(20);
-const OTHER_PROVIDER_BUDGET: Duration = Duration::from_secs(14);
-const PREFETCH_CASCADE_BUDGET: Duration = Duration::from_secs(18);
+const FULL_CASCADE_BUDGET: Duration = Duration::from_secs(90);
+const YT_DIRECT_BUDGET: Duration = Duration::from_secs(30);
+const YT_PROVIDER_BUDGET: Duration = Duration::from_secs(42);
+const SC_PROVIDER_BUDGET: Duration = Duration::from_secs(38);
+const OTHER_PROVIDER_BUDGET: Duration = Duration::from_secs(28);
+const PREFETCH_CASCADE_BUDGET: Duration = Duration::from_secs(32);
 const MIN_MATCH_SCORE: i32 = 24;
 
 pub static PLAY_GENERATION: AtomicU64 = AtomicU64::new(0);
+static PLAY_GEN_NOTIFY: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
 
 pub fn next_play_generation() -> u64 {
-    PLAY_GENERATION.fetch_add(1, Ordering::SeqCst) + 1
+    let next = PLAY_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    PLAY_GEN_NOTIFY.notify_waiters();
+    next
+}
+
+async fn wait_until_gen_changes(gen: u64) {
+    loop {
+        let notified = PLAY_GEN_NOTIFY.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if PLAY_GENERATION.load(Ordering::SeqCst) != gen {
+            return;
+        }
+        notified.await;
+    }
 }
 
 fn is_superseded(generation: Option<u64>) -> bool {
@@ -257,19 +272,21 @@ fn score_candidate_prepared(
     target_duration_ms: u64,
     cand: &Track,
 ) -> i32 {
-    let c_title = cand.title.to_lowercase();
-    let c_artist = cand.artist.to_lowercase();
+    let t_fold = crate::lyrics::fold_diacritics_lower(t_low);
+    let pa_fold = crate::lyrics::fold_diacritics_lower(primary_artist);
+    let c_title = crate::lyrics::fold_diacritics_lower(&cand.title);
+    let c_artist = crate::lyrics::fold_diacritics_lower(&cand.artist);
 
     let mut score: i32 = 0;
 
-    if c_title == t_low {
+    if c_title == t_fold {
         score += 65;
-    } else if c_title.contains(t_low) || t_low.contains(&c_title) {
+    } else if c_title.contains(&t_fold) || t_fold.contains(&c_title) {
         score += 42;
     } else {
         // Zero-allocation word overlap (track titles are short; avoids 2 HashSet heap allocs per candidate)
         let mut overlap: i32 = 0;
-        for tw in t_low.split_whitespace().filter(|w| w.len() > 2) {
+        for tw in t_fold.split_whitespace().filter(|w| w.len() > 2) {
             if c_title.split_whitespace().any(|cw| cw == tw) {
                 overlap += 1;
             }
@@ -277,9 +294,7 @@ fn score_candidate_prepared(
         score += overlap * 12;
     }
 
-    if !primary_artist.is_empty()
-        && (c_artist.contains(primary_artist) || c_title.contains(primary_artist))
-    {
+    if !pa_fold.is_empty() && (c_artist.contains(&pa_fold) || c_title.contains(&pa_fold)) {
         score += 34;
     }
 
@@ -361,8 +376,8 @@ pub fn score_candidate(
     cand: &Track,
 ) -> i32 {
     let t_low = target_title.to_lowercase();
-    let a_low = target_artist.to_lowercase();
-    let primary_artist = a_low.split(',').next().unwrap_or("").trim();
+    let primary_artist_owned = crate::lyrics::primary_artist_name(target_artist).to_lowercase();
+    let primary_artist = primary_artist_owned.trim();
     score_candidate_prepared(&t_low, primary_artist, target_duration_ms, cand)
 }
 
@@ -697,6 +712,11 @@ where
 
                     // Stream progressive hits to the UI whenever a provider lands non-empty tracks
                     if added_count > 0 && !set.is_empty() {
+                        if grace_deadline.is_none() && (kind == "youtube" || added_count >= 6) {
+                            grace_deadline = Some(
+                                tokio::time::Instant::now() + Duration::from_millis(450),
+                            );
+                        }
                         on_partial(merge_search_buckets(&yt, &sc, &js, &au, &dz, &jm));
                     }
                 }
@@ -757,25 +777,37 @@ pub async fn import_playlist_url(
 
 async fn resolve_direct(
     client: &Client,
+    media_client: &Client,
     track: &Track,
     accounts: &LinkedAccounts,
 ) -> Result<ResolvedStream, String> {
     match track.provider {
         ProviderKind::Youtube => {
-            youtube::resolve_audio_stream(client, &track.source_id, accounts).await
+            youtube::resolve_audio_stream_with_media(client, media_client, &track.source_id, accounts)
+                .await
         }
         ProviderKind::Soundcloud => {
-            soundcloud::resolve_audio_stream(client, &track.source_id, accounts).await
+            soundcloud::resolve_audio_stream_with_media(
+                client,
+                media_client,
+                &track.source_id,
+                accounts,
+            )
+            .await
         }
-        ProviderKind::Audius => audius::resolve_audio_stream(client, &track.source_id).await,
+        ProviderKind::Audius => audius::resolve_audio_stream(media_client, &track.source_id).await,
         ProviderKind::Jiosaavn => {
-            jiosaavn::resolve_audio_stream(client, &track.source_id).await
+            jiosaavn::resolve_audio_stream(media_client, &track.source_id).await
         }
         ProviderKind::Radio => {
-            radiobrowser::resolve_audio_stream(client, &track.source_id).await
+            radiobrowser::resolve_audio_stream(media_client, &track.source_id).await
         }
-        ProviderKind::Jamendo => jamendo::resolve_audio_stream(client, &track.source_id).await,
-        ProviderKind::Archive => archive::resolve_audio_stream(client, &track.source_id).await,
+        ProviderKind::Jamendo => {
+            jamendo::resolve_audio_stream(media_client, &track.source_id).await
+        }
+        ProviderKind::Archive => {
+            archive::resolve_audio_stream_with_media(client, media_client, &track.source_id).await
+        }
         ProviderKind::Spotify
         | ProviderKind::Deezer
         | ProviderKind::StatsFm
@@ -849,6 +881,7 @@ fn rank_matching_candidates(
 
 async fn resolve_via_provider_inner(
     client: &Client,
+    media_client: &Client,
     provider_id: &str,
     track: &Track,
     accounts: &LinkedAccounts,
@@ -860,8 +893,8 @@ async fn resolve_via_provider_inner(
     let query = build_search_query(track);
     let clean_fallback_q = build_clean_fallback_query(track);
     let t_low = track.title.to_lowercase();
-    let a_low = track.artist.to_lowercase();
-    let primary_artist = a_low.split(',').next().unwrap_or("").trim();
+    let primary_artist_owned = crate::lyrics::primary_artist_name(&track.artist).to_lowercase();
+    let primary_artist = primary_artist_owned.trim();
 
     match provider_id {
         "youtube" => {
@@ -873,15 +906,28 @@ async fn resolve_via_provider_inner(
             // Query YouTube Music songs and YouTube web audio concurrently instead of burning 2 sequential waits
             let audio_q = format!("{query} audio");
             let (songs_res, web_res) = tokio::join!(
-                tokio::time::timeout(Duration::from_secs(9), youtube::search_songs(client, &query, 6)),
-                tokio::time::timeout(Duration::from_secs(9), youtube::search_web_videos(client, &audio_q, 6)),
+                tokio::time::timeout(Duration::from_secs(20), youtube::search_songs(client, &query, 6)),
+                tokio::time::timeout(Duration::from_secs(20), youtube::search_web_videos(client, &audio_q, 6)),
             );
             let mut combined = Vec::new();
-            if let Ok(Ok(cands)) = songs_res {
-                combined.extend(cands);
+            let mut search_err: Option<String> = None;
+            match songs_res {
+                Ok(Ok(cands)) => combined.extend(cands),
+                Ok(Err(e)) => search_err = Some(e),
+                Err(_) => search_err = Some("YouTube Music search timed out".into()),
             }
-            if let Ok(Ok(cands)) = web_res {
-                combined.extend(cands);
+            match web_res {
+                Ok(Ok(cands)) => combined.extend(cands),
+                Ok(Err(e)) => {
+                    if search_err.is_none() {
+                        search_err = Some(e);
+                    }
+                }
+                Err(_) => {
+                    if search_err.is_none() {
+                        search_err = Some("YouTube web search timed out".into());
+                    }
+                }
             }
             let mut ranked = rank_matching_candidates(
                 combined,
@@ -894,7 +940,7 @@ async fn resolve_via_provider_inner(
             if ranked.is_empty() {
                 if let Some(ref cq) = clean_fallback_q {
                     if let Ok(Ok(cands)) =
-                        tokio::time::timeout(Duration::from_secs(8), youtube::search_songs(client, cq, 6)).await
+                        tokio::time::timeout(Duration::from_secs(12), youtube::search_songs(client, cq, 6)).await
                     {
                         ranked = rank_matching_candidates(
                             cands,
@@ -907,21 +953,38 @@ async fn resolve_via_provider_inner(
                 }
             }
 
-            for cand in ranked.into_iter().take(2) {
+            if ranked.is_empty() {
+                return Err(search_err.unwrap_or_else(|| "No YouTube search candidates matched".into()));
+            }
+
+            let mut last_err = String::from("No unlocked YouTube stream matched");
+            for (idx, cand) in ranked.into_iter().take(2).enumerate() {
                 if is_superseded(generation) {
                     return Err("Playback superseded by newer track".into());
                 }
                 tried_ids.insert(cand.source_id.clone());
-                if let Ok(Ok(stream)) = tokio::time::timeout(
-                    Duration::from_secs(10),
-                    youtube::resolve_audio_stream(client, &cand.source_id, accounts),
+                let cand_cap = if idx == 0 {
+                    Duration::from_secs(28)
+                } else {
+                    Duration::from_secs(18)
+                };
+                match tokio::time::timeout(
+                    cand_cap,
+                    youtube::resolve_audio_stream_with_media(
+                        client,
+                        media_client,
+                        &cand.source_id,
+                        accounts,
+                    ),
                 )
                 .await
                 {
-                    return Ok(stream);
+                    Ok(Ok(stream)) => return Ok(stream),
+                    Ok(Err(e)) => last_err = e,
+                    Err(_) => last_err = "YouTube stream probe timed out".into(),
                 }
             }
-            Err("No unlocked YouTube stream matched".into())
+            Err(last_err)
         }
         "soundcloud" => {
             let candidates =
@@ -952,8 +1015,13 @@ async fn resolve_via_provider_inner(
                 if is_superseded(generation) {
                     return Err("Playback superseded by newer track".into());
                 }
-                if let Ok(stream) =
-                    soundcloud::resolve_audio_stream(client, &cand.source_id, accounts).await
+                if let Ok(stream) = soundcloud::resolve_audio_stream_with_media(
+                    client,
+                    media_client,
+                    &cand.source_id,
+                    accounts,
+                )
+                .await
                 {
                     return Ok(stream);
                 }
@@ -986,7 +1054,7 @@ async fn resolve_via_provider_inner(
                 if is_superseded(generation) {
                     return Err("Playback superseded by newer track".into());
                 }
-                if let Ok(stream) = jiosaavn::resolve_audio_stream(client, &cand.source_id).await {
+                if let Ok(stream) = jiosaavn::resolve_audio_stream(media_client, &cand.source_id).await {
                     return Ok(stream);
                 }
             }
@@ -1018,7 +1086,7 @@ async fn resolve_via_provider_inner(
                 if is_superseded(generation) {
                     return Err("Playback superseded by newer track".into());
                 }
-                if let Ok(stream) = audius::resolve_audio_stream(client, &cand.source_id).await {
+                if let Ok(stream) = audius::resolve_audio_stream(media_client, &cand.source_id).await {
                     return Ok(stream);
                 }
             }
@@ -1034,7 +1102,7 @@ async fn resolve_via_provider_inner(
                 None,
             );
             if let Some(best) = ranked.into_iter().next() {
-                return jamendo::resolve_audio_stream(client, &best.source_id).await;
+                return jamendo::resolve_audio_stream(media_client, &best.source_id).await;
             }
             Err("No Jamendo stream matched".into())
         }
@@ -1048,7 +1116,12 @@ async fn resolve_via_provider_inner(
                 None,
             );
             if let Some(best) = ranked.into_iter().next() {
-                return archive::resolve_audio_stream(client, &best.source_id).await;
+                return archive::resolve_audio_stream_with_media(
+                    client,
+                    media_client,
+                    &best.source_id,
+                )
+                .await;
             }
             Err("No Archive.org stream matched".into())
         }
@@ -1058,6 +1131,7 @@ async fn resolve_via_provider_inner(
 
 async fn resolve_via_provider(
     client: &Client,
+    media_client: &Client,
     provider_id: &str,
     track: &Track,
     accounts: &LinkedAccounts,
@@ -1075,7 +1149,7 @@ async fn resolve_via_provider(
     }
     tokio::time::timeout(
         provider_budget,
-        resolve_via_provider_inner(client, provider_id, track, accounts, generation),
+        resolve_via_provider_inner(client, media_client, provider_id, track, accounts, generation),
     )
     .await
     .unwrap_or_else(|_| Err(format!("{provider_id} timed out")))
@@ -1091,6 +1165,7 @@ pub async fn resolve_track_stream(
 ) -> Result<ResolvedStream, String> {
     resolve_track_stream_internal(
         client,
+        client,
         track,
         cache,
         accounts,
@@ -1104,26 +1179,34 @@ pub async fn resolve_track_stream(
 
 pub async fn resolve_track_stream_prefetch(
     client: &Client,
+    media_client: &Client,
     track: &Track,
     cache: &StreamCache,
     accounts: &LinkedAccounts,
 ) -> Result<ResolvedStream, String> {
     let gen = PLAY_GENERATION.load(Ordering::SeqCst);
-    resolve_track_stream_internal(
-        client,
-        track,
-        cache,
-        accounts,
-        false,
-        None,
-        Some(gen),
-        PREFETCH_CASCADE_BUDGET,
-    )
-    .await
+    tokio::select! {
+        biased;
+        _ = wait_until_gen_changes(gen) => {
+            Err("Playback superseded by newer track".into())
+        }
+        res = resolve_track_stream_internal(
+            client,
+            media_client,
+            track,
+            cache,
+            accounts,
+            false,
+            None,
+            Some(gen),
+            PREFETCH_CASCADE_BUDGET,
+        ) => res
+    }
 }
 
 pub async fn resolve_track_stream_with_gen(
     client: &Client,
+    media_client: &Client,
     track: &Track,
     cache: &StreamCache,
     accounts: &LinkedAccounts,
@@ -1133,6 +1216,7 @@ pub async fn resolve_track_stream_with_gen(
 ) -> Result<ResolvedStream, String> {
     resolve_track_stream_internal(
         client,
+        media_client,
         track,
         cache,
         accounts,
@@ -1146,6 +1230,7 @@ pub async fn resolve_track_stream_with_gen(
 
 async fn resolve_track_stream_internal(
     client: &Client,
+    media_client: &Client,
     track: &Track,
     cache: &StreamCache,
     accounts: &LinkedAccounts,
@@ -1191,7 +1276,7 @@ async fn resolve_track_stream_internal(
                         if let FlightSlot::Leader(guard) = enter_resolve_flight(&cache_key) {
                             break Some(guard);
                         }
-                        break None;
+                        return Err("Stream resolution busy; please retry".into());
                     }
                 }
             }
@@ -1202,6 +1287,7 @@ async fn resolve_track_stream_internal(
 
     resolve_track_stream_uncached(
         client,
+        media_client,
         track,
         cache,
         accounts,
@@ -1216,6 +1302,7 @@ async fn resolve_track_stream_internal(
 
 async fn resolve_track_stream_uncached(
     client: &Client,
+    media_client: &Client,
     track: &Track,
     cache: &StreamCache,
     accounts: &LinkedAccounts,
@@ -1231,8 +1318,16 @@ async fn resolve_track_stream_uncached(
     // If user explicitly picked a provider from Source Switcher
     if let Some(pref) = preferred_provider {
         if !pref.is_empty() && pref != "auto" {
-            let resolved =
-                resolve_via_provider(client, pref, track, accounts, generation, remaining()).await?;
+            let resolved = resolve_via_provider(
+                client,
+                media_client,
+                pref,
+                track,
+                accounts,
+                generation,
+                remaining(),
+            )
+            .await?;
             insert_stream_cache(cache, cache_key.to_string(), resolved.clone(), now).await;
             return Ok(resolved);
         }
@@ -1249,8 +1344,11 @@ async fn resolve_track_stream_uncached(
         }
         .min(remaining());
         if !direct_budget.is_zero() {
-            if let Ok(Ok(stream)) =
-                tokio::time::timeout(direct_budget, resolve_direct(client, track, accounts)).await
+            if let Ok(Ok(stream)) = tokio::time::timeout(
+                direct_budget,
+                resolve_direct(client, media_client, track, accounts),
+            )
+            .await
             {
                 insert_stream_cache(cache, cache_key.to_string(), stream.clone(), now).await;
                 return Ok(stream);
@@ -1288,9 +1386,17 @@ async fn resolve_track_stream_uncached(
             skip_providers.insert("youtube".into());
             skip_providers.insert("soundcloud".into());
 
-            let yt_fut = resolve_via_provider(client, "youtube", track, accounts, generation, rem);
-            let sc_fut =
-                resolve_via_provider(client, "soundcloud", track, accounts, generation, rem);
+            let yt_fut =
+                resolve_via_provider(client, media_client, "youtube", track, accounts, generation, rem);
+            let sc_fut = resolve_via_provider(
+                client,
+                media_client,
+                "soundcloud",
+                track,
+                accounts,
+                generation,
+                rem,
+            );
             tokio::pin!(yt_fut, sc_fut);
 
             let hedged = tokio::select! {
@@ -1345,7 +1451,17 @@ async fn resolve_track_stream_uncached(
             errors.push("cascade deadline reached".into());
             break;
         }
-        match resolve_via_provider(client, prov_id, track, accounts, generation, rem).await {
+        match resolve_via_provider(
+            client,
+            media_client,
+            prov_id,
+            track,
+            accounts,
+            generation,
+            rem,
+        )
+        .await
+        {
             Ok(stream) => {
                 insert_stream_cache(cache, cache_key.to_string(), stream.clone(), now).await;
                 return Ok(stream);
@@ -1357,7 +1473,7 @@ async fn resolve_track_stream_uncached(
     Err(format!(
         "No playable stream found for \"{}\" ({}). Open Sources & Accounts to link SoundCloud or try an alternate source.",
         track.title,
-        errors.into_iter().take(3).collect::<Vec<_>>().join(" | ")
+        errors.into_iter().take(6).collect::<Vec<_>>().join(" | ")
     ))
 }
 
@@ -1456,7 +1572,7 @@ pub async fn check_providers_health(
     client: &Client,
     accounts: &LinkedAccounts,
 ) -> Vec<ProviderHealth> {
-    let probe_timeout = Duration::from_secs(9);
+    let probe_timeout = Duration::from_secs(20);
     let timeout_detail = format!("Timed out after {}s", probe_timeout.as_secs());
 
     let probe_yt = async {

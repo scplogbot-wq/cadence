@@ -39,6 +39,7 @@ pub async fn search(client: &Client, query: &str, limit: usize) -> Result<Vec<Tr
 
     let resp = client
         .get(&url)
+        .timeout(std::time::Duration::from_secs(14))
         .header("User-Agent", "Cadence/1.0")
         .send()
         .await
@@ -96,11 +97,19 @@ pub async fn resolve_audio_stream(
     client: &Client,
     identifier: &str,
 ) -> Result<ResolvedStream, String> {
+    resolve_audio_stream_with_media(client, client, identifier).await
+}
+
+pub async fn resolve_audio_stream_with_media(
+    client: &Client,
+    media_client: &Client,
+    identifier: &str,
+) -> Result<ResolvedStream, String> {
     let enc_id: String = url::form_urlencoded::byte_serialize(identifier.as_bytes()).collect();
     let meta_url = format!("https://archive.org/metadata/{enc_id}");
     let resp = client
         .get(&meta_url)
-        .timeout(std::time::Duration::from_secs(8))
+        .timeout(std::time::Duration::from_secs(14))
         .header("User-Agent", "Cadence/1.0")
         .send()
         .await
@@ -143,9 +152,9 @@ pub async fn resolve_audio_stream(
             .collect::<Vec<_>>()
             .join("/");
         let dl = format!("https://archive.org/download/{enc_id}/{encoded_name}");
-        if let Ok(probe) = client
+        if let Ok(probe) = media_client
             .get(&dl)
-            .timeout(std::time::Duration::from_secs(8))
+            .timeout(std::time::Duration::from_secs(14))
             .header("User-Agent", "Cadence/1.0")
             .header("Range", "bytes=0-1")
             .send()

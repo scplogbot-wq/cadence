@@ -420,6 +420,7 @@ pub async fn search_songs(client: &Client, query: &str, limit: usize) -> Result<
 
     let res = client
         .post("https://music.youtube.com/youtubei/v1/search?prettyPrint=false")
+        .timeout(Duration::from_secs(20))
         .header("User-Agent", UA_WEB)
         .header("Origin", "https://music.youtube.com")
         .json(&payload)
@@ -496,6 +497,7 @@ pub async fn search_web_videos(
 
     let res = client
         .post("https://www.youtube.com/youtubei/v1/search?prettyPrint=false")
+        .timeout(Duration::from_secs(20))
         .header("User-Agent", UA_WEB)
         .json(&payload)
         .send()
@@ -626,6 +628,7 @@ pub async fn fetch_up_next(
 
     let res = client
         .post("https://music.youtube.com/youtubei/v1/next?prettyPrint=false")
+        .timeout(Duration::from_secs(14))
         .header("User-Agent", UA_WEB)
         .header("Origin", "https://music.youtube.com")
         .json(&payload)
@@ -729,6 +732,7 @@ pub async fn import_playlist(
 
     if let Ok(res) = client
         .post("https://music.youtube.com/youtubei/v1/browse?prettyPrint=false")
+        .timeout(Duration::from_secs(14))
         .header("User-Agent", UA_WEB)
         .header("Origin", "https://music.youtube.com")
         .json(&ytm_payload)
@@ -830,6 +834,7 @@ async fn fetch_playlist_with_title(
 
     let res = client
         .post("https://www.youtube.com/youtubei/v1/browse?prettyPrint=false")
+        .timeout(Duration::from_secs(14))
         .header("User-Agent", UA_WEB)
         .json(&payload)
         .send()
@@ -918,6 +923,7 @@ pub async fn fetch_single_video_meta(client: &Client, video_id: &str) -> Result<
     });
     let res = client
         .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+        .timeout(Duration::from_secs(14))
         .header("User-Agent", UA_IOS)
         .json(&payload)
         .send()
@@ -1008,114 +1014,125 @@ pub(crate) fn is_hard_unplayable_response(status: &str, reason: &str) -> bool {
     is_hard_unplayable_status(status)
 }
 
-/// Probes open-ended Range: bytes=0- (preserving PO-token 403 detection) and captures the
-/// first 96 KB chunk + Content-Range total from that exact response into a WarmedHead so
-/// Chromium <audio> starts decoding from localhost RAM at 0ms without a second TLS handshake.
-async fn probe_and_warm_open_range(
-    client: &Client,
+/// Probes open-ended Range: bytes=0- (preserving PO-token 403 detection) and captures up to
+/// 96 KB + Content-Range total into a WarmedHead on `media_client` so Chromium <audio> starts
+/// decoding from localhost RAM at 0ms and immediately reuses the already-warmed CDN TLS socket.
+/// Header/redirect verification and head buffering use separate timeouts so a slow 96 KB read
+/// never discards a verified 200/206 stream.
+pub(crate) async fn probe_and_warm_open_range(
+    media_client: &Client,
     url: &str,
     user_agent: &str,
     fallback_mime: &str,
-    timeout: Duration,
+    header_timeout: Duration,
 ) -> Option<(String, Option<WarmedHead>)> {
-    tokio::time::timeout(timeout, async move {
-        let mut resp = client
+    let range_hdr = format!("bytes=0-{}", WARM_HEAD_CHUNK_BYTES.saturating_sub(1));
+    let mut resp = tokio::time::timeout(
+        header_timeout,
+        media_client
             .get(url)
             .header("User-Agent", user_agent)
-            .header("Range", "bytes=0-")
-            .send()
-            .await
-            .ok()?;
-        let final_url = resp.url().to_string();
-        if validate_public_http_url(&final_url).is_err() {
-            return None;
-        }
-        let code = resp.status().as_u16();
-        if code != 200 && code != 206 {
-            return None;
-        }
-        let raw_ct = resp
-            .headers()
-            .get("content-type")
+            .header("Range", range_hdr)
+            .send(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+
+    let final_url = resp.url().to_string();
+    if validate_public_http_url(&final_url).is_err() {
+        return None;
+    }
+    let code = resp.status().as_u16();
+    if code != 200 && code != 206 {
+        return None;
+    }
+    let raw_ct = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let ct_low = raw_ct.to_ascii_lowercase();
+    if ct_low.starts_with("text/") || ct_low.starts_with("application/json") {
+        return None;
+    }
+    let content_type = if !raw_ct.is_empty() && !ct_low.starts_with("application/octet-stream") {
+        raw_ct
+    } else {
+        fallback_mime.to_string()
+    };
+
+    let total_len = if code == 206 {
+        resp.headers()
+            .get("content-range")
             .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-        let ct_low = raw_ct.to_ascii_lowercase();
-        if ct_low.starts_with("text/") || ct_low.starts_with("application/json") {
-            return None;
+            .and_then(parse_content_range_total)
+    } else {
+        resp.headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+    };
+
+    let mut buf = Vec::with_capacity(WARM_HEAD_CHUNK_BYTES);
+    let mut hit_eof = false;
+    let warm_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while buf.len() < WARM_HEAD_CHUNK_BYTES {
+        let Some(rem) = warm_deadline.checked_duration_since(tokio::time::Instant::now()) else {
+            break;
+        };
+        if rem.is_zero() {
+            break;
         }
-        let content_type = if !raw_ct.is_empty() && !ct_low.starts_with("application/octet-stream") {
-            raw_ct
-        } else {
-            fallback_mime.to_string()
-        };
-
-        let total_len = if code == 206 {
-            resp.headers()
-                .get("content-range")
-                .and_then(|v| v.to_str().ok())
-                .and_then(parse_content_range_total)
-        } else {
-            resp.headers()
-                .get("content-length")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<u64>().ok())
-        };
-
-        let mut buf = Vec::with_capacity(WARM_HEAD_CHUNK_BYTES);
-        let mut hit_eof = false;
-        while buf.len() < WARM_HEAD_CHUNK_BYTES {
-            match resp.chunk().await {
-                Ok(Some(chunk)) => {
-                    let remain = WARM_HEAD_CHUNK_BYTES.saturating_sub(buf.len());
-                    let take = chunk.len().min(remain);
-                    buf.extend_from_slice(&chunk[..take]);
-                }
-                Ok(None) => {
-                    hit_eof = true;
-                    break;
-                }
-                Err(_) => return None,
+        match tokio::time::timeout(rem, resp.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
+                let remain = WARM_HEAD_CHUNK_BYTES.saturating_sub(buf.len());
+                let take = chunk.len().min(remain);
+                buf.extend_from_slice(&chunk[..take]);
             }
+            Ok(Ok(None)) => {
+                hit_eof = true;
+                break;
+            }
+            Ok(Err(_)) | Err(_) => break,
         }
-        if buf.is_empty() {
-            return None;
-        }
-        // Reject disguised HTML error pages returned with audio/octet-stream headers
-        let head_str = std::str::from_utf8(&buf[..buf.len().min(64)])
-            .unwrap_or("")
-            .trim_start()
-            .to_ascii_lowercase();
-        if head_str.starts_with("<!doctype") || head_str.starts_with("<html") {
-            return None;
-        }
-        let final_total = total_len.or(if code == 200 && hit_eof {
-            Some(buf.len() as u64)
+    }
+    if buf.is_empty() {
+        return None;
+    }
+    // Reject disguised HTML error pages returned with audio/octet-stream headers
+    let head_str = std::str::from_utf8(&buf[..buf.len().min(64)])
+        .unwrap_or("")
+        .trim_start()
+        .to_ascii_lowercase();
+    if head_str.starts_with("<!doctype") || head_str.starts_with("<html") {
+        return None;
+    }
+    let final_total = total_len.or(if code == 200 && hit_eof {
+        Some(buf.len() as u64)
+    } else {
+        None
+    });
+    let warmed = final_total.and_then(|total| {
+        if (hit_eof || buf.len() >= 1024) && total >= buf.len() as u64 {
+            Some(WarmedHead {
+                url: final_url.clone(),
+                content_type,
+                bytes: buf,
+                total_len: Some(total),
+                cached_at_secs: epoch_now(),
+            })
         } else {
             None
-        });
-        let warmed = final_total.and_then(|total| {
-            if total >= buf.len() as u64 {
-                Some(WarmedHead {
-                    url: final_url.clone(),
-                    content_type,
-                    bytes: buf,
-                    total_len: Some(total),
-                    cached_at_secs: epoch_now(),
-                })
-            } else {
-                None
-            }
-        });
-        Some((final_url, warmed))
-    })
-    .await
-    .ok()
-    .flatten()
+        }
+    });
+    Some((final_url, warmed))
 }
 
 async fn try_android_player_at(
     client: &Client,
+    media_client: &Client,
     endpoint: &str,
     video_id: &str,
     accounts: &LinkedAccounts,
@@ -1146,7 +1163,7 @@ async fn try_android_player_at(
 
     let mut req = client
         .post(endpoint)
-        .timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(18))
         .header("User-Agent", UA_ANDROID);
 
     if !accounts.youtube_cookie.trim().is_empty() {
@@ -1211,11 +1228,11 @@ async fn try_android_player_at(
             audio_cands.sort_by(|a, b| b.0.cmp(&a.0));
             for (bitrate, mime_type, url) in audio_cands.into_iter().take(2) {
                 if let Some((final_url, warmed_head)) = probe_and_warm_open_range(
-                    client,
+                    media_client,
                     &url,
                     UA_ANDROID,
                     &mime_type,
-                    Duration::from_secs(8),
+                    Duration::from_secs(22),
                 )
                 .await
                 {
@@ -1267,11 +1284,11 @@ async fn try_android_player_at(
 
         for (bitrate, mime_type, url) in prog_cands.into_iter().take(2) {
             if let Some((final_url, warmed_head)) = probe_and_warm_open_range(
-                client,
+                media_client,
                 &url,
                 UA_ANDROID,
                 &mime_type,
-                Duration::from_secs(8),
+                Duration::from_secs(22),
             )
             .await
             {
@@ -1293,7 +1310,7 @@ async fn try_android_player_at(
     }
 
     // 3. Only on the final attempt (when progressive formats were absent and no auth configured),
-    // probe at most 1 top adaptive candidate with a tight 2.2s cap so retries stay fast.
+    // probe at most 1 top adaptive candidate with a bounded 6s cap so retries stay fast.
     if allow_anon_adaptive && !has_auth && !had_prog_formats {
         if let Some(formats) = body
             .pointer("/streamingData/adaptiveFormats")
@@ -1318,11 +1335,11 @@ async fn try_android_player_at(
 
             if let Some((bitrate, mime_type, url)) = best_audio {
                 if let Some((final_url, warmed_head)) = probe_and_warm_open_range(
-                    client,
+                    media_client,
                     &url,
                     UA_ANDROID,
                     &mime_type,
-                    Duration::from_millis(2200),
+                    Duration::from_secs(6),
                 )
                 .await
                 {
@@ -1353,6 +1370,7 @@ async fn try_android_player_at(
 
 async fn try_custom_invidious(
     client: &Client,
+    media_client: &Client,
     video_id: &str,
     base: &str,
 ) -> Result<ResolvedStream, String> {
@@ -1364,7 +1382,7 @@ async fn try_custom_invidious(
     let url = format!("{clean_base}/api/v1/videos/{video_id}?local=true");
     let res = client
         .get(&url)
-        .timeout(Duration::from_secs(9))
+        .timeout(Duration::from_secs(14))
         .header("User-Agent", UA_WEB)
         .send()
         .await
@@ -1398,11 +1416,11 @@ async fn try_custom_invidious(
         }
         let mime = typ.split(';').next().unwrap_or("audio/mp4").trim().to_string();
         if let Some((final_url, warmed_head)) = probe_and_warm_open_range(
-            client,
+            media_client,
             &full_url,
             UA_WEB,
             &mime,
-            Duration::from_secs(8),
+            Duration::from_secs(16),
         )
         .await
         {
@@ -1424,8 +1442,9 @@ async fn try_custom_invidious(
     Err("Custom Invidious instance returned no playable audio".into())
 }
 
-pub(crate) async fn resolve_audio_stream_at_endpoint(
+pub(crate) async fn resolve_audio_stream_at_endpoint_with_media(
     client: &Client,
+    media_client: &Client,
     endpoint: &str,
     video_id: &str,
     accounts: &LinkedAccounts,
@@ -1435,7 +1454,9 @@ pub(crate) async fn resolve_audio_stream_at_endpoint(
     let mut last_err = format!("No unblocked YouTube stream for video {video_id}");
     for attempt in 0..3 {
         let is_final = attempt == 2;
-        match try_android_player_at(client, endpoint, video_id, accounts, is_final).await {
+        match try_android_player_at(client, media_client, endpoint, video_id, accounts, is_final)
+            .await
+        {
             Ok(stream) => return Ok(stream),
             Err(AndroidPlayerErr::HardUnplayable(msg)) => {
                 last_err = msg;
@@ -1453,7 +1474,7 @@ pub(crate) async fn resolve_audio_stream_at_endpoint(
 
     if !accounts.invidious_instance.trim().is_empty() {
         if let Ok(stream) =
-            try_custom_invidious(client, video_id, &accounts.invidious_instance).await
+            try_custom_invidious(client, media_client, video_id, &accounts.invidious_instance).await
         {
             return Ok(stream);
         }
@@ -1462,10 +1483,36 @@ pub(crate) async fn resolve_audio_stream_at_endpoint(
     Err(last_err)
 }
 
+#[cfg(test)]
+pub(crate) async fn resolve_audio_stream_at_endpoint(
+    client: &Client,
+    endpoint: &str,
+    video_id: &str,
+    accounts: &LinkedAccounts,
+) -> Result<ResolvedStream, String> {
+    resolve_audio_stream_at_endpoint_with_media(client, client, endpoint, video_id, accounts).await
+}
+
+pub async fn resolve_audio_stream_with_media(
+    client: &Client,
+    media_client: &Client,
+    video_id: &str,
+    accounts: &LinkedAccounts,
+) -> Result<ResolvedStream, String> {
+    resolve_audio_stream_at_endpoint_with_media(
+        client,
+        media_client,
+        YT_PLAYER_ENDPOINT,
+        video_id,
+        accounts,
+    )
+    .await
+}
+
 pub async fn resolve_audio_stream(
     client: &Client,
     video_id: &str,
     accounts: &LinkedAccounts,
 ) -> Result<ResolvedStream, String> {
-    resolve_audio_stream_at_endpoint(client, YT_PLAYER_ENDPOINT, video_id, accounts).await
+    resolve_audio_stream_with_media(client, client, video_id, accounts).await
 }
