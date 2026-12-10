@@ -14,9 +14,9 @@ dist/
 dist-ssr/
 target/
 release/
-src-tauri/target/
-src-tauri/gen/
-src-tauri/.cargo/
+**/src-tauri/target/
+**/src-tauri/gen/
+**/src-tauri/.cargo/
 *.apk
 *.aab
 
