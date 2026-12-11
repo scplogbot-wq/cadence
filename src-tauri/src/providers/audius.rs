@@ -52,13 +52,7 @@ async fn pick_node(client: &Client) -> String {
 
 async fn rotate_dead_node(bad_node: &str) {
     let mut guard = NODE_HOSTS.write().await;
-    if guard.first().map(|s| s.as_str()) == Some(bad_node) {
-        guard.remove(0);
-    }
-    if guard.is_empty() {
-        guard.push("https://api.audius.co".to_string());
-        guard.push("https://discoveryprovider.audius.co".to_string());
-    }
+    guard.retain(|h| h != bad_node);
 }
 
 async fn audius_get(client: &Client, path_and_query: &str) -> Result<reqwest::Response, String> {
@@ -201,7 +195,7 @@ pub async fn fetch_user_library(
         return Err("Enter an Audius handle (e.g. skrillex or deadmau5).".into());
     }
 
-    let enc: String = url::form_urlencoded::byte_serialize(handle.as_bytes()).collect();
+    let enc = crate::lyrics::percent_encode_path_segment(&handle);
     let resp = audius_get(client, &format!("/v1/users/handle/{enc}?app_name=Cadence")).await?;
     if !resp.status().is_success() {
         return Err(format!("Audius user '@{handle}' not found."));
@@ -298,10 +292,11 @@ pub async fn resolve_audio_stream(
     client: &Client,
     track_id: &str,
 ) -> Result<ResolvedStream, String> {
+    let enc_track_id = crate::lyrics::percent_encode_path_segment(track_id.trim());
     let mut last_err = String::from("Audius stream probe failed");
     for _ in 0..2 {
         let node = pick_node(client).await;
-        let url = format!("{node}/v1/tracks/{track_id}/stream?app_name=Cadence");
+        let url = format!("{node}/v1/tracks/{enc_track_id}/stream?app_name=Cadence");
         match client
             .get(&url)
             .timeout(std::time::Duration::from_secs(18))
@@ -313,6 +308,17 @@ pub async fn resolve_audio_stream(
                 let final_url = probe.url().to_string();
                 if crate::stream_proxy::validate_public_http_url(&final_url).is_err() {
                     last_err = "Audius stream redirected to disallowed host".into();
+                    rotate_dead_node(&node).await;
+                    continue;
+                }
+                let ct_low = probe
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if ct_low.starts_with("text/") || ct_low.starts_with("application/json") {
+                    last_err = "Audius node returned non-audio payload".into();
                     rotate_dead_node(&node).await;
                     continue;
                 }

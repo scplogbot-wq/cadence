@@ -1,6 +1,7 @@
 import type { ProviderKind } from "../api/bridge";
 
 export function formatClock(msOrSec: number, isMs = true): string {
+  if (!Number.isFinite(msOrSec)) return "0:00";
   const totalSec = Math.max(0, Math.floor(isMs ? msOrSec / 1000 : msOrSec));
   const hrs = Math.floor(totalSec / 3600);
   const mins = Math.floor((totalSec % 3600) / 60);
@@ -42,6 +43,8 @@ export function providerLabel(provider: ProviderKind | string): string {
   switch (provider) {
     case "youtube":
       return "YouTube";
+    case "youtube_embed":
+      return "YouTube Embed";
     case "soundcloud":
       return "SoundCloud";
     case "audius":

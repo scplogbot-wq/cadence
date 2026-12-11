@@ -4,6 +4,15 @@ declare const process: { env: Record<string, string | undefined> };
 
 export const config = { runtime: "edge" };
 
+function safeJsonParse<T>(raw: unknown): T | null {
+  if (typeof raw !== "string" || !raw) return null;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
 class UpstashRestStorage implements SyncStorage {
   private baseUrl: string;
   private token: string;
@@ -30,7 +39,7 @@ class UpstashRestStorage implements SyncStorage {
 
   async getAccount(usernameNorm: string): Promise<StoredAccount | null> {
     const raw = await this.cmd(["GET", `cadence:acc:${usernameNorm}`]);
-    return typeof raw === "string" ? (JSON.parse(raw) as StoredAccount) : null;
+    return safeJsonParse<StoredAccount>(raw);
   }
 
   async createAccountIfAbsent(usernameNorm: string, record: StoredAccount): Promise<boolean> {
@@ -62,7 +71,7 @@ class UpstashRestStorage implements SyncStorage {
       JSON.stringify(next),
     ])) as [number, string];
     if (Array.isArray(res) && Number(res[0]) === 1) return { ok: true };
-    const current = Array.isArray(res) && res[1] ? (JSON.parse(res[1]) as StoredAccount) : null;
+    const current = Array.isArray(res) ? safeJsonParse<StoredAccount>(res[1]) : null;
     return { ok: false, current };
   }
 
@@ -72,7 +81,7 @@ class UpstashRestStorage implements SyncStorage {
 
   async getSession(tokenHash: string): Promise<StoredSession | null> {
     const raw = await this.cmd(["GET", `cadence:sess:${tokenHash}`]);
-    return typeof raw === "string" ? (JSON.parse(raw) as StoredSession) : null;
+    return safeJsonParse<StoredSession>(raw);
   }
 
   async putSession(tokenHash: string, session: StoredSession, ttlSec: number): Promise<void> {
@@ -83,6 +92,9 @@ class UpstashRestStorage implements SyncStorage {
     await this.cmd(["DEL", `cadence:sess:${tokenHash}`]);
   }
 }
+
+let cachedEdgeKey = "";
+let cachedEdgeHandler: ((req: Request) => Promise<Response>) | null = null;
 
 export default async function handler(req: Request): Promise<Response> {
   const incomingUrl = new URL(req.url);
@@ -115,9 +127,14 @@ export default async function handler(req: Request): Promise<Response> {
       { status: 503, headers: { "Content-Type": "application/json" } },
     );
   }
-  const syncHandler = createSyncHandler({
-    storage: new UpstashRestStorage(url, token),
-    pepper: process.env.SYNC_PEPPER || "cadence-vercel-pepper-v1",
-  });
-  return syncHandler(effectiveReq);
+  const pepper = process.env.SYNC_PEPPER || "cadence-vercel-pepper-v1";
+  const cacheKey = `${url}|${token}|${pepper}`;
+  if (!cachedEdgeHandler || cachedEdgeKey !== cacheKey) {
+    cachedEdgeKey = cacheKey;
+    cachedEdgeHandler = createSyncHandler({
+      storage: new UpstashRestStorage(url, token),
+      pepper,
+    });
+  }
+  return cachedEdgeHandler(effectiveReq);
 }

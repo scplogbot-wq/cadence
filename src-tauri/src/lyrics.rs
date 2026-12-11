@@ -143,8 +143,34 @@ pub(crate) fn base_title_without_version(raw: &str) -> String {
     s
 }
 
+/// RFC 3986 path-segment percent encoder (encodes spaces as `%20`, never `+`).
+pub(crate) fn percent_encode_path_segment(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 12);
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+/// Strips YouTube auto-generated channel suffixes like `" - Topic"` so artist matching works cross-provider.
+pub(crate) fn strip_artist_channel_suffix(artist: &str) -> String {
+    let trimmed = artist.trim();
+    let low = trimmed.to_ascii_lowercase();
+    for suffix in [" - topic", " – topic", " — topic", " - official"] {
+        if low.ends_with(suffix) && trimmed.len() > suffix.len() {
+            return trimmed[..trimmed.len() - suffix.len()].trim().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
 pub(crate) fn primary_artist_name(artist: &str) -> String {
-    let mut s = artist.trim().to_string();
+    let mut s = strip_artist_channel_suffix(artist);
     for sep in [",", " & ", " feat.", " ft.", " feat ", " ft ", " x ", " / "] {
         if let Some(idx) = s.to_ascii_lowercase().find(sep) {
             if idx > 0 {
@@ -152,24 +178,25 @@ pub(crate) fn primary_artist_name(artist: &str) -> String {
             }
         }
     }
-    s.trim().to_string()
+    strip_artist_channel_suffix(&s)
 }
 
 pub(crate) fn split_artists(artist: &str) -> Vec<String> {
-    let mut normalized = fold_diacritics_lower(artist);
+    let cleaned = strip_artist_channel_suffix(artist);
+    let mut normalized = fold_diacritics_lower(&cleaned);
     for sep in [" feat. ", " ft. ", " feat ", " ft ", " & ", " x ", " / ", " and ", " with "] {
         normalized = normalized.replace(sep, ",");
     }
     let mut out = Vec::new();
     for part in normalized.split(',') {
-        let p = part.trim();
+        let p = strip_artist_channel_suffix(part.trim());
         if p.len() >= 2
             && p != "unknown artist"
             && p != "unknown"
             && p != "various artists"
-            && !out.iter().any(|x| x == p)
+            && !out.iter().any(|x| x == &p)
         {
-            out.push(p.to_string());
+            out.push(p);
         }
     }
     out
@@ -493,8 +520,8 @@ async fn fetch_lyrics_ovh_fallback(
     if title.trim().is_empty() || primary_artist.trim().is_empty() {
         return None;
     }
-    let enc_a: String = url::form_urlencoded::byte_serialize(primary_artist.trim().as_bytes()).collect();
-    let enc_t: String = url::form_urlencoded::byte_serialize(title.trim().as_bytes()).collect();
+    let enc_a = percent_encode_path_segment(primary_artist.trim());
+    let enc_t = percent_encode_path_segment(title.trim());
     let url = format!("https://api.lyrics.ovh/v1/{enc_a}/{enc_t}");
     let resp = client
         .get(&url)

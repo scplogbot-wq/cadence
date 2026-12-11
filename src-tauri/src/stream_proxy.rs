@@ -1,19 +1,22 @@
 use axum::{
-    body::Body,
+    body::{Body, Bytes},
     extract::{Path, Query, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     response::IntoResponse,
     routing::get,
     Router,
 };
+use futures_core::Stream;
 use regex::Regex;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
-use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::RwLock;
+use std::task::{Context, Poll};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::{mpsc, RwLock};
 use url::Url;
 
 use crate::models::ResolvedStream;
@@ -140,7 +143,66 @@ impl ArtworkCache {
 
 static HLS_URI_ATTR_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"URI="([^"]+)""#).expect("hls uri regex"));
+static YT_EMBED_ID_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]{11}$").expect("yt embed id regex"));
 static TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct ChannelStream(mpsc::Receiver<Result<Bytes, std::io::Error>>);
+
+impl Stream for ChannelStream {
+    type Item = Result<Bytes, std::io::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx)
+    }
+}
+
+fn parse_content_range_bounds(header_val: &str) -> Option<(u64, u64, Option<u64>)> {
+    let rest = header_val.trim().strip_prefix("bytes ")?.trim();
+    let (range_part, total_part) = rest.split_once('/')?;
+    let (start_s, end_s) = range_part.trim().split_once('-')?;
+    let start = start_s.trim().parse::<u64>().ok()?;
+    let end = end_s.trim().parse::<u64>().ok()?;
+    if end < start {
+        return None;
+    }
+    let total = if total_part.trim() == "*" {
+        None
+    } else {
+        total_part.trim().parse::<u64>().ok()
+    };
+    Some((start, end, total))
+}
+
+async fn send_upstream_with_retry<F>(
+    build_req: F,
+    timeout: Duration,
+) -> Result<reqwest::Response, &'static str>
+where
+    F: Fn() -> reqwest::RequestBuilder,
+{
+    for attempt in 0..2 {
+        match tokio::time::timeout(timeout, build_req().send()).await {
+            Ok(Ok(resp)) => {
+                let code = resp.status().as_u16();
+                if attempt == 0 && matches!(code, 502 | 503 | 504) {
+                    tokio::time::sleep(Duration::from_millis(180)).await;
+                    continue;
+                }
+                return Ok(resp);
+            }
+            Ok(Err(_)) => {
+                if attempt == 0 {
+                    tokio::time::sleep(Duration::from_millis(180)).await;
+                    continue;
+                }
+                return Err("Upstream stream request failed");
+            }
+            Err(_) => return Err("Upstream stream headers timed out"),
+        }
+    }
+    Err("Upstream stream request failed")
+}
 
 fn next_stream_token() -> String {
     let seq = TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -277,6 +339,7 @@ impl StreamProxyHandle {
                     .head(serve_artwork)
                     .options(cors_preflight),
             )
+            .route("/yt-embed/{video_id}", get(serve_yt_embed))
             .with_state(state.clone());
 
         tokio::spawn(async move {
@@ -287,6 +350,9 @@ impl StreamProxyHandle {
     }
 
     pub async fn register_stream(&self, mut stream: ResolvedStream) -> String {
+        if let Some(vid) = stream.youtube_embed_id() {
+            return format!("{}/yt-embed/{vid}", self.base_url);
+        }
         stream.warmed_head = None;
         let token = next_stream_token();
         let is_hls = stream.is_hls;
@@ -570,25 +636,34 @@ async fn serve_stream(
         reqwest::Method::GET
     };
 
-    let mut req = state
-        .client
-        .request(req_method, &spec.url)
-        .header(reqwest::header::USER_AGENT, &spec.user_agent);
+    let build_upstream = |range_override: Option<&str>| {
+        let mut req = state
+            .client
+            .request(req_method.clone(), &spec.url)
+            .header(reqwest::header::USER_AGENT, &spec.user_agent);
+        if let Some(ref_url) = &spec.referer {
+            req = req.header(reqwest::header::REFERER, ref_url);
+        }
+        if let Some(auth) = &spec.auth_header {
+            req = req.header(reqwest::header::AUTHORIZATION, auth);
+        }
+        if let Some(range_val) = range_override {
+            req = req.header(reqwest::header::RANGE, range_val);
+        }
+        req
+    };
 
-    if let Some(ref_url) = &spec.referer {
-        req = req.header(reqwest::header::REFERER, ref_url);
-    }
-    if let Some(auth) = &spec.auth_header {
-        req = req.header(reqwest::header::AUTHORIZATION, auth);
-    }
-    if let Some(range_val) = range_hdr {
-        req = req.header(reqwest::header::RANGE, range_val);
-    }
-
-    let upstream = match tokio::time::timeout(std::time::Duration::from_secs(20), req.send()).await {
-        Ok(Ok(r)) => r,
-        Ok(Err(_)) => return cors_error(StatusCode::BAD_GATEWAY, "Upstream stream request failed"),
-        Err(_) => return cors_error(StatusCode::GATEWAY_TIMEOUT, "Upstream stream headers timed out"),
+    let upstream = match send_upstream_with_retry(
+        || build_upstream(range_hdr),
+        Duration::from_secs(20),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(msg) if msg.contains("timed out") => {
+            return cors_error(StatusCode::GATEWAY_TIMEOUT, msg)
+        }
+        Err(msg) => return cors_error(StatusCode::BAD_GATEWAY, msg),
     };
     if !state.allow_loopback_upstream
         && validate_public_http_url(upstream.url().as_str()).is_err()
@@ -622,6 +697,23 @@ async fn serve_stream(
         }
     }
 
+    let content_range_str = upstream
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let content_length_num = upstream
+        .headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok());
+    let accept_ranges_bytes = upstream
+        .headers()
+        .get(reqwest::header::ACCEPT_RANGES)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.eq_ignore_ascii_case("bytes"))
+        .unwrap_or(false);
+
     for key in [
         reqwest::header::CONTENT_LENGTH,
         reqwest::header::CONTENT_RANGE,
@@ -637,7 +729,9 @@ async fn serve_stream(
         }
     }
 
-    if !out_headers.contains_key(header::ACCEPT_RANGES) {
+    if !out_headers.contains_key(header::ACCEPT_RANGES)
+        && (raw_status == 206 || content_length_num.is_some())
+    {
         out_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     }
     out_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -646,8 +740,140 @@ async fn serve_stream(
         return (status, out_headers, Body::empty()).into_response();
     }
 
-    let body = Body::from_stream(upstream.bytes_stream());
-    (status, out_headers, body).into_response()
+    // For bounded/range-capable progressive streams, transparently auto-resume via Range on
+    // mid-body upstream TCP/HTTP drops (up to 3 reconnects) so <audio> never hits MEDIA_ERR_NETWORK.
+    let resume_bounds: Option<(u64, u64)> = if raw_status == 206 {
+        content_range_str
+            .as_deref()
+            .and_then(parse_content_range_bounds)
+            .map(|(s, e, _)| (s, e))
+    } else if raw_status == 200 && accept_ranges_bytes {
+        content_length_num
+            .filter(|&cl| cl > 0)
+            .map(|cl| (0, cl - 1))
+    } else {
+        None
+    };
+
+    let Some((start_offset, end_incl)) = resume_bounds else {
+        let body = Body::from_stream(upstream.bytes_stream());
+        return (status, out_headers, body).into_response();
+    };
+
+    let resume_url = upstream.url().to_string();
+    let client_clone = state.client.clone();
+    let allow_lb = state.allow_loopback_upstream;
+    let spec_clone = spec.clone();
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+
+    tokio::spawn(async move {
+        let mut resp = upstream;
+        let mut cursor = start_offset;
+        let mut retries_left = 3u8;
+        let backoffs_ms = [200u64, 500, 1000];
+
+        loop {
+            loop {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        let remaining = end_incl.saturating_sub(cursor).saturating_add(1) as usize;
+                        let piece = if chunk.len() > remaining {
+                            chunk.slice(0..remaining)
+                        } else {
+                            chunk
+                        };
+                        cursor = cursor.saturating_add(piece.len() as u64);
+                        if tx.send(Ok(piece)).await.is_err() {
+                            return;
+                        }
+                        if cursor > end_incl {
+                            return;
+                        }
+                    }
+                    Ok(None) => {
+                        if cursor > end_incl {
+                            return;
+                        }
+                        break;
+                    }
+                    Err(_) => {
+                        if cursor > end_incl {
+                            return;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if retries_left == 0 {
+                let _ = tx
+                    .send(Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "Upstream stream interrupted",
+                    )))
+                    .await;
+                return;
+            }
+
+            let attempt_idx = (3 - retries_left) as usize;
+            retries_left -= 1;
+            tokio::time::sleep(Duration::from_millis(
+                backoffs_ms.get(attempt_idx).copied().unwrap_or(1000),
+            ))
+            .await;
+
+            if tx.is_closed() {
+                return;
+            }
+
+            let range_val = format!("bytes={cursor}-{end_incl}");
+            let mut next_req = client_clone
+                .get(&resume_url)
+                .header(reqwest::header::USER_AGENT, &spec_clone.user_agent)
+                .header(reqwest::header::RANGE, &range_val);
+            if let Some(ref_url) = &spec_clone.referer {
+                next_req = next_req.header(reqwest::header::REFERER, ref_url);
+            }
+            if let Some(auth) = &spec_clone.auth_header {
+                next_req = next_req.header(reqwest::header::AUTHORIZATION, auth);
+            }
+
+            let Ok(Ok(next_resp)) =
+                tokio::time::timeout(Duration::from_secs(15), next_req.send()).await
+            else {
+                continue;
+            };
+            if !allow_lb && validate_public_http_url(next_resp.url().as_str()).is_err() {
+                break;
+            }
+            if next_resp.status().as_u16() != 206 {
+                break;
+            }
+            let aligned = next_resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range_bounds)
+                .map(|(s, _, _)| s == cursor)
+                .unwrap_or(false);
+            if !aligned {
+                break;
+            }
+            resp = next_resp;
+        }
+
+        let _ = tx
+            .send(Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "Upstream stream reconnect failed",
+            )))
+            .await;
+    });
+
+    (status, out_headers, Body::from_stream(ChannelStream(rx))).into_response()
 }
 
 fn rewrite_hls_target(base_manifest: &Url, raw: &str, proxy_base: &str, token: &str) -> String {
@@ -732,21 +958,29 @@ async fn serve_hls_playlist(
         return (StatusCode::OK, out, Body::empty()).into_response();
     }
 
-    let mut req = state
-        .client
-        .get(&spec.url)
-        .header(reqwest::header::USER_AGENT, &spec.user_agent);
-    if let Some(ref_url) = &spec.referer {
-        req = req.header(reqwest::header::REFERER, ref_url);
-    }
-    if let Some(auth) = &spec.auth_header {
-        req = req.header(reqwest::header::AUTHORIZATION, auth);
-    }
-
-    let upstream = match tokio::time::timeout(std::time::Duration::from_secs(20), req.send()).await {
-        Ok(Ok(r)) => r,
-        Ok(Err(_)) => return cors_error(StatusCode::BAD_GATEWAY, "HLS playlist fetch failed"),
-        Err(_) => return cors_error(StatusCode::GATEWAY_TIMEOUT, "HLS playlist fetch timed out"),
+    let upstream = match send_upstream_with_retry(
+        || {
+            let mut req = state
+                .client
+                .get(&spec.url)
+                .header(reqwest::header::USER_AGENT, &spec.user_agent);
+            if let Some(ref_url) = &spec.referer {
+                req = req.header(reqwest::header::REFERER, ref_url);
+            }
+            if let Some(auth) = &spec.auth_header {
+                req = req.header(reqwest::header::AUTHORIZATION, auth);
+            }
+            req
+        },
+        Duration::from_secs(20),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(msg) if msg.contains("timed out") => {
+            return cors_error(StatusCode::GATEWAY_TIMEOUT, "HLS playlist fetch timed out")
+        }
+        Err(_) => return cors_error(StatusCode::BAD_GATEWAY, "HLS playlist fetch failed"),
     };
     if !state.allow_loopback_upstream
         && validate_public_http_url(upstream.url().as_str()).is_err()
@@ -878,6 +1112,7 @@ async fn serve_hls_segment(
     method: Method,
     Path(token): Path<String>,
     Query(q): Query<SegmentQuery>,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
     let Some(spec) = state.registry.read().await.map.get(&token).cloned() else {
         return cors_error(StatusCode::NOT_FOUND, "Unknown HLS token");
@@ -898,34 +1133,52 @@ async fn serve_hls_segment(
         return cors_error(StatusCode::FORBIDDEN, "Disallowed segment host");
     }
 
-    let mut req = if method == Method::HEAD {
-        state.client.head(parsed.as_str())
-    } else {
-        state.client.get(parsed.as_str())
-    }
-    .header(reqwest::header::USER_AGENT, &spec.user_agent);
-    if let Some(ref_url) = &spec.referer {
-        req = req.header(reqwest::header::REFERER, ref_url);
-    }
-    if let Some(auth) = &spec.auth_header {
-        if should_forward_segment_auth(&spec.url, host) {
-            req = req.header(reqwest::header::AUTHORIZATION, auth);
-        }
-    }
+    let range_hdr = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
 
-    let upstream = match tokio::time::timeout(std::time::Duration::from_secs(20), req.send()).await {
-        Ok(Ok(r)) => r,
-        Ok(Err(_)) => return cors_error(StatusCode::BAD_GATEWAY, "HLS segment fetch failed"),
-        Err(_) => return cors_error(StatusCode::GATEWAY_TIMEOUT, "HLS segment fetch timed out"),
+    let upstream = match send_upstream_with_retry(
+        || {
+            let mut req = if method == Method::HEAD {
+                state.client.head(parsed.as_str())
+            } else {
+                state.client.get(parsed.as_str())
+            }
+            .header(reqwest::header::USER_AGENT, &spec.user_agent);
+            if let Some(ref_url) = &spec.referer {
+                req = req.header(reqwest::header::REFERER, ref_url);
+            }
+            if let Some(auth) = &spec.auth_header {
+                if should_forward_segment_auth(&spec.url, host) {
+                    req = req.header(reqwest::header::AUTHORIZATION, auth);
+                }
+            }
+            if let Some(range_val) = range_hdr {
+                req = req.header(reqwest::header::RANGE, range_val);
+            }
+            req
+        },
+        Duration::from_secs(20),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(msg) if msg.contains("timed out") => {
+            return cors_error(StatusCode::GATEWAY_TIMEOUT, "HLS segment fetch timed out")
+        }
+        Err(_) => return cors_error(StatusCode::BAD_GATEWAY, "HLS segment fetch failed"),
     };
     if !state.allow_loopback_upstream
         && validate_public_http_url(upstream.url().as_str()).is_err()
     {
         return cors_error(StatusCode::FORBIDDEN, "Disallowed segment redirect host");
     }
+    let raw_status = upstream.status().as_u16();
     if !upstream.status().is_success() {
         return cors_error(StatusCode::BAD_GATEWAY, "HLS segment upstream error");
     }
+    let status = StatusCode::from_u16(raw_status).unwrap_or(StatusCode::OK);
 
     let ct_raw = upstream
         .headers()
@@ -986,8 +1239,151 @@ async fn serve_hls_segment(
             out.insert(header::CONTENT_LENGTH, hv);
         }
     }
+    if let Some(cr) = upstream
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Ok(hv) = HeaderValue::from_str(cr) {
+            out.insert(header::CONTENT_RANGE, hv);
+        }
+    }
     out.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=300"));
-    (StatusCode::OK, out, Body::from_stream(upstream.bytes_stream())).into_response()
+    (status, out, Body::from_stream(upstream.bytes_stream())).into_response()
+}
+
+/// Loopback YouTube IFrame Player bridge page for YouTube-exclusive tracks when no direct
+/// audio provider has the song. Served over `http://127.0.0.1:{port}` so YouTube receives a
+/// valid HTTP Origin & Referer (preventing Error 153 on custom `tauri://` / `https://tauri.localhost` origins).
+async fn serve_yt_embed(Path(video_id): Path<String>) -> impl IntoResponse {
+    if !YT_EMBED_ID_RE.is_match(&video_id) {
+        return (StatusCode::BAD_REQUEST, "Invalid video ID").into_response();
+    }
+    let html = format!(
+        r#"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<style>html,body,#p{{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#000}}</style>
+</head>
+<body>
+<div id="p"></div>
+<script>
+(function(){{
+  var VIDEO_ID = "{video_id}";
+  var player = null;
+  var ready = false;
+  var pending = [];
+  var tickId = 0;
+
+  function emit(kind, data) {{
+    try {{
+      window.parent.postMessage(Object.assign({{ source: "cadence-yt-embed", videoId: VIDEO_ID, kind: kind }}, data || {{}}), "*");
+    }} catch (_) {{}}
+  }}
+
+  function startTick() {{
+    if (tickId) return;
+    tickId = setInterval(function() {{
+      if (!player || !ready) return;
+      try {{
+        var cur = Number(player.getCurrentTime()) || 0;
+        var dur = Number(player.getDuration()) || 0;
+        emit("time", {{ currentTime: cur, duration: dur }});
+      }} catch (_) {{}}
+    }}, 250);
+  }}
+
+  function stopTick() {{
+    if (tickId) {{ clearInterval(tickId); tickId = 0; }}
+  }}
+
+  function runCmd(cmd) {{
+    if (!player || !ready) {{ pending.push(cmd); return; }}
+    try {{
+      if (cmd.action === "play") {{ player.playVideo(); }}
+      else if (cmd.action === "pause") {{ player.pauseVideo(); }}
+      else if (cmd.action === "stop") {{ stopTick(); player.stopVideo(); }}
+      else if (cmd.action === "seek") {{ player.seekTo(Math.max(0, Number(cmd.seconds) || 0), true); }}
+      else if (cmd.action === "volume") {{ player.setVolume(Math.max(0, Math.min(100, Math.round(Number(cmd.volume) || 0)))); }}
+      else if (cmd.action === "mute") {{ if (cmd.muted) player.mute(); else player.unMute(); }}
+      else if (cmd.action === "rate") {{ player.setPlaybackRate(Number(cmd.rate) || 1); }}
+    }} catch (_) {{}}
+  }}
+
+  window.addEventListener("message", function(ev) {{
+    var d = ev && ev.data;
+    if (!d || d.target !== "cadence-yt-embed") return;
+    runCmd(d);
+  }});
+
+  window.onYouTubeIframeAPIReady = function() {{
+    player = new YT.Player("p", {{
+      width: "100%",
+      height: "100%",
+      videoId: VIDEO_ID,
+      playerVars: {{
+        autoplay: 1,
+        controls: 0,
+        disablekb: 1,
+        fs: 0,
+        modestbranding: 1,
+        playsinline: 1,
+        rel: 0,
+        enablejsapi: 1,
+        origin: window.location.origin
+      }},
+      events: {{
+        onReady: function(ev) {{
+          ready = true;
+          var dur = 0;
+          try {{ dur = Number(ev.target.getDuration()) || 0; }} catch (_) {{}}
+          emit("ready", {{ duration: dur }});
+          while (pending.length) runCmd(pending.shift());
+          try {{ ev.target.playVideo(); }} catch (_) {{}}
+          startTick();
+        }},
+        onStateChange: function(ev) {{
+          var st = ev.data;
+          var cur = 0, dur = 0;
+          try {{ cur = Number(player.getCurrentTime()) || 0; dur = Number(player.getDuration()) || 0; }} catch (_) {{}}
+          if (st === 0) {{
+            stopTick();
+            emit("ended", {{ currentTime: cur, duration: dur }});
+          }} else {{
+            if (st === 1) startTick();
+            emit("state", {{ state: st, playing: st === 1, buffering: st === 3, currentTime: cur, duration: dur }});
+          }}
+        }},
+        onError: function(ev) {{
+          stopTick();
+          emit("error", {{ code: ev.data }});
+        }}
+      }}
+    }});
+  }};
+
+  var s = document.createElement("script");
+  s.src = "https://www.youtube.com/iframe_api";
+  s.onerror = function() {{ emit("error", {{ code: -1 }}); }};
+  document.head.appendChild(s);
+}})();
+</script>
+</body>
+</html>"#
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("strict-origin-when-cross-origin"),
+    );
+    (StatusCode::OK, headers, html).into_response()
 }
 
 fn is_allowed_artwork_host(host: &str) -> bool {

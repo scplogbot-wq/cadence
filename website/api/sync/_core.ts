@@ -180,9 +180,37 @@ async function readJsonBody(req: Request): Promise<{ ok: true; data: Record<stri
   if (Number.isFinite(cl) && cl > MAX_BODY_BYTES) {
     return { ok: false, resp: jsonResp(413, { error: "Vault payload exceeds 2 MiB limit" }) };
   }
-  const buf = new Uint8Array(await req.arrayBuffer());
-  if (buf.byteLength > MAX_BODY_BYTES) {
-    return { ok: false, resp: jsonResp(413, { error: "Vault payload exceeds 2 MiB limit" }) };
+  let buf: Uint8Array;
+  if (req.body && typeof req.body.getReader === "function") {
+    const reader = req.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        total += value.byteLength;
+        if (total > MAX_BODY_BYTES) {
+          void reader.cancel().catch(() => {});
+          return { ok: false, resp: jsonResp(413, { error: "Vault payload exceeds 2 MiB limit" }) };
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    buf = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) {
+      buf.set(c, offset);
+      offset += c.byteLength;
+    }
+  } else {
+    buf = new Uint8Array(await req.arrayBuffer());
+    if (buf.byteLength > MAX_BODY_BYTES) {
+      return { ok: false, resp: jsonResp(413, { error: "Vault payload exceeds 2 MiB limit" }) };
+    }
   }
   try {
     const parsed = JSON.parse(new TextDecoder().decode(buf));
@@ -589,8 +617,14 @@ export function createSyncHandler(opts: SyncHandlerOptions): (req: Request) => P
     }
 
     if (req.method === "DELETE" && path === "/v1/account") {
+      if (!checkRate(`del-ip:${ip}`, 5, 10 * 60_000)) {
+        return jsonResp(429, { error: "Too many account deletion attempts; please try again later" });
+      }
       const auth = await authenticate(req);
       if (!auth.ok) return auth.resp;
+      if (!checkRate(`del:${auth.account.username}`, 5, 10 * 60_000)) {
+        return jsonResp(429, { error: "Too many account deletion attempts; please try again later" });
+      }
       const parsed = await readJsonBody(req);
       if (!parsed.ok) return parsed.resp;
       const authSecret = typeof parsed.data.authSecretB64 === "string" ? fromB64(parsed.data.authSecretB64) : null;

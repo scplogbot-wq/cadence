@@ -40,6 +40,8 @@ pub struct PlaybackStream {
     pub mime_type: String,
     pub bitrate: u32,
     pub is_hls: bool,
+    #[serde(default)]
+    pub is_embed: bool,
     pub quality_label: String,
     pub resolved_provider: ProviderKind,
     pub title: String,
@@ -59,6 +61,12 @@ pub struct ResolvedStream {
     pub provider: ProviderKind,
     pub cached_at_epoch: u64,
     pub warmed_head: Option<crate::stream_proxy::WarmedHead>,
+}
+
+impl ResolvedStream {
+    pub fn youtube_embed_id(&self) -> Option<&str> {
+        self.url.strip_prefix("yt-embed:")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

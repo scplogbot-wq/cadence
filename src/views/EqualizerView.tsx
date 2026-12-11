@@ -43,6 +43,11 @@ export const EqualizerView = memo(function EqualizerView({ eq, themeKey = "", on
         cancelAnimationFrame(dragRafRef.current);
         dragRafRef.current = null;
       }
+      const c = canvasRef.current;
+      if (c) {
+        c.width = 0;
+        c.height = 0;
+      }
     };
   }, []);
 
@@ -127,8 +132,6 @@ export const EqualizerView = memo(function EqualizerView({ eq, themeKey = "", on
     ro?.observe(canvas);
     return () => {
       ro?.disconnect();
-      canvas.width = 0;
-      canvas.height = 0;
     };
   }, [eq, themeKey]);
 

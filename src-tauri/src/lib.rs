@@ -40,7 +40,7 @@ use crate::store::Store;
 use crate::stream_proxy::StreamProxyHandle;
 
 #[cfg(target_os = "windows")]
-const WEBVIEW_ARGS_LEAN_GPU: &str = r#"--enable-features=NetworkServiceInProcess --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,msEdgeSmartScreen,msEdgeShoppingAssistant,msEdgeCollections,msEdgeWorkspaces,msEdgeSidebarV2,msEdgeDiscover,msEdgeMiniMenu,InterestFeedContentSuggestions,PasswordManager,Translate,MediaRouter,OptimizationHints,AutofillServerCommunication,BackForwardCache,Prerender2,SpareRendererForSitePerProcess,OptimizationGuideModelDownloading,OptimizationGuideOnDeviceModel,AudioServiceOutOfProcess,MetricsReporting,WebRtcHideLocalIpsWithMdns,Spellcheck,CanvasOopRasterization --disable-breakpad --disable-crash-reporter --disable-site-isolation-trials --renderer-process-limit=1 --disable-gpu-shader-disk-cache --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-extensions --disable-speech-api --disable-notifications --disable-logging --no-pings --disable-default-apps --disable-spell-checking --disable-client-side-phishing-detection --disable-metrics --disable-metrics-reporting --disable-hang-monitor --disk-cache-size=4194304 --media-cache-size=16777216 --js-flags="--max-old-space-size=96 --max-semi-space-size=2 --optimize-for-size --memory-reducer""#;
+const WEBVIEW_ARGS_LEAN_GPU: &str = r#"--enable-features=NetworkServiceInProcess --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,msEdgeSmartScreen,msEdgeShoppingAssistant,msEdgeCollections,msEdgeWorkspaces,msEdgeSidebarV2,msEdgeDiscover,msEdgeMiniMenu,InterestFeedContentSuggestions,PasswordManager,Translate,MediaRouter,OptimizationHints,AutofillServerCommunication,BackForwardCache,Prerender2,SpareRendererForSitePerProcess,OptimizationGuideModelDownloading,OptimizationGuideOnDeviceModel,AudioServiceOutOfProcess,MetricsReporting,WebRtcHideLocalIpsWithMdns,Spellcheck,CanvasOopRasterization --disable-breakpad --disable-crash-reporter --disable-site-isolation-trials --renderer-process-limit=1 --disable-gpu-shader-disk-cache --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-extensions --disable-speech-api --disable-notifications --disable-logging --no-pings --disable-default-apps --disable-spell-checking --disable-client-side-phishing-detection --disable-metrics --disable-metrics-reporting --disable-hang-monitor --disk-cache-size=4194304 --media-cache-size=67108864 --js-flags="--max-old-space-size=96 --max-semi-space-size=2 --optimize-for-size --memory-reducer""#;
 
 #[cfg(target_os = "windows")]
 fn webview_browser_args() -> String {
@@ -54,6 +54,7 @@ pub struct AppRuntime {
     pub accounts: AccountManager,
     pub cache: StreamCache,
     pub proxy: OnceCell<StreamProxyHandle>,
+    pub is_paused: AtomicBool,
 }
 
 impl AppRuntime {
@@ -69,18 +70,25 @@ impl AppRuntime {
             .pool_idle_timeout(std::time::Duration::from_secs(120))
             .build()
             .expect("API HTTP client init");
-        // Dedicated proxy & media-probe client without short read_timeout so paused streams survive >20s pause
-        // and media CDN probes leave hot TLS/HTTP2 sockets ready for immediate <audio> streaming.
-        let stream_client = Client::builder()
+        // Dedicated proxy & media-probe client without short read_timeout so paused streams survive >20s pause.
+        // On Windows, force HTTP/1.1 on media connections to avoid SChannel HTTP/2 RST_STREAM mid-song drops.
+        let mut stream_builder = Client::builder()
             .connect_timeout(std::time::Duration::from_secs(20))
             .tcp_nodelay(true)
             .tcp_keepalive(std::time::Duration::from_secs(30))
-            .http2_keep_alive_interval(Some(std::time::Duration::from_secs(20)))
-            .http2_keep_alive_while_idle(true)
             .pool_max_idle_per_host(6)
-            .pool_idle_timeout(std::time::Duration::from_secs(120))
-            .build()
-            .expect("Stream HTTP client init");
+            .pool_idle_timeout(std::time::Duration::from_secs(90));
+        #[cfg(target_os = "windows")]
+        {
+            stream_builder = stream_builder.http1_only();
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            stream_builder = stream_builder
+                .http2_keep_alive_interval(Some(std::time::Duration::from_secs(20)))
+                .http2_keep_alive_while_idle(true);
+        }
+        let stream_client = stream_builder.build().expect("Stream HTTP client init");
         let store = Store::open();
         let accounts = AccountManager::open(store.dir().to_path_buf());
         if accounts.is_signed_in() {
@@ -94,6 +102,7 @@ impl AppRuntime {
             accounts,
             cache: new_stream_cache(),
             proxy: OnceCell::new(),
+            is_paused: AtomicBool::new(true),
         }
     }
 
@@ -307,18 +316,23 @@ async fn resolve_track_stream(
         Some(gen),
     )
     .await?;
+    let is_embed = resolved.youtube_embed_id().is_some();
     let warmed = resolved.warmed_head.take();
     let proxy = runtime.get_proxy().await?;
-    if let Some(head) = warmed {
-        proxy.seed_warmed_head(head).await;
+    if !is_embed {
+        if let Some(head) = warmed {
+            proxy.seed_warmed_head(head).await;
+        }
     }
     let proxy_url = proxy.register_stream(resolved.clone()).await;
+    runtime.is_paused.store(false, Ordering::Relaxed);
 
     Ok(PlaybackStream {
         proxy_url,
         mime_type: resolved.mime_type,
         bitrate: resolved.bitrate,
         is_hls: resolved.is_hls,
+        is_embed,
         quality_label: resolved.quality_label,
         resolved_provider: resolved.provider,
         title: track.title,
@@ -520,7 +534,7 @@ async fn prefetch_track_stream(
         &accounts,
     )
     .await?;
-    if !resolved.is_hls {
+    if !resolved.is_hls && resolved.youtube_embed_id().is_none() {
         if let Ok(proxy) = runtime.get_proxy().await {
             if let Some(head) = resolved.warmed_head.take() {
                 proxy.seed_warmed_head(head).await;
@@ -888,9 +902,9 @@ async fn purge_runtime_caches(runtime: &Arc<AppRuntime>) {
 }
 
 #[cfg(target_os = "windows")]
-fn schedule_tray_memory_trim(app: tauri::AppHandle, _runtime: Arc<AppRuntime>) {
+fn schedule_tray_memory_trim(app: tauri::AppHandle, runtime: Arc<AppRuntime>) {
     // Gentle working-set fallback if JS visibilitychange didn't already run; preserves active stream caches
-    // so hiding to tray while listening never drops gapless prefetches or active HLS sessions.
+    // and NEVER lowers WebView2 memory target level while audio is actively playing.
     let gen = TRIM_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(4200)).await;
@@ -904,17 +918,21 @@ fn schedule_tray_memory_trim(app: tauri::AppHandle, _runtime: Arc<AppRuntime>) {
         if !still_background {
             return;
         }
-        set_webview_memory_level(&app, true);
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-        if TRIM_GENERATION.load(Ordering::SeqCst) != gen {
-            return;
+        let is_paused = runtime.is_paused.load(Ordering::Relaxed);
+        if is_paused {
+            set_webview_memory_level(&app, true);
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            if TRIM_GENERATION.load(Ordering::SeqCst) != gen {
+                return;
+            }
         }
         let extra: Vec<u32> = query_webview_process_infos(&app)
             .await
             .into_iter()
             .map(|(pid, _)| pid)
             .collect();
-        let _ = tokio::task::spawn_blocking(move || trim_process_tree_memory(extra, false)).await;
+        let _ =
+            tokio::task::spawn_blocking(move || trim_process_tree_memory(extra, is_paused)).await;
     });
 }
 
@@ -1008,6 +1026,10 @@ async fn trim_runtime_memory(
     paused: Option<bool>,
     purge_caches: Option<bool>,
 ) -> Result<(), String> {
+    if let Some(p) = paused {
+        runtime.is_paused.store(p, Ordering::Relaxed);
+    }
+    let is_paused = paused.unwrap_or_else(|| runtime.is_paused.load(Ordering::Relaxed));
     let do_purge = purge_caches.unwrap_or(hidden);
     if do_purge {
         purge_runtime_caches(&runtime).await;
@@ -1016,9 +1038,13 @@ async fn trim_runtime_memory(
     {
         if hidden {
             let gen = TRIM_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-            set_webview_memory_level(&app, true);
-            if paused.unwrap_or(false) {
+            if is_paused {
+                set_webview_memory_level(&app, true);
                 set_webview_suspended(&app, true);
+            } else {
+                // Keep WebView2 NetworkService & audio buffers at NORMAL priority while playing
+                set_webview_suspended(&app, false);
+                set_webview_memory_level(&app, false);
             }
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             if TRIM_GENERATION.load(Ordering::SeqCst) != gen {
@@ -1029,7 +1055,10 @@ async fn trim_runtime_memory(
                 .into_iter()
                 .map(|(pid, _)| pid)
                 .collect();
-            let _ = tokio::task::spawn_blocking(move || trim_process_tree_memory(extra, true)).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                trim_process_tree_memory(extra, is_paused)
+            })
+            .await;
         } else if do_purge {
             // Manual "Trim RAM Now" while visible: reclaim idle pages, then immediately restore NORMAL target & priority
             let gen = TRIM_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1319,7 +1348,16 @@ pub fn run() {
                     "toggle-play" => emit_tray_action(app, "toggle-play"),
                     "next" => emit_tray_action(app, "next"),
                     "prev" => emit_tray_action(app, "prev"),
-                    "quit" => exit_app(app),
+                    "quit" => {
+                        emit_tray_action(app, "quit");
+                        let fallback_app = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                            if !ALLOW_EXIT.load(Ordering::SeqCst) {
+                                exit_app(&fallback_app);
+                            }
+                        });
+                    }
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| match event {
@@ -2228,7 +2266,7 @@ mod tests {
             assert!(gpu_args.contains("--enable-features=NetworkServiceInProcess"));
             assert!(gpu_args.contains("--renderer-process-limit=1"));
             assert!(gpu_args.contains("--max-old-space-size=96"));
-            assert!(gpu_args.contains("--media-cache-size=16777216"));
+            assert!(gpu_args.contains("--media-cache-size=67108864"));
             assert!(!gpu_args.contains("--single-process"));
             assert!(!gpu_args.contains("--in-process-gpu"));
             assert!(!gpu_args.contains("--disable-gpu "));
@@ -3660,5 +3698,392 @@ mod tests {
         assert_eq!(del_a.status.mode, "guest");
 
         let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    #[tokio::test]
+    async fn test_v124_po_token_tail_reject_proxy_auto_resume_and_embed_route() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. PO-token-gated upstream: 206 on bytes=0-98303, 403 on open-ended tail range -> MUST reject
+        let po_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let po_addr = po_listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in po_listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut sock = stream;
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.contains("bytes=0-98303") {
+                        let body = vec![0x55u8; 98304];
+                        let hdrs = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/mp4\r\nContent-Range: bytes 0-98303/1050000\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(hdrs.as_bytes());
+                        let _ = sock.write_all(&body);
+                    } else {
+                        let _ = sock.write_all(
+                            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                    let _ = sock.flush();
+                });
+            }
+        });
+
+        let media_client = Client::builder()
+            .resolve("po-test.cadence.test", po_addr)
+            .build()
+            .unwrap();
+        let po_res = providers::youtube::probe_and_warm_open_range(
+            &media_client,
+            &format!("http://po-test.cadence.test:{}/gated", po_addr.port()),
+            "CadenceTest",
+            "audio/mp4",
+            std::time::Duration::from_secs(5),
+        )
+        .await;
+        assert!(
+            po_res.is_none(),
+            "PO-token-gated 403 tail range must be rejected immediately so failover triggers"
+        );
+
+        // 2. Mid-body upstream TCP drop auto-resumes transparently inside StreamProxy
+        let full_body: Vec<u8> = (0..100_000usize).map(|i| ((i * 31) % 251) as u8).collect();
+        let full_body_srv = full_body.clone();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let drop_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let drop_addr = drop_listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in drop_listener.incoming().flatten() {
+                let data = full_body_srv.clone();
+                let counter = hits_srv.clone();
+                std::thread::spawn(move || {
+                    let mut sock = stream;
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let attempt = counter.fetch_add(1, Ordering::SeqCst);
+
+                    // Parse requested Range start if present
+                    let start: usize = req
+                        .lines()
+                        .find_map(|line| {
+                            let low = line.to_ascii_lowercase();
+                            let rest = low.strip_prefix("range: bytes=")?;
+                            rest.split('-').next()?.trim().parse::<usize>().ok()
+                        })
+                        .unwrap_or(0);
+                    let end_incl = data.len() - 1;
+                    let slice = &data[start..=end_incl];
+                    let hdrs = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/mp4\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        start,
+                        end_incl,
+                        data.len(),
+                        slice.len()
+                    );
+                    let _ = sock.write_all(hdrs.as_bytes());
+                    if attempt == 0 {
+                        // Drop socket abruptly after 12 KB to simulate Windows SChannel / CDN mid-body reset
+                        let _ = sock.write_all(&slice[..12_000]);
+                        let _ = sock.flush();
+                    } else {
+                        let _ = sock.write_all(slice);
+                        let _ = sock.flush();
+                    }
+                });
+            }
+        });
+
+        let client = Client::new();
+        let proxy = StreamProxyHandle::start_allow_loopback_for_test(client.clone())
+            .await
+            .unwrap();
+        let spec = ResolvedStream {
+            url: format!("http://{drop_addr}/flaky"),
+            mime_type: "audio/mp4".into(),
+            bitrate: 128_000,
+            is_hls: false,
+            quality_label: "Test".into(),
+            user_agent: "CadenceTest".into(),
+            referer: None,
+            auth_header: None,
+            provider: ProviderKind::Youtube,
+            cached_at_epoch: 0,
+            warmed_head: None,
+        };
+        let proxy_url = proxy.register_stream(spec).await;
+        let resp = client
+            .get(&proxy_url)
+            .header(reqwest::header::RANGE, "bytes=0-")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 206);
+        let received = resp.bytes().await.unwrap();
+        assert_eq!(received.len(), full_body.len(), "Auto-resume must deliver full byte range");
+        assert_eq!(&received[..], &full_body[..], "Resumed bytes must be bit-exact");
+        assert!(hits.load(Ordering::SeqCst) >= 2, "Expected at least 1 transparent reconnect");
+
+        // 3. /yt-embed/{video_id} route validation & registration
+        let embed_spec = ResolvedStream {
+            url: "yt-embed:hVAZas6BKY8".into(),
+            mime_type: "text/html".into(),
+            bitrate: 128_000,
+            is_hls: false,
+            quality_label: "YouTube Embed".into(),
+            user_agent: "CadenceTest".into(),
+            referer: None,
+            auth_header: None,
+            provider: ProviderKind::Youtube,
+            cached_at_epoch: 0,
+            warmed_head: None,
+        };
+        assert_eq!(embed_spec.youtube_embed_id(), Some("hVAZas6BKY8"));
+        let embed_url = proxy.register_stream(embed_spec).await;
+        assert!(embed_url.ends_with("/yt-embed/hVAZas6BKY8"));
+        let embed_html = client.get(&embed_url).send().await.unwrap();
+        assert_eq!(embed_html.status().as_u16(), 200);
+        let html_text = embed_html.text().await.unwrap();
+        assert!(html_text.contains("youtube.com/iframe_api"));
+        assert!(html_text.contains("hVAZas6BKY8"));
+
+        let bad_embed = client
+            .get(format!("{}/yt-embed/bad!id", proxy.base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_embed.status().as_u16(), 400);
+    }
+
+    #[test]
+    fn test_v124_search_filters_url_parsing_scoring_lyrics_chords_sync() {
+        use crate::account_sync::{merge_portable_profiles, PortableProfileV1};
+        use crate::models::PersistedState;
+
+        // 1. Wrapped pie.yt, uppercase /LIVE/, and dynamic list=RD... URL handling
+        assert_eq!(
+            providers::youtube::extract_video_id(
+                "https://pie.yt/?v=https://youtu.be/uWYjyxDtXps?si=wp329Dtv6ZZ2iW7n&pieshare=1"
+            )
+            .as_deref(),
+            Some("uWYjyxDtXps")
+        );
+        assert_eq!(
+            providers::youtube::extract_video_id(
+                "https://YOUTUBE.COM/LIVE/hVAZas6BKY8?feature=share"
+            )
+            .as_deref(),
+            Some("hVAZas6BKY8")
+        );
+        let rd_id = providers::youtube::extract_playlist_id(
+            "https://www.youtube.com/watch?v=qJKcADiAuAw&list=RDqJKcADiAuAw",
+        )
+        .expect("dynamic radio list id should extract");
+        assert!(providers::youtube::is_dynamic_radio_playlist(&rd_id));
+        assert!(!providers::youtube::is_dynamic_radio_playlist("RDCLAK5uy_curated123"));
+
+        // 2. Indie OST / fan song / UTAU search filter permits genuine music while rejecting spam
+        assert!(providers::youtube::is_allowed_search_track(
+            "In My Wishings",
+            "Neon Milkbox OST",
+            "",
+            184_000,
+            Some("MUSIC_VIDEO_TYPE_UGC"),
+            Some("neon milkbox ost in my wishings"),
+        ));
+        assert!(providers::youtube::is_allowed_search_track(
+            "Horse Race Tests Fan Song (UTAU)",
+            "Indie Creator",
+            "",
+            199_000,
+            Some("MUSIC_VIDEO_TYPE_UGC"),
+            Some("horse race tests fan songs"),
+        ));
+        assert!(!providers::youtube::is_allowed_search_track(
+            "10 Hours Rain Sleep Sounds",
+            "Relax Channel",
+            "",
+            36_000_000,
+            Some("MUSIC_VIDEO_TYPE_UGC"),
+            Some("rain"),
+        ));
+        assert!(!providers::youtube::is_allowed_search_track(
+            "Misery (Karaoke Version)",
+            "Karaoke Backing Tracks",
+            "",
+            166_000,
+            Some("MUSIC_VIDEO_TYPE_UGC"),
+            Some("misery pupsies"),
+        ));
+
+        // 3. Punctuation-normalized & "- Topic" stripped scoring matches Misery by pupsies on SoundCloud
+        let sc_misery = Track {
+            id: "sc-2285257661".into(),
+            title: "misery . . . (prod. pupsies & elujjin/goetia)".into(),
+            artist: "pupsies".into(),
+            album: String::new(),
+            duration_ms: 166_000,
+            artwork_url: String::new(),
+            provider: ProviderKind::Soundcloud,
+            source_id: "2285257661".into(),
+            external_url: String::new(),
+            played_at: None,
+            platform: None,
+        };
+        let score = providers::score_candidate("misery.", "pupsies - Topic", 166_000, &sc_misery);
+        assert!(
+            score >= 100,
+            "Expected strong cross-provider match for misery. / pupsies - Topic, got {score}"
+        );
+
+        // 4. Lyrics path encoding (%20) & "- Topic" stripping + Chords (G)I-DLE preservation
+        assert_eq!(
+            lyrics::percent_encode_path_segment("My Song/Live"),
+            "My%20Song%2FLive"
+        );
+        assert_eq!(lyrics::primary_artist_name("pupsies - Topic"), "pupsies");
+        assert_eq!(chords::strip_artist_qualifiers("(G)I-DLE"), "(G)I-DLE");
+
+        // 5. Guest-merge sign-in must not overwrite cloud theme with untouched guest defaults
+        let mut cloud_state = PersistedState::default();
+        cloud_state.theme_id = "solar-silk".into();
+        let cloud_prof = PortableProfileV1::from_persisted(&cloud_state, 1000);
+
+        let mut guest_state = PersistedState::default();
+        guest_state.favorites.push(sc_misery);
+        let guest_prof = PortableProfileV1::from_guest_merge(&guest_state, 5000);
+        assert_eq!(guest_prof.section_timestamps.theme, 0);
+        let merged = merge_portable_profiles(&guest_prof, &cloud_prof, 6000);
+        assert_eq!(
+            merged.theme_id, "solar-silk",
+            "Untouched guest default theme must not clobber cloud theme"
+        );
+        assert_eq!(merged.favorites.len(), 1, "Guest favorites must still merge");
+    }
+
+    #[tokio::test]
+    async fn test_v124_live_user_reported_songs() {
+        let client = Client::builder()
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
+            .unwrap();
+        let accounts = LinkedAccounts::default();
+        let cache = providers::new_stream_cache();
+
+        // 1. Misery by pupsies -> must resolve clean full stream (SoundCloud failover, never PO-403 YouTube wall)
+        let misery_hits = providers::search(&client, "Misery pupsies", Some("all"), &accounts)
+            .await
+            .expect("search Misery pupsies");
+        assert!(!misery_hits.is_empty(), "Misery pupsies must return results");
+        let misery_track = misery_hits
+            .iter()
+            .find(|t| t.title.to_lowercase().contains("misery") && t.artist.to_lowercase().contains("pupsies"))
+            .unwrap_or(&misery_hits[0]);
+        let misery_stream = providers::resolve_track_stream(
+            &client,
+            misery_track,
+            &cache,
+            &accounts,
+            true,
+            None,
+        )
+        .await
+        .expect("Misery by pupsies must resolve cleanly");
+        println!(
+            "[LIVE v124] Misery -> {:?} ({}) is_hls={} is_embed={}",
+            misery_stream.provider,
+            misery_stream.quality_label,
+            misery_stream.is_hls,
+            misery_stream.youtube_embed_id().is_some()
+        );
+
+        // 2. Neon Milkbox OST - In My Wishings -> must appear in search and resolve (direct or yt-embed)
+        let neon_hits = providers::search(
+            &client,
+            "neon milkbox ost in my wishings",
+            Some("all"),
+            &accounts,
+        )
+        .await
+        .expect("search Neon Milkbox OST");
+        let neon_track = neon_hits
+            .iter()
+            .find(|t| t.source_id == "hVAZas6BKY8" || t.title.to_lowercase().contains("wishings"))
+            .expect("Neon Milkbox OST - In My Wishings must appear in search results");
+        let neon_stream = providers::resolve_track_stream(
+            &client,
+            neon_track,
+            &cache,
+            &accounts,
+            true,
+            None,
+        )
+        .await
+        .expect("Neon Milkbox OST must resolve cleanly");
+        println!(
+            "[LIVE v124] Neon Milkbox -> {:?} ({}) is_embed={}",
+            neon_stream.provider,
+            neon_stream.quality_label,
+            neon_stream.youtube_embed_id().is_some()
+        );
+
+        // 3. Horse Race Tests fan song pie.yt URL + text search
+        let pie_hits = providers::search(
+            &client,
+            "https://pie.yt/?v=https://youtu.be/uWYjyxDtXps?si=wp329Dtv6ZZ2iW7n&pieshare=1",
+            Some("all"),
+            &accounts,
+        )
+        .await
+        .expect("search pie.yt horse race tests URL");
+        assert!(
+            pie_hits.iter().any(|t| t.source_id == "uWYjyxDtXps"),
+            "Wrapped pie.yt URL must resolve exact video uWYjyxDtXps"
+        );
+        let hrt_stream = providers::resolve_track_stream(
+            &client,
+            &pie_hits[0],
+            &cache,
+            &accounts,
+            true,
+            None,
+        )
+        .await
+        .expect("uWYjyxDtXps must resolve cleanly");
+        println!(
+            "[LIVE v124] Horse Race Tests URL -> {:?} ({}) is_embed={}",
+            hrt_stream.provider,
+            hrt_stream.quality_label,
+            hrt_stream.youtube_embed_id().is_some()
+        );
+
+        let hrt_text_hits = providers::search(
+            &client,
+            "horse race tests fan songs",
+            Some("all"),
+            &accounts,
+        )
+        .await
+        .expect("search horse race tests fan songs");
+        assert!(
+            hrt_text_hits.iter().any(|t| {
+                let hay = format!("{} {}", t.title, t.artist).to_lowercase();
+                hay.contains("horse race")
+            }),
+            "Text search 'horse race tests fan songs' must return actual Horse Race Tests fan songs"
+        );
+        println!(
+            "[LIVE v124] Horse Race Tests search top 3: {:?}",
+            hrt_text_hits
+                .iter()
+                .take(3)
+                .map(|t| format!("{} — {} ({:?})", t.title, t.artist, t.provider))
+                .collect::<Vec<_>>()
+        );
     }
 }
