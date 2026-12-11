@@ -161,9 +161,9 @@ pub async fn resolve_audio_stream(
     if !resp.status().is_success() && code != 206 {
         return Err(format!("Radio station HTTP {code}"));
     }
-    let final_url = resp.url().to_string();
+    let mut final_url = resp.url().to_string();
     crate::stream_proxy::validate_public_http_url(&final_url)?;
-    let ct = resp
+    let mut ct = resp
         .headers()
         .get("content-type")
         .and_then(|v| v.to_str().ok())
@@ -173,10 +173,46 @@ pub async fn resolve_audio_stream(
         .unwrap_or("audio/mpeg")
         .trim()
         .to_string();
+    let ct_low = ct.to_ascii_lowercase();
+    if ct_low.starts_with("text/html") || ct_low.starts_with("application/json") {
+        return Err("Radio station returned non-audio page".into());
+    }
+    let url_low = final_url.to_ascii_lowercase();
+    let is_plain_m3u = (url_low.ends_with(".m3u") || ct_low == "audio/x-mpegurl")
+        && !url_low.contains(".m3u8")
+        && !ct_low.contains("vnd.apple.mpegurl");
     drop(resp);
-    let is_hls = ct.to_ascii_lowercase().contains("mpegurl")
+
+    // Unwrap plain Icecast .m3u playlists to their underlying progressive stream URL instead of feeding to hls.js
+    if is_plain_m3u {
+        if let Ok(m3u_resp) = client
+            .get(&final_url)
+            .timeout(std::time::Duration::from_secs(6))
+            .header("User-Agent", "Cadence/1.0")
+            .send()
+            .await
+        {
+            if let Ok(body) = m3u_resp.text().await {
+                if !body.contains("#EXT-X-") {
+                    if let Some(target) = body
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty() && !l.starts_with('#') && (l.starts_with("http://") || l.starts_with("https://")))
+                    {
+                        if crate::stream_proxy::validate_public_http_url(target).is_ok() {
+                            final_url = target.to_string();
+                            ct = "audio/mpeg".to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let final_low = final_url.to_ascii_lowercase();
+    let is_hls = ct.to_ascii_lowercase().contains("vnd.apple.mpegurl")
         || stream_url.to_ascii_lowercase().contains(".m3u8")
-        || final_url.to_ascii_lowercase().contains(".m3u8");
+        || final_low.contains(".m3u8");
 
     Ok(ResolvedStream {
         url: final_url,

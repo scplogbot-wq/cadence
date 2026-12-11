@@ -1,4 +1,4 @@
-export const CADENCE_VERSION = "1.2.3-beta.1";
+export const CADENCE_VERSION = "1.2.4-beta.1";
 export const CADENCE_CHANNEL = "BETA";
 
 export interface AndroidDeviceInfo {
@@ -17,6 +17,7 @@ export interface CadenceAndroidBridge {
     playing: boolean,
     positionMs: number,
     durationMs: number,
+    playbackRate: number,
   ) => void;
   stopPlaybackService: () => void;
   setSystemBarAppearance: (isLight: boolean) => void;
@@ -50,10 +51,15 @@ export function syncNativePlayback(opts: {
   playing: boolean;
   positionMs: number;
   durationMs: number;
+  playbackRate?: number;
 }): void {
   try {
     const pos = Number.isFinite(opts.positionMs) && opts.positionMs > 0 ? Math.round(opts.positionMs) : 0;
     const dur = Number.isFinite(opts.durationMs) && opts.durationMs > 0 ? Math.round(opts.durationMs) : 0;
+    const rate =
+      typeof opts.playbackRate === "number" && Number.isFinite(opts.playbackRate) && opts.playbackRate > 0
+        ? opts.playbackRate
+        : 1.0;
     getAndroidBridge()?.updatePlayback(
       opts.title,
       opts.artist,
@@ -62,6 +68,7 @@ export function syncNativePlayback(opts: {
       opts.playing,
       pos,
       dur,
+      rate,
     );
   } catch {
     // Non-fatal bridge sync error

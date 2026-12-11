@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Cadence Beta",
-  "version": "1.2.3-beta.1",
+  "version": "1.2.4-beta.1",
   "identifier": "app.cadence.player.beta",
   "build": {
     "beforeDevCommand": "npm run dev",

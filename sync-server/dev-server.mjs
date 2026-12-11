@@ -13,12 +13,22 @@ export function createFileBackedStorage(filePath) {
       // Start fresh on unreadable state file
     }
   }
+  let flushSeq = 0;
   const flush = () => {
     if (!filePath) return;
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    const tmp = `${filePath}.tmp`;
+    const tmp = `${filePath}.${++flushSeq}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(mem.exportSnapshot()), "utf8");
-    fs.renameSync(tmp, filePath);
+    try {
+      fs.renameSync(tmp, filePath);
+    } catch {
+      fs.copyFileSync(tmp, filePath);
+      try {
+        fs.unlinkSync(tmp);
+      } catch {
+        // Ignore cleanup race
+      }
+    }
   };
   return {
     getAccount: (u) => mem.getAccount(u),
@@ -61,25 +71,29 @@ export async function startSyncDevServer({
 
   const server = http.createServer(async (req, res) => {
     try {
+      const method = req.method || "GET";
+      const hasBody = method !== "GET" && method !== "HEAD" && method !== "OPTIONS";
       const chunks = [];
       let total = 0;
-      for await (const chunk of req) {
-        total += chunk.length;
-        if (total > 2 * 1024 * 1024 + 65536) {
-          res.writeHead(413, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "Payload too large" }));
-          return;
+      if (hasBody) {
+        for await (const chunk of req) {
+          total += chunk.length;
+          if (total > 2 * 1024 * 1024 + 65536) {
+            res.writeHead(413, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "Payload too large" }));
+            req.destroy();
+            return;
+          }
+          chunks.push(chunk);
         }
-        chunks.push(chunk);
       }
-      const method = req.method || "GET";
       const url = `http://${host}:${actualPort}${req.url || "/"}`;
       const headers = new Headers();
       for (const [k, v] of Object.entries(req.headers)) {
         if (typeof v === "string") headers.set(k, v);
         else if (Array.isArray(v)) headers.set(k, v.join(", "));
       }
-      const body = method === "GET" || method === "HEAD" || method === "OPTIONS" ? undefined : Buffer.concat(chunks);
+      const body = hasBody ? Buffer.concat(chunks) : undefined;
       const webReq = new Request(url, { method, headers, body });
       const webRes = await handle(webReq);
       res.writeHead(webRes.status, Object.fromEntries(webRes.headers.entries()));

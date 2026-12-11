@@ -300,6 +300,7 @@ async fn resolve_track_stream(
     if let Some(head) = warmed {
         proxy.seed_warmed_head(head).await;
     }
+    let is_embed = resolved.youtube_embed_id().is_some();
     let proxy_url = proxy.register_stream(resolved.clone()).await;
 
     Ok(PlaybackStream {
@@ -307,6 +308,7 @@ async fn resolve_track_stream(
         mime_type: resolved.mime_type,
         bitrate: resolved.bitrate,
         is_hls: resolved.is_hls,
+        is_embed,
         quality_label: resolved.quality_label,
         resolved_provider: resolved.provider,
         title: track.title,
@@ -515,7 +517,7 @@ async fn prefetch_track_stream(
         &accounts,
     )
     .await?;
-    if !resolved.is_hls {
+    if !resolved.is_hls && resolved.youtube_embed_id().is_none() {
         if let Ok(proxy) = runtime.get_proxy().await {
             if let Some(head) = resolved.warmed_head.take() {
                 proxy.seed_warmed_head(head).await;
@@ -743,7 +745,16 @@ pub fn run() {
                     "toggle-play" => emit_tray_action(app, "toggle-play"),
                     "next" => emit_tray_action(app, "next"),
                     "prev" => emit_tray_action(app, "prev"),
-                    "quit" => exit_app(app),
+                    "quit" => {
+                        emit_tray_action(app, "quit");
+                        let handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                            if !ALLOW_EXIT.load(Ordering::SeqCst) {
+                                exit_app(&handle);
+                            }
+                        });
+                    }
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| match event {

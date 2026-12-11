@@ -6,12 +6,12 @@ use std::sync::LazyLock;
 use crate::models::{ImportedPlaylist, ProviderKind, Track};
 
 static DEEZER_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"deezer\.com/(?:[a-z-]+/)?(playlist|album|track)/(\d+)").expect("regex")
+    Regex::new(r"(?i)deezer\.com/(?:[a-z-]+/)?(playlist|album|track)/(\d+)").expect("regex")
 });
 
 pub fn parse_deezer_url(input: &str) -> Option<(String, String)> {
     let cap = DEEZER_URL_RE.captures(input.trim())?;
-    Some((cap[1].to_string(), cap[2].to_string()))
+    Some((cap[1].to_ascii_lowercase(), cap[2].to_string()))
 }
 
 fn parse_deezer_track(item: &Value, fallback_album: &str, fallback_art: &str) -> Option<Track> {
@@ -145,10 +145,47 @@ pub async fn import_deezer_url(client: &Client, raw_url: &str) -> Result<Importe
         .unwrap_or_default();
 
     let album_fallback = if kind == "album" { name.as_str() } else { "" };
-    let tracks: Vec<Track> = items
+    let mut tracks: Vec<Track> = items
         .iter()
         .filter_map(|x| parse_deezer_track(x, album_fallback, &art))
         .collect();
+
+    let mut next_page = body
+        .pointer("/tracks/next")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let mut page_count = 0usize;
+    while let Some(next_url) = next_page.take() {
+        if page_count >= 6 || tracks.len() >= 300 || !next_url.starts_with("https://api.deezer.com/") {
+            break;
+        }
+        page_count += 1;
+        let Ok(page_resp) = client
+            .get(&next_url)
+            .timeout(std::time::Duration::from_secs(14))
+            .header("Accept", "application/json")
+            .send()
+            .await
+        else {
+            break;
+        };
+        if !page_resp.status().is_success() {
+            break;
+        }
+        let Ok(page_body) = page_resp.json::<Value>().await else {
+            break;
+        };
+        if let Some(arr) = page_body.get("data").and_then(|v| v.as_array()) {
+            tracks.extend(
+                arr.iter()
+                    .filter_map(|x| parse_deezer_track(x, album_fallback, &art)),
+            );
+        }
+        next_page = page_body
+            .get("next")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+    }
 
     if tracks.is_empty() {
         return Err("Deezer link returned no tracks.".into());

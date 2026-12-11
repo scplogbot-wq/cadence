@@ -110,8 +110,9 @@ export const AccountsView = memo(function AccountsView({
 
   const saveDraft = (override?: LinkedAccounts, message = "Saved source settings") => {
     const next = override ?? draft;
-    void onUpdateAccounts(next);
-    onToast(message);
+    void onUpdateAccounts(next)
+      .then(() => onToast(message))
+      .catch((err) => onToast(err instanceof Error ? err.message : "Failed to save source settings"));
   };
 
   const runHealthCheck = async () => {
@@ -207,9 +208,12 @@ export const AccountsView = memo(function AccountsView({
     }
   };
 
-  const order = draft.providerOrder.length
-    ? draft.providerOrder
-    : ALL_CASCADE_PROVIDERS.map((p) => p.id);
+  const order = (() => {
+    const allIds = ALL_CASCADE_PROVIDERS.map((p) => p.id);
+    if (!draft.providerOrder.length) return allIds;
+    const seen = new Set(draft.providerOrder.map((p) => p.toLowerCase()));
+    return [...draft.providerOrder, ...allIds.filter((id) => !seen.has(id.toLowerCase()))];
+  })();
 
   const toggleProvider = (id: string) => {
     const low = id.toLowerCase();
@@ -218,7 +222,9 @@ export const AccountsView = memo(function AccountsView({
     else disabled.add(low);
     const next = { ...draft, disabledProviders: [...disabled] };
     setDraft(next);
-    void onUpdateAccounts(next);
+    void onUpdateAccounts(next).catch((err) =>
+      onToast(err instanceof Error ? err.message : "Failed to save source settings"),
+    );
   };
 
   const moveProvider = (index: number, delta: number) => {
@@ -229,7 +235,9 @@ export const AccountsView = memo(function AccountsView({
     copy.splice(target, 0, item);
     const next = { ...draft, providerOrder: copy };
     setDraft(next);
-    void onUpdateAccounts(next);
+    void onUpdateAccounts(next).catch((err) =>
+      onToast(err instanceof Error ? err.message : "Failed to save source settings"),
+    );
   };
 
   return (
@@ -711,7 +719,9 @@ export const AccountsView = memo(function AccountsView({
               onChange={(e) => {
                 const next = { ...draft, autoRadio: e.target.checked };
                 setDraft(next);
-                onUpdateAccounts(next);
+                void onUpdateAccounts(next).catch((err) =>
+                  onToast(err instanceof Error ? err.message : "Failed to save source settings"),
+                );
               }}
               style={{ accentColor: "var(--accent)", width: 16, height: 16 }}
             />

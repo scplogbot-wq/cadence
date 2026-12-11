@@ -237,28 +237,38 @@ impl Store {
     /// Persists ONLY device-local fields (`volume`, `muted`, `performance_mode`) into Guest `state.json`
     /// while preserving all Guest favorites, playlists, themes, and linked tokens untouched on disk.
     pub fn save_device_local_fields(&self, active_next: &PersistedState) -> Result<(), String> {
-        let mut guest = self.read_guest_from_disk();
-        let changed = (guest.volume - active_next.volume).abs() > f32::EPSILON
-            || guest.muted != active_next.muted
-            || guest.appearance.performance_mode != active_next.appearance.performance_mode;
-        if changed {
-            guest.volume = active_next.volume;
-            guest.muted = active_next.muted;
-            guest.appearance.performance_mode = active_next.appearance.performance_mode.clone();
-            let seq = self.next_save_seq();
-            self.write_disk_only(seq, &guest)?;
+        let seq = self.next_save_seq();
+        {
+            let mut guard_io = self
+                .io_lock
+                .lock()
+                .map_err(|_| "State persistence lock poisoned".to_string())?;
+            if seq >= guard_io.0 {
+                let mut guest = self.read_guest_from_disk();
+                let changed = (guest.volume - active_next.volume).abs() > f32::EPSILON
+                    || guest.muted != active_next.muted
+                    || guest.appearance.performance_mode != active_next.appearance.performance_mode;
+                if changed {
+                    guest.volume = active_next.volume;
+                    guest.muted = active_next.muted;
+                    guest.appearance.performance_mode =
+                        active_next.appearance.performance_mode.clone();
+                    self.write_disk_locked(&mut guard_io, seq, &guest)?;
+                }
+            }
         }
         self.set_active_in_memory(active_next.clone());
         Ok(())
     }
 
-    fn write_disk_only(&self, seq: u64, state_to_write: &PersistedState) -> Result<(), String> {
-        let mut guard_io = self
-            .io_lock
-            .lock()
-            .map_err(|_| "State persistence lock poisoned".to_string())?;
+    fn write_disk_locked(
+        &self,
+        guard_io: &mut (u64, Option<(u64, usize)>),
+        seq: u64,
+        state_to_write: &PersistedState,
+    ) -> Result<bool, String> {
         if seq < guard_io.0 {
-            return Ok(());
+            return Ok(false);
         }
         let encrypted = encrypt_state_secrets(&self.dir, state_to_write);
         let json = serde_json::to_vec(&encrypted)
@@ -266,7 +276,7 @@ impl Store {
         let sig = (fnv1a_64(&json), json.len());
         if guard_io.1 == Some(sig) && self.path.exists() {
             guard_io.0 = seq;
-            return Ok(());
+            return Ok(true);
         }
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("Failed creating data dir: {e}"))?;
@@ -282,12 +292,20 @@ impl Store {
         atomic_replace_file(&tmp, &self.path)?;
         guard_io.0 = seq;
         guard_io.1 = Some(sig);
-        Ok(())
+        Ok(true)
     }
 
     pub fn save_with_seq(&self, seq: u64, next: PersistedState) -> Result<(), String> {
-        self.write_disk_only(seq, &next)?;
-        self.set_active_in_memory(next);
+        let applied = {
+            let mut guard_io = self
+                .io_lock
+                .lock()
+                .map_err(|_| "State persistence lock poisoned".to_string())?;
+            self.write_disk_locked(&mut guard_io, seq, &next)?
+        };
+        if applied {
+            self.set_active_in_memory(next);
+        }
         Ok(())
     }
 }

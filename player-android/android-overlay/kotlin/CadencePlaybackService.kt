@@ -26,6 +26,7 @@ import android.os.Looper
 import android.os.PowerManager
 import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
+import java.net.InetAddress
 import java.net.URL
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -82,6 +83,7 @@ class CadencePlaybackService : Service() {
     private var curPlaying = false
     private var curPositionMs = 0L
     private var curDurationMs = 0L
+    private var curPlaybackSpeed = 1.0f
 
     private val noisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -256,6 +258,8 @@ class CadencePlaybackService : Service() {
                 curPositionMs = intent.getLongExtra("positionMs", 0L).coerceAtLeast(0L)
                 val rawDur = intent.getLongExtra("durationMs", 0L)
                 curDurationMs = if (rawDur in 1..MAX_DURATION_MS) rawDur else 0L
+                val rawSpeed = intent.getFloatExtra("playbackSpeed", 1.0f)
+                curPlaybackSpeed = if (rawSpeed.isFinite() && rawSpeed in 0.25f..4.0f) rawSpeed else 1.0f
                 isPlayingNow = curPlaying
 
                 if (curPlaying) {
@@ -296,6 +300,34 @@ class CadencePlaybackService : Service() {
         return START_NOT_STICKY
     }
 
+    private fun isAllowedArtworkUrl(url: URL): Boolean {
+        val scheme = url.protocol.lowercase()
+        if (scheme != "http" && scheme != "https") return false
+        val host = url.host?.lowercase() ?: return false
+        if (host.isEmpty()) return false
+        // Permit Cadence's own loopback artwork proxy (/artwork?...)
+        if ((host == "127.0.0.1" || host == "localhost") && url.path.startsWith("/artwork")) {
+            return true
+        }
+        val addrs = try {
+            InetAddress.getAllByName(host)
+        } catch (_: Throwable) {
+            return false
+        }
+        if (addrs.isEmpty()) return false
+        for (addr in addrs) {
+            if (addr.isAnyLocalAddress ||
+                addr.isLoopbackAddress ||
+                addr.isLinkLocalAddress ||
+                addr.isSiteLocalAddress ||
+                addr.isMulticastAddress
+            ) {
+                return false
+            }
+        }
+        return true
+    }
+
     private fun fetchArtworkAsync(urlStr: String) {
         if (serviceStopped) return
         try {
@@ -303,13 +335,28 @@ class CadencePlaybackService : Service() {
                 if (serviceStopped) return@execute
                 var conn: HttpURLConnection? = null
                 try {
-                    conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                        connectTimeout = 6000
-                        readTimeout = 6000
-                        instanceFollowRedirects = true
+                    var target = URL(urlStr)
+                    var redirects = 0
+                    while (true) {
+                        if (!isAllowedArtworkUrl(target)) return@execute
+                        conn?.disconnect()
+                        conn = (target.openConnection() as HttpURLConnection).apply {
+                            connectTimeout = 6000
+                            readTimeout = 6000
+                            instanceFollowRedirects = false
+                        }
+                        val code = conn.responseCode
+                        if (code in 300..399 && redirects < 4) {
+                            val loc = conn.getHeaderField("Location") ?: return@execute
+                            target = URL(target, loc)
+                            redirects += 1
+                            continue
+                        }
+                        if (code !in 200..299) return@execute
+                        break
                     }
-                    if (conn.responseCode !in 200..299) return@execute
-                    val bytes = conn.inputStream.use { stream ->
+                    val activeConn = conn ?: return@execute
+                    val bytes = activeConn.inputStream.use { stream ->
                         val out = ByteArrayOutputStream()
                         val buf = ByteArray(8192)
                         var total = 0
@@ -442,7 +489,7 @@ class CadencePlaybackService : Service() {
         val stateCode = if (curPlaying) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED
         val pbState = PlaybackState.Builder()
             .setActions(actions)
-            .setState(stateCode, curPositionMs, if (curPlaying) 1.0f else 0.0f)
+            .setState(stateCode, curPositionMs, if (curPlaying) curPlaybackSpeed else 0.0f)
             .build()
         session.setPlaybackState(pbState)
 

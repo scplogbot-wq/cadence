@@ -34,6 +34,7 @@ export interface PlaybackStream {
   mimeType: string;
   bitrate: number;
   isHls: boolean;
+  isEmbed?: boolean;
   qualityLabel: string;
   resolvedProvider: ProviderKind;
   title: string;

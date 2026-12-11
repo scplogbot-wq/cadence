@@ -1,6 +1,6 @@
 [package]
 name = "cadence"
-version = "1.2.3"
+version = "1.2.4"
 description = "Cadence — WebGL2 & Liquid Glass macOS desktop music player"
 authors = ["Cadence"]
 edition = "2021"
@@ -24,6 +24,7 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
 reqwest = { version = "0.12", default-features = false, features = ["native-tls", "native-tls-alpn", "http2", "json", "stream", "gzip", "deflate"] }
 axum = "0.8"
+futures-core = "0.3"
 url = "2"
 regex = "1"
 base64 = "0.22"

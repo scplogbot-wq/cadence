@@ -513,7 +513,10 @@ pub async fn resolve_audio_stream_with_media(
                 }
             }
         } else {
-            // Verify direct progressive stream on media_client and drain 2 bytes on 206 for TLS socket reuse
+            // Verify direct progressive stream on media_client with SSRF check + 2-byte drain on 206
+            if crate::stream_proxy::validate_public_http_url(stream_url).is_err() {
+                continue;
+            }
             if let Ok(probe) = media_client
                 .get(stream_url)
                 .timeout(Duration::from_secs(18))
@@ -525,11 +528,15 @@ pub async fn resolve_audio_stream_with_media(
             {
                 let code = probe.status().as_u16();
                 if code == 200 || code == 206 {
+                    let final_url = probe.url().to_string();
+                    if crate::stream_proxy::validate_public_http_url(&final_url).is_err() {
+                        continue;
+                    }
                     if code == 206 {
                         let _ = tokio::time::timeout(Duration::from_secs(6), probe.bytes()).await;
                     }
                     return Ok(ResolvedStream {
-                        url: stream_url.to_string(),
+                        url: final_url,
                         mime_type: "audio/mpeg".into(),
                         bitrate: 128_000,
                         is_hls: false,
@@ -664,21 +671,20 @@ pub async fn fetch_user_library(
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
 
-    let likes_url =
-        format!("https://api-v2.soundcloud.com/users/{uid}/track_likes?client_id={cid}&limit=50");
-    let tracks_url =
-        format!("https://api-v2.soundcloud.com/users/{uid}/tracks?client_id={cid}&limit=50");
-    let sets_url =
-        format!("https://api-v2.soundcloud.com/users/{uid}/playlists?client_id={cid}&limit=16");
-
     let (likes_res, tracks_res, sets_res) = tokio::join!(
-        sc_request(client, &likes_url, accounts).timeout(Duration::from_secs(18)).send(),
-        sc_request(client, &tracks_url, accounts).timeout(Duration::from_secs(18)).send(),
-        sc_request(client, &sets_url, accounts).timeout(Duration::from_secs(18)).send(),
+        sc_get_with_refresh(client, accounts, |c| {
+            format!("https://api-v2.soundcloud.com/users/{uid}/track_likes?client_id={c}&limit=50")
+        }),
+        sc_get_with_refresh(client, accounts, |c| {
+            format!("https://api-v2.soundcloud.com/users/{uid}/tracks?client_id={c}&limit=50")
+        }),
+        sc_get_with_refresh(client, accounts, |c| {
+            format!("https://api-v2.soundcloud.com/users/{uid}/playlists?client_id={c}&limit=16")
+        }),
     );
 
     let mut likes = Vec::new();
-    if let Ok(r) = likes_res {
+    if let Ok((r, _)) = likes_res {
         if let Ok(v) = r.json::<Value>().await {
             if let Some(arr) = v.get("collection").and_then(|c| c.as_array()) {
                 for row in arr {
@@ -691,7 +697,7 @@ pub async fn fetch_user_library(
     }
 
     let mut tracks = Vec::new();
-    if let Ok(r) = tracks_res {
+    if let Ok((r, _)) = tracks_res {
         if let Ok(v) = r.json::<Value>().await {
             if let Some(arr) = v.get("collection").and_then(|c| c.as_array()) {
                 for row in arr {
@@ -704,7 +710,7 @@ pub async fn fetch_user_library(
     }
 
     let mut playlists = Vec::new();
-    if let Ok(r) = sets_res {
+    if let Ok((r, _)) = sets_res {
         if let Ok(v) = r.json::<Value>().await {
             if let Some(arr) = v.get("collection").and_then(|c| c.as_array()) {
                 for set in arr {

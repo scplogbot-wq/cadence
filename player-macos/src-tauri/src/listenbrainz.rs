@@ -31,7 +31,7 @@ pub async fn fetch_recent_listens(client: &Client, username: &str, count: usize)
     if user.is_empty() {
         return Err("ListenBrainz username is empty.".into());
     }
-    let enc_user: String = url::form_urlencoded::byte_serialize(user.as_bytes()).collect();
+    let enc_user = crate::lyrics::percent_encode_path_segment(user);
     let url = format!("{BASE_URL}/user/{enc_user}/listens?count={count}");
     let resp = client
         .get(&url)

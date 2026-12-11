@@ -138,7 +138,9 @@ pub(crate) fn clean_chord_title(raw: &str) -> String {
 pub(crate) fn strip_artist_qualifiers(raw: &str) -> String {
     let mut s = primary_artist_name(raw);
     if let Some(idx) = s.find('(') {
-        s.truncate(idx);
+        if idx > 0 {
+            s.truncate(idx);
+        }
     }
     s.trim().to_string()
 }
@@ -148,7 +150,9 @@ fn split_artist_credits(raw: &str) -> Vec<String> {
     for part in ARTIST_SPLIT_RE.split(raw) {
         let mut cleaned = part.trim().to_string();
         if let Some(idx) = cleaned.find('(') {
-            cleaned.truncate(idx);
+            if idx > 0 {
+                cleaned.truncate(idx);
+            }
         }
         let trimmed = cleaned.trim();
         if !trimmed.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(trimmed)) {

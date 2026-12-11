@@ -14,7 +14,12 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
+use std::sync::{LazyLock, Mutex};
 use zeroize::Zeroizing;
+
+use crate::store::atomic_replace_file;
+
+static DEVICE_KEY_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 pub const DEFAULT_ARGON2_MEM_KIB: u32 = 32_768; // 32 MiB: fast & safe on desktop + Android
 pub const DEFAULT_ARGON2_TIME: u32 = 3;
@@ -306,6 +311,16 @@ fn load_or_create_device_key(data_dir: &Path) -> Result<Zeroizing<[u8; 32]>, Str
             return Ok(key);
         }
     }
+    let _guard = DEVICE_KEY_LOCK
+        .lock()
+        .map_err(|_| "Device key lock poisoned".to_string())?;
+    if let Ok(raw) = fs::read(&key_path) {
+        if raw.len() == 32 {
+            let mut key = Zeroizing::new([0u8; 32]);
+            key.copy_from_slice(&raw);
+            return Ok(key);
+        }
+    }
     fs::create_dir_all(data_dir).map_err(|e| format!("Failed creating data dir: {e}"))?;
     let mut key = Zeroizing::new([0u8; 32]);
     OsRng.fill_bytes(&mut *key);
@@ -326,7 +341,7 @@ fn load_or_create_device_key(data_dir: &Path) -> Result<Zeroizing<[u8; 32]>, Str
             .map_err(|e| format!("Failed writing device key: {e}"))?;
         let _ = file.sync_all();
     }
-    let _ = fs::rename(&tmp_path, &key_path);
+    atomic_replace_file(&tmp_path, &key_path)?;
     Ok(key)
 }
 

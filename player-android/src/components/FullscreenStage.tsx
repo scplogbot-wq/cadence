@@ -590,13 +590,18 @@ export const FullscreenStage = memo(function FullscreenStage({
       });
     }
 
+    let openRafId = 0;
     if (open) {
-      requestAnimationFrame(() => {
+      openRafId = requestAnimationFrame(() => {
+        openRafId = 0;
         sheetDriverRef.current?.setTarget(0);
       });
     } else {
       sheetDriverRef.current?.setTarget(viewportHRef.current);
     }
+    return () => {
+      if (openRafId !== 0) cancelAnimationFrame(openRafId);
+    };
   }, [rendered, open]);
 
   useEffect(() => {

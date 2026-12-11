@@ -11,6 +11,15 @@ export interface Env {
   SYNC_PEPPER?: string;
 }
 
+function safeJsonParse<T>(raw: string | null): T | null {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
 class KvSyncStorage implements SyncStorage {
   private kv: KvNamespaceLike;
   constructor(kv: KvNamespaceLike) {
@@ -18,8 +27,7 @@ class KvSyncStorage implements SyncStorage {
   }
 
   async getAccount(usernameNorm: string): Promise<StoredAccount | null> {
-    const raw = await this.kv.get(`acc:${usernameNorm}`);
-    return raw ? (JSON.parse(raw) as StoredAccount) : null;
+    return safeJsonParse<StoredAccount>(await this.kv.get(`acc:${usernameNorm}`));
   }
 
   async createAccountIfAbsent(usernameNorm: string, record: StoredAccount): Promise<boolean> {
@@ -47,8 +55,7 @@ class KvSyncStorage implements SyncStorage {
   }
 
   async getSession(tokenHash: string): Promise<StoredSession | null> {
-    const raw = await this.kv.get(`sess:${tokenHash}`);
-    return raw ? (JSON.parse(raw) as StoredSession) : null;
+    return safeJsonParse<StoredSession>(await this.kv.get(`sess:${tokenHash}`));
   }
 
   async putSession(tokenHash: string, session: StoredSession, ttlSec: number): Promise<void> {
@@ -60,12 +67,21 @@ class KvSyncStorage implements SyncStorage {
   }
 }
 
+let cachedWorkerKey = "";
+let cachedWorkerHandler: ((req: Request) => Promise<Response>) | null = null;
+let cachedKvRef: KvNamespaceLike | null = null;
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    const handler = createSyncHandler({
-      storage: new KvSyncStorage(env.CADENCE_SYNC),
-      pepper: env.SYNC_PEPPER || "cadence-cf-pepper-v1",
-    });
-    return handler(request);
+    const pepper = env.SYNC_PEPPER || "cadence-cf-pepper-v1";
+    if (!cachedWorkerHandler || cachedKvRef !== env.CADENCE_SYNC || cachedWorkerKey !== pepper) {
+      cachedKvRef = env.CADENCE_SYNC;
+      cachedWorkerKey = pepper;
+      cachedWorkerHandler = createSyncHandler({
+        storage: new KvSyncStorage(env.CADENCE_SYNC),
+        pepper,
+      });
+    }
+    return cachedWorkerHandler(request);
   },
 };

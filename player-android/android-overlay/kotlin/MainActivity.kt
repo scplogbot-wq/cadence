@@ -123,7 +123,7 @@ class MainActivity : TauriActivity() {
 
     override fun onPause() {
         super.onPause()
-        if (CadencePlaybackService.isPlayingNow) {
+        if (CadencePlaybackService.isPlayingNow || CadencePlaybackService.isServiceRunning) {
             cadenceWebView?.onResume()
             cadenceWebView?.resumeTimers()
         }
@@ -175,10 +175,12 @@ class MainActivity : TauriActivity() {
             artworkUrl: String,
             playing: Boolean,
             positionMs: Double,
-            durationMs: Double
+            durationMs: Double,
+            playbackRate: Double
         ) {
             val safePos = if (positionMs.isFinite() && positionMs > 0.0) positionMs.toLong() else 0L
             val safeDur = if (durationMs.isFinite() && durationMs > 0.0) durationMs.toLong() else 0L
+            val safeRate = if (playbackRate.isFinite() && playbackRate in 0.25..4.0) playbackRate.toFloat() else 1.0f
             runOnUiThread {
                 val running = CadencePlaybackService.isServiceRunning
                 if (!playing && !running) {
@@ -194,6 +196,7 @@ class MainActivity : TauriActivity() {
                     putExtra("playing", playing)
                     putExtra("positionMs", safePos)
                     putExtra("durationMs", safeDur)
+                    putExtra("playbackSpeed", safeRate)
                     putExtra(CadencePlaybackService.EXTRA_START_FOREGROUND, startAsForeground)
                 }
                 try {

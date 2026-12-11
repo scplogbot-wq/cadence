@@ -29,7 +29,7 @@ pub fn normalize_handle(raw: &str) -> String {
 }
 
 fn enc_segment(seg: &str) -> String {
-    url::form_urlencoded::byte_serialize(seg.as_bytes()).collect()
+    crate::lyrics::percent_encode_path_segment(seg)
 }
 
 async fn api_get_timeout(

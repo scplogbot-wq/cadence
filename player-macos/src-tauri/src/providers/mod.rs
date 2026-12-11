@@ -9,7 +9,7 @@ pub mod spotify;
 pub mod youtube;
 
 use reqwest::Client;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, LazyLock,
@@ -250,10 +250,10 @@ pub(crate) fn should_try_direct_provider(kind: ProviderKind, accounts: &LinkedAc
         ProviderKind::Soundcloud => Some("soundcloud"),
         ProviderKind::Audius => Some("audius"),
         ProviderKind::Jiosaavn => Some("jiosaavn"),
-        ProviderKind::Deezer => Some("deezer"),
         ProviderKind::Jamendo => Some("jamendo"),
         ProviderKind::Archive => Some("archive"),
-        ProviderKind::Radio
+        ProviderKind::Deezer
+        | ProviderKind::Radio
         | ProviderKind::Spotify
         | ProviderKind::StatsFm
         | ProviderKind::ListenBrainz => None,
@@ -266,27 +266,34 @@ fn has_standalone_word(hay: &str, word: &str) -> bool {
         .any(|tok| tok == word)
 }
 
+fn normalize_alnum_words(s: &str) -> String {
+    crate::lyrics::fold_diacritics_lower(s)
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn score_candidate_prepared(
     t_low: &str,
     primary_artist: &str,
     target_duration_ms: u64,
     cand: &Track,
 ) -> i32 {
-    let t_fold = crate::lyrics::fold_diacritics_lower(t_low);
-    let pa_fold = crate::lyrics::fold_diacritics_lower(primary_artist);
-    let c_title = crate::lyrics::fold_diacritics_lower(&cand.title);
-    let c_artist = crate::lyrics::fold_diacritics_lower(&cand.artist);
+    let t_fold = normalize_alnum_words(t_low);
+    let pa_fold = normalize_alnum_words(primary_artist);
+    let c_title = normalize_alnum_words(&cand.title);
+    let c_artist = normalize_alnum_words(&crate::lyrics::strip_artist_channel_suffix(&cand.artist));
 
     let mut score: i32 = 0;
 
-    if c_title == t_fold {
+    if !t_fold.is_empty() && c_title == t_fold {
         score += 65;
-    } else if c_title.contains(&t_fold) || t_fold.contains(&c_title) {
+    } else if !t_fold.is_empty() && (c_title.contains(&t_fold) || t_fold.contains(&c_title)) {
         score += 42;
-    } else {
-        // Zero-allocation word overlap (track titles are short; avoids 2 HashSet heap allocs per candidate)
+    } else if !t_fold.is_empty() {
         let mut overlap: i32 = 0;
-        for tw in t_fold.split_whitespace().filter(|w| w.len() > 2) {
+        for tw in t_fold.split_whitespace().filter(|w| w.chars().count() > 2) {
             if c_title.split_whitespace().any(|cw| cw == tw) {
                 overlap += 1;
             }
@@ -342,27 +349,23 @@ fn passes_candidate_match(t_low: &str, primary_artist: &str, score: i32, cand: &
     if score < MIN_MATCH_SCORE {
         return false;
     }
-    let clean_t = crate::lyrics::fold_diacritics_lower(&crate::lyrics::base_title_without_version(t_low));
-    let c_title = crate::lyrics::fold_diacritics_lower(&cand.title);
-    let c_artist = crate::lyrics::fold_diacritics_lower(&cand.artist);
+    let clean_t = normalize_alnum_words(&crate::lyrics::base_title_without_version(t_low));
+    let c_title = normalize_alnum_words(&cand.title);
+    let c_artist = normalize_alnum_words(&crate::lyrics::strip_artist_channel_suffix(&cand.artist));
 
     let title_ok = !clean_t.is_empty()
         && (c_title.contains(&clean_t)
             || clean_t.contains(&c_title)
             || clean_t
-                .split(|c: char| !c.is_alphanumeric())
-                .filter(|w| w.len() >= 3)
-                .any(|tw| {
-                    c_title
-                        .split(|c: char| !c.is_alphanumeric())
-                        .any(|cw| cw == tw)
-                }));
+                .split_whitespace()
+                .filter(|w| w.chars().count() >= 3)
+                .any(|tw| c_title.split_whitespace().any(|cw| cw == tw)));
     if !title_ok {
         return false;
     }
     if primary_artist.len() >= 2 && score < 55 {
-        let pa = crate::lyrics::fold_diacritics_lower(primary_artist);
-        if !c_artist.contains(&pa) && !c_title.contains(&pa) {
+        let pa = normalize_alnum_words(primary_artist);
+        if !pa.is_empty() && !c_artist.contains(&pa) && !c_title.contains(&pa) {
             return false;
         }
     }
@@ -382,6 +385,7 @@ pub fn score_candidate(
 }
 
 fn merge_search_buckets(
+    query: &str,
     yt_in: &[Track],
     sc_in: &[Track],
     js_in: &[Track],
@@ -389,35 +393,30 @@ fn merge_search_buckets(
     dz_in: &[Track],
     jm_in: &[Track],
 ) -> Vec<Track> {
-    let mut yt: VecDeque<Track> = yt_in.iter().cloned().collect();
-    let mut sc: VecDeque<Track> = sc_in.iter().cloned().collect();
-    let mut js: VecDeque<Track> = js_in.iter().cloned().collect();
-    let mut au: VecDeque<Track> = au_in.iter().cloned().collect();
-    let mut dz: VecDeque<Track> = dz_in.iter().cloned().collect();
-    let mut jm: VecDeque<Track> = jm_in.iter().cloned().collect();
-
-    let mut out = Vec::with_capacity(yt.len() + sc.len() + js.len() + au.len() + dz.len() + jm.len());
-    // Lead with top 6 YouTube Music matches, then interleave remaining providers
-    for _ in 0..6 {
-        if let Some(item) = yt.pop_front() {
-            out.push(item);
-        } else {
-            break;
+    let mut all: Vec<(i32, usize, Track)> = Vec::with_capacity(
+        yt_in.len() + sc_in.len() + js_in.len() + au_in.len() + dz_in.len() + jm_in.len(),
+    );
+    let buckets: &[(&[Track], i32)] = &[
+        (yt_in, 12),
+        (sc_in, 10),
+        (js_in, 8),
+        (au_in, 6),
+        (dz_in, 4),
+        (jm_in, 2),
+    ];
+    let mut seq = 0usize;
+    for (bucket, prov_tie) in buckets {
+        for (idx, t) in bucket.iter().enumerate() {
+            let rel = youtube::query_relevance_score(query, t);
+            // Slight rank-position bonus within each provider so top provider matches beat distant ones
+            let pos_bonus = (6i32 - idx as i32).max(0) * 2;
+            let tie = if rel >= 40 { *prov_tie } else { 0 };
+            all.push((rel + pos_bonus + tie, seq, t.clone()));
+            seq += 1;
         }
     }
-    loop {
-        let mut added = false;
-        for q in [&mut yt, &mut sc, &mut js, &mut au, &mut dz, &mut jm] {
-            if let Some(item) = q.pop_front() {
-                out.push(item);
-                added = true;
-            }
-        }
-        if !added {
-            break;
-        }
-    }
-    out
+    all.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    all.into_iter().map(|(_, _, t)| t).collect()
 }
 
 pub async fn search(
@@ -459,7 +458,7 @@ where
     if deezer::parse_deezer_url(trimmed).is_some() {
         return Ok(deezer::import_deezer_url(client, trimmed).await?.tracks);
     }
-    if trimmed.contains("soundcloud.com/") {
+    if trimmed.to_ascii_lowercase().contains("soundcloud.com/") {
         return Ok(soundcloud::import_playlist_url(client, trimmed, accounts).await?.tracks);
     }
     if youtube::extract_playlist_id(trimmed).is_some() || youtube::extract_video_id(trimmed).is_some() {
@@ -656,6 +655,7 @@ where
             let mut dz: Vec<Track> = Vec::new();
             let mut jm: Vec<Track> = Vec::new();
 
+            let mut sc_done = !is_provider_enabled(accounts, "soundcloud");
             let mut grace_deadline: Option<tokio::time::Instant> = None;
 
             while !set.is_empty() {
@@ -664,7 +664,6 @@ where
                         Ok(Some(item)) => Some(item),
                         Ok(None) => None,
                         Err(_) => {
-                            // Grace window elapsed after YouTube Music arrived — drop stragglers
                             set.abort_all();
                             break;
                         }
@@ -681,14 +680,39 @@ where
                         "youtube" => {
                             yt = tracks;
                             if !yt.is_empty() && !set.is_empty() {
+                                let strong_yt = yt
+                                    .iter()
+                                    .filter(|t| youtube::query_relevance_score(trimmed, t) >= 60)
+                                    .count();
+                                let grace_ms = if strong_yt >= 2 && sc_done {
+                                    450
+                                } else {
+                                    1400
+                                };
                                 grace_deadline = Some(
-                                    tokio::time::Instant::now() + Duration::from_millis(350),
+                                    tokio::time::Instant::now() + Duration::from_millis(grace_ms),
                                 );
                             }
                             yt.len()
                         }
                         "soundcloud" => {
+                            sc_done = true;
                             sc = filter_non_yt(tracks);
+                            if !yt.is_empty() && !set.is_empty() {
+                                let strong_any = yt
+                                    .iter()
+                                    .chain(sc.iter())
+                                    .filter(|t| youtube::query_relevance_score(trimmed, t) >= 60)
+                                    .count();
+                                if strong_any >= 2 {
+                                    let tight = tokio::time::Instant::now()
+                                        + Duration::from_millis(350);
+                                    grace_deadline = Some(match grace_deadline {
+                                        Some(existing) => existing.min(tight),
+                                        None => tight,
+                                    });
+                                }
+                            }
                             sc.len()
                         }
                         "jiosaavn" => {
@@ -712,17 +736,18 @@ where
 
                     // Stream progressive hits to the UI whenever a provider lands non-empty tracks
                     if added_count > 0 && !set.is_empty() {
-                        if grace_deadline.is_none() && (kind == "youtube" || added_count >= 6) {
+                        if grace_deadline.is_none() && added_count >= 6 {
+                            let grace_ms = if sc_done { 500 } else { 1400 };
                             grace_deadline = Some(
-                                tokio::time::Instant::now() + Duration::from_millis(450),
+                                tokio::time::Instant::now() + Duration::from_millis(grace_ms),
                             );
                         }
-                        on_partial(merge_search_buckets(&yt, &sc, &js, &au, &dz, &jm));
+                        on_partial(merge_search_buckets(trimmed, &yt, &sc, &js, &au, &dz, &jm));
                     }
                 }
             }
 
-            let out = merge_search_buckets(&yt, &sc, &js, &au, &dz, &jm);
+            let out = merge_search_buckets(trimmed, &yt, &sc, &js, &au, &dz, &jm);
             if out.is_empty() {
                 Err(
                     "No tracks returned by any enabled provider. Check Sources & Accounts or your connection."
@@ -753,16 +778,23 @@ pub async fn import_playlist_url(
     if spotify::parse_spotify_url(trimmed).is_some() {
         return spotify::import_spotify_url(client, trimmed, accounts).await;
     }
-    if trimmed.contains("soundcloud.com/") {
+    if trimmed.to_ascii_lowercase().contains("soundcloud.com/") {
         return soundcloud::import_playlist_url(client, trimmed, accounts).await;
     }
     if deezer::parse_deezer_url(trimmed).is_some() {
         return deezer::import_deezer_url(client, trimmed).await;
     }
-    if youtube::extract_playlist_id(trimmed).is_some() {
-        return youtube::import_playlist(client, trimmed, 120).await;
+    let yt_vid = youtube::extract_video_id(trimmed);
+    if let Some(list_id) = youtube::extract_playlist_id(trimmed) {
+        if !(youtube::is_dynamic_radio_playlist(&list_id) && yt_vid.is_some()) {
+            match youtube::import_playlist(client, trimmed, 120).await {
+                Ok(pl) => return Ok(pl),
+                Err(_) if yt_vid.is_some() => {}
+                Err(e) => return Err(e),
+            }
+        }
     }
-    if let Some(vid) = youtube::extract_video_id(trimmed) {
+    if let Some(vid) = yt_vid {
         let track = youtube::fetch_single_video_meta(client, &vid).await?;
         return Ok(ImportedPlaylist {
             name: track.title.clone(),
@@ -818,7 +850,8 @@ async fn resolve_direct(
 }
 
 fn build_search_query(track: &Track) -> String {
-    let artist = track.artist.trim();
+    let artist_clean = crate::lyrics::strip_artist_channel_suffix(&track.artist);
+    let artist = artist_clean.trim();
     let include_artist = !artist.is_empty()
         && !artist.eq_ignore_ascii_case("unknown artist")
         && !artist.eq_ignore_ascii_case("unknown")
@@ -896,7 +929,26 @@ async fn resolve_via_provider_inner(
     let primary_artist_owned = crate::lyrics::primary_artist_name(&track.artist).to_lowercase();
     let primary_artist = primary_artist_owned.trim();
 
-    match provider_id {
+    let prov_norm = provider_id.trim().to_ascii_lowercase();
+    match prov_norm.as_str() {
+        "youtube_embed" => {
+            if track.provider == ProviderKind::Youtube {
+                return youtube::resolve_embed_fallback(client, &track.source_id).await;
+            }
+            if let Ok(cands) = youtube::search_songs(client, &query, 5).await {
+                let ranked = rank_matching_candidates(
+                    cands,
+                    &t_low,
+                    primary_artist,
+                    track.duration_ms,
+                    None,
+                );
+                if let Some(best) = ranked.into_iter().next() {
+                    return youtube::resolve_embed_fallback(client, &best.source_id).await;
+                }
+            }
+            Err("No embeddable YouTube video matched".into())
+        }
         "youtube" => {
             let mut tried_ids = HashSet::new();
             if track.provider == ProviderKind::Youtube {
@@ -1138,7 +1190,7 @@ async fn resolve_via_provider(
     generation: Option<u64>,
     max_budget: Duration,
 ) -> Result<ResolvedStream, String> {
-    let provider_budget = match provider_id {
+    let provider_budget = match provider_id.trim().to_ascii_lowercase().as_str() {
         "youtube" => YT_PROVIDER_BUDGET,
         "soundcloud" => SC_PROVIDER_BUDGET,
         _ => OTHER_PROVIDER_BUDGET,
@@ -1470,6 +1522,35 @@ async fn resolve_track_stream_uncached(
         }
     }
 
+    // Final fallback for YouTube-exclusive tracks (indie game OSTs, UTAU/Vocaloid originals, fan songs)
+    // when no direct audio provider matched or passed full-stream verification.
+    if is_provider_enabled(accounts, "youtube") && !is_superseded(generation) {
+        let embed_vid = if track.provider == ProviderKind::Youtube {
+            Some(track.source_id.clone())
+        } else {
+            let query = build_search_query(track);
+            let t_low = track.title.to_lowercase();
+            let pa_owned = crate::lyrics::primary_artist_name(&track.artist).to_lowercase();
+            let pa = pa_owned.trim();
+            if let Ok(Ok(cands)) =
+                tokio::time::timeout(Duration::from_secs(8), youtube::search_songs(client, &query, 5)).await
+            {
+                rank_matching_candidates(cands, &t_low, pa, track.duration_ms, None)
+                    .into_iter()
+                    .next()
+                    .map(|c| c.source_id)
+            } else {
+                None
+            }
+        };
+        if let Some(vid) = embed_vid {
+            if let Ok(embed_stream) = youtube::resolve_embed_fallback(client, &vid).await {
+                insert_stream_cache(cache, cache_key.to_string(), embed_stream.clone(), now).await;
+                return Ok(embed_stream);
+            }
+        }
+    }
+
     Err(format!(
         "No playable stream found for \"{}\" ({}). Open Sources & Accounts to link SoundCloud or try an alternate source.",
         track.title,
@@ -1556,8 +1637,8 @@ pub async fn find_alternate_sources(
     all.extend(au);
 
     let t_low = track.title.to_lowercase();
-    let a_low = track.artist.to_lowercase();
-    let primary_artist = a_low.split(',').next().unwrap_or("").trim();
+    let pa_owned = crate::lyrics::primary_artist_name(&track.artist).to_lowercase();
+    let primary_artist = pa_owned.trim();
     let mut seen = HashSet::new();
     let mut ranked: Vec<(i32, Track)> = all
         .into_iter()

@@ -176,7 +176,7 @@ test("zero-knowledge sync lifecycle: register, anti-enumeration, login, 304 ETag
   }
 });
 
-test("rate limiting and 2 MiB payload cap hold cleanly", async () => {
+test("rate limiting, chunked body cap, and delete rate limit hold cleanly", async () => {
   const handle = createSyncHandler({ storage: new MemorySyncStorage(), pepper: "test-pep" });
   const big = "A".repeat(2 * 1024 * 1024 + 512);
   const res = await handle(
@@ -187,4 +187,39 @@ test("rate limiting and 2 MiB payload cap hold cleanly", async () => {
     }),
   );
   assert.equal(res.status, 413);
+
+  // Chunked stream without Content-Length must also cap at 2 MiB with 413
+  const chunk = new Uint8Array(512 * 1024).fill(65);
+  const stream = new ReadableStream({
+    start(controller) {
+      for (let i = 0; i < 5; i++) controller.enqueue(chunk);
+      controller.close();
+    },
+  });
+  const streamedRes = await handle(
+    new Request("https://sync.example/v1/auth/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: stream,
+      duplex: "half",
+    }),
+  );
+  assert.equal(streamedRes.status, 413);
+
+  // DELETE /v1/account enforces rate limit after 5 attempts per IP
+  let lastStatus = 0;
+  for (let i = 0; i < 6; i++) {
+    const delRes = await handle(
+      new Request("https://sync.example/v1/account", {
+        method: "DELETE",
+        headers: {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "198.51.100.42",
+        },
+        body: JSON.stringify({ authSecretB64: "invalid" }),
+      }),
+    );
+    lastStatus = delRes.status;
+  }
+  assert.equal(lastStatus, 429);
 });

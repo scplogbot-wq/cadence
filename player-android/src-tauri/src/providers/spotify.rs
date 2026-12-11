@@ -155,6 +155,51 @@ async fn import_via_api_token(
                 }
             }
         }
+        let mut next_page = body
+            .pointer("/tracks/next")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let mut page_count = 0usize;
+        while let Some(next_url) = next_page.take() {
+            if page_count >= 5 || tracks.len() >= 300 {
+                break;
+            }
+            if !next_url.starts_with("https://api.spotify.com/") {
+                break;
+            }
+            page_count += 1;
+            let Ok(page_resp) = client
+                .get(&next_url)
+                .timeout(std::time::Duration::from_secs(14))
+                .header("Authorization", &bearer)
+                .header("User-Agent", UA_WEB)
+                .send()
+                .await
+            else {
+                break;
+            };
+            if !page_resp.status().is_success() {
+                break;
+            }
+            let Ok(page_body) = page_resp.json::<Value>().await else {
+                break;
+            };
+            if let Some(items) = page_body.get("items").and_then(|v| v.as_array()) {
+                for tr in items {
+                    let idx = tracks.len();
+                    if let Some(mut t) = parse_api_track(tr, &art, idx) {
+                        if t.album.is_empty() {
+                            t.album = name.clone();
+                        }
+                        tracks.push(t);
+                    }
+                }
+            }
+            next_page = page_body
+                .get("next")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+        }
         if !tracks.is_empty() {
             return Ok(ImportedPlaylist {
                 name,

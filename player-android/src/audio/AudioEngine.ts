@@ -77,6 +77,14 @@ export class AudioEngine {
   private _pendingFadeIn = false;
   private _abortPendingHls: (() => void) | null = null;
   private _abortPendingPlay: (() => void) | null = null;
+  private _abortPendingEmbed: (() => void) | null = null;
+  private embedFrame: HTMLIFrameElement | null = null;
+  private embedOrigin = "";
+  private embedActive = false;
+  private embedPlaying = false;
+  private embedCurrentTime = 0;
+  private embedDuration = 0;
+  private embedMsgHandler: ((ev: MessageEvent) => void) | null = null;
 
   private listeners = new Set<() => void>();
   private timeListeners = new Set<() => void>();
@@ -155,7 +163,7 @@ export class AudioEngine {
       this.applyPlaybackRateToElement();
     }, { signal });
     el.addEventListener("pause", () => {
-      if (this._switching) return;
+      if (this._switching || !this._hasActiveSrc) return;
       if (!this._buffering) {
         this.scheduleIdleSuspend();
       }
@@ -207,7 +215,9 @@ export class AudioEngine {
       const msg =
         errCode === 4
           ? "Audio format unsupported or stream expired"
-          : "Stream interrupted while buffering";
+          : errCode === 3
+            ? "Audio decode error on this stream"
+            : "Stream interrupted while buffering";
       this._error = msg;
       this.notify();
       this.errorHandlers.forEach((fn) => fn(msg));
@@ -310,6 +320,41 @@ export class AudioEngine {
       this._abortPendingPlay = null;
       abort();
     }
+    if (this._abortPendingEmbed) {
+      const abort = this._abortPendingEmbed;
+      this._abortPendingEmbed = null;
+      abort();
+    }
+  }
+
+  private destroyEmbed(): void {
+    if (this.embedMsgHandler) {
+      window.removeEventListener("message", this.embedMsgHandler);
+      this.embedMsgHandler = null;
+    }
+    if (this.embedFrame) {
+      try {
+        this.embedFrame.remove();
+      } catch {
+        // Ignore
+      }
+      this.embedFrame = null;
+    }
+    this.embedOrigin = "";
+    this.embedActive = false;
+    this.embedPlaying = false;
+    this.embedCurrentTime = 0;
+    this.embedDuration = 0;
+  }
+
+  private postEmbed(msg: Record<string, unknown>): void {
+    const win = this.embedFrame?.contentWindow;
+    if (!win || !this.embedActive) return;
+    try {
+      win.postMessage(msg, this.embedOrigin || "*");
+    } catch {
+      // Ignore cross-origin postMessage failures during iframe teardown
+    }
   }
 
   abortActiveLoad(keepService = false): void {
@@ -327,6 +372,7 @@ export class AudioEngine {
   }
 
   private ensureGraph(): void {
+    if (this.embedActive) return;
     this.cancelIdleSuspend();
     if (this.ctx && this.ctx.state === "closed") {
       this.ctx = null;
@@ -601,6 +647,10 @@ export class AudioEngine {
   setDuckFactor(factor: number): void {
     this.duckFactor = Math.max(0.1, Math.min(1, factor));
     const target = this.effectiveVolume();
+    if (this.embedActive) {
+      this.postEmbed({ action: "volume", volume: Math.round(target * 100) });
+      return;
+    }
     if (this.gainNode && this.ctx) {
       this.audio.volume = 1.0;
       const now = this.ctx.currentTime;
@@ -697,8 +747,11 @@ export class AudioEngine {
 
   private pushNativePlayback(playing: boolean): void {
     if (!this._meta.title) return;
-    const dur = Number.isFinite(this.audio.duration) && this.audio.duration > 0 ? this.audio.duration : 0;
-    const pos = Number.isFinite(this.audio.currentTime) && this.audio.currentTime > 0 ? this.audio.currentTime : 0;
+    const rawDur = this.embedActive ? this.embedDuration : this.audio.duration;
+    const rawPos = this.embedActive ? this.embedCurrentTime : this.audio.currentTime;
+    const dur = Number.isFinite(rawDur) && rawDur > 0 ? rawDur : 0;
+    const pos = Number.isFinite(rawPos) && rawPos > 0 ? rawPos : 0;
+    const rate = this.embedActive ? this.playbackRate : this.audio.playbackRate || this.playbackRate || 1;
     syncNativePlayback({
       title: this._meta.title,
       artist: this._meta.artist,
@@ -707,6 +760,7 @@ export class AudioEngine {
       playing,
       positionMs: pos * 1000,
       durationMs: dur * 1000,
+      playbackRate: rate,
     });
   }
 
@@ -727,7 +781,8 @@ export class AudioEngine {
   private syncPositionState(force = false): void {
     const now = performance.now();
     if (!force && now - this._lastPosSyncMs < 10_000) return;
-    const dur = this.audio.duration;
+    const dur = this.embedActive ? this.embedDuration : this.audio.duration;
+    const pos = this.embedActive ? this.embedCurrentTime : this.audio.currentTime;
     if (!Number.isFinite(dur) || dur <= 0) return;
     this._lastPosSyncMs = now;
     if (force && this._meta.title && this._hasActiveSrc) {
@@ -737,8 +792,8 @@ export class AudioEngine {
     try {
       navigator.mediaSession.setPositionState({
         duration: dur,
-        playbackRate: this.audio.playbackRate || 1,
-        position: Math.min(this.audio.currentTime || 0, dur),
+        playbackRate: this.embedActive ? this.playbackRate : this.audio.playbackRate || 1,
+        position: Math.min(pos || 0, dur),
       });
     } catch {
       // Optional
@@ -750,41 +805,45 @@ export class AudioEngine {
   }
 
   isPlaying(): boolean {
-    return !this.audio.paused && !this.audio.ended && this._hasActiveSrc;
+    if (!this._hasActiveSrc) return false;
+    if (this.embedActive) return this.embedPlaying;
+    return !this.audio.paused && !this.audio.ended;
   }
 
   getCurrentTime(): number {
+    if (this.embedActive) return this.embedCurrentTime || 0;
     return this.audio.currentTime || 0;
   }
 
   getDuration(): number {
-    const d = this.audio.duration;
+    const d = this.embedActive ? this.embedDuration : this.audio.duration;
     return Number.isFinite(d) && d > 0 ? d : 0;
   }
 
   /**
-   * Starts playback of either a progressive stream (MP4/AAC/MP3/WebM/Live Radio)
-   * or an HLS playlist (SoundCloud .m3u8) via lazily loaded hls.js.
+   * Starts playback of a progressive stream, an HLS playlist (via lazily loaded hls.js),
+   * or a loopback YouTube IFrame Embed stream (isEmbed = true).
    */
-  async playStream(streamUrl: string, isHls = false, seekToSec = 0): Promise<void> {
+  async playStream(streamUrl: string, isHls = false, seekToSec = 0, isEmbed = false): Promise<void> {
     const seq = ++this._playSeq;
     this._switching = true;
     this._loadingStream = true;
     const hadHls = this.hls !== null;
     this.abortPendingPlay();
     this.destroyHls();
+    this.destroyEmbed();
     this.audio.pause();
     this.cancelIdleSuspend();
-    if (this.needsWebAudioGraph()) {
+    if (!isEmbed && this.needsWebAudioGraph()) {
       this.ensureGraph();
     } else {
       this.releaseGraph();
       this.audio.volume = this.effectiveVolume();
       this.audio.muted = this.muted;
     }
-    this._pendingFadeIn = this.crossfadeSec > 0;
+    this._pendingFadeIn = !isEmbed && this.crossfadeSec > 0;
     // Skip redundant synchronous load() reset before progressive src swap to cut pipeline teardown stutter
-    if (isHls || hadHls) {
+    if (isHls || hadHls || isEmbed) {
       this.audio.removeAttribute("src");
       this.audio.load();
     }
@@ -795,6 +854,164 @@ export class AudioEngine {
     this._error = null;
     this.notify();
     this.notifyTime();
+
+    if (isEmbed) {
+      try {
+        if (typeof document === "undefined") {
+          throw new Error("Embed playback unavailable in headless context");
+        }
+        let targetOrigin = "*";
+        try {
+          targetOrigin = new URL(streamUrl).origin;
+        } catch {
+          targetOrigin = "*";
+        }
+        this.embedOrigin = targetOrigin;
+        this.embedActive = true;
+        this.embedPlaying = false;
+        this.embedCurrentTime = seekToSec > 0 ? seekToSec : 0;
+        this.embedDuration = 0;
+        this._switching = false;
+
+        await new Promise<void>((resolve, reject) => {
+          let settled = false;
+          let watchdog: number | null = null;
+          const clearWatchdog = () => {
+            if (watchdog !== null) {
+              window.clearTimeout(watchdog);
+              watchdog = null;
+            }
+          };
+          const finishOk = () => {
+            if (settled) return;
+            settled = true;
+            clearWatchdog();
+            if (this._abortPendingEmbed === finishOk) this._abortPendingEmbed = null;
+            resolve();
+          };
+          const finishErr = (msg: string) => {
+            if (settled) return;
+            settled = true;
+            clearWatchdog();
+            if (this._abortPendingEmbed === finishOk) this._abortPendingEmbed = null;
+            this.destroyEmbed();
+            this._hasActiveSrc = false;
+            this._buffering = false;
+            this._error = msg;
+            this.notify();
+            reject(new Error(msg));
+          };
+          this._abortPendingEmbed = finishOk;
+
+          watchdog = window.setTimeout(() => {
+            if (seq !== this._playSeq) {
+              finishOk();
+              return;
+            }
+            finishErr(`YouTube embed timed out after ${Math.round(PLAY_START_TIMEOUT_MS / 1000)}s`);
+          }, PLAY_START_TIMEOUT_MS);
+
+          const onMessage = (ev: MessageEvent) => {
+            if (seq !== this._playSeq || !this.embedActive) return;
+            if (this.embedOrigin !== "*" && ev.origin !== this.embedOrigin) return;
+            const data = ev.data as {
+              source?: string;
+              kind?: string;
+              currentTime?: number;
+              duration?: number;
+              playing?: boolean;
+              buffering?: boolean;
+              code?: number;
+            } | null;
+            if (!data || data.source !== "cadence-yt-embed") return;
+
+            if (typeof data.duration === "number" && Number.isFinite(data.duration) && data.duration > 0) {
+              this.embedDuration = data.duration;
+            }
+            if (typeof data.currentTime === "number" && Number.isFinite(data.currentTime) && data.currentTime >= 0) {
+              this.embedCurrentTime = data.currentTime;
+            }
+
+            if (data.kind === "ready") {
+              this.postEmbed({ action: "volume", volume: Math.round(this.effectiveVolume() * 100) });
+              this.postEmbed({ action: "mute", muted: this.muted });
+              if (Math.abs(this.playbackRate - 1) > 0.01) {
+                this.postEmbed({ action: "rate", rate: this.playbackRate });
+              }
+              if (seekToSec > 1 && Number.isFinite(seekToSec)) {
+                this.postEmbed({ action: "seek", seconds: seekToSec });
+              }
+              this.postEmbed({ action: "play" });
+              this._buffering = false;
+              this.embedPlaying = true;
+              this.updatePlaybackState("playing");
+              this.syncPositionState(true);
+              this.notify();
+              this.notifyTime();
+              finishOk();
+            } else if (data.kind === "state") {
+              this.embedPlaying = Boolean(data.playing);
+              this._buffering = Boolean(data.buffering);
+              if (this.embedPlaying) {
+                this._error = null;
+                this.updatePlaybackState("playing");
+                finishOk();
+              } else if (!this._buffering) {
+                this.updatePlaybackState("paused");
+              }
+              this.syncPositionState(true);
+              this.notify();
+              this.notifyTime();
+            } else if (data.kind === "time") {
+              this.syncPositionState(false);
+              this.notifyTime();
+            } else if (data.kind === "ended") {
+              this.embedPlaying = false;
+              this._buffering = false;
+              this.updatePlaybackState("paused");
+              this.notify();
+              this.notifyTime();
+              this.endedHandlers.forEach((fn) => fn());
+            } else if (data.kind === "error") {
+              const code = typeof data.code === "number" ? data.code : -1;
+              const msg =
+                code === 101 || code === 150 || code === 153
+                  ? "YouTube embed blocked by video owner"
+                  : `YouTube embed error (${code})`;
+              if (!settled) {
+                finishErr(msg);
+              } else {
+                this.destroyEmbed();
+                this._hasActiveSrc = false;
+                this._buffering = false;
+                this._error = msg;
+                this.notify();
+                this.errorHandlers.forEach((fn) => fn(msg));
+              }
+            }
+          };
+
+          this.embedMsgHandler = onMessage;
+          window.addEventListener("message", onMessage);
+
+          const iframe = document.createElement("iframe");
+          iframe.src = streamUrl;
+          iframe.allow = "autoplay; encrypted-media";
+          iframe.referrerPolicy = "strict-origin-when-cross-origin";
+          iframe.setAttribute("aria-hidden", "true");
+          iframe.tabIndex = -1;
+          iframe.style.cssText =
+            "position:fixed;width:1px;height:1px;opacity:0;pointer-events:none;left:-9999px;top:-9999px;border:0;";
+          this.embedFrame = iframe;
+          document.body.appendChild(iframe);
+        });
+      } finally {
+        if (seq === this._playSeq) {
+          this._loadingStream = false;
+        }
+      }
+      return;
+    }
 
     const applyInitialSeek = () => {
       if (seekToSec > 1 && Number.isFinite(seekToSec)) {
@@ -891,10 +1108,13 @@ export class AudioEngine {
               return;
             }
             if (this._abortPendingHls === finishOk) this._abortPendingHls = null;
+            this._switching = true;
+            this._hasActiveSrc = false;
             this.destroyHls();
             this.audio.pause();
             this.audio.removeAttribute("src");
             this.audio.load();
+            this._switching = false;
             finishErr(`HLS playback timed out after ${Math.round(PLAY_START_TIMEOUT_MS / 1000)}s`);
           }, PLAY_START_TIMEOUT_MS);
 
@@ -975,9 +1195,6 @@ export class AudioEngine {
 
     if (seq !== this._playSeq) return;
     this.audio.src = streamUrl;
-    if (this.audio.readyState > 0) {
-      this.audio.currentTime = 0;
-    }
     this.applyPlaybackRateToElement();
     this._switching = false;
     try {
@@ -1019,9 +1236,12 @@ export class AudioEngine {
             ok();
             return;
           }
+          this._switching = true;
+          this._hasActiveSrc = false;
           this.audio.pause();
           this.audio.removeAttribute("src");
           this.audio.load();
+          this._switching = false;
           fail(new Error(`Stream playback timed out after ${Math.round(PLAY_START_TIMEOUT_MS / 1000)}s`));
         }, PLAY_START_TIMEOUT_MS);
 
@@ -1055,6 +1275,13 @@ export class AudioEngine {
   }
 
   async resume(): Promise<boolean> {
+    if (this.embedActive && this._hasActiveSrc) {
+      this.postEmbed({ action: "play" });
+      this.embedPlaying = true;
+      this.updatePlaybackState("playing");
+      this.notify();
+      return true;
+    }
     if (this.needsWebAudioGraph()) {
       this.ensureGraph();
     }
@@ -1077,6 +1304,13 @@ export class AudioEngine {
   }
 
   pause(): void {
+    if (this.embedActive) {
+      this.postEmbed({ action: "pause" });
+      this.embedPlaying = false;
+      this.updatePlaybackState("paused");
+      this.notify();
+      return;
+    }
     this.audio.pause();
   }
 
@@ -1088,6 +1322,7 @@ export class AudioEngine {
     this._hasActiveSrc = false;
     this.abortPendingPlay();
     this.destroyHls();
+    this.destroyEmbed();
     this.audio.pause();
     this.audio.removeAttribute("src");
     this.audio.load();
@@ -1103,6 +1338,15 @@ export class AudioEngine {
   }
 
   seek(seconds: number): void {
+    if (this.embedActive) {
+      const dur = this.embedDuration;
+      const clamped = Number.isFinite(dur) && dur > 0 ? Math.max(0, Math.min(seconds, dur)) : Math.max(0, seconds);
+      this.embedCurrentTime = clamped;
+      this.postEmbed({ action: "seek", seconds: clamped });
+      this.syncPositionState(true);
+      this.notifyTime();
+      return;
+    }
     const dur = this.audio.duration;
     if (!Number.isFinite(dur) || dur <= 0) return;
     this.audio.currentTime = Math.max(0, Math.min(seconds, dur));
@@ -1114,6 +1358,11 @@ export class AudioEngine {
     this.volume = Math.max(0, Math.min(1, nextVolume));
     this.muted = muted;
     const target = this.effectiveVolume();
+    if (this.embedActive) {
+      this.postEmbed({ action: "volume", volume: Math.round(target * 100) });
+      this.postEmbed({ action: "mute", muted });
+      return;
+    }
     if (this.gainNode && this.ctx) {
       this.audio.volume = 1.0;
       this.audio.muted = false;
@@ -1129,6 +1378,10 @@ export class AudioEngine {
   setSleepFadeFactor(factor: number): void {
     this.sleepFadeFactor = Math.max(0, Math.min(1, factor));
     const target = this.effectiveVolume();
+    if (this.embedActive) {
+      this.postEmbed({ action: "volume", volume: Math.round(target * 100) });
+      return;
+    }
     if (this.gainNode && this.ctx) {
       this.audio.volume = 1.0;
       const now = this.ctx.currentTime;
@@ -1234,6 +1487,9 @@ export class AudioEngine {
     }
     if (typeof opts.playbackRate === "number") {
       this.playbackRate = Math.max(0.65, Math.min(1.5, opts.playbackRate));
+      if (this.embedActive) {
+        this.postEmbed({ action: "rate", rate: this.playbackRate });
+      }
       this.applyPlaybackRateToElement();
       this.syncPositionState(true);
     }
@@ -1247,11 +1503,12 @@ export class AudioEngine {
   }
 
   getSnapshot(): AudioStateSnapshot {
-    const dur = Number.isFinite(this.audio.duration) ? this.audio.duration : 0;
+    const rawDur = this.embedActive ? this.embedDuration : this.audio.duration;
+    const dur = Number.isFinite(rawDur) ? rawDur : 0;
     return {
-      playing: !this.audio.paused && !this.audio.ended && this._hasActiveSrc,
+      playing: this.isPlaying(),
       buffering: this._buffering,
-      currentTime: this.audio.currentTime || 0,
+      currentTime: this.getCurrentTime(),
       duration: dur,
       error: this._error,
     };

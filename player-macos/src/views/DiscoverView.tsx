@@ -1,5 +1,5 @@
 import { memo, useMemo, useState } from "react";
-import { Disc3, Play, Radio, RefreshCw, Sparkles, X } from "lucide-react";
+import { Clock, Disc3, Play, Radio, RefreshCw, Sparkles, X } from "lucide-react";
 import { FeedShelf, ProviderKind, Track } from "../api/bridge";
 import { ArtworkImg } from "../components/ArtworkImg";
 import { TrackList } from "../components/TrackList";
@@ -24,6 +24,8 @@ interface DiscoverViewProps {
   isPlaying: boolean;
   favoriteIds: Set<string>;
   proxyBase: string;
+  recentSearches?: string[];
+  onClearRecentSearches?: () => void;
   feedTab?: DiscoverFeedTab;
   onSelectFeedTab?: (tab: DiscoverFeedTab) => void;
   onQuickSearch: (query: string, provider?: ProviderKind | "all") => void;
@@ -64,6 +66,8 @@ export const DiscoverView = memo(function DiscoverView({
   isPlaying,
   favoriteIds,
   proxyBase,
+  recentSearches = [],
+  onClearRecentSearches,
   feedTab: controlledFeedTab,
   onSelectFeedTab,
   onQuickSearch,
@@ -131,7 +135,7 @@ export const DiscoverView = memo(function DiscoverView({
       </div>
 
       {/* YouTube Music Style Mood & Genre Pills */}
-      <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 18 }}>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: !showSearch && recentSearches.length > 0 ? 10 : 18 }}>
         {MOOD_PILLS.map((pill) => (
           <button
             key={pill.label}
@@ -145,6 +149,38 @@ export const DiscoverView = memo(function DiscoverView({
           </button>
         ))}
       </div>
+
+      {!showSearch && recentSearches.length > 0 && (
+        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 6, marginBottom: 18 }}>
+          <span style={{ fontSize: 11.5, color: "var(--ink-muted)", fontWeight: 600, marginRight: 2 }}>
+            Recent
+          </span>
+          {recentSearches.slice(0, 8).map((term) => (
+            <button
+              key={term}
+              type="button"
+              className="pill-btn pill-btn--ghost"
+              style={{ padding: "4px 10px", minHeight: 26, fontSize: 11.5 }}
+              onClick={() => onQuickSearch(term)}
+            >
+              <Clock size={11} />
+              <span>{term}</span>
+            </button>
+          ))}
+          {onClearRecentSearches && (
+            <button
+              type="button"
+              className="pill-btn pill-btn--ghost"
+              style={{ padding: "4px 8px", minHeight: 26, fontSize: 11, color: "var(--ink-muted)" }}
+              onClick={onClearRecentSearches}
+              aria-label="Clear recent searches"
+            >
+              <X size={11} />
+              <span>Clear</span>
+            </button>
+          )}
+        </div>
+      )}
 
       {showSearch && (
         <section style={{ marginBottom: 28 }}>

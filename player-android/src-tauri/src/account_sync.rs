@@ -5,8 +5,12 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    RwLock,
+};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::Mutex as AsyncMutex;
 use zeroize::Zeroizing;
 
 use crate::account_crypto::{
@@ -241,6 +245,37 @@ impl PortableProfileV1 {
             },
             tombstones: ProfileTombstones::default(),
         }
+    }
+
+    /// Builds a guest-merge profile where ONLY sections modified away from defaults get `now_ms`.
+    /// Untouched default guest sections keep timestamp `0` so they never overwrite synced remote data.
+    pub fn from_guest_merge(state: &PersistedState, now_ms: u64) -> Self {
+        let def = PersistedState::default();
+        let def_app = PortableAppearance::from_appearance(&def.appearance);
+        let cur_app = PortableAppearance::from_appearance(&state.appearance);
+        let mut prof = Self::from_persisted(state, now_ms);
+        prof.section_timestamps = SectionTimestamps {
+            theme: if state.theme_id != def.theme_id { now_ms } else { 0 },
+            shader: if !json_eq(&state.shader, &def.shader) { now_ms } else { 0 },
+            appearance: if !json_eq(&cur_app, &def_app) { now_ms } else { 0 },
+            eq: if !json_eq(&state.eq, &def.eq) { now_ms } else { 0 },
+            lyrics_chords: if !json_eq(&state.lyrics_chords, &def.lyrics_chords) { now_ms } else { 0 },
+            playback_prefs: if state.shuffle != def.shuffle || state.repeat != def.repeat {
+                now_ms
+            } else {
+                0
+            },
+            statsfm: if !state.statsfm_handle.trim().is_empty()
+                || !state.statsfm_token.trim().is_empty()
+            {
+                now_ms
+            } else {
+                0
+            },
+            accounts: if !json_eq(&state.accounts, &def.accounts) { now_ms } else { 0 },
+            recent_searches: if !state.recent_searches.is_empty() { now_ms } else { 0 },
+        };
+        prof
     }
 
     pub fn apply_to_device_state(&self, device_state: &PersistedState) -> PersistedState {
@@ -769,18 +804,28 @@ struct ActiveAccountSession {
     content_hash: String,
 }
 
+static VAULT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
 pub struct AccountManager {
     data_dir: PathBuf,
     accounts_dir: PathBuf,
     sync_server_url: RwLock<String>,
     active: RwLock<Option<ActiveAccountSession>>,
+    sync_lock: AsyncMutex<()>,
+    edit_gen: AtomicU64,
 }
 
 fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Failed creating accounts dir: {e}"))?;
     }
-    let tmp = path.with_extension("tmp");
+    let seq = VAULT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| "vault".into());
+    tmp_name.push(format!(".{seq:x}.tmp"));
+    let tmp = path.with_file_name(tmp_name);
     {
         let mut f = File::create(&tmp).map_err(|e| format!("Failed creating temp vault file: {e}"))?;
         f.write_all(bytes)
@@ -808,6 +853,8 @@ impl AccountManager {
             accounts_dir,
             sync_server_url: RwLock::new(valid_url),
             active: RwLock::new(None),
+            sync_lock: AsyncMutex::new(()),
+            edit_gen: AtomicU64::new(0),
         };
         mgr.try_restore_remembered_session();
         mgr
@@ -1058,6 +1105,7 @@ impl AccountManager {
         sess.profile = updated_profile;
         sess.content_hash = next_hash;
         sess.pending_sync = true;
+        self.edit_gen.fetch_add(1, Ordering::SeqCst);
         self.persist_session_envelope(sess)?;
         Ok(true)
     }
@@ -1258,7 +1306,7 @@ impl AccountManager {
                     }
                 }
                 if merge_guest_data {
-                    let guest_prof = PortableProfileV1::from_persisted(guest_state, now_ms);
+                    let guest_prof = PortableProfileV1::from_guest_merge(guest_state, now_ms);
                     profile = merge_portable_profiles(&guest_prof, &profile, now_ms);
                     needs_push = true;
                 }
@@ -1381,7 +1429,7 @@ impl AccountManager {
         let mut pending = env.pending_sync;
         if merge_guest_data {
             let now_ms = now_epoch_ms();
-            let guest_prof = PortableProfileV1::from_persisted(guest_state, now_ms);
+            let guest_prof = PortableProfileV1::from_guest_merge(guest_state, now_ms);
             profile = merge_portable_profiles(&guest_prof, &profile, now_ms);
             pending = true;
         }
@@ -1542,6 +1590,8 @@ impl AccountManager {
             });
         }
 
+        let _sync_guard = self.sync_lock.lock().await;
+        let start_edit_gen = self.edit_gen.load(Ordering::SeqCst);
         let snap = {
             let g = self
                 .active
@@ -1594,7 +1644,7 @@ impl AccountManager {
             };
             let code = resp.status().as_u16();
             if code == 304 {
-                self.mark_synced_clean(rev, now_iso_utc(), None);
+                self.mark_synced_clean(&username, start_edit_gen, rev, now_iso_utc(), None);
                 return Ok(SyncResult {
                     status: self.status(),
                     state: None,
@@ -1636,12 +1686,20 @@ impl AccountManager {
             let merged_hash = merged.content_hash();
             if merged_hash == remote_prof.content_hash() || merged_hash == remote_vault.content_hash {
                 // Pure pull fast-forward (zero redundant PUT)
-                let applied = merged.apply_to_device_state(current_device_state);
-                self.commit_synced_profile(remote_rev, remote_upd, merged, merged_hash, false)?;
+                let final_prof = self.commit_synced_profile(
+                    &username,
+                    start_edit_gen,
+                    remote_rev,
+                    remote_upd,
+                    merged,
+                    merged_hash,
+                    false,
+                )?;
+                let applied = final_prof.map(|p| p.apply_to_device_state(current_device_state));
                 return Ok(SyncResult {
                     status: self.status(),
-                    state: Some(applied),
-                    changed: true,
+                    state: applied.clone(),
+                    changed: applied.is_some(),
                 });
             }
             // Local had undigested delta -> proceed to CAS push
@@ -1698,16 +1756,24 @@ impl AccountManager {
                         .and_then(|v| v.as_str())
                         .map(str::to_string)
                         .unwrap_or_else(now_iso_utc);
+                    let final_prof = self.commit_synced_profile(
+                        &username,
+                        start_edit_gen,
+                        final_rev,
+                        upd,
+                        local_prof,
+                        local_hash,
+                        false,
+                    )?;
                     let applied = if merged_from_remote {
-                        Some(local_prof.apply_to_device_state(current_device_state))
+                        final_prof.map(|p| p.apply_to_device_state(current_device_state))
                     } else {
                         None
                     };
-                    self.commit_synced_profile(final_rev, upd, local_prof, local_hash, false)?;
                     return Ok(SyncResult {
                         status: self.status(),
-                        state: applied,
-                        changed: merged_from_remote,
+                        state: applied.clone(),
+                        changed: merged_from_remote && applied.is_some(),
                     });
                 }
                 if code == 409 {
@@ -1763,12 +1829,24 @@ impl AccountManager {
         }
     }
 
-    fn mark_synced_clean(&self, revision: u64, synced_at: String, err: Option<String>) {
+    fn mark_synced_clean(
+        &self,
+        expected_username: &str,
+        start_edit_gen: u64,
+        revision: u64,
+        synced_at: String,
+        err: Option<String>,
+    ) {
         if let Ok(mut g) = self.active.write() {
             if let Some(s) = g.as_mut() {
+                if s.username != expected_username {
+                    return;
+                }
                 s.revision = revision;
                 s.last_synced_at = Some(synced_at);
-                s.pending_sync = false;
+                if self.edit_gen.load(Ordering::SeqCst) == start_edit_gen {
+                    s.pending_sync = false;
+                }
                 s.last_sync_error = err;
             }
         }
@@ -1776,26 +1854,42 @@ impl AccountManager {
 
     fn commit_synced_profile(
         &self,
+        expected_username: &str,
+        start_edit_gen: u64,
         revision: u64,
         updated_at: String,
         profile: PortableProfileV1,
         content_hash: String,
         pending_sync: bool,
-    ) -> Result<(), String> {
+    ) -> Result<Option<PortableProfileV1>, String> {
         let mut g = self
             .active
             .write()
             .map_err(|_| "Account lock poisoned".to_string())?;
-        if let Some(s) = g.as_mut() {
-            s.revision = revision;
-            s.last_synced_at = Some(updated_at);
-            s.pending_sync = pending_sync;
-            s.last_sync_error = None;
-            s.profile = profile;
-            s.content_hash = content_hash;
-            self.persist_session_envelope(s)?;
+        let Some(s) = g.as_mut() else {
+            return Ok(None);
+        };
+        if s.username != expected_username {
+            return Ok(None);
         }
-        Ok(())
+        s.revision = revision;
+        s.last_synced_at = Some(updated_at);
+        s.last_sync_error = None;
+        if self.edit_gen.load(Ordering::SeqCst) != start_edit_gen {
+            // Preserve local edits made while network sync was in flight via CRDT merge
+            let merged = merge_portable_profiles(&s.profile, &profile, now_epoch_ms());
+            let merged_hash = merged.content_hash();
+            s.pending_sync = merged_hash != content_hash || pending_sync;
+            s.profile = merged.clone();
+            s.content_hash = merged_hash;
+            self.persist_session_envelope(s)?;
+            return Ok(Some(merged));
+        }
+        s.pending_sync = pending_sync;
+        s.profile = profile.clone();
+        s.content_hash = content_hash;
+        self.persist_session_envelope(s)?;
+        Ok(Some(profile))
     }
 
     pub async fn sign_out(

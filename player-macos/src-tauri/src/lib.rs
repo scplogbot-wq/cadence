@@ -46,7 +46,7 @@ use crate::store::Store;
 use crate::stream_proxy::StreamProxyHandle;
 
 #[cfg(target_os = "windows")]
-const WEBVIEW_ARGS_LEAN_GPU: &str = r#"--enable-features=NetworkServiceInProcess --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,msEdgeSmartScreen,msEdgeShoppingAssistant,msEdgeCollections,msEdgeWorkspaces,msEdgeSidebarV2,msEdgeDiscover,msEdgeMiniMenu,InterestFeedContentSuggestions,PasswordManager,Translate,MediaRouter,OptimizationHints,AutofillServerCommunication,BackForwardCache,Prerender2,SpareRendererForSitePerProcess,OptimizationGuideModelDownloading,OptimizationGuideOnDeviceModel,AudioServiceOutOfProcess,MetricsReporting,WebRtcHideLocalIpsWithMdns,Spellcheck,CanvasOopRasterization --disable-breakpad --disable-crash-reporter --disable-site-isolation-trials --renderer-process-limit=1 --disable-gpu-shader-disk-cache --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-extensions --disable-speech-api --disable-notifications --disable-logging --no-pings --disable-default-apps --disable-spell-checking --disable-client-side-phishing-detection --disable-metrics --disable-metrics-reporting --disable-hang-monitor --disk-cache-size=4194304 --media-cache-size=16777216 --js-flags="--max-old-space-size=96 --max-semi-space-size=2 --optimize-for-size --memory-reducer""#;
+const WEBVIEW_ARGS_LEAN_GPU: &str = r#"--enable-features=NetworkServiceInProcess --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,msEdgeSmartScreen,msEdgeShoppingAssistant,msEdgeCollections,msEdgeWorkspaces,msEdgeSidebarV2,msEdgeDiscover,msEdgeMiniMenu,InterestFeedContentSuggestions,PasswordManager,Translate,MediaRouter,OptimizationHints,AutofillServerCommunication,BackForwardCache,Prerender2,SpareRendererForSitePerProcess,OptimizationGuideModelDownloading,OptimizationGuideOnDeviceModel,AudioServiceOutOfProcess,MetricsReporting,WebRtcHideLocalIpsWithMdns,Spellcheck,CanvasOopRasterization --disable-breakpad --disable-crash-reporter --disable-site-isolation-trials --renderer-process-limit=1 --disable-gpu-shader-disk-cache --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-extensions --disable-speech-api --disable-notifications --disable-logging --no-pings --disable-default-apps --disable-spell-checking --disable-client-side-phishing-detection --disable-metrics --disable-metrics-reporting --disable-hang-monitor --disk-cache-size=4194304 --media-cache-size=67108864 --js-flags="--max-old-space-size=96 --max-semi-space-size=2 --optimize-for-size --memory-reducer""#;
 
 #[cfg(target_os = "windows")]
 fn webview_browser_args() -> String {
@@ -60,6 +60,7 @@ pub struct AppRuntime {
     pub accounts: AccountManager,
     pub cache: StreamCache,
     pub proxy: OnceCell<StreamProxyHandle>,
+    pub is_paused: AtomicBool,
 }
 
 impl AppRuntime {
@@ -76,15 +77,25 @@ impl AppRuntime {
             .build()
             .expect("API HTTP client init");
         // Dedicated proxy & media-probe client without short read_timeout so paused streams survive >20s pause
-        // and media CDN probes leave hot TLS/HTTP2 sockets ready for immediate <audio> streaming.
-        let stream_client = Client::builder()
+        // and media CDN probes leave hot TLS sockets ready for immediate <audio> streaming.
+        // Force HTTP/1.1 on Windows to eliminate SChannel HTTP/2 mid-stream RST_STREAM drops.
+        let mut stream_builder = Client::builder()
             .connect_timeout(std::time::Duration::from_secs(20))
             .tcp_nodelay(true)
             .tcp_keepalive(std::time::Duration::from_secs(30))
-            .http2_keep_alive_interval(Some(std::time::Duration::from_secs(20)))
-            .http2_keep_alive_while_idle(true)
             .pool_max_idle_per_host(6)
-            .pool_idle_timeout(std::time::Duration::from_secs(120))
+            .pool_idle_timeout(std::time::Duration::from_secs(120));
+        #[cfg(target_os = "windows")]
+        {
+            stream_builder = stream_builder.http1_only();
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            stream_builder = stream_builder
+                .http2_keep_alive_interval(Some(std::time::Duration::from_secs(20)))
+                .http2_keep_alive_while_idle(true);
+        }
+        let stream_client = stream_builder
             .build()
             .expect("Stream HTTP client init");
         let store = Store::open();
@@ -100,6 +111,7 @@ impl AppRuntime {
             accounts,
             cache: new_stream_cache(),
             proxy: OnceCell::new(),
+            is_paused: AtomicBool::new(true),
         }
     }
 
@@ -318,6 +330,7 @@ async fn resolve_track_stream(
     if let Some(head) = warmed {
         proxy.seed_warmed_head(head).await;
     }
+    let is_embed = resolved.youtube_embed_id().is_some();
     let proxy_url = proxy.register_stream(resolved.clone()).await;
 
     Ok(PlaybackStream {
@@ -325,6 +338,7 @@ async fn resolve_track_stream(
         mime_type: resolved.mime_type,
         bitrate: resolved.bitrate,
         is_hls: resolved.is_hls,
+        is_embed,
         quality_label: resolved.quality_label,
         resolved_provider: resolved.provider,
         title: track.title,
@@ -526,7 +540,7 @@ async fn prefetch_track_stream(
         &accounts,
     )
     .await?;
-    if !resolved.is_hls {
+    if !resolved.is_hls && resolved.youtube_embed_id().is_none() {
         if let Ok(proxy) = runtime.get_proxy().await {
             if let Some(head) = resolved.warmed_head.take() {
                 proxy.seed_warmed_head(head).await;
@@ -894,7 +908,7 @@ async fn purge_runtime_caches(runtime: &Arc<AppRuntime>) {
 }
 
 #[cfg(target_os = "windows")]
-fn schedule_tray_memory_trim(app: tauri::AppHandle, _runtime: Arc<AppRuntime>) {
+fn schedule_tray_memory_trim(app: tauri::AppHandle, runtime: Arc<AppRuntime>) {
     let gen = TRIM_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(4200)).await;
@@ -908,7 +922,10 @@ fn schedule_tray_memory_trim(app: tauri::AppHandle, _runtime: Arc<AppRuntime>) {
         if !still_background {
             return;
         }
-        set_webview_memory_level(&app, true);
+        let is_paused = runtime.is_paused.load(Ordering::SeqCst);
+        if is_paused {
+            set_webview_memory_level(&app, true);
+        }
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         if TRIM_GENERATION.load(Ordering::SeqCst) != gen {
             return;
@@ -918,7 +935,8 @@ fn schedule_tray_memory_trim(app: tauri::AppHandle, _runtime: Arc<AppRuntime>) {
             .into_iter()
             .map(|(pid, _)| pid)
             .collect();
-        let _ = tokio::task::spawn_blocking(move || trim_process_tree_memory(extra, false)).await;
+        let _ =
+            tokio::task::spawn_blocking(move || trim_process_tree_memory(extra, is_paused)).await;
     });
 }
 
@@ -1026,6 +1044,8 @@ async fn trim_runtime_memory(
     paused: Option<bool>,
     purge_caches: Option<bool>,
 ) -> Result<(), String> {
+    let is_paused = paused.unwrap_or(false);
+    runtime.is_paused.store(is_paused, Ordering::SeqCst);
     let do_purge = purge_caches.unwrap_or(hidden);
     if do_purge {
         purge_runtime_caches(&runtime).await;
@@ -1034,8 +1054,8 @@ async fn trim_runtime_memory(
     {
         if hidden {
             let gen = TRIM_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-            set_webview_memory_level(&app, true);
-            if paused.unwrap_or(false) {
+            if is_paused {
+                set_webview_memory_level(&app, true);
                 set_webview_suspended(&app, true);
             }
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -1047,7 +1067,9 @@ async fn trim_runtime_memory(
                 .into_iter()
                 .map(|(pid, _)| pid)
                 .collect();
-            let _ = tokio::task::spawn_blocking(move || trim_process_tree_memory(extra, true)).await;
+            let _ =
+                tokio::task::spawn_blocking(move || trim_process_tree_memory(extra, is_paused))
+                    .await;
         } else if do_purge {
             // Manual "Trim RAM Now" while visible: reclaim idle pages, then immediately restore NORMAL target & priority
             let gen = TRIM_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1549,7 +1571,16 @@ pub fn run() {
                     "toggle-play" => emit_tray_action(app, "toggle-play"),
                     "next" => emit_tray_action(app, "next"),
                     "prev" => emit_tray_action(app, "prev"),
-                    "quit" => exit_app(app),
+                    "quit" => {
+                        emit_tray_action(app, "quit");
+                        let handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                            if !ALLOW_EXIT.load(Ordering::SeqCst) {
+                                exit_app(&handle);
+                            }
+                        });
+                    }
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
@@ -1604,7 +1635,16 @@ pub fn run() {
             "menu-toggle-play" => emit_tray_action(app, "toggle-play"),
             "menu-next" => emit_tray_action(app, "next"),
             "menu-prev" => emit_tray_action(app, "prev"),
-            "menu-quit" => exit_app(app),
+            "menu-quit" => {
+                emit_tray_action(app, "quit");
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                    if !ALLOW_EXIT.load(Ordering::SeqCst) {
+                        exit_app(&handle);
+                    }
+                });
+            }
             _ => {}
         })
         .on_window_event(move |window, event| {
@@ -2511,7 +2551,7 @@ mod tests {
             assert!(gpu_args.contains("--enable-features=NetworkServiceInProcess"));
             assert!(gpu_args.contains("--renderer-process-limit=1"));
             assert!(gpu_args.contains("--max-old-space-size=96"));
-            assert!(gpu_args.contains("--media-cache-size=16777216"));
+            assert!(gpu_args.contains("--media-cache-size=67108864"));
             assert!(!gpu_args.contains("--single-process"));
             assert!(!gpu_args.contains("--in-process-gpu"));
             assert!(!gpu_args.contains("--disable-gpu "));

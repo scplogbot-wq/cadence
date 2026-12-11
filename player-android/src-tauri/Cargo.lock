@@ -357,7 +357,7 @@ dependencies = [
 
 [[package]]
 name = "cadence-android"
-version = "1.2.2-beta.1"
+version = "1.2.4-beta.1"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -367,6 +367,7 @@ dependencies = [
  "des",
  "dirs 6.0.0",
  "ecb",
+ "futures-core",
  "hkdf",
  "rand_core 0.6.4",
  "regex",

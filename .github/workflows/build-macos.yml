@@ -70,14 +70,14 @@ jobs:
       - name: Zip Cadence.app bundle and verify outputs
         run: |
           cd release
-          ditto -c -k --sequesterRsrc --keepParent Cadence.app Cadence-1.2.3-macOS-App.zip
-          ls -lh *.dmg Cadence-1.2.3-macOS-App.zip
+          ditto -c -k --sequesterRsrc --keepParent Cadence.app Cadence-1.2.4-macOS-App.zip
+          ls -lh *.dmg Cadence-1.2.4-macOS-App.zip
 
       - name: Upload macOS DMG & App artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: cadence-1.2.3-macos-${{ inputs.arch || 'universal' }}
+          name: cadence-1.2.4-macos-${{ inputs.arch || 'universal' }}
           if-no-files-found: error
           path: |
             player-macos/release/*.dmg
-            player-macos/release/Cadence-1.2.3-macOS-App.zip
+            player-macos/release/Cadence-1.2.4-macOS-App.zip

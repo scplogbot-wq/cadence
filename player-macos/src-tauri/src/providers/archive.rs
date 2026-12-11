@@ -105,7 +105,7 @@ pub async fn resolve_audio_stream_with_media(
     media_client: &Client,
     identifier: &str,
 ) -> Result<ResolvedStream, String> {
-    let enc_id: String = url::form_urlencoded::byte_serialize(identifier.as_bytes()).collect();
+    let enc_id = crate::lyrics::percent_encode_path_segment(identifier.trim());
     let meta_url = format!("https://archive.org/metadata/{enc_id}");
     let resp = client
         .get(&meta_url)
@@ -148,7 +148,7 @@ pub async fn resolve_audio_stream_with_media(
     for (_, name, low) in candidates.into_iter().take(5) {
         let encoded_name: String = name
             .split('/')
-            .map(|seg| url::form_urlencoded::byte_serialize(seg.as_bytes()).collect::<String>())
+            .map(crate::lyrics::percent_encode_path_segment)
             .collect::<Vec<_>>()
             .join("/");
         let dl = format!("https://archive.org/download/{enc_id}/{encoded_name}");
@@ -164,6 +164,15 @@ pub async fn resolve_audio_stream_with_media(
             if code == 200 || code == 206 {
                 let final_url = probe.url().to_string();
                 if crate::stream_proxy::validate_public_http_url(&final_url).is_err() {
+                    continue;
+                }
+                let ct_low = probe
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if ct_low.starts_with("text/") || ct_low.starts_with("application/json") {
                     continue;
                 }
                 if code == 206 {

@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Cadence 1.2.3 macOS Builder
+# Cadence 1.2.4 macOS Builder
 # Usage: ./scripts/build-macos.sh [arm64|x64|universal]
 
 ARCH="${1:-universal}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-VERSION="1.2.3"
+VERSION="1.2.4"
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "Error: macOS .app/.dmg bundles require macOS (Xcode Command Line Tools)." >&2

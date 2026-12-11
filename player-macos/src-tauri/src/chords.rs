@@ -12,7 +12,7 @@ use crate::models::{ChordBarre, ChordChartData, ChordChartVersion, ChordVoicing}
 const CHORD_HTTP_TIMEOUT: Duration = Duration::from_secs(12);
 const CHORD_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 const CHORD_CACHE_MAX: usize = 8;
-const CHORD_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const CHORD_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 static CHORD_CACHE: LazyLock<RwLock<Vec<(String, Instant, ChordChartData)>>> =
     LazyLock::new(|| RwLock::new(Vec::new()));
@@ -138,7 +138,9 @@ pub(crate) fn clean_chord_title(raw: &str) -> String {
 pub(crate) fn strip_artist_qualifiers(raw: &str) -> String {
     let mut s = primary_artist_name(raw);
     if let Some(idx) = s.find('(') {
-        s.truncate(idx);
+        if idx > 0 {
+            s.truncate(idx);
+        }
     }
     s.trim().to_string()
 }
@@ -148,7 +150,9 @@ fn split_artist_credits(raw: &str) -> Vec<String> {
     for part in ARTIST_SPLIT_RE.split(raw) {
         let mut cleaned = part.trim().to_string();
         if let Some(idx) = cleaned.find('(') {
-            cleaned.truncate(idx);
+            if idx > 0 {
+                cleaned.truncate(idx);
+            }
         }
         let trimmed = cleaned.trim();
         if !trimmed.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(trimmed)) {
