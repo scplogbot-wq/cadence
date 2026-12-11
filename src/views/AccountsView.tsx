@@ -644,7 +644,7 @@ export const AccountsView = memo(function AccountsView({
                 style={{ flex: 1 }}
                 value={draft.spotifyToken}
                 onChange={(e) => setDraft({ ...draft, spotifyToken: e.target.value })}
-                placeholder="Paste Spotify OAuth access token (stored locally on this PC)"
+                placeholder="Paste Spotify OAuth access token (stored locally on this device)"
               />
               <button
                 type="button"

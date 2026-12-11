@@ -1,0 +1,81 @@
+name: Build Cadence Beta (Android)
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Android ABI target"
+        required: false
+        default: "aarch64"
+        type: choice
+        options:
+          - aarch64
+          - universal
+  push:
+    tags:
+      - "android-beta-*"
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - uses: android-actions/setup-android@v3
+      - name: Install Android NDK 27
+        run: sdkmanager "ndk;27.2.12479018" "platforms;android-36" "build-tools;36.0.0"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Install frontend dependencies & run tests
+        working-directory: player-android
+        run: |
+          npm install --no-audit --no-fund
+          npx tsc --noEmit
+          npm run test:chords
+          npm run build
+
+      - name: Run Rust offline unit tests
+        working-directory: player-android/src-tauri
+        run: cargo test --lib -- test_parse_proc_status_memory test_store_custom_path_and_atomic_save test_official_music_filter_blocks_viral_live_and_ugc test_matcher_prefers_studio_over_karaoke test_jiosaavn_des_ecb_decrypt test_android_audit_security_and_regressions
+
+      - name: Initialize Tauri Android & apply Beta overlay
+        working-directory: player-android
+        env:
+          NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+        run: |
+          npx tauri android init --ci
+          rm -f src-tauri/gen/android/app/src/main/res/drawable/ic_launcher_background.xml src-tauri/gen/android/app/src/main/res/drawable-v24/ic_launcher_foreground.xml
+          cp -r android-overlay/res/* src-tauri/gen/android/app/src/main/res/
+          cp android-overlay/kotlin/*.kt src-tauri/gen/android/app/src/main/java/app/cadence/player/beta/
+          cp android-overlay/AndroidManifest.xml src-tauri/gen/android/app/src/main/AndroidManifest.xml
+          cp android-overlay/gradle.properties src-tauri/gen/android/gradle.properties
+          cp android-overlay/proguard-rules.pro src-tauri/gen/android/app/proguard-rules.pro
+          sed -i -E 's/compileSdk\s*=\s*[0-9]+/compileSdk = 36/; s/targetSdk\s*=\s*[0-9]+/targetSdk = 35/' src-tauri/gen/android/app/build.gradle.kts
+
+      - name: Build Android Beta APK
+        working-directory: player-android
+        env:
+          NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+        run: |
+          if [ "${{ inputs.target }}" = "universal" ]; then
+            npx tauri android build --apk --debug
+          else
+            npx tauri android build --apk --debug --split-per-abi --target aarch64
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Cadence-1.2.4-beta.1-android-apk
+          path: player-android/src-tauri/gen/android/app/build/outputs/apk/**/*.apk

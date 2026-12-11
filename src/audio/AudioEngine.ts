@@ -1,4 +1,5 @@
 import type HlsType from "hls.js";
+import { IS_ANDROID, stopNativePlaybackService, syncNativePlayback } from "../utils/platform";
 
 export interface AudioAnalysisFrame {
   bass: number;
@@ -60,13 +61,14 @@ export class AudioEngine {
 
   private eqEnabled = true;
   private eqBands: number[] = [...EQ_PRESETS.Flat];
-  private limiterEnabled = true;
+  private limiterEnabled = !IS_ANDROID;
   private spatialWidth = 0;
   private playbackRate = 1.0;
   private preservesPitch = true;
   private crossfadeSec = 0;
   private sleepFadeFactor = 1.0;
-  private volume = 0.85;
+  private duckFactor = 1.0;
+  private volume = IS_ANDROID ? 1.0 : 0.85;
   private muted = false;
   private rollingBass = 0.1;
   private beatPulse = 0.0;
@@ -98,6 +100,12 @@ export class AudioEngine {
   private _buffering = false;
   private _error: string | null = null;
   private _lastTrackKey = "";
+  private _meta: { title: string; artist: string; album: string; artwork: string } = {
+    title: "",
+    artist: "",
+    album: "Cadence Beta",
+    artwork: "",
+  };
   private _switching = false;
   private _loadingStream = false;
   private _hasActiveSrc = false;
@@ -155,7 +163,7 @@ export class AudioEngine {
       this.applyPlaybackRateToElement();
     }, { signal });
     el.addEventListener("pause", () => {
-      if (this._switching || !this._hasActiveSrc || this.embedActive) return;
+      if (this._switching || !this._hasActiveSrc) return;
       if (!this._buffering) {
         this.scheduleIdleSuspend();
       }
@@ -201,14 +209,14 @@ export class AudioEngine {
       this.endedHandlers.forEach((fn) => fn());
     }, { signal });
     el.addEventListener("error", () => {
-      if (this._switching || this._loadingStream || !this._hasActiveSrc || this.embedActive) return;
+      if (this._switching || this._loadingStream || !this._hasActiveSrc) return;
       this._buffering = false;
       const errCode = this.audio.error?.code;
       const msg =
         errCode === 4
           ? "Audio format unsupported or stream expired"
           : errCode === 3
-            ? "Audio stream could not be decoded"
+            ? "Audio decode error on this stream"
             : "Stream interrupted while buffering";
       this._error = msg;
       this.notify();
@@ -221,7 +229,7 @@ export class AudioEngine {
       this.isEqEffectivelyActive() ||
       this.spatialWidth > 0.001 ||
       this.limiterEnabled ||
-      this._visualsActive ||
+      (!IS_ANDROID && this._visualsActive) ||
       this.crossfadeSec > 0
     );
   }
@@ -312,23 +320,80 @@ export class AudioEngine {
       this._abortPendingPlay = null;
       abort();
     }
+    if (this._abortPendingEmbed) {
+      const abort = this._abortPendingEmbed;
+      this._abortPendingEmbed = null;
+      abort();
+    }
   }
 
-  abortActiveLoad(keepMetadata = false): void {
-    this.stop(keepMetadata);
-  }
-
-  private async ensureContextRunning(): Promise<void> {
-    if (this.ctx && this.ctx.state === "suspended") {
+  private destroyEmbed(): void {
+    if (this.embedMsgHandler) {
+      window.removeEventListener("message", this.embedMsgHandler);
+      this.embedMsgHandler = null;
+    }
+    if (this.embedFrame) {
       try {
-        await this.ctx.resume();
+        this.embedFrame.remove();
+      } catch {
+        // Ignore
+      }
+      this.embedFrame = null;
+    }
+    this.embedOrigin = "";
+    this.embedActive = false;
+    this.embedPlaying = false;
+    this.embedCurrentTime = 0;
+    this.embedDuration = 0;
+  }
+
+  private postEmbed(msg: Record<string, unknown>): void {
+    const win = this.embedFrame?.contentWindow;
+    if (!win || !this.embedActive) return;
+    try {
+      win.postMessage({ target: "cadence-yt-embed", ...msg }, this.embedOrigin || "*");
+    } catch {
+      // Ignore cross-origin postMessage failures during iframe teardown
+    }
+  }
+
+  abortActiveLoad(keepService = false): void {
+    this.stop(keepService);
+  }
+
+  private async ensureContextRunning(timeoutMs = 450): Promise<boolean> {
+    if (!this.ctx) return true;
+    if (this.ctx.state === "running") return true;
+    if (this.ctx.state === "suspended") {
+      let timer: number | null = null;
+      try {
+        await Promise.race([
+          this.ctx.resume().catch(() => undefined),
+          new Promise<void>((resolve) => {
+            timer = window.setTimeout(resolve, timeoutMs);
+          }),
+        ]);
       } catch {
         // Ignore resume failure
+      } finally {
+        if (timer !== null) window.clearTimeout(timer);
       }
+    }
+    return (this.ctx?.state as AudioContextState | undefined) === "running";
+  }
+
+  primeFromUserGesture(): void {
+    if (this.embedActive) return;
+    if (this.needsWebAudioGraph()) {
+      this.ensureGraph();
+    }
+    if (this.ctx && this.ctx.state === "suspended") {
+      void this.ctx.resume().catch(() => undefined);
     }
   }
 
   private ensureGraph(): void {
+    if (this.embedActive) return;
     this.cancelIdleSuspend();
     if (this.ctx && this.ctx.state === "closed") {
       this.ctx = null;
@@ -589,7 +654,7 @@ export class AudioEngine {
   setVisualsActive(active: boolean): void {
     if (this._visualsActive === active) return;
     this._visualsActive = active;
-    if (active && this._hasActiveSrc && !this.embedActive && !this.ctx && this.needsWebAudioGraph()) {
+    if (active && this._hasActiveSrc && !this.ctx && this.needsWebAudioGraph()) {
       this.ensureGraph();
     } else {
       this.syncAnalyserTap();
@@ -597,7 +662,24 @@ export class AudioEngine {
   }
 
   private effectiveVolume(): number {
-    return (this.muted ? 0 : this.volume) * this.sleepFadeFactor;
+    return (this.muted ? 0 : this.volume) * this.sleepFadeFactor * this.duckFactor;
+  }
+
+  setDuckFactor(factor: number): void {
+    this.duckFactor = Math.max(0.1, Math.min(1, factor));
+    const target = this.effectiveVolume();
+    if (this.embedActive) {
+      this.postEmbed({ action: "volume", volume: Math.round(target * 100) });
+      return;
+    }
+    if (this.gainNode && this.ctx) {
+      this.audio.volume = 1.0;
+      const now = this.ctx.currentTime;
+      this.gainNode.gain.cancelScheduledValues(now);
+      this.gainNode.gain.setTargetAtTime(target, now, 0.04);
+    } else {
+      this.audio.volume = target;
+    }
   }
 
   private applyLimiterParams(node: DynamicsCompressorNode, enabled: boolean): void {
@@ -659,15 +741,22 @@ export class AudioEngine {
   }
 
   setMetadata(meta: { title: string; artist: string; album?: string; artwork?: string }): void {
+    this._meta = {
+      title: meta.title,
+      artist: meta.artist,
+      album: meta.album || "Cadence Beta",
+      artwork: meta.artwork || "",
+    };
     const key = `${meta.title}|${meta.artist}|${meta.artwork ?? ""}`;
     if (key === this._lastTrackKey) return;
     this._lastTrackKey = key;
+    this.pushNativePlayback(this.isPlaying());
     if (!("mediaSession" in navigator)) return;
     try {
       navigator.mediaSession.metadata = new MediaMetadata({
         title: meta.title,
         artist: meta.artist,
-        album: meta.album || "Cadence",
+        album: meta.album || "Cadence Beta",
         artwork: meta.artwork
           ? [{ src: meta.artwork, sizes: "512x512", type: "image/jpeg" }]
           : [],
@@ -677,7 +766,31 @@ export class AudioEngine {
     }
   }
 
+  private pushNativePlayback(playing: boolean): void {
+    if (!this._meta.title) return;
+    const rawDur = this.embedActive ? this.embedDuration : this.audio.duration;
+    const rawPos = this.embedActive ? this.embedCurrentTime : this.audio.currentTime;
+    const dur = Number.isFinite(rawDur) && rawDur > 0 ? rawDur : 0;
+    const pos = Number.isFinite(rawPos) && rawPos > 0 ? rawPos : 0;
+    const rate = this.embedActive ? this.playbackRate : this.audio.playbackRate || this.playbackRate || 1;
+    syncNativePlayback({
+      title: this._meta.title,
+      artist: this._meta.artist,
+      album: this._meta.album,
+      artworkUrl: this._meta.artwork,
+      playing,
+      positionMs: pos * 1000,
+      durationMs: dur * 1000,
+      playbackRate: rate,
+    });
+  }
+
   private updatePlaybackState(state: MediaSessionPlaybackState): void {
+    if (state === "none") {
+      stopNativePlaybackService();
+    } else {
+      this.pushNativePlayback(state === "playing");
+    }
     if (!("mediaSession" in navigator)) return;
     try {
       navigator.mediaSession.playbackState = state;
@@ -687,55 +800,24 @@ export class AudioEngine {
   }
 
   private syncPositionState(force = false): void {
-    if (!("mediaSession" in navigator)) return;
     const now = performance.now();
     if (!force && now - this._lastPosSyncMs < 10_000) return;
-    const dur = this.getDuration();
+    const dur = this.embedActive ? this.embedDuration : this.audio.duration;
+    const pos = this.embedActive ? this.embedCurrentTime : this.audio.currentTime;
     if (!Number.isFinite(dur) || dur <= 0) return;
     this._lastPosSyncMs = now;
+    if (force && this._meta.title && this._hasActiveSrc) {
+      this.pushNativePlayback(this.isPlaying());
+    }
+    if (!("mediaSession" in navigator)) return;
     try {
       navigator.mediaSession.setPositionState({
         duration: dur,
         playbackRate: this.embedActive ? this.playbackRate : this.audio.playbackRate || 1,
-        position: Math.min(this.getCurrentTime(), dur),
+        position: Math.min(pos || 0, dur),
       });
     } catch {
       // Optional
-    }
-  }
-
-  private destroyEmbed(): void {
-    const abortEmbed = this._abortPendingEmbed;
-    this._abortPendingEmbed = null;
-    if (abortEmbed) abortEmbed();
-    if (this.embedMsgHandler && typeof window !== "undefined") {
-      window.removeEventListener("message", this.embedMsgHandler);
-      this.embedMsgHandler = null;
-    }
-    if (this.embedFrame) {
-      try {
-        this.embedFrame.remove();
-      } catch {
-        // Ignore
-      }
-      this.embedFrame = null;
-    }
-    this.embedOrigin = "";
-    this.embedActive = false;
-    this.embedPlaying = false;
-    this.embedCurrentTime = 0;
-    this.embedDuration = 0;
-  }
-
-  private postEmbed(payload: Record<string, unknown>): void {
-    if (!this.embedActive || !this.embedFrame?.contentWindow) return;
-    try {
-      this.embedFrame.contentWindow.postMessage(
-        { target: "cadence-yt-embed", ...payload },
-        this.embedOrigin || "*",
-      );
-    } catch {
-      // Ignore cross-frame race during teardown
     }
   }
 
@@ -744,14 +826,14 @@ export class AudioEngine {
   }
 
   isPlaying(): boolean {
-    if (this.embedActive) {
-      return this.embedPlaying && this._hasActiveSrc;
-    }
-    return !this.audio.paused && !this.audio.ended && this._hasActiveSrc;
+    if (!this._hasActiveSrc) return false;
+    if (this.embedActive) return this.embedPlaying;
+    return !this.audio.paused && !this.audio.ended;
   }
 
   getCurrentTime(): number {
-    return this.embedActive ? this.embedCurrentTime : this.audio.currentTime || 0;
+    if (this.embedActive) return this.embedCurrentTime || 0;
+    return this.audio.currentTime || 0;
   }
 
   getDuration(): number {
@@ -760,9 +842,8 @@ export class AudioEngine {
   }
 
   /**
-   * Starts playback of either a progressive stream (MP4/AAC/MP3/WebM/Live Radio),
-   * an HLS playlist (SoundCloud .m3u8) via lazily loaded hls.js,
-   * or a loopback YouTube IFrame Embed fallback for YouTube-exclusive tracks.
+   * Starts playback of a progressive stream, an HLS playlist (via lazily loaded hls.js),
+   * or a loopback YouTube IFrame Embed stream (isEmbed = true).
    */
   async playStream(streamUrl: string, isHls = false, seekToSec = 0, isEmbed = false): Promise<void> {
     const seq = ++this._playSeq;
@@ -770,8 +851,8 @@ export class AudioEngine {
     this._loadingStream = true;
     const hadHls = this.hls !== null;
     this.abortPendingPlay();
-    this.destroyEmbed();
     this.destroyHls();
+    this.destroyEmbed();
     this.audio.pause();
     this.cancelIdleSuspend();
     if (!isEmbed && this.needsWebAudioGraph()) {
@@ -780,6 +861,15 @@ export class AudioEngine {
       this.releaseGraph();
       this.audio.volume = this.effectiveVolume();
       this.audio.muted = this.muted;
+    }
+    if (!isEmbed && this.ctx) {
+      const running = await this.ensureContextRunning(450);
+      if (seq !== this._playSeq) return;
+      if (!running && this.ctx && this.ctx.state !== "running") {
+        this.releaseGraph();
+        this.audio.volume = this.effectiveVolume();
+        this.audio.muted = this.muted;
+      }
     }
     this._pendingFadeIn = !isEmbed && this.crossfadeSec > 0;
     // Skip redundant synchronous load() reset before progressive src swap to cut pipeline teardown stutter
@@ -941,7 +1031,7 @@ export class AudioEngine {
           iframe.setAttribute("aria-hidden", "true");
           iframe.tabIndex = -1;
           iframe.style.cssText =
-            "position:fixed;width:1px;height:1px;opacity:0;pointer-events:none;left:-9999px;top:-9999px;border:0;";
+            "position:fixed;width:240px;height:135px;opacity:0.001;pointer-events:none;left:0;top:0;z-index:-1;border:0;";
           this.embedFrame = iframe;
           document.body.appendChild(iframe);
         });
@@ -984,152 +1074,172 @@ export class AudioEngine {
       if (seq !== this._playSeq) return;
       if (Hls.isSupported()) {
         this._switching = false;
-        await new Promise<void>((resolve, reject) => {
-          const hls = new Hls({
-            enableWorker: false,
-            lowLatencyMode: false,
-            backBufferLength: 4,
-            maxBufferLength: 10,
-            maxMaxBufferLength: 16,
-            maxBufferSize: 4 * 1024 * 1024,
-            startPosition: seekToSec > 1 ? seekToSec : -1,
-            manifestLoadingTimeOut: 20_000,
-            levelLoadingTimeOut: 20_000,
-            fragLoadingTimeOut: 24_000,
-            manifestLoadingMaxRetry: 3,
-            fragLoadingMaxRetry: 3,
-          });
-          this.hls = hls;
+        try {
+          await new Promise<void>((resolve, reject) => {
+            const hls = new Hls({
+              enableWorker: false,
+              lowLatencyMode: false,
+              backBufferLength: 4,
+              maxBufferLength: 10,
+              maxMaxBufferLength: 16,
+              maxBufferSize: 4 * 1024 * 1024,
+              startPosition: seekToSec > 1 ? seekToSec : -1,
+              manifestLoadingTimeOut: 20_000,
+              levelLoadingTimeOut: 20_000,
+              fragLoadingTimeOut: 24_000,
+              manifestLoadingMaxRetry: 3,
+              fragLoadingMaxRetry: 3,
+            });
+            this.hls = hls;
 
-          let settled = false;
-          let mediaRecoveryAttempts = 0;
-          let netRecoveryAttempts = 0;
-          let watchdog: number | null = null;
-          const onHlsMeta = () => {
-            if (seq === this._playSeq && seekToSec > 1 && this.audio.currentTime < 1) {
-              applyInitialSeek();
-            }
-          };
-          if (seekToSec > 1) {
-            this.audio.addEventListener("loadedmetadata", onHlsMeta, { once: true });
-          }
-          const clearWatchdog = () => {
-            if (watchdog !== null) {
-              window.clearTimeout(watchdog);
-              watchdog = null;
-            }
+            let settled = false;
+            let mediaRecoveryAttempts = 0;
+            let netRecoveryAttempts = 0;
+            let watchdog: number | null = null;
+            const onHlsMeta = () => {
+              if (seq === this._playSeq && seekToSec > 1 && this.audio.currentTime < 1) {
+                applyInitialSeek();
+              }
+            };
             if (seekToSec > 1) {
-              this.audio.removeEventListener("loadedmetadata", onHlsMeta);
+              this.audio.addEventListener("loadedmetadata", onHlsMeta, { once: true });
             }
-          };
-          const finishOk = () => {
-            if (settled) return;
-            settled = true;
-            clearWatchdog();
-            if (this._abortPendingHls === finishOk) this._abortPendingHls = null;
-            resolve();
-          };
-          const finishErr = (msg: string) => {
-            if (settled) return;
-            settled = true;
-            clearWatchdog();
-            if (this._abortPendingHls === finishOk) this._abortPendingHls = null;
-            this._buffering = false;
-            this._error = msg;
-            this.notify();
-            reject(new Error(msg));
-          };
-          this._abortPendingHls = finishOk;
+            const clearWatchdog = () => {
+              if (watchdog !== null) {
+                window.clearTimeout(watchdog);
+                watchdog = null;
+              }
+              if (seekToSec > 1) {
+                this.audio.removeEventListener("loadedmetadata", onHlsMeta);
+              }
+            };
+            const finishOk = () => {
+              if (settled) return;
+              settled = true;
+              clearWatchdog();
+              if (this._abortPendingHls === finishOk) this._abortPendingHls = null;
+              resolve();
+            };
+            const finishErr = (msg: string) => {
+              if (settled) return;
+              settled = true;
+              clearWatchdog();
+              if (this._abortPendingHls === finishOk) this._abortPendingHls = null;
+              this._buffering = false;
+              this._error = msg;
+              this.notify();
+              reject(new Error(msg));
+            };
+            this._abortPendingHls = finishOk;
 
-          watchdog = window.setTimeout(() => {
-            if (settled) return;
-            if (seq !== this._playSeq) {
-              finishOk();
-              return;
-            }
-            if (this._abortPendingHls === finishOk) this._abortPendingHls = null;
-            this._switching = true;
-            this._hasActiveSrc = false;
-            this.destroyHls();
-            this.audio.pause();
-            this.audio.removeAttribute("src");
-            this.audio.load();
-            this._switching = false;
-            finishErr(`HLS playback timed out after ${Math.round(PLAY_START_TIMEOUT_MS / 1000)}s`);
-          }, PLAY_START_TIMEOUT_MS);
-
-          hls.on(Hls.Events.MANIFEST_PARSED, () => {
-            if (seq !== this._playSeq) {
-              finishOk();
-              return;
-            }
-            this.applyPlaybackRateToElement();
-            if (this.audio.readyState >= 1 && Number.isFinite(this.audio.duration)) {
-              applyInitialSeek();
-            }
-            void this.ensureContextRunning().then(() => {
+            watchdog = window.setTimeout(() => {
+              if (settled) return;
               if (seq !== this._playSeq) {
                 finishOk();
                 return;
               }
-              return this.audio
-                .play()
-                .then(finishOk)
-                .catch((err) => {
-                  if (seq !== this._playSeq) {
-                    finishOk();
-                    return;
-                  }
-                  const message = err instanceof Error ? err.message : String(err);
-                  if (message.toLowerCase().includes("abort") && !this.audio.paused) {
-                    finishOk();
-                  } else {
-                    if (this._abortPendingHls === finishOk) this._abortPendingHls = null;
-                    this.destroyHls();
-                    finishErr(message);
-                  }
-                });
-            });
-          });
-
-          hls.on(Hls.Events.ERROR, (_ev, data) => {
-            if (seq !== this._playSeq) {
-              finishOk();
-              return;
-            }
-            if (!data.fatal) return;
-
-            if (!settled) {
               if (this._abortPendingHls === finishOk) this._abortPendingHls = null;
+              this._switching = true;
+              this._hasActiveSrc = false;
               this.destroyHls();
-              finishErr(`HLS stream error: ${data.details || data.type}`);
-              return;
-            }
+              this.audio.pause();
+              this.audio.removeAttribute("src");
+              this.audio.load();
+              this._switching = false;
+              finishErr(`HLS playback timed out after ${Math.round(PLAY_START_TIMEOUT_MS / 1000)}s`);
+            }, PLAY_START_TIMEOUT_MS);
 
-            // Post-startup fatal HLS error: attempt in-place hls.js recovery before escalating
-            if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoveryAttempts < 1) {
-              mediaRecoveryAttempts += 1;
-              hls.recoverMediaError();
-              return;
-            }
-            if (data.type === Hls.ErrorTypes.NETWORK_ERROR && netRecoveryAttempts < 1) {
-              netRecoveryAttempts += 1;
-              hls.startLoad();
-              return;
-            }
+            hls.on(Hls.Events.MANIFEST_PARSED, () => {
+              if (seq !== this._playSeq) {
+                finishOk();
+                return;
+              }
+              this.applyPlaybackRateToElement();
+              if (this.audio.readyState >= 1 && Number.isFinite(this.audio.duration)) {
+                applyInitialSeek();
+              }
+              void this.ensureContextRunning().then(() => {
+                if (seq !== this._playSeq) {
+                  finishOk();
+                  return;
+                }
+                return this.audio
+                  .play()
+                  .then(finishOk)
+                  .catch((err) => {
+                    if (seq !== this._playSeq) {
+                      finishOk();
+                      return;
+                    }
+                    const message = err instanceof Error ? err.message : String(err);
+                    if (message.toLowerCase().includes("abort") && !this.audio.paused) {
+                      finishOk();
+                    } else {
+                      if (this._abortPendingHls === finishOk) this._abortPendingHls = null;
+                      this.destroyHls();
+                      finishErr(message);
+                    }
+                  });
+              });
+            });
 
-            const msg = `HLS stream interrupted: ${data.details || data.type}`;
-            this.destroyHls();
-            this._buffering = false;
-            this._error = msg;
-            this.notify();
-            this.errorHandlers.forEach((fn) => fn(msg));
+            hls.on(Hls.Events.ERROR, (_ev, data) => {
+              if (seq !== this._playSeq) {
+                finishOk();
+                return;
+              }
+              if (!data.fatal) return;
+
+              if (!settled) {
+                if (this._abortPendingHls === finishOk) this._abortPendingHls = null;
+                this.destroyHls();
+                finishErr(`HLS stream error: ${data.details || data.type}`);
+                return;
+              }
+
+              // Post-startup fatal HLS error: attempt in-place hls.js recovery before escalating
+              if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoveryAttempts < 1) {
+                mediaRecoveryAttempts += 1;
+                hls.recoverMediaError();
+                return;
+              }
+              if (data.type === Hls.ErrorTypes.NETWORK_ERROR && netRecoveryAttempts < 1) {
+                netRecoveryAttempts += 1;
+                hls.startLoad();
+                return;
+              }
+
+              const msg = `HLS stream interrupted: ${data.details || data.type}`;
+              this.destroyHls();
+              this._buffering = false;
+              this._error = msg;
+              this.notify();
+              this.errorHandlers.forEach((fn) => fn(msg));
+            });
+
+            hls.loadSource(streamUrl);
+            hls.attachMedia(this.audio);
           });
-
-          hls.loadSource(streamUrl);
-          hls.attachMedia(this.audio);
-        });
-        return;
+          return;
+        } catch (hlsErr) {
+          if (seq !== this._playSeq) return;
+          const supportsNativeHls =
+            this.audio.canPlayType("application/vnd.apple.mpegurl") !== "" ||
+            this.audio.canPlayType("application/x-mpegURL") !== "";
+          if (!supportsNativeHls) {
+            throw hlsErr;
+          }
+          // Fall back to native Android/WebKit HLS when hls.js fails startup
+          this.destroyHls();
+          this._switching = true;
+          this.audio.pause();
+          this.audio.removeAttribute("src");
+          this.audio.load();
+          this._error = null;
+          this._buffering = true;
+          this._hasActiveSrc = true;
+          this.notify();
+        }
       }
     }
 
@@ -1215,8 +1325,7 @@ export class AudioEngine {
   }
 
   async resume(): Promise<boolean> {
-    if (this.embedActive) {
-      if (!this._hasActiveSrc) return false;
+    if (this.embedActive && this._hasActiveSrc) {
       this.postEmbed({ action: "play" });
       this.embedPlaying = true;
       this.updatePlaybackState("playing");
@@ -1255,22 +1364,22 @@ export class AudioEngine {
     this.audio.pause();
   }
 
-  stop(keepMetadata = false): void {
+  stop(keepService = false): void {
     ++this._playSeq;
     this._switching = true;
     this._loadingStream = false;
     this._pendingFadeIn = false;
     this._hasActiveSrc = false;
     this.abortPendingPlay();
-    this.destroyEmbed();
     this.destroyHls();
+    this.destroyEmbed();
     this.audio.pause();
     this.audio.removeAttribute("src");
     this.audio.load();
     this._switching = false;
     this._buffering = false;
     this._error = null;
-    if (!keepMetadata) {
+    if (!keepService) {
       this._lastTrackKey = "";
       this.updatePlaybackState("none");
     }
@@ -1281,7 +1390,7 @@ export class AudioEngine {
   seek(seconds: number): void {
     if (this.embedActive) {
       const dur = this.embedDuration;
-      const clamped = dur > 0 ? Math.max(0, Math.min(seconds, dur)) : Math.max(0, seconds);
+      const clamped = Number.isFinite(dur) && dur > 0 ? Math.max(0, Math.min(seconds, dur)) : Math.max(0, seconds);
       this.embedCurrentTime = clamped;
       this.postEmbed({ action: "seek", seconds: clamped });
       this.syncPositionState(true);
@@ -1338,7 +1447,7 @@ export class AudioEngine {
     this.eqBands = bands.slice(0, EQ_FREQUENCIES.length);
     const needsEq = this.isEqEffectivelyActive();
     if (!this.ctx) {
-      if (needsEq && this._hasActiveSrc && !this.embedActive) this.ensureGraph();
+      if (needsEq && this._hasActiveSrc) this.ensureGraph();
       return;
     }
     if (needsEq) {
@@ -1373,7 +1482,7 @@ export class AudioEngine {
   }): void {
     if (typeof opts.limiter === "boolean") {
       this.limiterEnabled = opts.limiter;
-      if (!this.ctx && opts.limiter && this._hasActiveSrc && !this.embedActive) {
+      if (!this.ctx && opts.limiter && this._hasActiveSrc) {
         this.ensureGraph();
       } else if (this.ctx) {
         if (this.limiterNode) this.applyLimiterParams(this.limiterNode, opts.limiter);
@@ -1382,7 +1491,7 @@ export class AudioEngine {
     }
     if (typeof opts.spatialWidth === "number") {
       this.spatialWidth = Math.max(0, Math.min(1, opts.spatialWidth));
-      if (!this.ctx && this.spatialWidth > 0.001 && this._hasActiveSrc && !this.embedActive) {
+      if (!this.ctx && this.spatialWidth > 0.001 && this._hasActiveSrc) {
         this.ensureGraph();
       }
       if (this.ctx) {
@@ -1430,9 +1539,8 @@ export class AudioEngine {
       this.playbackRate = Math.max(0.65, Math.min(1.5, opts.playbackRate));
       if (this.embedActive) {
         this.postEmbed({ action: "rate", rate: this.playbackRate });
-      } else {
-        this.applyPlaybackRateToElement();
       }
+      this.applyPlaybackRateToElement();
       this.syncPositionState(true);
     }
     if (typeof opts.preservesPitch === "boolean") {
@@ -1445,11 +1553,13 @@ export class AudioEngine {
   }
 
   getSnapshot(): AudioStateSnapshot {
+    const rawDur = this.embedActive ? this.embedDuration : this.audio.duration;
+    const dur = Number.isFinite(rawDur) ? rawDur : 0;
     return {
       playing: this.isPlaying(),
       buffering: this._buffering,
       currentTime: this.getCurrentTime(),
-      duration: this.getDuration(),
+      duration: dur,
       error: this._error,
     };
   }

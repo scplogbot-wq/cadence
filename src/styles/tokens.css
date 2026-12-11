@@ -82,6 +82,13 @@
   --scrim: rgba(0, 0, 0, 0.45);
   --danger: #e14b4b;
   --chip-overlay: rgba(0, 0, 0, 0.18);
+
+  /* Android edge-to-edge safe-area insets (overridden dynamically by MainActivity.kt) */
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --ime-bottom: 0px;
 }
 
 *,
@@ -107,6 +114,8 @@ body,
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
   user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  overscroll-behavior: none;
 }
 
 ::selection {

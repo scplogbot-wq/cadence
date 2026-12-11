@@ -1,7 +1,7 @@
 {
-  "name": "cadence",
+  "name": "cadence-android",
   "private": true,
-  "version": "1.2.4",
+  "version": "1.2.4-beta.1",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -9,7 +9,11 @@
     "test:chords": "node --experimental-strip-types --test src/chords/chords.test.ts",
     "preview": "vite preview --port 1420 --strictPort",
     "tauri": "tauri",
-    "bundle:setup": "tauri bundle --bundles nsis --target x86_64-pc-windows-gnu --no-binary-patching"
+    "android:init": "tauri android init",
+    "android:dev": "tauri android dev",
+    "android:apk:arm64": "tauri android build --apk --target aarch64",
+    "android:apk:debug": "tauri android build --apk --debug --target aarch64",
+    "android:aab": "tauri android build --aab"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.9.0",

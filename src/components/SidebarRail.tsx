@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { AccountStatus, describeAccountSyncState, StatsFmProfile, Track } from "../api/bridge";
 import { ArtworkImg } from "./ArtworkImg";
+import { CADENCE_CHANNEL, CADENCE_VERSION } from "../utils/platform";
 
 export type NavSection =
   | "discover"
@@ -145,7 +146,7 @@ export const SidebarRail = memo(function SidebarRail({
                 ? `Playing: ${statsfmCurrent.title}`
                 : statsfmProfile
                   ? `@${statsfmProfile.customId}`
-                  : "Tap to connect handle"}
+                  : `${CADENCE_CHANNEL} v${CADENCE_VERSION}`}
             </div>
           </div>
         </button>

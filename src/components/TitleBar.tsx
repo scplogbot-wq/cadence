@@ -10,10 +10,12 @@ import {
   Pause,
   Play,
   Search,
+  ShieldCheck,
   Sparkles,
   X,
 } from "lucide-react";
-import { isTauriRuntime, ProviderKind } from "../api/bridge";
+import { AccountStatus, describeAccountSyncState, isTauriRuntime, ProviderKind } from "../api/bridge";
+import { CADENCE_CHANNEL, IS_ANDROID } from "../utils/platform";
 
 interface TitleBarProps {
   query: string;
@@ -30,6 +32,9 @@ interface TitleBarProps {
   onCycleShader: () => void;
   onToggleShaderPause: () => void;
   onOpenPalette: () => void;
+  accountStatus: AccountStatus;
+  accountSyncing: boolean;
+  onOpenAccount: () => void;
 }
 
 const PROVIDERS: Array<{ id: ProviderKind | "all"; label: string }> = [
@@ -59,13 +64,18 @@ export const TitleBar = memo(function TitleBar({
   onCycleShader,
   onToggleShaderPause,
   onOpenPalette,
+  accountStatus,
+  accountSyncing,
+  onOpenAccount,
 }: TitleBarProps) {
   const [maximized, setMaximized] = useState(false);
   const mountedRef = useRef(true);
+  const syncMeta = describeAccountSyncState(accountStatus);
+  const initials = (accountStatus.username || "G").slice(0, 2).toUpperCase();
 
   useEffect(() => {
     mountedRef.current = true;
-    if (!isTauriRuntime()) {
+    if (!isTauriRuntime() || IS_ANDROID) {
       return () => {
         mountedRef.current = false;
       };
@@ -95,11 +105,11 @@ export const TitleBar = memo(function TitleBar({
   };
 
   const handleMinimize = () => {
-    if (isTauriRuntime()) void getCurrentWindow().minimize();
+    if (isTauriRuntime() && !IS_ANDROID) void getCurrentWindow().minimize();
   };
 
   const handleMaximize = () => {
-    if (isTauriRuntime()) {
+    if (isTauriRuntime() && !IS_ANDROID) {
       const win = getCurrentWindow();
       void win
         .toggleMaximize()
@@ -111,23 +121,25 @@ export const TitleBar = memo(function TitleBar({
   };
 
   const handleClose = () => {
-    if (isTauriRuntime()) void getCurrentWindow().close();
+    if (isTauriRuntime() && !IS_ANDROID) void getCurrentWindow().close();
   };
 
   return (
     <header
-      className="titlebar"
-      data-tauri-drag-region
+      className={`titlebar ${IS_ANDROID ? "titlebar--android" : ""}`}
+      data-tauri-drag-region={!IS_ANDROID ? true : undefined}
       onDoubleClick={(e) => {
+        if (IS_ANDROID) return;
         if ((e.target as HTMLElement).closest("button, input, select, form")) return;
         handleMaximize();
       }}
     >
-      <div className="brand-mark" data-tauri-drag-region>
-        <span className="brand-mark__badge" aria-hidden="true" data-tauri-drag-region>
+      <div className="brand-mark" data-tauri-drag-region={!IS_ANDROID ? true : undefined}>
+        <span className="brand-mark__badge" aria-hidden="true">
           <AudioLines size={16} strokeWidth={2.2} style={{ pointerEvents: "none" }} />
         </span>
-        <span data-tauri-drag-region>Cadence</span>
+        <span className="brand-mark__name">Cadence</span>
+        <span className="beta-badge">{CADENCE_CHANNEL}</span>
       </div>
 
       <form className="search-capsule" onSubmit={handleSubmit}>
@@ -178,7 +190,7 @@ export const TitleBar = memo(function TitleBar({
             </option>
           ))}
         </select>
-        <span className="search-capsule__shortcut">Ctrl+K</span>
+        {!IS_ANDROID && <span className="search-capsule__shortcut">Ctrl+K</span>}
       </form>
 
       <div className="titlebar-actions">
@@ -202,20 +214,22 @@ export const TitleBar = memo(function TitleBar({
           <span className="titlebar-cycle-label">{activeShaderName}</span>
         </button>
 
-        <button
-          type="button"
-          className="icon-circle"
-          onClick={onOpenPalette}
-          aria-label="Open Command Palette"
-          title="Command Palette (Ctrl+P)"
-          style={{ width: "30px", height: "30px" }}
-        >
-          <Command size={13} />
-        </button>
+        {!IS_ANDROID && (
+          <button
+            type="button"
+            className="icon-circle titlebar-desktop-only"
+            onClick={onOpenPalette}
+            aria-label="Open Command Palette"
+            title="Command Palette (Ctrl+P)"
+            style={{ width: "30px", height: "30px" }}
+          >
+            <Command size={13} />
+          </button>
+        )}
 
         <button
           type="button"
-          className="icon-circle"
+          className="icon-circle titlebar-desktop-only"
           onClick={onToggleShaderPause}
           aria-label={shaderPaused ? "Resume shader motion" : "Pause shader motion"}
           title={shaderPaused ? "Resume shader motion" : "Pause shader motion"}
@@ -224,28 +238,56 @@ export const TitleBar = memo(function TitleBar({
           {shaderPaused ? <Play size={13} /> : <Pause size={13} />}
         </button>
 
-        <div className="window-controls">
-          <button type="button" className="win-btn" onClick={handleMinimize} aria-label="Minimize window">
-            <Minus size={14} />
-          </button>
-          <button
-            type="button"
-            className="win-btn"
-            onClick={handleMaximize}
-            aria-label={maximized ? "Restore window" : "Maximize window"}
-          >
-            {maximized ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
-          </button>
-          <button
-            type="button"
-            className="win-btn win-btn--close"
-            onClick={handleClose}
-            aria-label="Minimize Cadence to system tray"
-            title="Minimize to system tray"
-          >
-            <X size={14} />
-          </button>
-        </div>
+        <button
+          type="button"
+          className="icon-circle titlebar-account-btn"
+          onClick={onOpenAccount}
+          aria-label={
+            accountStatus.signedIn
+              ? `Cadence account @${accountStatus.username} (${syncMeta.label})`
+              : "Guest Mode · Sign in or create encrypted account"
+          }
+          title={
+            accountStatus.signedIn
+              ? `@${accountStatus.username} · ${syncMeta.label}`
+              : "Guest Mode · Sign in to sync"
+          }
+        >
+          {accountStatus.signedIn ? (
+            <span className="titlebar-account-initials">{initials}</span>
+          ) : (
+            <ShieldCheck size={15} strokeWidth={2.1} />
+          )}
+          <span
+            className={`account-status-dot account-status-dot--${syncMeta.tone} ${accountSyncing ? "account-status-dot--pulse" : ""}`}
+            aria-hidden="true"
+          />
+        </button>
+
+        {!IS_ANDROID && (
+          <div className="window-controls">
+            <button type="button" className="win-btn" onClick={handleMinimize} aria-label="Minimize window">
+              <Minus size={14} />
+            </button>
+            <button
+              type="button"
+              className="win-btn"
+              onClick={handleMaximize}
+              aria-label={maximized ? "Restore window" : "Maximize window"}
+            >
+              {maximized ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
+            </button>
+            <button
+              type="button"
+              className="win-btn win-btn--close"
+              onClick={handleClose}
+              aria-label="Minimize Cadence to system tray"
+              title="Minimize to system tray"
+            >
+              <X size={14} />
+            </button>
+          </div>
+        )}
       </div>
     </header>
   );

@@ -49,8 +49,16 @@ import { AudioAnalysisFrame, AudioEngine } from "./audio/AudioEngine";
 import { closeChordPreviewAudio, setChordPreviewAudioPrefs } from "./chords/theory";
 import type { AccountModalTab } from "./components/AccountModal";
 import { NavSection, SidebarRail } from "./components/SidebarRail";
+import { MobileNavBar } from "./components/MobileNavBar";
 import { TitleBar } from "./components/TitleBar";
 import { TransportDock } from "./components/TransportDock";
+import {
+  IS_ANDROID,
+  moveAppToBackground,
+  openNativeExternalUrl,
+  runRegisteredBackHandlers,
+  syncSystemBars,
+} from "./utils/platform";
 import { SHADER_PRESETS } from "./shaders/presets";
 import type { ShaderEngine } from "./shaders/ShaderEngine";
 import {
@@ -180,6 +188,12 @@ function saveDiscoverCache(charts: Track[], ytShelves: FeedShelf[]): void {
 }
 
 function getShaderScale(mode: AppearanceConfig["performanceMode"], stageOpen: boolean): number {
+  const mobile = IS_ANDROID || (typeof window !== "undefined" && window.innerWidth <= 768);
+  if (mobile) {
+    if (mode === "eco") return stageOpen ? 0.55 : 0.36;
+    if (mode === "ultra") return stageOpen ? 0.85 : 0.62;
+    return stageOpen ? 0.68 : 0.46;
+  }
   if (mode === "eco") return stageOpen ? 0.72 : 0.45;
   if (mode === "ultra") return stageOpen ? 1.05 : 0.85;
   return stageOpen ? 0.88 : 0.54;
@@ -377,10 +391,13 @@ export default function App() {
   const syncDebounceTimerRef = useRef<number | null>(null);
   const lastRemoteSyncStateRef = useRef<PersistedState | null>(null);
   const [proxyBase, setProxyBase] = useState("");
+  const proxyBaseRef = useRef("");
+  proxyBaseRef.current = proxyBase;
   const [activeNav, setActiveNav] = useState<NavSection>("discover");
   const [discoverFeedTab, setDiscoverFeedTab] = useState<DiscoverFeedTab>("home");
   const [stageOpen, setStageOpen] = useState(false);
   const [stageMounted, setStageMounted] = useState(false);
+  const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
   const [shaderReadySeq, setShaderReadySeq] = useState(0);
   const [shaderUnsupported, setShaderUnsupported] = useState(false);
 
@@ -654,7 +671,8 @@ export default function App() {
   );
 
   const applyLoadedState = useCallback(
-    (next: PersistedState, fromRemote = false) => {
+    (nextRaw: PersistedState, fromRemote = false) => {
+      const next = IS_ANDROID ? { ...nextRaw, volume: 1.0 } : nextRaw;
       const prev = stateRef.current;
       const statsChanged =
         prev.statsfmHandle !== next.statsfmHandle || prev.statsfmToken !== next.statsfmToken;
@@ -960,9 +978,10 @@ export default function App() {
     return () => window.removeEventListener("beforeunload", handleUnload);
   }, [audio]);
 
-  // 3. Apply Theme + Liquid Glass Material CSS vars (diff-guarded; decoupled from shader runtime sliders)
+  // 3. Apply Theme + Liquid Glass Material CSS vars & Android system bar polarity
   useEffect(() => {
     applyThemeCssVars(activeTheme, state.appearance, state.shader.frost);
+    syncSystemBars(activeTheme.polarity === "light");
   }, [activeTheme, state.appearance, state.shader.frost]);
 
   useEffect(() => {
@@ -1192,10 +1211,10 @@ export default function App() {
       });
   }, [state.lyricsChords.enabled, currentTrack]);
 
-  // 5c. Visibility & tray memory governor (preserves active playback caches on brief minimize)
+  // 5c. Visibility & tray memory governor (preserves active Android playback caches on quick screen lock)
   useEffect(() => {
     let gpuTimer = 0;
-    let idlePurgeTimer = 0;
+    let cacheTimer = 0;
     const onVisibility = () => {
       if (document.hidden) {
         audio.setVisualsActive(false);
@@ -1206,32 +1225,33 @@ export default function App() {
           void savePersistedState(cur);
         }
         if (gpuTimer !== 0) window.clearTimeout(gpuTimer);
-        if (idlePurgeTimer !== 0) window.clearTimeout(idlePurgeTimer);
+        if (cacheTimer !== 0) window.clearTimeout(cacheTimer);
         gpuTimer = window.setTimeout(() => {
           gpuTimer = 0;
           if (document.hidden) {
             shaderEngineRef.current?.suspendBackbuffer();
-            void trimRuntimeMemory(true, !audio.isPlaying(), false);
           }
         }, 2400);
-        idlePurgeTimer = window.setTimeout(() => {
-          idlePurgeTimer = 0;
-          if (!document.hidden || audio.isPlaying()) return;
+        const cacheDelayMs = IS_ANDROID ? 60_000 : 2400;
+        cacheTimer = window.setTimeout(() => {
+          cacheTimer = 0;
+          if (!document.hidden) return;
+          if (IS_ANDROID && (audio.isPlaying() || resolvingIdRef.current !== null || audio.getSnapshot().buffering)) return;
           const activeTrack =
             queueIndexRef.current >= 0 && queueIndexRef.current < queueRef.current.length
               ? queueRef.current[queueIndexRef.current]
               : null;
           purgeFrontendCaches(activeTrack, false);
-          void trimRuntimeMemory(true, true, true);
-        }, 45_000);
+          void trimRuntimeMemory(true, !audio.isPlaying(), true);
+        }, cacheDelayMs);
       } else {
         if (gpuTimer !== 0) {
           window.clearTimeout(gpuTimer);
           gpuTimer = 0;
         }
-        if (idlePurgeTimer !== 0) {
-          window.clearTimeout(idlePurgeTimer);
-          idlePurgeTimer = 0;
+        if (cacheTimer !== 0) {
+          window.clearTimeout(cacheTimer);
+          cacheTimer = 0;
         }
         void trimRuntimeMemory(false, false, false);
         audio.setVisualsActive(!shaderPausedRef.current || stageOpenRef.current);
@@ -1255,7 +1275,7 @@ export default function App() {
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
       if (gpuTimer !== 0) window.clearTimeout(gpuTimer);
-      if (idlePurgeTimer !== 0) window.clearTimeout(idlePurgeTimer);
+      if (cacheTimer !== 0) window.clearTimeout(cacheTimer);
       document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [audio, purgeFrontendCaches, loadAudiusFeed, loadRadioFeed, runAccountSync]);
@@ -1597,6 +1617,7 @@ export default function App() {
       window.addEventListener("resize", handleResize);
 
       const handlePointer = (e: PointerEvent) => {
+        if (IS_ANDROID || e.pointerType !== "mouse") return;
         ptrX = e.clientX / Math.max(viewW, 1);
         ptrY = e.clientY / Math.max(viewH, 1);
         ptrDirty = true;
@@ -1606,7 +1627,9 @@ export default function App() {
         }
         markInteraction();
       };
-      window.addEventListener("pointermove", handlePointer, { passive: true });
+      if (!IS_ANDROID) {
+        window.addEventListener("pointermove", handlePointer, { passive: true });
+      }
       window.addEventListener("pointerdown", markInteraction, { passive: true });
       window.addEventListener("wheel", markInteraction, { passive: true });
       window.addEventListener("keydown", markInteraction, { passive: true });
@@ -1839,6 +1862,7 @@ export default function App() {
       const list = listOverride ?? queueRef.current;
       if (index < 0 || index >= list.length) return;
       const target = list[index];
+      audio.primeFromUserGesture();
       const reqId = ++playRequestIdRef.current;
       if (resumeAtSec <= 0 && midSongRecoveryRef.current.trackId !== target.id) {
         midSongRecoveryRef.current = { trackId: target.id, failedProviders: [] };
@@ -1866,7 +1890,7 @@ export default function App() {
       setActiveQualityLabel("");
       audio.abortActiveLoad(true);
 
-      const artUrl = resolveArtworkUrl(target.artworkUrl, "", "thumb");
+      const artUrl = resolveArtworkUrl(target.artworkUrl, proxyBaseRef.current, "card");
       audio.setMetadata({
         title: target.title,
         artist: target.artist,
@@ -2108,6 +2132,7 @@ export default function App() {
     if (snap.playing) {
       audio.pause();
     } else if (curTrack) {
+      audio.primeFromUserGesture();
       if (!audio.hasSource() || snap.error) {
         void playFromQueueIndex(curIdx, undefined, Boolean(snap.error));
       } else {
@@ -2213,19 +2238,123 @@ export default function App() {
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let active = true;
-    let unlisten: (() => void) | undefined;
+    let unlistenTray: (() => void) | undefined;
+    let unlistenExternal: (() => void) | undefined;
     void listen<string>("cadence://tray-action", (event) => {
       if (event.payload === "toggle-play") trayHandlersRef.current.togglePlay();
       else if (event.payload === "next") trayHandlersRef.current.next();
       else if (event.payload === "prev") trayHandlersRef.current.prev();
       else if (event.payload === "quit") trayHandlersRef.current.quit();
     }).then((fn) => {
-      if (active) unlisten = fn;
+      if (active) unlistenTray = fn;
+      else fn();
+    });
+    void listen<string>("cadence://open-external-url", (event) => {
+      if (event.payload && !openNativeExternalUrl(event.payload)) {
+        window.open(event.payload, "_blank", "noopener,noreferrer");
+      }
+    }).then((fn) => {
+      if (active) unlistenExternal = fn;
       else fn();
     });
     return () => {
       active = false;
-      unlisten?.();
+      unlistenTray?.();
+      unlistenExternal?.();
+    };
+  }, []);
+
+  // Native Android MediaSession / notification actions & hardware back button stack
+  useEffect(() => {
+    window.__cadenceNativeMediaAction = (action: string, value?: number) => {
+      if (action === "play") {
+        if (!audio.isPlaying()) trayHandlersRef.current.togglePlay();
+      } else if (action === "pause") {
+        audio.pause();
+      } else if (action === "toggle-play") {
+        trayHandlersRef.current.togglePlay();
+      } else if (action === "next") {
+        trayHandlersRef.current.next();
+      } else if (action === "prev") {
+        trayHandlersRef.current.prev();
+      } else if (action === "seek" && typeof value === "number" && Number.isFinite(value)) {
+        audio.seek(value / 1000);
+      } else if (action === "duck") {
+        audio.setDuckFactor(0.28);
+      } else if (action === "unduck") {
+        audio.setDuckFactor(1.0);
+      }
+    };
+    return () => {
+      delete window.__cadenceNativeMediaAction;
+    };
+  }, [audio]);
+
+  const backStateRef = useRef({
+    accountModalOpen: false,
+    paletteOpen: false,
+    sourcePickerOpen: false,
+    stageOpen: false,
+    mobileMoreOpen: false,
+    hasSearch: false,
+    activeNav: "discover" as NavSection,
+    discoverFeedTab: "home" as DiscoverFeedTab,
+  });
+  backStateRef.current = {
+    accountModalOpen,
+    paletteOpen,
+    sourcePickerOpen,
+    stageOpen,
+    mobileMoreOpen,
+    hasSearch: searchQuery.trim().length > 0 || submittedQuery.length > 0,
+    activeNav,
+    discoverFeedTab,
+  };
+
+  useEffect(() => {
+    window.__cadenceHandleBack = () => {
+      if (runRegisteredBackHandlers()) return true;
+      const s = backStateRef.current;
+      if (s.accountModalOpen) {
+        setAccountModalOpen(false);
+        return true;
+      }
+      if (s.paletteOpen) {
+        setPaletteOpen(false);
+        return true;
+      }
+      if (s.sourcePickerOpen) {
+        setSourcePickerOpen(false);
+        return true;
+      }
+      if (s.stageOpen) {
+        setStageOpen(false);
+        return true;
+      }
+      if (s.mobileMoreOpen) {
+        setMobileMoreOpen(false);
+        return true;
+      }
+      if (s.hasSearch) {
+        setSearchQuery("");
+        setSubmittedQuery("");
+        setSearchResults([]);
+        setSearchError(null);
+        return true;
+      }
+      if (s.activeNav === "discover" && s.discoverFeedTab !== "home") {
+        setDiscoverFeedTab("home");
+        return true;
+      }
+      if (s.activeNav !== "discover") {
+        setActiveNav("discover");
+        return true;
+      }
+      moveAppToBackground();
+      return true;
+    };
+    return () => {
+      delete window.__cadenceHandleBack;
     };
   }, []);
 
@@ -2491,11 +2620,10 @@ export default function App() {
       }
       setState((prev) => {
         if (prev.playlists.length === 0) {
-          const nowIso = new Date().toISOString();
           const created = {
             id: nextPlaylistId(),
             name: "Saved Mix",
-            createdAt: nowIso,
+            createdAt: new Date().toISOString(),
             updatedAtMs: Date.now(),
             tracks: [track],
           };
@@ -3155,13 +3283,26 @@ export default function App() {
           showToast(`Shader: ${sh.name}`);
         },
       })),
-      {
-        id: "app-quit",
-        label: "Quit Cadence",
-        category: "App",
-        hint: "Exit completely from system tray",
-        run: handleGracefulQuit,
-      },
+      IS_ANDROID
+        ? {
+            id: "app-minimize",
+            label: "Minimize to Background",
+            category: "App",
+            hint: "Keep audio playing in the background",
+            run: () => {
+              if (hydratedRef.current) {
+                void savePersistedState(stateRef.current);
+              }
+              moveAppToBackground();
+            },
+          }
+        : {
+            id: "app-quit",
+            label: "Quit Cadence",
+            category: "App",
+            hint: "Exit completely from system tray",
+            run: handleGracefulQuit,
+          },
     ];
     return items;
   }, [
@@ -3194,7 +3335,7 @@ export default function App() {
       <div className="shader-backdrop" aria-hidden="true">
         {!shaderUnsupported && <canvas ref={shaderCanvasRef} />}
       </div>
-      {state.appearance.material !== "solid" && (
+      {!IS_ANDROID && state.appearance.material !== "solid" && (
         <div ref={pointerGlowRef} className="glass-pointer-glow" aria-hidden="true" />
       )}
 
@@ -3213,6 +3354,9 @@ export default function App() {
         onCycleShader={cycleShader}
         onToggleShaderPause={handleToggleShaderPause}
         onOpenPalette={handleOpenPalette}
+        accountStatus={accountStatus}
+        accountSyncing={accountSyncing}
+        onOpenAccount={handleOpenAccount}
       />
 
       <div className="workspace-body">
@@ -3439,6 +3583,17 @@ export default function App() {
         suspended={stageOpen}
       />
 
+      <MobileNavBar
+        active={activeNav}
+        moreOpen={mobileMoreOpen}
+        onSelect={setActiveNav}
+        onToggleMore={() => setMobileMoreOpen((v) => !v)}
+        onCloseMore={() => setMobileMoreOpen(false)}
+        queueCount={queue.length}
+        favoritesCount={state.favorites.length}
+        linkedAccountsCount={linkedAccountsCount}
+      />
+
       {paletteOpen && (
         <Suspense fallback={null}>
           <CommandPalette
@@ -3621,7 +3776,7 @@ export default function App() {
                   <button
                     key={cand.id}
                     type="button"
-                    className="track-row"
+                    className="track-row source-picker-row"
                     style={{ border: 0, textAlign: "left", width: "100%", gridTemplateColumns: "1fr auto auto" }}
                     onClick={() => {
                       setSourcePickerOpen(false);
@@ -3654,10 +3809,12 @@ export default function App() {
           className={`toast-pill ${toast.isError ? "toast-pill--error" : ""}`}
           role={toast.isError ? "alert" : "status"}
           aria-live={toast.isError ? "assertive" : "polite"}
-          onMouseEnter={() => {
+          onPointerEnter={(e) => {
+            if (IS_ANDROID || e.pointerType !== "mouse") return;
             toastHoverRef.current = true;
           }}
-          onMouseLeave={() => {
+          onPointerLeave={(e) => {
+            if (IS_ANDROID || e.pointerType !== "mouse") return;
             toastHoverRef.current = false;
             scheduleToastDismiss(2200);
           }}

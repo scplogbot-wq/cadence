@@ -33,6 +33,7 @@ import { ChordChartData, LyricsChordConfig, LyricsData, Track } from "../api/bri
 import { AudioAnalysisFrame, AudioEngine } from "../audio/AudioEngine";
 import { ArtworkImg } from "./ArtworkImg";
 import { ChordLyricsPane } from "./ChordLyricsPane";
+import { CADENCE_CHANNEL, registerBackHandler } from "../utils/platform";
 import {
   createSpringDriver,
   project,
@@ -211,6 +212,7 @@ export const FullscreenStage = memo(function FullscreenStage({
 }: FullscreenStageProps) {
   const sheetRef = useRef<HTMLDivElement | null>(null);
   const artPulseRef = useRef<HTMLDivElement | null>(null);
+  const artSwipeRef = useRef<{ id: number; x: number; y: number } | null>(null);
   const vizCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const scrubRef = useRef<HTMLDivElement | null>(null);
   const scrubFillRef = useRef<HTMLDivElement | null>(null);
@@ -821,6 +823,14 @@ export const FullscreenStage = memo(function FullscreenStage({
     return () => window.removeEventListener("keydown", onKey, true);
   }, [open, ambienceOpen, selectStageMode, nudgeLyricOffset, wakeChrome, lyricsChords, onChangeLyricsChords]);
 
+  useEffect(() => {
+    if (!open || !ambienceOpen) return;
+    return registerBackHandler(() => {
+      setAmbienceOpen(false);
+      return true;
+    });
+  }, [open, ambienceOpen]);
+
   if (!rendered) return null;
 
   const handleGrabDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -828,7 +838,7 @@ export const FullscreenStage = memo(function FullscreenStage({
     if (e.button !== 0) return;
     if (
       (e.target as HTMLElement).closest(
-        "button, [role='slider'], .stage-lyrics-scroll, .stage-queue-scroll, .stage-interactive, .stage-ambience-menu",
+        "button, [role='slider'], .stage-lyrics-scroll, .stage-queue-scroll, .stage-interactive, .stage-ambience-menu, .stage-art-frame",
       )
     ) {
       return;
@@ -1003,6 +1013,7 @@ export const FullscreenStage = memo(function FullscreenStage({
             <ChevronDown size={16} />
             <span className="stage-dismiss-label">Library</span>
           </button>
+          <span className="beta-badge stage-beta-badge">{CADENCE_CHANNEL}</span>
 
           {stageMode === "sing" && currentTrack && (
             <div className="stage-mini-track">
@@ -1282,7 +1293,27 @@ export const FullscreenStage = memo(function FullscreenStage({
         {/* Left / Center Artwork & Borderless Apple-Clean Controls */}
         {stageMode !== "sing" && (
           <section className="stage-hero-col">
-            <div className={`stage-art-frame ${playing ? "stage-art-frame--playing" : "stage-art-frame--paused"}`}>
+            <div
+              className={`stage-art-frame ${playing ? "stage-art-frame--playing" : "stage-art-frame--paused"}`}
+              onPointerDown={(e) => {
+                if (e.pointerType !== "touch") return;
+                artSwipeRef.current = { id: e.pointerId, x: e.clientX, y: e.clientY };
+              }}
+              onPointerUp={(e) => {
+                const start = artSwipeRef.current;
+                artSwipeRef.current = null;
+                if (!start || start.id !== e.pointerId) return;
+                const dx = e.clientX - start.x;
+                const dy = e.clientY - start.y;
+                if (Math.abs(dx) > 56 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+                  if (dx < 0) onNext();
+                  else onPrev();
+                }
+              }}
+              onPointerCancel={() => {
+                artSwipeRef.current = null;
+              }}
+            >
               <div ref={artPulseRef} className="stage-artwork">
                 <ArtworkImg
                   rawUrl={currentTrack?.artworkUrl}

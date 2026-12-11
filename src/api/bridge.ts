@@ -1,4 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
+import { IS_ANDROID } from "../utils/platform";
+import { openNativeExternalUrl } from "../utils/platform";
 
 export type ProviderKind =
   | "youtube"
@@ -442,14 +444,14 @@ export const DEFAULT_PERSISTED_STATE: PersistedState = {
     preset: "Flat",
     bands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
     enabled: true,
-    limiter: true,
+    limiter: !IS_ANDROID,
     spatialWidth: 0,
     playbackRate: 1.0,
     preservesPitch: true,
     crossfadeSec: 0,
   },
   lyricsChords: DEFAULT_LYRICS_CHORDS,
-  volume: 0.85,
+  volume: IS_ANDROID ? 1.0 : 0.85,
   muted: false,
   shuffle: false,
   repeat: "off",
@@ -726,7 +728,7 @@ export async function resolveTrackStream(
   preferredProvider?: string,
 ): Promise<PlaybackStream> {
   if (!isTauriRuntime()) {
-    throw new Error("Audio streaming requires running inside the Cadence desktop app.");
+    throw new Error("Audio streaming requires running inside the Cadence Beta app.");
   }
   return await invoke<PlaybackStream>("resolve_track_stream", {
     track,
@@ -951,9 +953,22 @@ export async function fetchStatsFmDashboard(
   });
 }
 
+const AUTH_SERVICE_URLS: Record<
+  "statsfm" | "soundcloud" | "youtube" | "spotify" | "audius" | "jamendo",
+  string
+> = {
+  statsfm: "https://stats.fm/login",
+  soundcloud: "https://soundcloud.com/signin",
+  youtube: "https://music.youtube.com/",
+  spotify: "https://open.spotify.com/",
+  audius: "https://audius.co/signin",
+  jamendo: "https://devportal.jamendo.com/",
+};
+
 export async function openAuthWindow(
   service: "statsfm" | "soundcloud" | "youtube" | "spotify" | "audius" | "jamendo",
 ): Promise<void> {
+  if (openNativeExternalUrl(AUTH_SERVICE_URLS[service])) return;
   if (!isTauriRuntime()) return;
   await invoke("open_auth_window", { service });
 }

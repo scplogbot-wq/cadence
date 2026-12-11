@@ -17,6 +17,7 @@ import type {
   LyricsData,
 } from "../api/bridge";
 import { formatClock, SyncedLyricLine } from "../utils/format";
+import { registerBackHandler } from "../utils/platform";
 import { alignChordsToSyncedLyrics } from "../chords/align";
 import {
   ChordLyricSegment,
@@ -162,6 +163,21 @@ export const ChordLyricsPane = memo(function ChordLyricsPane({
     setVersionMenuOpen(false);
     setCustomQuery("");
   }, [trackId]);
+
+  useEffect(() => {
+    if (!popover && !versionMenuOpen) return;
+    return registerBackHandler(() => {
+      if (popover) {
+        setPopover(null);
+        return true;
+      }
+      if (versionMenuOpen) {
+        setVersionMenuOpen(false);
+        return true;
+      }
+      return false;
+    });
+  }, [popover, versionMenuOpen]);
 
   useEffect(() => {
     if (!versionMenuOpen) return;

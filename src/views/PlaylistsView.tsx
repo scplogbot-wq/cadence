@@ -104,7 +104,7 @@ export const PlaylistsView = memo(function PlaylistsView({
           <input
             type="text"
             className="pill-input"
-            style={{ flex: 1, minWidth: 260 }}
+            style={{ flex: "1 1 200px", minWidth: 0, width: "100%" }}
             value={importUrl}
             onChange={(e) => setImportUrl(e.target.value)}
             placeholder="Paste Spotify, YouTube Music, SoundCloud set, or Deezer playlist/album URL..."

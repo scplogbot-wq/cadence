@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Cadence",
-  "version": "1.2.4",
-  "identifier": "app.cadence.player",
+  "productName": "Cadence Beta",
+  "version": "1.2.4-beta.1",
+  "identifier": "app.cadence.player.beta",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
@@ -10,41 +10,32 @@
     "frontendDist": "../dist"
   },
   "app": {
-    "windows": [],
+    "windows": [
+      {
+        "label": "main",
+        "title": "Cadence Beta",
+        "url": "index.html"
+      }
+    ],
     "security": {
       "csp": null
     }
   },
   "bundle": {
     "active": true,
-    "targets": [
-      "nsis"
-    ],
+    "targets": "all",
     "publisher": "Cadence",
     "copyright": "Copyright (c) 2026 Cadence",
-    "shortDescription": "Cadence — Standalone Windows desktop music player",
+    "shortDescription": "Cadence Beta — Standalone Android music player",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
-      "icons/icon.ico"
+      "icons/icon.png"
     ],
-    "windows": {
-      "webviewInstallMode": {
-        "type": "embedBootstrapper",
-        "silent": true
-      },
-      "nsis": {
-        "installMode": "currentUser",
-        "installerIcon": "icons/icon.ico",
-        "uninstallerIcon": "icons/icon.ico",
-        "sidebarImage": "nsis/sidebar.bmp",
-        "headerImage": "nsis/header.bmp",
-        "uninstallerHeaderImage": "nsis/header.bmp",
-        "compression": "lzma",
-        "displayLanguageSelector": false,
-        "installerHooks": "nsis/hooks.nsh"
-      }
+    "android": {
+      "minSdkVersion": 26,
+      "versionCode": 1020401
     }
   }
 }

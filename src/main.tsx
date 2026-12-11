@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import "./styles/tokens.css";
 import "./styles/app.css";
 import { applyCachedBootTheme } from "./themes/themes";
+import { applyNativeSafeAreaInsets } from "./utils/platform";
 import App from "./App";
 
 class AppErrorBoundary extends Component<
@@ -58,6 +59,7 @@ class AppErrorBoundary extends Component<
 
 // Apply cached theme & Liquid Glass CSS variables synchronously before first React paint
 applyCachedBootTheme();
+applyNativeSafeAreaInsets();
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

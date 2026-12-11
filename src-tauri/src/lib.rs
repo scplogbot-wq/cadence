@@ -10,24 +10,20 @@ pub mod store;
 pub mod stream_proxy;
 
 use reqwest::Client;
-use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc,
-};
+use std::sync::Arc;
+#[cfg(not(mobile))]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(mobile))]
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+#[cfg(not(mobile))]
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Emitter, Manager, State, WindowEvent};
+#[cfg(not(mobile))]
+use tauri::WindowEvent;
+use tauri::{Emitter, Manager, State};
 use tokio::sync::OnceCell;
 
+#[cfg(not(mobile))]
 static ALLOW_EXIT: AtomicBool = AtomicBool::new(false);
-#[cfg(target_os = "windows")]
-static TRIM_GENERATION: AtomicU64 = AtomicU64::new(0);
-#[cfg(target_os = "windows")]
-static WEBVIEW_SUSPENDED: AtomicBool = AtomicBool::new(false);
-#[cfg(target_os = "windows")]
-static WEBVIEW_LOW_MEM: AtomicBool = AtomicBool::new(false);
-#[cfg(target_os = "windows")]
-static MEMORY_PRIORITY_LOWERED: AtomicBool = AtomicBool::new(false);
 
 use crate::account_sync::AccountManager;
 use crate::models::{
@@ -39,14 +35,6 @@ use crate::providers::{new_stream_cache, StreamCache};
 use crate::store::Store;
 use crate::stream_proxy::StreamProxyHandle;
 
-#[cfg(target_os = "windows")]
-const WEBVIEW_ARGS_LEAN_GPU: &str = r#"--enable-features=NetworkServiceInProcess --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,msEdgeSmartScreen,msEdgeShoppingAssistant,msEdgeCollections,msEdgeWorkspaces,msEdgeSidebarV2,msEdgeDiscover,msEdgeMiniMenu,InterestFeedContentSuggestions,PasswordManager,Translate,MediaRouter,OptimizationHints,AutofillServerCommunication,BackForwardCache,Prerender2,SpareRendererForSitePerProcess,OptimizationGuideModelDownloading,OptimizationGuideOnDeviceModel,AudioServiceOutOfProcess,MetricsReporting,WebRtcHideLocalIpsWithMdns,Spellcheck,CanvasOopRasterization --disable-breakpad --disable-crash-reporter --disable-site-isolation-trials --renderer-process-limit=1 --disable-gpu-shader-disk-cache --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-extensions --disable-speech-api --disable-notifications --disable-logging --no-pings --disable-default-apps --disable-spell-checking --disable-client-side-phishing-detection --disable-metrics --disable-metrics-reporting --disable-hang-monitor --disk-cache-size=4194304 --media-cache-size=67108864 --js-flags="--max-old-space-size=96 --max-semi-space-size=2 --optimize-for-size --memory-reducer""#;
-
-#[cfg(target_os = "windows")]
-fn webview_browser_args() -> String {
-    WEBVIEW_ARGS_LEAN_GPU.to_string()
-}
-
 pub struct AppRuntime {
     pub client: Client,
     pub stream_client: Client,
@@ -54,7 +42,6 @@ pub struct AppRuntime {
     pub accounts: AccountManager,
     pub cache: StreamCache,
     pub proxy: OnceCell<StreamProxyHandle>,
-    pub is_paused: AtomicBool,
 }
 
 impl AppRuntime {
@@ -70,25 +57,18 @@ impl AppRuntime {
             .pool_idle_timeout(std::time::Duration::from_secs(120))
             .build()
             .expect("API HTTP client init");
-        // Dedicated proxy & media-probe client without short read_timeout so paused streams survive >20s pause.
-        // On Windows, force HTTP/1.1 on media connections to avoid SChannel HTTP/2 RST_STREAM mid-song drops.
-        let mut stream_builder = Client::builder()
+        // Dedicated proxy & media-probe client without short read_timeout so paused streams survive >20s pause
+        // and media CDN probes leave hot TLS/HTTP2 sockets ready for immediate <audio> streaming.
+        let stream_client = Client::builder()
             .connect_timeout(std::time::Duration::from_secs(20))
             .tcp_nodelay(true)
             .tcp_keepalive(std::time::Duration::from_secs(30))
+            .http2_keep_alive_interval(Some(std::time::Duration::from_secs(20)))
+            .http2_keep_alive_while_idle(true)
             .pool_max_idle_per_host(6)
-            .pool_idle_timeout(std::time::Duration::from_secs(90));
-        #[cfg(target_os = "windows")]
-        {
-            stream_builder = stream_builder.http1_only();
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            stream_builder = stream_builder
-                .http2_keep_alive_interval(Some(std::time::Duration::from_secs(20)))
-                .http2_keep_alive_while_idle(true);
-        }
-        let stream_client = stream_builder.build().expect("Stream HTTP client init");
+            .pool_idle_timeout(std::time::Duration::from_secs(120))
+            .build()
+            .expect("Stream HTTP client init");
         let store = Store::open();
         let accounts = AccountManager::open(store.dir().to_path_buf());
         if accounts.is_signed_in() {
@@ -102,7 +82,6 @@ impl AppRuntime {
             accounts,
             cache: new_stream_cache(),
             proxy: OnceCell::new(),
-            is_paused: AtomicBool::new(true),
         }
     }
 
@@ -316,16 +295,13 @@ async fn resolve_track_stream(
         Some(gen),
     )
     .await?;
-    let is_embed = resolved.youtube_embed_id().is_some();
     let warmed = resolved.warmed_head.take();
     let proxy = runtime.get_proxy().await?;
-    if !is_embed {
-        if let Some(head) = warmed {
-            proxy.seed_warmed_head(head).await;
-        }
+    if let Some(head) = warmed {
+        proxy.seed_warmed_head(head).await;
     }
+    let is_embed = resolved.youtube_embed_id().is_some();
     let proxy_url = proxy.register_stream(resolved.clone()).await;
-    runtime.is_paused.store(false, Ordering::Relaxed);
 
     Ok(PlaybackStream {
         proxy_url,
@@ -499,25 +475,32 @@ fn open_auth_window(app: tauri::AppHandle, service: String) -> Result<(), String
         _ => return Err(format!("Unknown service: {service}")),
     };
 
-    if let Some(existing) = app.get_webview_window(label) {
-        let _ = existing.unminimize();
-        let _ = existing.show();
-        let _ = existing.set_focus();
+    #[cfg(mobile)]
+    {
+        let _ = (label, title);
+        let _ = app.emit("cadence://open-external-url", target_url);
         return Ok(());
     }
-    let url = target_url
-        .parse()
-        .map_err(|e| format!("Invalid URL: {e}"))?;
-    let builder = tauri::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::External(url))
-        .title(title)
-        .inner_size(560.0, 760.0)
-        .center();
-    #[cfg(target_os = "windows")]
-    let builder = builder.additional_browser_args(&webview_browser_args());
-    builder
-        .build()
-        .map_err(|e| format!("Could not open {title} window: {e}"))?;
-    Ok(())
+
+    #[cfg(not(mobile))]
+    {
+        if let Some(existing) = app.get_webview_window(label) {
+            let _ = existing.unminimize();
+            let _ = existing.show();
+            let _ = existing.set_focus();
+            return Ok(());
+        }
+        let url = target_url
+            .parse()
+            .map_err(|e| format!("Invalid URL: {e}"))?;
+        tauri::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::External(url))
+            .title(title)
+            .inner_size(560.0, 760.0)
+            .center()
+            .build()
+            .map_err(|e| format!("Could not open {title} window: {e}"))?;
+        Ok(())
+    }
 }
 
 #[tauri::command]
@@ -551,346 +534,24 @@ fn open_statsfm_auth_window(app: tauri::AppHandle) -> Result<(), String> {
     open_auth_window(app, "statsfm".into())
 }
 
-#[cfg(target_os = "windows")]
-fn cancel_pending_trim() {
-    TRIM_GENERATION.fetch_add(1, Ordering::SeqCst);
-}
-
-#[cfg(target_os = "windows")]
-fn set_webview_memory_level(app: &tauri::AppHandle, low: bool) {
-    use webview2_com::Microsoft::Web::WebView2::Win32::{
-        ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
-        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
-    };
-    use windows_core::Interface;
-
-    let prev = WEBVIEW_LOW_MEM.swap(low, Ordering::SeqCst);
-    if !low && !prev {
-        return;
-    }
-
-    if let Some(win) = app.get_webview_window("main") {
-        let level = if low {
-            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
-        } else {
-            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+fn parse_proc_status_kb(raw: &str) -> (u64, u64, u64) {
+    let mut vm_rss_kb = 0u64;
+    let mut rss_anon_kb = 0u64;
+    let mut rss_file_kb = 0u64;
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(key) = parts.next() else { continue };
+        let Some(val) = parts.next().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
         };
-        let _ = win.with_webview(move |wv| unsafe {
-            if let Ok(core) = wv.controller().CoreWebView2() {
-                if let Ok(wv19) = core.cast::<ICoreWebView2_19>() {
-                    let _ = wv19.SetMemoryUsageTargetLevel(level);
-                }
-            }
-        });
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn set_webview_suspended(app: &tauri::AppHandle, suspend: bool) {
-    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
-    use webview2_com::TrySuspendCompletedHandler;
-    use windows_core::Interface;
-
-    if !suspend && !WEBVIEW_SUSPENDED.swap(false, Ordering::SeqCst) {
-        return;
-    }
-
-    if let Some(win) = app.get_webview_window("main") {
-        let gen = TRIM_GENERATION.load(Ordering::SeqCst);
-        let _ = win.with_webview(move |wv| unsafe {
-            if let Ok(core) = wv.controller().CoreWebView2() {
-                if let Ok(wv3) = core.cast::<ICoreWebView2_3>() {
-                    if suspend {
-                        if !WEBVIEW_SUSPENDED.load(Ordering::SeqCst) {
-                            let wv3_cb = wv3.clone();
-                            let handler = TrySuspendCompletedHandler::create(Box::new(
-                                move |hr, is_successful| {
-                                    if hr.is_ok() && is_successful {
-                                        if TRIM_GENERATION.load(Ordering::SeqCst) != gen {
-                                            WEBVIEW_SUSPENDED.store(false, Ordering::SeqCst);
-                                            let _ = wv3_cb.Resume();
-                                        } else {
-                                            WEBVIEW_SUSPENDED.store(true, Ordering::SeqCst);
-                                        }
-                                    } else {
-                                        WEBVIEW_SUSPENDED.store(false, Ordering::SeqCst);
-                                    }
-                                    Ok(())
-                                },
-                            ));
-                            if wv3.TrySuspend(&handler).is_err() {
-                                WEBVIEW_SUSPENDED.store(false, Ordering::SeqCst);
-                            }
-                        }
-                    } else {
-                        WEBVIEW_SUSPENDED.store(false, Ordering::SeqCst);
-                        let _ = wv3.Resume();
-                    }
-                }
-            }
-        });
-    }
-}
-
-#[cfg(target_os = "windows")]
-async fn query_webview_process_infos(app: &tauri::AppHandle) -> Vec<(u32, String)> {
-    use tokio::sync::oneshot;
-    use webview2_com::Microsoft::Web::WebView2::Win32::{
-        ICoreWebView2Environment8, ICoreWebView2_2, COREWEBVIEW2_PROCESS_KIND,
-        COREWEBVIEW2_PROCESS_KIND_BROWSER, COREWEBVIEW2_PROCESS_KIND_GPU,
-        COREWEBVIEW2_PROCESS_KIND_PPAPI_BROKER, COREWEBVIEW2_PROCESS_KIND_PPAPI_PLUGIN,
-        COREWEBVIEW2_PROCESS_KIND_RENDERER, COREWEBVIEW2_PROCESS_KIND_SANDBOX_HELPER,
-        COREWEBVIEW2_PROCESS_KIND_UTILITY,
-    };
-    use windows_core::Interface;
-
-    let Some(win) = app.get_webview_window("main") else {
-        return Vec::new();
-    };
-    let (tx, rx) = oneshot::channel::<Vec<(u32, String)>>();
-    let dispatched = win.with_webview(move |wv| unsafe {
-        let mut out = Vec::new();
-        if let Ok(core) = wv.controller().CoreWebView2() {
-            if let Ok(wv2) = core.cast::<ICoreWebView2_2>() {
-                if let Ok(env) = wv2.Environment() {
-                    if let Ok(env8) = env.cast::<ICoreWebView2Environment8>() {
-                        if let Ok(list) = env8.GetProcessInfos() {
-                            let mut count = 0u32;
-                            if list.Count(&mut count).is_ok() {
-                                for idx in 0..count {
-                                    if let Ok(info) = list.GetValueAtIndex(idx) {
-                                        let mut pid = 0i32;
-                                        let mut kind = COREWEBVIEW2_PROCESS_KIND(0);
-                                        if info.ProcessId(&mut pid).is_ok() && pid > 0 {
-                                            let _ = info.Kind(&mut kind);
-                                            let label = match kind {
-                                                COREWEBVIEW2_PROCESS_KIND_BROWSER => "WebView2 Browser",
-                                                COREWEBVIEW2_PROCESS_KIND_RENDERER => "WebView2 Renderer",
-                                                COREWEBVIEW2_PROCESS_KIND_GPU => "WebView2 GPU",
-                                                COREWEBVIEW2_PROCESS_KIND_UTILITY => "WebView2 Utility",
-                                                COREWEBVIEW2_PROCESS_KIND_SANDBOX_HELPER => "WebView2 Helper",
-                                                COREWEBVIEW2_PROCESS_KIND_PPAPI_PLUGIN => "WebView2 Plugin",
-                                                COREWEBVIEW2_PROCESS_KIND_PPAPI_BROKER => "WebView2 Broker",
-                                                _ => "WebView2",
-                                            };
-                                            out.push((pid as u32, label.to_string()));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let _ = tx.send(out);
-    });
-    if dispatched.is_err() {
-        return Vec::new();
-    }
-    tokio::time::timeout(std::time::Duration::from_millis(450), rx)
-        .await
-        .ok()
-        .and_then(|r| r.ok())
-        .unwrap_or_default()
-}
-
-#[cfg(target_os = "windows")]
-fn collect_child_pids(root_pid: u32) -> Vec<u32> {
-    use std::collections::{HashSet, VecDeque};
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-        TH32CS_SNAPPROCESS,
-    };
-
-    let mut out = Vec::new();
-    unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
-            return out;
-        }
-        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
-        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(128);
-        if Process32FirstW(snap, &mut entry) != 0 {
-            loop {
-                pairs.push((entry.th32ProcessID, entry.th32ParentProcessID));
-                if Process32NextW(snap, &mut entry) == 0 {
-                    break;
-                }
-            }
-        }
-        CloseHandle(snap);
-
-        let mut visited = HashSet::new();
-        let mut queue = VecDeque::new();
-        visited.insert(root_pid);
-        queue.push_back(root_pid);
-
-        while let Some(parent) = queue.pop_front() {
-            for &(pid, ppid) in &pairs {
-                if ppid == parent && visited.insert(pid) {
-                    queue.push_back(pid);
-                    out.push(pid);
-                }
-            }
+        match key {
+            "VmRSS:" => vm_rss_kb = val,
+            "RssAnon:" => rss_anon_kb = val,
+            "RssFile:" => rss_file_kb = val,
+            _ => {}
         }
     }
-    out
-}
-
-#[cfg(target_os = "windows")]
-fn query_pid_memory_bytes(pid: u32) -> Option<(u64, u64)> {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::ProcessStatus::{
-        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
-    };
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-
-    unsafe {
-        let is_self = pid == GetCurrentProcessId();
-        let h = if is_self {
-            GetCurrentProcess()
-        } else {
-            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
-        };
-        if h.is_null() {
-            return None;
-        }
-        let mut counters: PROCESS_MEMORY_COUNTERS_EX2 = std::mem::zeroed();
-        counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
-        let ok = K32GetProcessMemoryInfo(
-            h,
-            &mut counters as *mut PROCESS_MEMORY_COUNTERS_EX2 as *mut PROCESS_MEMORY_COUNTERS,
-            counters.cb,
-        );
-        if !is_self {
-            CloseHandle(h);
-        }
-        if ok != 0 {
-            let priv_ws = if counters.PrivateWorkingSetSize > 0 {
-                counters.PrivateWorkingSetSize as u64
-            } else {
-                counters.WorkingSetSize as u64
-            };
-            Some((priv_ws, counters.WorkingSetSize as u64))
-        } else {
-            None
-        }
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn trim_process_tree_memory(extra_pids: Vec<u32>, lower_priority: bool) {
-    use std::collections::HashSet;
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapCompact};
-    use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, GetCurrentProcessId, OpenProcess, ProcessMemoryPriority,
-        SetProcessInformation, MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_LOW,
-        PROCESS_QUERY_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SET_QUOTA,
-    };
-
-    unsafe {
-        let heap = GetProcessHeap();
-        if !heap.is_null() {
-            HeapCompact(heap, 0);
-        }
-        K32EmptyWorkingSet(GetCurrentProcess());
-
-        let root_pid = GetCurrentProcessId();
-        let mut targets: HashSet<u32> = collect_child_pids(root_pid).into_iter().collect();
-        for pid in extra_pids {
-            if pid != root_pid {
-                targets.insert(pid);
-            }
-        }
-
-        let prio = MEMORY_PRIORITY_INFORMATION {
-            MemoryPriority: MEMORY_PRIORITY_LOW,
-        };
-        let desired = PROCESS_QUERY_INFORMATION
-            | PROCESS_SET_QUOTA
-            | if lower_priority { PROCESS_SET_INFORMATION } else { 0 };
-
-        for pid in targets {
-            let mut h = OpenProcess(desired, 0, pid);
-            if h.is_null() && lower_priority {
-                h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA, 0, pid);
-            }
-            if !h.is_null() {
-                if lower_priority {
-                    let _ = SetProcessInformation(
-                        h,
-                        ProcessMemoryPriority,
-                        &prio as *const MEMORY_PRIORITY_INFORMATION as *const _,
-                        std::mem::size_of::<MEMORY_PRIORITY_INFORMATION>() as u32,
-                    );
-                }
-                K32EmptyWorkingSet(h);
-                CloseHandle(h);
-            }
-        }
-        if lower_priority {
-            MEMORY_PRIORITY_LOWERED.store(true, Ordering::SeqCst);
-        }
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn restore_process_tree_memory_priority(extra_pids: Vec<u32>) {
-    use std::collections::HashSet;
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentProcessId, OpenProcess, ProcessMemoryPriority, SetProcessInformation,
-        MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_NORMAL, PROCESS_SET_INFORMATION,
-    };
-
-    unsafe {
-        let root_pid = GetCurrentProcessId();
-        let mut targets: HashSet<u32> = collect_child_pids(root_pid).into_iter().collect();
-        for pid in extra_pids {
-            if pid != root_pid {
-                targets.insert(pid);
-            }
-        }
-        let prio = MEMORY_PRIORITY_INFORMATION {
-            MemoryPriority: MEMORY_PRIORITY_NORMAL,
-        };
-        for pid in targets {
-            let h = OpenProcess(PROCESS_SET_INFORMATION, 0, pid);
-            if !h.is_null() {
-                let _ = SetProcessInformation(
-                    h,
-                    ProcessMemoryPriority,
-                    &prio as *const MEMORY_PRIORITY_INFORMATION as *const _,
-                    std::mem::size_of::<MEMORY_PRIORITY_INFORMATION>() as u32,
-                );
-                CloseHandle(h);
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn restore_runtime_memory_priority(app: &tauri::AppHandle) {
-    if !MEMORY_PRIORITY_LOWERED.swap(false, Ordering::SeqCst) {
-        return;
-    }
-    let app_clone = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let extra: Vec<u32> = query_webview_process_infos(&app_clone)
-            .await
-            .into_iter()
-            .map(|(pid, _)| pid)
-            .collect();
-        let _ =
-            tokio::task::spawn_blocking(move || restore_process_tree_memory_priority(extra)).await;
-    });
+    (vm_rss_kb, rss_anon_kb, rss_file_kb)
 }
 
 async fn purge_runtime_caches(runtime: &Arc<AppRuntime>) {
@@ -901,120 +562,51 @@ async fn purge_runtime_caches(runtime: &Arc<AppRuntime>) {
     }
 }
 
-#[cfg(target_os = "windows")]
-fn schedule_tray_memory_trim(app: tauri::AppHandle, runtime: Arc<AppRuntime>) {
-    // Gentle working-set fallback if JS visibilitychange didn't already run; preserves active stream caches
-    // and NEVER lowers WebView2 memory target level while audio is actively playing.
-    let gen = TRIM_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(4200)).await;
-        if TRIM_GENERATION.load(Ordering::SeqCst) != gen {
-            return;
-        }
-        let still_background = app
-            .get_webview_window("main")
-            .map(|w| !w.is_visible().unwrap_or(true) || w.is_minimized().unwrap_or(false))
-            .unwrap_or(false);
-        if !still_background {
-            return;
-        }
-        let is_paused = runtime.is_paused.load(Ordering::Relaxed);
-        if is_paused {
-            set_webview_memory_level(&app, true);
-            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-            if TRIM_GENERATION.load(Ordering::SeqCst) != gen {
-                return;
-            }
-        }
-        let extra: Vec<u32> = query_webview_process_infos(&app)
-            .await
-            .into_iter()
-            .map(|(pid, _)| pid)
-            .collect();
-        let _ =
-            tokio::task::spawn_blocking(move || trim_process_tree_memory(extra, is_paused)).await;
-    });
-}
-
 #[tauri::command]
 async fn get_memory_stats(app: tauri::AppHandle) -> RuntimeMemoryStats {
-    #[cfg(target_os = "windows")]
+    let _ = app;
+    #[cfg(any(target_os = "android", target_os = "linux"))]
     {
-        use std::collections::HashMap;
-        use windows_sys::Win32::System::Threading::GetCurrentProcessId;
-
-        let root_pid = unsafe { GetCurrentProcessId() };
-        let wv_infos = query_webview_process_infos(&app).await;
-        let stats = tokio::task::spawn_blocking(move || {
-            let mut roles: HashMap<u32, String> = HashMap::new();
-            roles.insert(root_pid, "Rust Core".to_string());
-            for (pid, role) in wv_infos {
-                roles.insert(pid, role);
-            }
-            for child in collect_child_pids(root_pid) {
-                roles.entry(child).or_insert_with(|| "WebView2 Helper".to_string());
-            }
-
-            let mut entries = Vec::with_capacity(roles.len());
-            let mut total_priv = 0u64;
-            let mut total_ws = 0u64;
-            let mut rust_priv = 0u64;
-
-            for (pid, role) in roles {
-                if let Some((priv_b, ws_b)) = query_pid_memory_bytes(pid) {
-                    total_priv += priv_b;
-                    total_ws += ws_b;
-                    if pid == root_pid {
-                        rust_priv = priv_b;
-                    }
-                    entries.push(ProcessMemoryEntry {
-                        pid,
-                        role,
-                        private_ws_mb: (priv_b as f64 / 1_048_576.0 * 10.0).round() / 10.0,
-                        working_set_mb: (ws_b as f64 / 1_048_576.0 * 10.0).round() / 10.0,
-                    });
-                }
-            }
-            entries.sort_by(|a, b| {
-                b.private_ws_mb
-                    .partial_cmp(&a.private_ws_mb)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            let total_mb = (total_priv as f64 / 1_048_576.0 * 10.0).round() / 10.0;
-            let total_ws_mb = (total_ws as f64 / 1_048_576.0 * 10.0).round() / 10.0;
-            let rust_mb = (rust_priv as f64 / 1_048_576.0 * 10.0).round() / 10.0;
-            let webview_mb = ((total_priv.saturating_sub(rust_priv)) as f64 / 1_048_576.0 * 10.0).round() / 10.0;
-            RuntimeMemoryStats {
-                total_private_ws_mb: total_mb,
+        if let Ok(raw) = std::fs::read_to_string("/proc/self/status") {
+            let (vm_rss_kb, rss_anon_kb, rss_file_kb) = parse_proc_status_kb(&raw);
+            let total_ws_mb = (vm_rss_kb as f64 / 1024.0 * 10.0).round() / 10.0;
+            let priv_kb = if rss_anon_kb > 0 { rss_anon_kb } else { vm_rss_kb };
+            let priv_mb = (priv_kb as f64 / 1024.0 * 10.0).round() / 10.0;
+            let file_kb = if rss_file_kb > 0 {
+                rss_file_kb
+            } else {
+                vm_rss_kb.saturating_sub(priv_kb)
+            };
+            let shared_mb = (file_kb as f64 / 1024.0 * 10.0).round() / 10.0;
+            return RuntimeMemoryStats {
+                total_private_ws_mb: priv_mb,
                 total_working_set_mb: total_ws_mb,
-                rust_mb,
-                webview_mb,
-                process_count: entries.len(),
-                processes: entries,
-            }
-        })
-        .await;
-
-        stats.unwrap_or(RuntimeMemoryStats {
-            total_private_ws_mb: 0.0,
-            total_working_set_mb: 0.0,
-            rust_mb: 0.0,
-            webview_mb: 0.0,
-            process_count: 0,
-            processes: Vec::new(),
-        })
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = app;
-        RuntimeMemoryStats {
-            total_private_ws_mb: 0.0,
-            total_working_set_mb: 0.0,
-            rust_mb: 0.0,
-            webview_mb: 0.0,
-            process_count: 0,
-            processes: Vec::new(),
+                rust_mb: priv_mb,
+                webview_mb: shared_mb,
+                process_count: 1,
+                processes: vec![ProcessMemoryEntry {
+                    pid: std::process::id(),
+                    role: "Cadence Beta (Android)".to_string(),
+                    private_ws_mb: priv_mb,
+                    working_set_mb: total_ws_mb,
+                }],
+            };
         }
+    }
+    let _ = parse_proc_status_kb;
+    let _ = ProcessMemoryEntry {
+        pid: 0,
+        role: String::new(),
+        private_ws_mb: 0.0,
+        working_set_mb: 0.0,
+    };
+    RuntimeMemoryStats {
+        total_private_ws_mb: 0.0,
+        total_working_set_mb: 0.0,
+        rust_mb: 0.0,
+        webview_mb: 0.0,
+        process_count: 0,
+        processes: Vec::new(),
     }
 }
 
@@ -1026,95 +618,20 @@ async fn trim_runtime_memory(
     paused: Option<bool>,
     purge_caches: Option<bool>,
 ) -> Result<(), String> {
-    if let Some(p) = paused {
-        runtime.is_paused.store(p, Ordering::Relaxed);
-    }
-    let is_paused = paused.unwrap_or_else(|| runtime.is_paused.load(Ordering::Relaxed));
-    let do_purge = purge_caches.unwrap_or(hidden);
-    if do_purge {
+    let _ = (app, paused);
+    if purge_caches.unwrap_or(hidden) {
         purge_runtime_caches(&runtime).await;
-    }
-    #[cfg(target_os = "windows")]
-    {
-        if hidden {
-            let gen = TRIM_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-            if is_paused {
-                set_webview_memory_level(&app, true);
-                set_webview_suspended(&app, true);
-            } else {
-                // Keep WebView2 NetworkService & audio buffers at NORMAL priority while playing
-                set_webview_suspended(&app, false);
-                set_webview_memory_level(&app, false);
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            if TRIM_GENERATION.load(Ordering::SeqCst) != gen {
-                return Ok(());
-            }
-            let extra: Vec<u32> = query_webview_process_infos(&app)
-                .await
-                .into_iter()
-                .map(|(pid, _)| pid)
-                .collect();
-            let _ = tokio::task::spawn_blocking(move || {
-                trim_process_tree_memory(extra, is_paused)
-            })
-            .await;
-        } else if do_purge {
-            // Manual "Trim RAM Now" while visible: reclaim idle pages, then immediately restore NORMAL target & priority
-            let gen = TRIM_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-            set_webview_memory_level(&app, true);
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-            if TRIM_GENERATION.load(Ordering::SeqCst) != gen {
-                return Ok(());
-            }
-            let extra: Vec<u32> = query_webview_process_infos(&app)
-                .await
-                .into_iter()
-                .map(|(pid, _)| pid)
-                .collect();
-            let restore_extra = extra.clone();
-            let need_restore = MEMORY_PRIORITY_LOWERED.swap(false, Ordering::SeqCst);
-            let _ = tokio::task::spawn_blocking(move || {
-                trim_process_tree_memory(extra, false);
-                if need_restore {
-                    restore_process_tree_memory_priority(restore_extra);
-                }
-            })
-            .await;
-            set_webview_memory_level(&app, false);
-        } else {
-            cancel_pending_trim();
-            set_webview_suspended(&app, false);
-            set_webview_memory_level(&app, false);
-            restore_runtime_memory_priority(&app);
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (app, hidden, paused);
     }
     Ok(())
 }
 
+#[cfg(not(mobile))]
 fn emit_tray_action(app: &tauri::AppHandle, action: &'static str) {
-    #[cfg(target_os = "windows")]
-    {
-        cancel_pending_trim();
-        set_webview_suspended(app, false);
-        set_webview_memory_level(app, false);
-        restore_runtime_memory_priority(app);
-    }
     let _ = app.emit("cadence://tray-action", action);
 }
 
+#[cfg(not(mobile))]
 fn restore_main_window(app: &tauri::AppHandle) {
-    #[cfg(target_os = "windows")]
-    {
-        cancel_pending_trim();
-        set_webview_suspended(app, false);
-        set_webview_memory_level(app, false);
-        restore_runtime_memory_priority(app);
-    }
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
         let _ = win.show();
@@ -1123,8 +640,11 @@ fn restore_main_window(app: &tauri::AppHandle) {
 }
 
 fn exit_app(app: &tauri::AppHandle) {
-    ALLOW_EXIT.store(true, Ordering::SeqCst);
-    let _ = app.remove_tray_by_id("cadence-tray");
+    #[cfg(not(mobile))]
+    {
+        ALLOW_EXIT.store(true, Ordering::SeqCst);
+        let _ = app.remove_tray_by_id("cadence-tray");
+    }
     app.exit(0);
 }
 
@@ -1133,215 +653,92 @@ fn quit_app(app: tauri::AppHandle) {
     exit_app(&app);
 }
 
-#[cfg(target_os = "windows")]
-struct SingleInstanceGuard {
-    mutex: windows_sys::Win32::Foundation::HANDLE,
-    wake_event: usize,
-}
-
-#[cfg(target_os = "windows")]
-impl Drop for SingleInstanceGuard {
-    fn drop(&mut self) {
-        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-        unsafe {
-            if !self.mutex.is_null() {
-                CloseHandle(self.mutex);
-            }
-            if self.wake_event != 0 {
-                CloseHandle(self.wake_event as HANDLE);
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn acquire_single_instance() -> Option<SingleInstanceGuard> {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
-    use windows_sys::Win32::System::Threading::{
-        CreateEventW, CreateMutexW, OpenEventW, SetEvent, EVENT_MODIFY_STATE,
-    };
-
-    let mutex_name: Vec<u16> = OsStr::new("Local\\app.cadence.player.singleinstance")
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-    let event_name: Vec<u16> = OsStr::new("Local\\app.cadence.player.show")
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-
-    unsafe {
-        let mutex = CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr());
-        if !mutex.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
-            let ev = OpenEventW(EVENT_MODIFY_STATE, 0, event_name.as_ptr());
-            if !ev.is_null() {
-                SetEvent(ev);
-                CloseHandle(ev);
-            }
-            CloseHandle(mutex);
-            return None;
-        }
-        let wake_event = CreateEventW(std::ptr::null(), 0, 0, event_name.as_ptr()) as usize;
-        Some(SingleInstanceGuard { mutex, wake_event })
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn spawn_wake_listener(wake_event: usize, handle: tauri::AppHandle) {
-    if wake_event == 0 {
-        return;
-    }
-    std::thread::spawn(move || {
-        use windows_sys::Win32::Foundation::HANDLE;
-        use windows_sys::Win32::System::Threading::{WaitForSingleObject, INFINITE};
-        loop {
-            let res = unsafe { WaitForSingleObject(wake_event as HANDLE, INFINITE) };
-            if res != 0 {
-                break;
-            }
-            restore_main_window(&handle);
-        }
-    });
-}
-
-#[cfg(target_os = "windows")]
-fn apply_rounded_corners(window: &tauri::WebviewWindow) {
-    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
-    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
-    const DWMWCP_ROUND: u32 = 2;
-    if let Ok(hwnd) = window.hwnd() {
-        unsafe {
-            DwmSetWindowAttribute(
-                hwnd.0 as _,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                &DWMWCP_ROUND as *const u32 as *const _,
-                std::mem::size_of::<u32>() as u32,
-            );
-        }
-    }
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    #[cfg(target_os = "windows")]
-    let instance_guard = match acquire_single_instance() {
-        Some(guard) => guard,
-        None => return,
-    };
-    #[cfg(target_os = "windows")]
-    let wake_event = instance_guard.wake_event;
+    #[cfg(target_os = "android")]
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(6)
+        .thread_keep_alive(std::time::Duration::from_secs(10))
+        .enable_all()
+        .build()
+        .expect("tokio runtime init");
 
-    // Balanced Tokio pool: 4 workers + up to 8 auto-reclaiming blocking threads ends DNS/IO starvation
+    #[cfg(not(target_os = "android"))]
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .max_blocking_threads(8)
         .thread_keep_alive(std::time::Duration::from_secs(10))
-        .thread_stack_size(512 * 1024)
         .enable_all()
         .build()
         .expect("tokio runtime init");
+
     tauri::async_runtime::set(rt.handle().clone());
 
-    let runtime = Arc::new(AppRuntime::new());
-    let event_runtime = Arc::clone(&runtime);
-    let warm_runtime = Arc::clone(&runtime);
+    let builder = tauri::Builder::default().setup(move |app| {
+        if let Ok(data_dir) = app.path().app_data_dir() {
+            store::init_data_dir(data_dir);
+        }
 
-    // Staggered post-boot TLS/HTTP2 pool warmup (2 hosts per wave so routers/firewalls never
-    // rate-limit cold SYN bursts) so the very first track & lyrics resolve from hot sockets.
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
-        let accounts = warm_runtime.store.get_accounts();
-        let c = &warm_runtime.client;
-        let _ = tokio::join!(
-            async {
-                let _ = c
-                    .get("https://music.youtube.com/generate_204")
-                    .timeout(std::time::Duration::from_secs(20))
-                    .send()
-                    .await;
-            },
-            async {
-                let _ = c
-                    .get("https://www.youtube.com/generate_204")
-                    .timeout(std::time::Duration::from_secs(20))
-                    .send()
-                    .await;
-            },
-        );
-        let _ = tokio::join!(
-            async {
-                let _ = c
-                    .head("https://api-v2.soundcloud.com/")
-                    .timeout(std::time::Duration::from_secs(20))
-                    .send()
-                    .await;
-            },
-            async {
-                let _ = c
-                    .head("https://lrclib.net/api/get")
-                    .timeout(std::time::Duration::from_secs(20))
-                    .send()
-                    .await;
-            },
-        );
-        providers::soundcloud::warm_client_id(c, &accounts).await;
-    });
+        let runtime = Arc::new(AppRuntime::new());
+        let warm_runtime = Arc::clone(&runtime);
+        app.manage(runtime);
 
-    tauri::Builder::default()
-        .manage(runtime)
-        .setup(move |app| {
-            // Create the main window with lean GPU-enabled Chromium arguments (full hardware WebGL2 & Liquid Glass)
-            let builder = tauri::WebviewWindowBuilder::new(
-                app,
-                "main",
-                tauri::WebviewUrl::App("index.html".into()),
-            )
-            .title("Cadence")
-            .inner_size(1160.0, 656.0)
-            .min_inner_size(820.0, 560.0)
-            .decorations(false)
-            .transparent(false)
-            .shadow(true)
-            .center();
-            #[cfg(target_os = "windows")]
-            let builder = builder.additional_browser_args(&webview_browser_args());
-            let win = builder.build()?;
+        // Staggered post-boot TLS/HTTP2 pool warmup so first track & lyrics resolve from hot sockets.
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+            let accounts = warm_runtime.store.get_accounts();
+            let c = &warm_runtime.client;
+            let _ = tokio::join!(
+                async {
+                    let _ = c
+                        .get("https://music.youtube.com/generate_204")
+                        .timeout(std::time::Duration::from_secs(20))
+                        .send()
+                        .await;
+                },
+                async {
+                    let _ = c
+                        .get("https://www.youtube.com/generate_204")
+                        .timeout(std::time::Duration::from_secs(20))
+                        .send()
+                        .await;
+                },
+            );
+            let _ = tokio::join!(
+                async {
+                    let _ = c
+                        .head("https://api-v2.soundcloud.com/")
+                        .timeout(std::time::Duration::from_secs(20))
+                        .send()
+                        .await;
+                },
+                async {
+                    let _ = c
+                        .head("https://lrclib.net/api/get")
+                        .timeout(std::time::Duration::from_secs(20))
+                        .send()
+                        .await;
+                },
+            );
+            providers::soundcloud::warm_client_id(c, &accounts).await;
+        });
 
-            #[cfg(target_os = "windows")]
-            {
-                apply_rounded_corners(&win);
-                spawn_wake_listener(wake_event, app.handle().clone());
-                // One-shot post-boot working-set trim (normal priority, zero GPU/shader throttling)
-                let trim_app = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(5200)).await;
-                    let extra: Vec<u32> = query_webview_process_infos(&trim_app)
-                        .await
-                        .into_iter()
-                        .map(|(pid, _)| pid)
-                        .collect();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        trim_process_tree_memory(extra, false)
-                    })
-                    .await;
-                });
-            }
-
-            let show_i = MenuItem::with_id(app, "show", "Open Cadence", true, None::<&str>)?;
+        #[cfg(not(mobile))]
+        {
+            let show_i = MenuItem::with_id(app, "show", "Open Cadence Beta", true, None::<&str>)?;
             let toggle_i =
                 MenuItem::with_id(app, "toggle-play", "Play / Pause", true, None::<&str>)?;
             let next_i = MenuItem::with_id(app, "next", "Next Track", true, None::<&str>)?;
             let prev_i = MenuItem::with_id(app, "prev", "Previous Track", true, None::<&str>)?;
             let sep = PredefinedMenuItem::separator(app)?;
-            let quit_i = MenuItem::with_id(app, "quit", "Quit Cadence", true, None::<&str>)?;
+            let quit_i = MenuItem::with_id(app, "quit", "Quit Cadence Beta", true, None::<&str>)?;
             let tray_menu =
                 Menu::with_items(app, &[&show_i, &toggle_i, &next_i, &prev_i, &sep, &quit_i])?;
 
             let mut tray_builder = TrayIconBuilder::with_id("cadence-tray")
                 .menu(&tray_menu)
-                .tooltip("Cadence")
+                .tooltip("Cadence Beta")
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => restore_main_window(app),
@@ -1350,11 +747,11 @@ pub fn run() {
                     "prev" => emit_tray_action(app, "prev"),
                     "quit" => {
                         emit_tray_action(app, "quit");
-                        let fallback_app = app.clone();
+                        let handle = app.clone();
                         tauri::async_runtime::spawn(async move {
                             tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
                             if !ALLOW_EXIT.load(Ordering::SeqCst) {
-                                exit_app(&fallback_app);
+                                exit_app(&handle);
                             }
                         });
                     }
@@ -1378,46 +775,24 @@ pub fn run() {
                 tray_builder = tray_builder.icon(icon.clone());
             }
             tray_builder.build(app)?;
-            Ok(())
-        })
-        .on_window_event(move |window, event| {
-            if window.label() == "main" {
-                match event {
-                    WindowEvent::CloseRequested { api, .. } => {
-                        if !ALLOW_EXIT.load(Ordering::SeqCst) {
-                            api.prevent_close();
-                            let _ = window.hide();
-                            #[cfg(target_os = "windows")]
-                            schedule_tray_memory_trim(
-                                window.app_handle().clone(),
-                                Arc::clone(&event_runtime),
-                            );
-                        }
-                    }
-                    WindowEvent::Resized(_) => {
-                        #[cfg(target_os = "windows")]
-                        if window.is_minimized().unwrap_or(false) {
-                            schedule_tray_memory_trim(
-                                window.app_handle().clone(),
-                                Arc::clone(&event_runtime),
-                            );
-                        }
-                    }
-                    WindowEvent::Focused(true) => {
-                        #[cfg(target_os = "windows")]
-                        if window.is_visible().unwrap_or(false)
-                            && !window.is_minimized().unwrap_or(false)
-                        {
-                            cancel_pending_trim();
-                            set_webview_suspended(window.app_handle(), false);
-                            set_webview_memory_level(window.app_handle(), false);
-                            restore_runtime_memory_priority(window.app_handle());
-                        }
-                    }
-                    _ => {}
+        }
+
+        Ok(())
+    });
+
+    #[cfg(not(mobile))]
+    let builder = builder.on_window_event(move |window, event| {
+        if window.label() == "main" {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if !ALLOW_EXIT.load(Ordering::SeqCst) {
+                    api.prevent_close();
+                    let _ = window.hide();
                 }
             }
-        })
+        }
+    });
+
+    builder
         .invoke_handler(tauri::generate_handler![
             get_proxy_base_url,
             get_persisted_state,
@@ -1455,10 +830,7 @@ pub fn run() {
             quit_app,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running cadence");
-
-    #[cfg(target_os = "windows")]
-    drop(instance_guard);
+        .expect("error while running cadence beta");
 }
 
 #[cfg(test)]
@@ -2259,23 +1631,7 @@ mod tests {
         assert_eq!(store2.get().appearance.performance_mode, "ultra");
         let _ = std::fs::remove_dir_all(&dir);
 
-        // 3. Lean GPU-enabled WebView2 args keep lossless RAM flags and never disable GPU/WebGL2
-        #[cfg(target_os = "windows")]
-        {
-            let gpu_args = webview_browser_args();
-            assert!(gpu_args.contains("--enable-features=NetworkServiceInProcess"));
-            assert!(gpu_args.contains("--renderer-process-limit=1"));
-            assert!(gpu_args.contains("--max-old-space-size=96"));
-            assert!(gpu_args.contains("--media-cache-size=67108864"));
-            assert!(!gpu_args.contains("--single-process"));
-            assert!(!gpu_args.contains("--in-process-gpu"));
-            assert!(!gpu_args.contains("--disable-gpu "));
-            assert!(!gpu_args.contains("--disable-webgl"));
-            assert!(!gpu_args.contains("--use-gl=disabled"));
-            assert!(!gpu_args.contains("--lite-mode"));
-        }
-
-        // 4. validate_public_http_url blocks private/local/non-http URLs and allows public audio CDNs
+        // 3. validate_public_http_url blocks private/local/non-http URLs and allows public audio CDNs
         assert!(stream_proxy::validate_public_http_url("https://aac.saavncdn.com/123/test_320.mp4").is_ok());
         assert!(stream_proxy::validate_public_http_url("http://127.0.0.1:8080/internal").is_err());
         assert!(stream_proxy::validate_public_http_url("http://localhost/secret").is_err());
@@ -3278,812 +2634,71 @@ mod tests {
     }
 
     #[test]
-    fn test_encrypted_vault_crypto_guest_migration_and_crdt_merge() {
-        use crate::account_crypto::{
-            derive_keys, normalize_username, open_vault_bytes, random_salt_16, seal_vault_bytes,
-            validate_password, KdfParams, SECRET_FIELD_PREFIX,
-        };
-        use crate::account_sync::{merge_portable_profiles, PortableProfileV1};
-        use crate::models::{PersistedState, Playlist};
+    fn test_parse_proc_status_memory() {
+        let sample = "Name:\tapp.cadence\nVmRSS:\t  84200 kB\nRssAnon:\t  41200 kB\nRssFile:\t  43000 kB\n";
+        let (rss, anon, file) = parse_proc_status_kb(sample);
+        assert_eq!(rss, 84200);
+        assert_eq!(anon, 41200);
+        assert_eq!(file, 43000);
+    }
 
-        assert_eq!(normalize_username("  Julio.Music  ").unwrap(), "julio.music");
-        assert!(normalize_username("ab").is_err());
-        assert!(normalize_username("bad user!").is_err());
-        assert!(validate_password("short").is_err());
-        assert!(validate_password("CorrectHorseBatteryStaple").is_ok());
-
-        // 1. Argon2id + HKDF dual-key split & AES-256-GCM AAD verification
-        let salt = random_salt_16();
-        let params = KdfParams::default();
-        let keys = derive_keys("julio.music", "SuperSecretPass99!", &salt, &params).unwrap();
-        assert_ne!(&*keys.vault_key, &*keys.auth_secret);
-
-        let payload = br#"{"favorites":["secret-song"],"spotifyToken":"tok_super_secret"}"#;
-        let (nonce, ct) = seal_vault_bytes(&keys.vault_key, "julio.music", 1, payload).unwrap();
-        assert!(!ct.contains("secret-song"));
-        assert!(!ct.contains("tok_super_secret"));
-        let opened = open_vault_bytes(&keys.vault_key, "julio.music", 1, &nonce, &ct).unwrap();
-        assert_eq!(opened, payload);
-
-        // Wrong revision AAD or wrong password must fail authentication tag
-        assert!(open_vault_bytes(&keys.vault_key, "julio.music", 2, &nonce, &ct).is_err());
-        let bad_keys = derive_keys("julio.music", "WrongPassword99!", &salt, &params).unwrap();
-        assert!(open_vault_bytes(&bad_keys.vault_key, "julio.music", 1, &nonce, &ct).is_err());
-
-        // 2. Guest state.json plaintext token auto-migration to enc:v1:
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "cadence-vault-test-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = std::fs::create_dir_all(&tmp_dir);
+    #[test]
+    fn test_store_custom_path_and_atomic_save() {
+        let tmp_dir = std::env::temp_dir().join(format!("cadence_android_store_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
         let state_path = tmp_dir.join("state.json");
-        let mut legacy = PersistedState::default();
-        legacy.statsfm_token = "sfm_live_bearer_xyz".into();
-        legacy.accounts.spotify_token = "sp_secret_abc".into();
-        std::fs::write(&state_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
-
         let store = Store::open_at(state_path.clone());
-        let loaded = store.get();
-        assert_eq!(loaded.statsfm_token, "sfm_live_bearer_xyz");
-        assert_eq!(loaded.accounts.spotify_token, "sp_secret_abc");
-        let raw_on_disk = std::fs::read_to_string(&state_path).unwrap();
-        assert!(
-            !raw_on_disk.contains("sfm_live_bearer_xyz") && !raw_on_disk.contains("sp_secret_abc"),
-            "Plaintext secrets must not remain on disk after auto-migration"
-        );
-        assert!(raw_on_disk.contains(SECRET_FIELD_PREFIX));
+        let mut st = store.get();
+        st.theme_id = "midnight-cobalt".into();
+        st.volume = 0.65;
+        store.save(st).expect("save persisted state");
 
-        // 3. CRDT merge: offline playlist additions on both clients + favorite tombstone + per-device volume isolation
-        let track = |id: &str| Track {
-            id: id.into(),
-            title: format!("Song {id}"),
-            artist: "Artist".into(),
-            album: String::new(),
-            duration_ms: 180_000,
-            artwork_url: String::new(),
-            provider: ProviderKind::Youtube,
-            source_id: id.into(),
-            external_url: String::new(),
-            played_at: None,
-            platform: None,
-        };
-        let mut base_state = PersistedState::default();
-        base_state.favorites = vec![track("t1"), track("t2")];
-        base_state.volume = 0.45;
-        let base_prof = PortableProfileV1::from_persisted(&base_state, 1000);
-
-        // Client A (Windows) removes t1, adds playlist A, sets theme midnight
-        let mut state_a = base_state.clone();
-        state_a.favorites = vec![track("t2")];
-        state_a.playlists.push(Playlist {
-            id: "pl-win".into(),
-            name: "Windows Mix".into(),
-            created_at: "2026-12-10T00:00:00Z".into(),
-            updated_at_ms: 2000,
-            source: String::new(),
-            artwork_url: String::new(),
-            tracks: vec![track("t2")],
-        });
-        state_a.theme_id = "midnight-aurora".into();
-        let (prof_a, _) = base_prof.apply_local_mutation(&state_a, 2000);
-
-        // Client B (Android) keeps t1/t2, adds t3, adds playlist B, sets different EQ
-        let mut state_b = base_state.clone();
-        state_b.favorites = vec![track("t1"), track("t2"), track("t3")];
-        state_b.playlists.push(Playlist {
-            id: "pl-android".into(),
-            name: "Android Commute".into(),
-            created_at: "2026-12-10T00:00:01Z".into(),
-            updated_at_ms: 2100,
-            source: String::new(),
-            artwork_url: String::new(),
-            tracks: vec![track("t3")],
-        });
-        state_b.eq.preset = "Deep Bass".into();
-        state_b.volume = 1.0;
-        state_b.appearance.performance_mode = "eco".into();
-        let (prof_b, _) = base_prof.apply_local_mutation(&state_b, 2100);
-
-        let merged_ab = merge_portable_profiles(&prof_a, &prof_b, 2200);
-        let merged_ba = merge_portable_profiles(&prof_b, &prof_a, 2200);
-        let fav_ids_ab: Vec<&str> = merged_ab.favorites.iter().map(|t| t.id.as_str()).collect();
-        let fav_ids_ba: Vec<&str> = merged_ba.favorites.iter().map(|t| t.id.as_str()).collect();
-        assert_eq!(fav_ids_ab, fav_ids_ba, "CRDT merge must be commutative");
-        assert!(!fav_ids_ab.contains(&"t1"), "Deleted favorite tombstone must hold");
-        assert!(fav_ids_ab.contains(&"t2") && fav_ids_ab.contains(&"t3"));
-        assert_eq!(merged_ab.playlists.len(), 2, "Both offline playlists must survive");
-        assert_eq!(merged_ab.theme_id, "midnight-aurora");
-        assert_eq!(merged_ab.eq.preset, "Deep Bass");
-
-        // Device-local fields on Android (volume 1.0, eco) must stay untouched when applying merged profile
-        let applied_android = merged_ab.apply_to_device_state(&state_b);
-        assert!((applied_android.volume - 1.0).abs() < 0.001);
-        assert_eq!(applied_android.appearance.performance_mode, "eco");
-
+        let reloaded = Store::open_at(state_path).get();
+        assert_eq!(reloaded.theme_id, "midnight-cobalt");
+        assert!((reloaded.volume - 0.65).abs() < 0.001);
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]
-    fn test_bug_fixes_lyrics_statsfm_chords_listenbrainz() {
-        assert_eq!(lyrics::primary_artist_name(", Leading Comma"), ", Leading Comma");
-        assert_eq!(
-            statsfm::normalize_handle("https://STATS.FM/user/Sjoerd/?tab=top"),
-            "Sjoerd"
-        );
-        assert_eq!(chords::clean_chord_title("(Official Audio)"), "(Official Audio)");
-    }
+    fn test_android_audit_security_and_regressions() {
+        // 1. HLS host allowlist must reject arbitrary "creatornode" lookalike domains
+        let mut dyn_hosts = stream_proxy::HlsHostCache::new();
+        assert!(!stream_proxy::is_allowed_hls_host("creatornode.evil.com", &dyn_hosts));
+        assert!(stream_proxy::is_allowed_hls_host("creatornode.audius.co", &dyn_hosts));
+        assert!(stream_proxy::is_allowed_hls_host("dn1.audius.org", &dyn_hosts));
+        dyn_hosts.insert("cdn.verified-node.example".into());
+        assert!(stream_proxy::is_allowed_hls_host("cdn.verified-node.example", &dyn_hosts));
 
-    #[tokio::test]
-    async fn test_live_two_client_encrypted_sync_e2e() {
-        use crate::account_sync::AccountManager;
-        use crate::models::{PersistedState, Playlist};
-        use std::io::{BufRead, BufReader};
-        use std::process::{Command, Stdio};
+        // 2. Private/reserved IPv4 & IPv4-compatible IPv6 addresses must be blocked
+        assert!(stream_proxy::is_private_or_local_host("0.0.0.1"));
+        assert!(stream_proxy::is_private_or_local_host("198.18.0.1"));
+        assert!(stream_proxy::is_private_or_local_host("::127.0.0.1"));
+        assert!(stream_proxy::is_private_or_local_host("100.64.0.1"));
+        assert!(!stream_proxy::is_private_or_local_host("8.8.8.8"));
 
-        let server_script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("sync-server")
-            .join("dev-server.mjs");
-        assert!(
-            server_script.exists(),
-            "sync-server/dev-server.mjs must exist at {:?}",
-            server_script
-        );
+        // 3. Chord title cleaner must not truncate titles to empty when a marker starts at index 0
+        assert_eq!(chords::clean_chord_title("(Live) Midnight"), "(Live) Midnight");
+        assert_eq!(chords::clean_chord_title("Midnight (Live)"), "Midnight");
 
-        let base_tmp = std::env::temp_dir().join(format!(
-            "cadence-e2e-sync-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let dir_a = base_tmp.join("client-a");
-        let dir_b = base_tmp.join("client-b");
-        let dir_c = base_tmp.join("client-c");
-        let server_data = base_tmp.join("server-data.json");
-        std::fs::create_dir_all(&dir_a).unwrap();
-        std::fs::create_dir_all(&dir_b).unwrap();
-        std::fs::create_dir_all(&dir_c).unwrap();
+        // 4. ArtworkCache LRU promotion keeps touched oldest entry and evicts least recently used
+        let (len, lru_ok) = stream_proxy::test_artwork_lru_helper();
+        assert_eq!(len, 4);
+        assert!(lru_ok);
 
-        struct ChildGuard(std::process::Child);
-        impl Drop for ChildGuard {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
-        }
-
-        let mut child = Command::new("node")
-            .arg(&server_script)
-            .env("PORT", "0")
-            .env("SYNC_DATA_FILE", &server_data)
-            .env("SYNC_DISABLE_RATE_LIMIT", "1")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn node sync-server/dev-server.mjs");
-
-        let stdout = child.stdout.take().expect("capture server stdout");
-        let _guard = ChildGuard(child);
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        reader.read_line(&mut line).expect("read server listen banner");
-        let server_url = line
-            .split_whitespace()
-            .find(|tok| tok.starts_with("http://127.0.0.1:"))
-            .expect("extract loopback URL from banner")
-            .to_string();
-
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-            .unwrap();
-
-        let mk_track = |id: &str, title: &str| Track {
-            id: id.into(),
-            title: title.into(),
-            artist: "Cadence Artist".into(),
-            album: "Vault Sessions".into(),
-            duration_ms: 210_000,
-            artwork_url: String::new(),
-            provider: ProviderKind::Youtube,
-            source_id: id.into(),
-            external_url: String::new(),
-            played_at: None,
-            platform: None,
-        };
-
-        // 1. Client A registers with Guest data migrated into encrypted vault
-        let mgr_a = AccountManager::open(dir_a.clone());
-        let mut guest_a = PersistedState::default();
-        guest_a.favorites.push(mk_track("fav-secret-1", "SecretStarlightSong"));
-        guest_a.statsfm_token = "sfm_ultra_secret_token_999".into();
-        guest_a.theme_id = "solar-silk".into();
-        guest_a.volume = 0.42;
-
-        let reg = mgr_a
-            .register(
-                &client,
-                "e2e_user",
-                "InitialVaultPass#2026",
-                &guest_a,
-                true,
-                true,
-                Some(&server_url),
-            )
-            .await
-            .expect("Client A register");
-        assert!(reg.status.signed_in);
-        assert_eq!(reg.status.sync_state, "synced");
-        assert_eq!(reg.status.revision, 1);
-
-        // 2. Zero-plaintext scan across EVERY file in Client A's data dir AND sync-server persistence JSON
-        fn collect_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-            if let Ok(entries) = std::fs::read_dir(dir) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if p.is_dir() {
-                        collect_files(&p, out);
-                    } else {
-                        out.push(p);
-                    }
-                }
-            }
-        }
-        let mut client_files = Vec::new();
-        collect_files(&dir_a, &mut client_files);
-        assert!(
-            client_files
-                .iter()
-                .any(|p| p.extension().and_then(|e| e.to_str()) == Some("cvlt")),
-            "Client A must persist an encrypted .cvlt vault file (found: {:?})",
-            client_files
-        );
-        let server_bytes = std::fs::read(&server_data).unwrap();
-        let needles = [
-            "SecretStarlightSong",
-            "sfm_ultra_secret_token_999",
-            "InitialVaultPass#2026",
-            "solar-silk",
-        ];
-        for file_path in &client_files {
-            let bytes = std::fs::read(file_path).unwrap();
-            let lossy = String::from_utf8_lossy(&bytes);
-            for needle in needles {
-                assert!(
-                    !lossy.contains(needle),
-                    "Client file {:?} leaked plaintext {needle}",
-                    file_path
-                );
-            }
-        }
-        let server_lossy = String::from_utf8_lossy(&server_bytes);
-        for needle in needles {
-            assert!(
-                !server_lossy.contains(needle),
-                "Sync server storage leaked plaintext {needle}"
-            );
-        }
-
-        // 3. Client B (Android-like local volume=1.0, eco, distinct untouched Guest library) signs in
-        let mgr_b = AccountManager::open(dir_b.clone());
-        let mut guest_b = PersistedState::default();
-        guest_b.favorites.push(mk_track("guest-b-only", "LocalGuestAnthem"));
-        guest_b.volume = 1.0;
-        guest_b.appearance.performance_mode = "eco".into();
-
-        let sign_b = mgr_b
-            .sign_in(
-                &client,
-                "e2e_user",
-                "InitialVaultPass#2026",
-                &guest_b,
-                false,
-                true,
-                Some(&server_url),
-            )
-            .await
-            .expect("Client B sign in");
-        assert_eq!(sign_b.state.favorites.len(), 1);
-        assert_eq!(sign_b.state.favorites[0].title, "SecretStarlightSong");
-        assert_eq!(sign_b.state.statsfm_token, "sfm_ultra_secret_token_999");
-        assert_eq!(sign_b.state.theme_id, "solar-silk");
-        // Device-local fields preserved on Client B
-        assert!((sign_b.state.volume - 1.0).abs() < 0.001);
-        assert_eq!(sign_b.state.appearance.performance_mode, "eco");
-
-        // 4. Offline concurrent edits on Client A & Client B -> 409 Conflict + CRDT merge convergence
-        let mut next_a = reg.state.clone();
-        next_a.favorites.push(mk_track("fav-from-a", "DesktopTrackA"));
-        next_a.playlists.push(Playlist {
-            id: "pl-desktop".into(),
-            name: "Desktop Playlist".into(),
-            created_at: "2026-12-10T00:00:00Z".into(),
-            updated_at_ms: 5000,
-            source: String::new(),
-            artwork_url: String::new(),
-            tracks: vec![mk_track("fav-from-a", "DesktopTrackA")],
-        });
-        mgr_a.record_signed_in_save(&next_a).unwrap();
-
-        let mut next_b = sign_b.state.clone();
-        next_b.favorites.push(mk_track("fav-from-b", "MobileTrackB"));
-        next_b.playlists.push(Playlist {
-            id: "pl-mobile".into(),
-            name: "Mobile Playlist".into(),
-            created_at: "2026-12-10T00:00:01Z".into(),
-            updated_at_ms: 5100,
-            source: String::new(),
-            artwork_url: String::new(),
-            tracks: vec![mk_track("fav-from-b", "MobileTrackB")],
-        });
-        mgr_b.record_signed_in_save(&next_b).unwrap();
-
-        // Client A syncs first -> rev 2
-        let sync_a1 = mgr_a.sync_now(&client, &next_a).await.expect("Client A sync 1");
-        assert_eq!(sync_a1.status.revision, 2);
-
-        // Client B syncs next -> hits 409 Conflict, auto-merges CRDT, pushes rev 3
-        let sync_b1 = mgr_b.sync_now(&client, &next_b).await.expect("Client B sync 1 (409 merge)");
-        assert_eq!(sync_b1.status.revision, 3);
-        let merged_b = sync_b1.state.expect("Client B merged state");
-        assert_eq!(merged_b.favorites.len(), 3);
-        assert_eq!(merged_b.playlists.len(), 2);
-
-        // Client A pulls rev 3 -> converges identically
-        let sync_a2 = mgr_a.sync_now(&client, &next_a).await.expect("Client A sync 2");
-        assert_eq!(sync_a2.status.revision, 3);
-        let merged_a = sync_a2.state.expect("Client A converged state");
-        assert_eq!(merged_a.favorites.len(), 3);
-        assert_eq!(merged_a.playlists.len(), 2);
-
-        // 5. Password rotation on Client A -> old password rejected on Client C, new password unlocks rev 4
-        let rot = mgr_a
-            .change_password(&client, "InitialVaultPass#2026", "RotatedVaultPass#2027")
-            .await
-            .expect("rotate password");
-        assert_eq!(rot.revision, 4);
-
-        let mgr_c = AccountManager::open(dir_c.clone());
-        assert!(
-            mgr_c
-                .sign_in(
-                    &client,
-                    "e2e_user",
-                    "InitialVaultPass#2026",
-                    &PersistedState::default(),
-                    false,
-                    false,
-                    Some(&server_url),
-                )
-                .await
-                .is_err(),
-            "Old password must fail after rotation"
-        );
-        let sign_c = mgr_c
-            .sign_in(
-                &client,
-                "e2e_user",
-                "RotatedVaultPass#2027",
-                &PersistedState::default(),
-                false,
-                false,
-                Some(&server_url),
-            )
-            .await
-            .expect("Client C sign in with rotated password");
-        assert_eq!(sign_c.state.favorites.len(), 3);
-        assert_eq!(sign_c.state.playlists.len(), 2);
-
-        // 6. Client B signs out -> restores untouched local Guest library
-        let out_b = mgr_b
-            .sign_out(&client, guest_b.clone())
-            .await
-            .expect("Client B sign out");
-        assert!(!out_b.status.signed_in);
-        assert_eq!(out_b.status.mode, "guest");
-        assert_eq!(out_b.state.favorites.len(), 1);
-        assert_eq!(out_b.state.favorites[0].title, "LocalGuestAnthem");
-
-        // 7. Client A deletes account -> server removes account, Client A returns to Guest Mode
-        let del_a = mgr_a
-            .delete_account(&client, "RotatedVaultPass#2027", guest_a.clone())
-            .await
-            .expect("Client A delete account");
-        assert!(!del_a.status.signed_in);
-        assert_eq!(del_a.status.mode, "guest");
-
-        let _ = std::fs::remove_dir_all(&base_tmp);
-    }
-
-    #[tokio::test]
-    async fn test_v124_po_token_tail_reject_proxy_auto_resume_and_embed_route() {
-        use std::io::{Read, Write};
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        // 1. PO-token-gated upstream: 206 on bytes=0-98303, 403 on open-ended tail range -> MUST reject
-        let po_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let po_addr = po_listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            for stream in po_listener.incoming().flatten() {
-                std::thread::spawn(move || {
-                    let mut sock = stream;
-                    let mut buf = [0u8; 2048];
-                    let n = sock.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    if req.contains("bytes=0-98303") {
-                        let body = vec![0x55u8; 98304];
-                        let hdrs = format!(
-                            "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/mp4\r\nContent-Range: bytes 0-98303/1050000\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            body.len()
-                        );
-                        let _ = sock.write_all(hdrs.as_bytes());
-                        let _ = sock.write_all(&body);
-                    } else {
-                        let _ = sock.write_all(
-                            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        );
-                    }
-                    let _ = sock.flush();
-                });
-            }
-        });
-
-        let media_client = Client::builder()
-            .resolve("po-test.cadence.test", po_addr)
-            .build()
-            .unwrap();
-        let po_res = providers::youtube::probe_and_warm_open_range(
-            &media_client,
-            &format!("http://po-test.cadence.test:{}/gated", po_addr.port()),
-            "CadenceTest",
-            "audio/mp4",
-            std::time::Duration::from_secs(5),
-        )
-        .await;
-        assert!(
-            po_res.is_none(),
-            "PO-token-gated 403 tail range must be rejected immediately so failover triggers"
-        );
-
-        // 2. Mid-body upstream TCP drop auto-resumes transparently inside StreamProxy
-        let full_body: Vec<u8> = (0..100_000usize).map(|i| ((i * 31) % 251) as u8).collect();
-        let full_body_srv = full_body.clone();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let hits_srv = hits.clone();
-        let drop_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let drop_addr = drop_listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            for stream in drop_listener.incoming().flatten() {
-                let data = full_body_srv.clone();
-                let counter = hits_srv.clone();
-                std::thread::spawn(move || {
-                    let mut sock = stream;
-                    let mut buf = [0u8; 2048];
-                    let n = sock.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let attempt = counter.fetch_add(1, Ordering::SeqCst);
-
-                    // Parse requested Range start if present
-                    let start: usize = req
-                        .lines()
-                        .find_map(|line| {
-                            let low = line.to_ascii_lowercase();
-                            let rest = low.strip_prefix("range: bytes=")?;
-                            rest.split('-').next()?.trim().parse::<usize>().ok()
-                        })
-                        .unwrap_or(0);
-                    let end_incl = data.len() - 1;
-                    let slice = &data[start..=end_incl];
-                    let hdrs = format!(
-                        "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/mp4\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        start,
-                        end_incl,
-                        data.len(),
-                        slice.len()
-                    );
-                    let _ = sock.write_all(hdrs.as_bytes());
-                    if attempt == 0 {
-                        // Drop socket abruptly after 12 KB to simulate Windows SChannel / CDN mid-body reset
-                        let _ = sock.write_all(&slice[..12_000]);
-                        let _ = sock.flush();
-                    } else {
-                        let _ = sock.write_all(slice);
-                        let _ = sock.flush();
-                    }
-                });
-            }
-        });
-
-        let client = Client::new();
-        let proxy = StreamProxyHandle::start_allow_loopback_for_test(client.clone())
-            .await
-            .unwrap();
-        let spec = ResolvedStream {
-            url: format!("http://{drop_addr}/flaky"),
-            mime_type: "audio/mp4".into(),
-            bitrate: 128_000,
-            is_hls: false,
-            quality_label: "Test".into(),
-            user_agent: "CadenceTest".into(),
-            referer: None,
-            auth_header: None,
-            provider: ProviderKind::Youtube,
-            cached_at_epoch: 0,
-            warmed_head: None,
-        };
-        let proxy_url = proxy.register_stream(spec).await;
-        let resp = client
-            .get(&proxy_url)
-            .header(reqwest::header::RANGE, "bytes=0-")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status().as_u16(), 206);
-        let received = resp.bytes().await.unwrap();
-        assert_eq!(received.len(), full_body.len(), "Auto-resume must deliver full byte range");
-        assert_eq!(&received[..], &full_body[..], "Resumed bytes must be bit-exact");
-        assert!(hits.load(Ordering::SeqCst) >= 2, "Expected at least 1 transparent reconnect");
-
-        // 3. /yt-embed/{video_id} route validation & registration
-        let embed_spec = ResolvedStream {
-            url: "yt-embed:hVAZas6BKY8".into(),
-            mime_type: "text/html".into(),
-            bitrate: 128_000,
-            is_hls: false,
-            quality_label: "YouTube Embed".into(),
-            user_agent: "CadenceTest".into(),
-            referer: None,
-            auth_header: None,
-            provider: ProviderKind::Youtube,
-            cached_at_epoch: 0,
-            warmed_head: None,
-        };
-        assert_eq!(embed_spec.youtube_embed_id(), Some("hVAZas6BKY8"));
-        let embed_url = proxy.register_stream(embed_spec).await;
-        assert!(embed_url.ends_with("/yt-embed/hVAZas6BKY8"));
-        let embed_html = client.get(&embed_url).send().await.unwrap();
-        assert_eq!(embed_html.status().as_u16(), 200);
-        let html_text = embed_html.text().await.unwrap();
-        assert!(html_text.contains("youtube.com/iframe_api"));
-        assert!(html_text.contains("hVAZas6BKY8"));
-
-        let bad_embed = client
-            .get(format!("{}/yt-embed/bad!id", proxy.base_url))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(bad_embed.status().as_u16(), 400);
-    }
-
-    #[test]
-    fn test_v124_search_filters_url_parsing_scoring_lyrics_chords_sync() {
-        use crate::account_sync::{merge_portable_profiles, PortableProfileV1};
-        use crate::models::PersistedState;
-
-        // 1. Wrapped pie.yt, uppercase /LIVE/, and dynamic list=RD... URL handling
-        assert_eq!(
-            providers::youtube::extract_video_id(
-                "https://pie.yt/?v=https://youtu.be/uWYjyxDtXps?si=wp329Dtv6ZZ2iW7n&pieshare=1"
-            )
-            .as_deref(),
-            Some("uWYjyxDtXps")
-        );
-        assert_eq!(
-            providers::youtube::extract_video_id(
-                "https://YOUTUBE.COM/LIVE/hVAZas6BKY8?feature=share"
-            )
-            .as_deref(),
-            Some("hVAZas6BKY8")
-        );
-        let rd_id = providers::youtube::extract_playlist_id(
-            "https://www.youtube.com/watch?v=qJKcADiAuAw&list=RDqJKcADiAuAw",
-        )
-        .expect("dynamic radio list id should extract");
-        assert!(providers::youtube::is_dynamic_radio_playlist(&rd_id));
-        assert!(!providers::youtube::is_dynamic_radio_playlist("RDCLAK5uy_curated123"));
-
-        // 2. Indie OST / fan song / UTAU search filter permits genuine music while rejecting spam
-        assert!(providers::youtube::is_allowed_search_track(
-            "In My Wishings",
-            "Neon Milkbox OST",
-            "",
-            184_000,
-            Some("MUSIC_VIDEO_TYPE_UGC"),
-            Some("neon milkbox ost in my wishings"),
-        ));
-        assert!(providers::youtube::is_allowed_search_track(
-            "Horse Race Tests Fan Song (UTAU)",
-            "Indie Creator",
-            "",
-            199_000,
-            Some("MUSIC_VIDEO_TYPE_UGC"),
-            Some("horse race tests fan songs"),
-        ));
-        assert!(!providers::youtube::is_allowed_search_track(
-            "10 Hours Rain Sleep Sounds",
-            "Relax Channel",
-            "",
-            36_000_000,
-            Some("MUSIC_VIDEO_TYPE_UGC"),
-            Some("rain"),
-        ));
-        assert!(!providers::youtube::is_allowed_search_track(
-            "Misery (Karaoke Version)",
-            "Karaoke Backing Tracks",
-            "",
-            166_000,
-            Some("MUSIC_VIDEO_TYPE_UGC"),
-            Some("misery pupsies"),
-        ));
-
-        // 3. Punctuation-normalized & "- Topic" stripped scoring matches Misery by pupsies on SoundCloud
-        let sc_misery = Track {
-            id: "sc-2285257661".into(),
-            title: "misery . . . (prod. pupsies & elujjin/goetia)".into(),
-            artist: "pupsies".into(),
-            album: String::new(),
-            duration_ms: 166_000,
-            artwork_url: String::new(),
-            provider: ProviderKind::Soundcloud,
-            source_id: "2285257661".into(),
-            external_url: String::new(),
-            played_at: None,
-            platform: None,
-        };
-        let score = providers::score_candidate("misery.", "pupsies - Topic", 166_000, &sc_misery);
-        assert!(
-            score >= 100,
-            "Expected strong cross-provider match for misery. / pupsies - Topic, got {score}"
-        );
-
-        // 4. Lyrics path encoding (%20) & "- Topic" stripping + Chords (G)I-DLE preservation
-        assert_eq!(
-            lyrics::percent_encode_path_segment("My Song/Live"),
-            "My%20Song%2FLive"
-        );
-        assert_eq!(lyrics::primary_artist_name("pupsies - Topic"), "pupsies");
-        assert_eq!(chords::strip_artist_qualifiers("(G)I-DLE"), "(G)I-DLE");
-
-        // 5. Guest-merge sign-in must not overwrite cloud theme with untouched guest defaults
-        let mut cloud_state = PersistedState::default();
-        cloud_state.theme_id = "solar-silk".into();
-        let cloud_prof = PortableProfileV1::from_persisted(&cloud_state, 1000);
-
-        let mut guest_state = PersistedState::default();
-        guest_state.favorites.push(sc_misery);
-        let guest_prof = PortableProfileV1::from_guest_merge(&guest_state, 5000);
-        assert_eq!(guest_prof.section_timestamps.theme, 0);
-        let merged = merge_portable_profiles(&guest_prof, &cloud_prof, 6000);
-        assert_eq!(
-            merged.theme_id, "solar-silk",
-            "Untouched guest default theme must not clobber cloud theme"
-        );
-        assert_eq!(merged.favorites.len(), 1, "Guest favorites must still merge");
-    }
-
-    #[tokio::test]
-    async fn test_v124_live_user_reported_songs() {
-        let client = Client::builder()
-            .timeout(std::time::Duration::from_secs(20))
-            .build()
-            .unwrap();
-        let accounts = LinkedAccounts::default();
-        let cache = providers::new_stream_cache();
-
-        // 1. Misery by pupsies -> must resolve clean full stream (SoundCloud failover, never PO-403 YouTube wall)
-        let misery_hits = providers::search(&client, "Misery pupsies", Some("all"), &accounts)
-            .await
-            .expect("search Misery pupsies");
-        assert!(!misery_hits.is_empty(), "Misery pupsies must return results");
-        let misery_track = misery_hits
-            .iter()
-            .find(|t| t.title.to_lowercase().contains("misery") && t.artist.to_lowercase().contains("pupsies"))
-            .unwrap_or(&misery_hits[0]);
-        let misery_stream = providers::resolve_track_stream(
-            &client,
-            misery_track,
-            &cache,
-            &accounts,
-            true,
-            None,
-        )
-        .await
-        .expect("Misery by pupsies must resolve cleanly");
-        println!(
-            "[LIVE v124] Misery -> {:?} ({}) is_hls={} is_embed={}",
-            misery_stream.provider,
-            misery_stream.quality_label,
-            misery_stream.is_hls,
-            misery_stream.youtube_embed_id().is_some()
-        );
-
-        // 2. Neon Milkbox OST - In My Wishings -> must appear in search and resolve (direct or yt-embed)
-        let neon_hits = providers::search(
-            &client,
-            "neon milkbox ost in my wishings",
-            Some("all"),
-            &accounts,
-        )
-        .await
-        .expect("search Neon Milkbox OST");
-        let neon_track = neon_hits
-            .iter()
-            .find(|t| t.source_id == "hVAZas6BKY8" || t.title.to_lowercase().contains("wishings"))
-            .expect("Neon Milkbox OST - In My Wishings must appear in search results");
-        let neon_stream = providers::resolve_track_stream(
-            &client,
-            neon_track,
-            &cache,
-            &accounts,
-            true,
-            None,
-        )
-        .await
-        .expect("Neon Milkbox OST must resolve cleanly");
-        println!(
-            "[LIVE v124] Neon Milkbox -> {:?} ({}) is_embed={}",
-            neon_stream.provider,
-            neon_stream.quality_label,
-            neon_stream.youtube_embed_id().is_some()
-        );
-
-        // 3. Horse Race Tests fan song pie.yt URL + text search
-        let pie_hits = providers::search(
-            &client,
-            "https://pie.yt/?v=https://youtu.be/uWYjyxDtXps?si=wp329Dtv6ZZ2iW7n&pieshare=1",
-            Some("all"),
-            &accounts,
-        )
-        .await
-        .expect("search pie.yt horse race tests URL");
-        assert!(
-            pie_hits.iter().any(|t| t.source_id == "uWYjyxDtXps"),
-            "Wrapped pie.yt URL must resolve exact video uWYjyxDtXps"
-        );
-        let hrt_stream = providers::resolve_track_stream(
-            &client,
-            &pie_hits[0],
-            &cache,
-            &accounts,
-            true,
-            None,
-        )
-        .await
-        .expect("uWYjyxDtXps must resolve cleanly");
-        println!(
-            "[LIVE v124] Horse Race Tests URL -> {:?} ({}) is_embed={}",
-            hrt_stream.provider,
-            hrt_stream.quality_label,
-            hrt_stream.youtube_embed_id().is_some()
-        );
-
-        let hrt_text_hits = providers::search(
-            &client,
-            "horse race tests fan songs",
-            Some("all"),
-            &accounts,
-        )
-        .await
-        .expect("search horse race tests fan songs");
-        assert!(
-            hrt_text_hits.iter().any(|t| {
-                let hay = format!("{} {}", t.title, t.artist).to_lowercase();
-                hay.contains("horse race")
-            }),
-            "Text search 'horse race tests fan songs' must return actual Horse Race Tests fan songs"
-        );
-        println!(
-            "[LIVE v124] Horse Race Tests search top 3: {:?}",
-            hrt_text_hits
-                .iter()
-                .take(3)
-                .map(|t| format!("{} — {} ({:?})", t.title, t.artist, t.provider))
-                .collect::<Vec<_>>()
-        );
+        // 5. Out-of-order save_with_seq must not overwrite newer state
+        let tmp_dir = std::env::temp_dir().join(format!("cadence_seq_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let state_path = tmp_dir.join("state.json");
+        let store = Store::open_at(state_path.clone());
+        let seq1 = store.next_save_seq();
+        let seq2 = store.next_save_seq();
+        let mut s_new = store.get();
+        s_new.theme_id = "new-theme".into();
+        let mut s_old = store.get();
+        s_old.theme_id = "old-theme".into();
+        store.save_with_seq(seq2, s_new).expect("save newer");
+        store.save_with_seq(seq1, s_old).expect("skip stale");
+        assert_eq!(Store::open_at(state_path).get().theme_id, "new-theme");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

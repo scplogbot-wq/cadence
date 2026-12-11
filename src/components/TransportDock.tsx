@@ -86,6 +86,7 @@ export const TransportDock = memo(function TransportDock({
 }: TransportDockProps) {
   const scrubRef = useRef<HTMLDivElement | null>(null);
   const scrubFillRef = useRef<HTMLDivElement | null>(null);
+  const miniFillRef = useRef<HTMLDivElement | null>(null);
   const scrubThumbRef = useRef<HTMLDivElement | null>(null);
   const scrubTooltipRef = useRef<HTMLDivElement | null>(null);
   const elapsedRef = useRef<HTMLSpanElement | null>(null);
@@ -122,6 +123,9 @@ export const TransportDock = memo(function TransportDock({
       pctOverride !== null ? pctOverride : dur > 0 ? Math.min(1, Math.max(0, timeSec / dur)) : 0;
     if (scrubFillRef.current) {
       scrubFillRef.current.style.transform = `scaleX(${pct.toFixed(4)})`;
+    }
+    if (miniFillRef.current) {
+      miniFillRef.current.style.transform = `scaleX(${pct.toFixed(4)})`;
     }
     if (scrubThumbRef.current && (forceThumb || hoveringScrubRef.current || pctOverride !== null)) {
       scrubThumbRef.current.style.left = `${(pct * 100).toFixed(2)}%`;
@@ -249,7 +253,16 @@ export const TransportDock = memo(function TransportDock({
 
   return (
     <footer className="transport-dock" aria-label="Playback transport">
-      <div className="dock-now">
+      <div className="mini-progress-rail" aria-hidden="true">
+        <div ref={miniFillRef} className="mini-progress-fill" />
+      </div>
+      <div
+        className="dock-now"
+        onClick={(e) => {
+          if ((e.target as HTMLElement).closest("button")) return;
+          onOpenStage();
+        }}
+      >
         <button
           type="button"
           className="dock-art-btn"

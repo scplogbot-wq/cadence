@@ -1,16 +1,16 @@
 [package]
-name = "cadence"
-version = "1.2.4"
-description = "Cadence — WebGL2 & Liquid Glass desktop music player"
+name = "cadence-android"
+version = "1.2.4-beta.1"
+description = "Cadence Beta — WebGL2 & Liquid Glass Android music player"
 authors = ["Cadence"]
 edition = "2021"
 
 [lib]
 name = "cadence_lib"
-crate-type = ["rlib"]
+crate-type = ["staticlib", "cdylib", "rlib"]
 
 [features]
-default = ["custom-protocol", "win-dpapi"]
+default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
 win-dpapi = []
 
@@ -18,13 +18,13 @@ win-dpapi = []
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon"] }
+tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
-futures-core = "0.3"
-reqwest = { version = "0.12", default-features = false, features = ["native-tls", "native-tls-alpn", "http2", "json", "stream", "gzip", "deflate"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "json", "stream", "gzip", "deflate"] }
 axum = "0.8"
+futures-core = "0.3"
 url = "2"
 regex = "1"
 base64 = "0.22"
@@ -39,7 +39,15 @@ sha2 = "0.10"
 rand_core = { version = "0.6", features = ["getrandom"] }
 zeroize = { version = "1.8", features = ["derive"] }
 
-[target.'cfg(windows)'.dependencies]
-webview2-com = "0.39"
-windows-core = "0.62"
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Security", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Memory", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 8
+panic = "abort"
+strip = "symbols"

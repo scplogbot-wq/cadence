@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Command, CornerDownLeft, Search, X } from "lucide-react";
+import { IS_ANDROID } from "../utils/platform";
 
 export interface PaletteAction {
   id: string;
@@ -72,7 +73,7 @@ export function CommandPalette({ open, onClose, actions }: CommandPaletteProps) 
         display: "flex",
         alignItems: "flex-start",
         justifyContent: "center",
-        paddingTop: "11vh",
+        paddingTop: "calc(max(16px, 8dvh) + var(--safe-top))",
         paddingInline: 16,
       }}
     >
@@ -131,18 +132,20 @@ export function CommandPalette({ open, onClose, actions }: CommandPaletteProps) 
               fontWeight: 600,
             }}
           />
-          <span
-            className="mono-num"
-            style={{
-              fontSize: 11,
-              color: "var(--ink-muted)",
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 4,
-            }}
-          >
-            <Command size={11} /> Ctrl+P
-          </span>
+          {!IS_ANDROID && (
+            <span
+              className="mono-num"
+              style={{
+                fontSize: 11,
+                color: "var(--ink-muted)",
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 4,
+              }}
+            >
+              <Command size={11} /> Ctrl+P
+            </span>
+          )}
           <button
             type="button"
             className="icon-circle"

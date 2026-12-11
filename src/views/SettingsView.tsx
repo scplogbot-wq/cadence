@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import {
   Cpu,
   Eye,
@@ -13,7 +13,14 @@ import {
   RefreshCw,
   ShieldCheck,
   Sliders,
+  Smartphone,
 } from "lucide-react";
+import {
+  CADENCE_CHANNEL,
+  CADENCE_VERSION,
+  getAndroidDeviceInfo,
+  IS_ANDROID,
+} from "../utils/platform";
 import {
   AccountStatus,
   AppearanceConfig,
@@ -98,6 +105,7 @@ export const SettingsView = memo(function SettingsView({
 }: SettingsViewProps) {
   const [memStats, setMemStats] = useState<RuntimeMemoryStats | null>(null);
   const [trimming, setTrimming] = useState(false);
+  const deviceInfo = useMemo(() => getAndroidDeviceInfo(), []);
   const syncMeta = describeAccountSyncState(accountStatus);
 
   const refreshStats = useCallback(async () => {
@@ -156,12 +164,34 @@ export const SettingsView = memo(function SettingsView({
     <div className="settings-page">
       <div className="view-header">
         <div>
-          <h1 className="view-title">Settings</h1>
+          <div className="settings-title-line">
+            <h1 className="view-title">Settings</h1>
+            <span className="beta-badge">{CADENCE_CHANNEL}</span>
+          </div>
           <p className="view-subtitle">
-            Lyrics chord learning mode, playback behavior, and quick shortcuts across Cadence
+            Lyrics chord learning mode, playback behavior, and Android Beta diagnostics
           </p>
         </div>
       </div>
+
+      {/* Android Beta Build Card */}
+      <section className="glass-raised settings-section settings-beta-card" aria-label="Cadence Android Beta build info">
+        <div className="settings-hero-row">
+          <div className="settings-hero-copy">
+            <div className="settings-title-line">
+              <Smartphone size={18} style={{ color: "var(--accent)", flexShrink: 0 }} />
+              <h2 className="settings-section-title">Cadence for Android</h2>
+              <span className="beta-badge">{CADENCE_CHANNEL}</span>
+            </div>
+            <p className="settings-section-desc">
+              {deviceInfo
+                ? `v${CADENCE_VERSION} · Android ${deviceInfo.release} (API ${deviceInfo.sdkInt}) · ${deviceInfo.manufacturer} ${deviceInfo.model}`
+                : `v${CADENCE_VERSION} · ${IS_ANDROID ? "Android WebView + Rust Core" : "Mobile Beta Preview"}`}
+              {" · Early access build with background MediaSession playback, 10-band Web Audio EQ, and WebGL2 Liquid Glass."}
+            </p>
+          </div>
+        </div>
+      </section>
 
       {/* Optional Cadence Account & Encrypted Sync (Guest Mode first) */}
       <section className="glass-raised settings-section settings-account-card" aria-labelledby="settings-account-heading">
@@ -514,15 +544,17 @@ export const SettingsView = memo(function SettingsView({
                 </div>
                 <div className="settings-row-hint">
                   {memStats
-                    ? `Rust ${memStats.rustMb.toFixed(1)} MB · WebView2 ${memStats.webviewMb.toFixed(1)} MB · ${memStats.processCount} processes`
-                    : "Reading Task Manager private working set…"}
+                    ? IS_ANDROID
+                      ? `Anon ${memStats.totalPrivateWsMb.toFixed(1)} MB · Shared ${memStats.webviewMb.toFixed(1)} MB · Total RSS ${memStats.totalWorkingSetMb.toFixed(1)} MB`
+                      : `Private ${memStats.rustMb.toFixed(1)} MB · Total RSS ${memStats.totalWorkingSetMb.toFixed(1)} MB`
+                    : "Reading Android process RSS…"}
                 </div>
               </div>
               <div className="settings-mem-actions">
                 {memStats && (
                   <span
-                    className={`settings-mem-total mono-num ${memStats.totalPrivateWsMb <= 100 ? "settings-mem-total--ok" : ""}`}
-                    title="Total Private Working Set matching Windows Task Manager"
+                    className={`settings-mem-total mono-num ${memStats.totalPrivateWsMb <= 140 ? "settings-mem-total--ok" : ""}`}
+                    title="Private anonymous memory from /proc/self/status"
                   >
                     {memStats.totalPrivateWsMb.toFixed(1)} MB
                   </span>
