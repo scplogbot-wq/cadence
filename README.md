@@ -52,6 +52,10 @@ winget install scplogbot-wq.Cadence
 
 The public project site is maintained under [`website/`](./website/) and can be deployed directly to Vercel without a GitHub Pages integration.
 
+## Extras
+https://github.com/Pythonern/Experimental-Cadence/
+https://github.com/Pythonern/Cadence-Mobile
+
 ## License
 
 MIT
