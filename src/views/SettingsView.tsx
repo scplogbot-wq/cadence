@@ -185,13 +185,19 @@ export const SettingsView = memo(function SettingsView({
                 <>
                   Encrypted with {accountStatus.encryptionLabel} · Rev {accountStatus.revision} ·{" "}
                   {formatLastSynced(accountStatus.lastSyncedAt)}
-                  {accountStatus.syncServerUrl ? " · Syncing across linked devices." : " · Stored encrypted on this device."}
+                  {accountStatus.needsCloudLink
+                    ? " · Confirm password in Manage Account to enable cross-device sync."
+                    : accountStatus.syncServerUrl
+                      ? accountStatus.syncMode === "custom"
+                        ? " · Syncing via custom server."
+                        : " · Syncing via Cadence Cloud."
+                      : " · Stored encrypted on this device."}
                 </>
               ) : (
                 <>
-                  Guest Mode is active with full offline features. Sign in anytime to encrypt your favorites,
-                  playlists, themes, shaders, EQ, and linked handles with {accountStatus.encryptionLabel} and sync
-                  them across devices.
+                  Guest Mode is active with full offline features. Sign in with just a username and password to
+                  encrypt and sync your favorites, playlists, themes, shaders, EQ, plugins, and linked handles across
+                  devices with {accountStatus.encryptionLabel}.
                 </>
               )}
             </p>
@@ -219,7 +225,7 @@ export const SettingsView = memo(function SettingsView({
             </>
           ) : (
             <>
-              {accountStatus.syncServerUrl && (
+              {accountStatus.syncServerUrl && !accountStatus.needsCloudLink && (
                 <button
                   type="button"
                   className="pill-btn pill-btn--accent"

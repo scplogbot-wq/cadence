@@ -31,12 +31,12 @@ static WEBVIEW_LOW_MEM: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "windows")]
 static MEMORY_PRIORITY_LOWERED: AtomicBool = AtomicBool::new(false);
 
-use crate::account_sync::AccountManager;
+use crate::account_sync::{AccountManager, SyncMode};
 use crate::models::{
     AccountAuthResponse, AccountStatus, AudiusLibrary, ChordChartData, ImportedPlaylist,
     LyricsData, PersistedState, PlaybackStream, ProcessMemoryEntry, ProviderHealth, ProviderKind,
-    ResolvedStream, RuntimeMemoryStats, SoundCloudLibrary, StatsFmDashboard, SyncResult, Track,
-    YouTubeHomeFeed,
+    ResolvedStream, RuntimeMemoryStats, SoundCloudLibrary, StatsFmDashboard, SyncResult,
+    SyncServerHealth, Track, YouTubeHomeFeed,
 };
 use crate::plugins::{
     InstalledPluginRecord, OfficialCatalogEntry, PluginHttpRequest, PluginHttpResponse,
@@ -192,12 +192,50 @@ fn set_sync_server_url(
 }
 
 #[tauri::command]
+fn set_sync_config(
+    runtime: State<'_, Arc<AppRuntime>>,
+    mode: String,
+    custom_url: Option<String>,
+) -> Result<AccountStatus, String> {
+    let parsed = SyncMode::parse(&mode)?;
+    runtime
+        .accounts
+        .set_sync_config(parsed, custom_url.as_deref())
+}
+
+#[tauri::command]
+async fn check_sync_server_health(
+    runtime: State<'_, Arc<AppRuntime>>,
+    url: Option<String>,
+) -> Result<SyncServerHealth, String> {
+    Ok(runtime
+        .accounts
+        .check_sync_health(&runtime.client, url.as_deref())
+        .await)
+}
+
+#[tauri::command]
+async fn connect_account_sync(
+    runtime: State<'_, Arc<AppRuntime>>,
+    password: String,
+) -> Result<AccountAuthResponse, String> {
+    let cur = runtime.store.get();
+    let res = runtime
+        .accounts
+        .connect_active_account_to_sync(&runtime.client, &password, &cur)
+        .await?;
+    runtime.store.set_active_in_memory(res.state.clone());
+    Ok(res)
+}
+
+#[tauri::command]
 async fn register_account(
     runtime: State<'_, Arc<AppRuntime>>,
     username: String,
     password: String,
     include_guest_data: bool,
     remember_device: bool,
+    sync_mode: Option<String>,
     sync_server_url: Option<String>,
 ) -> Result<AccountAuthResponse, String> {
     let guest_state = runtime.store.read_guest_from_disk();
@@ -210,6 +248,7 @@ async fn register_account(
             &guest_state,
             include_guest_data,
             remember_device,
+            sync_mode.as_deref(),
             sync_server_url.as_deref(),
         )
         .await?;
@@ -224,6 +263,7 @@ async fn sign_in_account(
     password: String,
     merge_guest_data: bool,
     remember_device: bool,
+    sync_mode: Option<String>,
     sync_server_url: Option<String>,
 ) -> Result<AccountAuthResponse, String> {
     let guest_state = runtime.store.read_guest_from_disk();
@@ -236,6 +276,7 @@ async fn sign_in_account(
             &guest_state,
             merge_guest_data,
             remember_device,
+            sync_mode.as_deref(),
             sync_server_url.as_deref(),
         )
         .await?;
@@ -1716,6 +1757,9 @@ pub fn run() {
             get_account_status,
             get_sync_server_url,
             set_sync_server_url,
+            set_sync_config,
+            check_sync_server_health,
+            connect_account_sync,
             register_account,
             sign_in_account,
             sign_out_account,
@@ -3818,6 +3862,7 @@ mod tests {
                 &guest_a,
                 true,
                 true,
+                None,
                 Some(&server_url),
             )
             .await
@@ -3889,6 +3934,7 @@ mod tests {
                 &guest_b,
                 false,
                 true,
+                None,
                 Some(&server_url),
             )
             .await
@@ -3963,6 +4009,7 @@ mod tests {
                     &PersistedState::default(),
                     false,
                     false,
+                    None,
                     Some(&server_url),
                 )
                 .await
@@ -3977,6 +4024,7 @@ mod tests {
                 &PersistedState::default(),
                 false,
                 false,
+                None,
                 Some(&server_url),
             )
             .await
@@ -4620,5 +4668,359 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn test_default_cloud_sync_mode_and_local_persistence() {
+        use crate::account_sync::{default_cloud_sync_url, AccountManager, SyncMode};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cadence-sync-mode-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Fresh install defaults to built-in Cadence Cloud
+        let mgr1 = AccountManager::open(tmp.clone());
+        let st1 = mgr1.status();
+        assert_eq!(st1.sync_mode, "cloud");
+        assert_eq!(st1.sync_server_url, default_cloud_sync_url());
+        assert_eq!(st1.custom_sync_server_url, "");
+        assert!(!st1.needs_cloud_link);
+
+        // Explicit local-only mode persists across restarts (never silently reverts to cloud)
+        let st_local = mgr1.set_sync_config(SyncMode::Local, None).unwrap();
+        assert_eq!(st_local.sync_mode, "local");
+        assert_eq!(st_local.sync_server_url, "");
+        drop(mgr1);
+
+        let mgr2 = AccountManager::open(tmp.clone());
+        let st2 = mgr2.status();
+        assert_eq!(st2.sync_mode, "local");
+        assert_eq!(st2.sync_server_url, "");
+
+        // Switching to custom mode validates URL and persists across restarts
+        assert!(mgr2.set_sync_config(SyncMode::Custom, Some("")).is_err());
+        let st_custom = mgr2
+            .set_sync_config(SyncMode::Custom, Some("https://sync.example.org/api/"))
+            .unwrap();
+        assert_eq!(st_custom.sync_mode, "custom");
+        assert_eq!(st_custom.sync_server_url, "https://sync.example.org/api");
+        assert_eq!(st_custom.custom_sync_server_url, "https://sync.example.org/api");
+        drop(mgr2);
+
+        let mgr3 = AccountManager::open(tmp.clone());
+        assert_eq!(mgr3.status().sync_mode, "custom");
+        assert_eq!(mgr3.status().sync_server_url, "https://sync.example.org/api");
+
+        // Switching back to cloud clears custom URL and uses built-in default
+        let st_cloud = mgr3.set_sync_config(SyncMode::Cloud, None).unwrap();
+        assert_eq!(st_cloud.sync_mode, "cloud");
+        assert_eq!(st_cloud.sync_server_url, default_cloud_sync_url());
+        assert_eq!(st_cloud.custom_sync_server_url, "");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_legacy_sync_config_migration() {
+        use crate::account_sync::{default_cloud_sync_url, AccountManager};
+
+        let base = std::env::temp_dir().join(format!(
+            "cadence-legacy-sync-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+
+        // 1. Legacy blank sync_config.json upgrades to Cadence Cloud
+        let d_blank = base.join("blank");
+        std::fs::create_dir_all(d_blank.join("accounts")).unwrap();
+        std::fs::write(
+            d_blank.join("accounts/sync_config.json"),
+            r#"{"syncServerUrl":""}"#,
+        )
+        .unwrap();
+        let mgr_blank = AccountManager::open(d_blank);
+        assert_eq!(mgr_blank.status().sync_mode, "cloud");
+        assert_eq!(mgr_blank.status().sync_server_url, default_cloud_sync_url());
+
+        // 2. Legacy custom server URL stays on Custom mode
+        let d_custom = base.join("custom");
+        std::fs::create_dir_all(d_custom.join("accounts")).unwrap();
+        std::fs::write(
+            d_custom.join("accounts/sync_config.json"),
+            r#"{"syncServerUrl":"https://selfhosted.music.dev"}"#,
+        )
+        .unwrap();
+        let mgr_custom = AccountManager::open(d_custom);
+        assert_eq!(mgr_custom.status().sync_mode, "custom");
+        assert_eq!(mgr_custom.status().sync_server_url, "https://selfhosted.music.dev");
+        assert_eq!(
+            mgr_custom.status().custom_sync_server_url,
+            "https://selfhosted.music.dev"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn test_local_account_promotion_and_auto_sign_in_upgrade() {
+        use crate::account_sync::{AccountManager, SyncMode};
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        let server_script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("sync-server")
+            .join("dev-server.mjs");
+
+        let base_tmp = std::env::temp_dir().join(format!(
+            "cadence-promo-sync-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dir_a = base_tmp.join("device-a");
+        let dir_b = base_tmp.join("device-b");
+        let dir_c = base_tmp.join("device-c");
+        let server_data = base_tmp.join("server-data.json");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::create_dir_all(&dir_c).unwrap();
+
+        struct ChildGuard(std::process::Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let mut child = Command::new("node")
+            .arg(&server_script)
+            .env("PORT", "0")
+            .env("SYNC_DATA_FILE", &server_data)
+            .env("SYNC_DISABLE_RATE_LIMIT", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn node sync-server/dev-server.mjs");
+        let stdout = child.stdout.take().unwrap();
+        let _guard = ChildGuard(child);
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let server_url = line
+            .split_whitespace()
+            .find(|tok| tok.starts_with("http://127.0.0.1:"))
+            .unwrap()
+            .to_string();
+
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap();
+
+        let mk_track = |id: &str, title: &str| Track {
+            id: id.into(),
+            title: title.into(),
+            artist: "Cadence".into(),
+            album: "Promo".into(),
+            duration_ms: 180_000,
+            artwork_url: String::new(),
+            provider: ProviderKind::Youtube,
+            source_id: id.into(),
+            external_url: String::new(),
+            played_at: None,
+            platform: None,
+        };
+
+        // 1. Device A creates a Local-Only account first
+        let mgr_a = AccountManager::open(dir_a.clone());
+        let mut guest_a = PersistedState::default();
+        guest_a.favorites.push(mk_track("local-fav-1", "LocalVaultSong"));
+        guest_a.theme_id = "midnight-ink".into();
+        let reg_local = mgr_a
+            .register(
+                &client,
+                "promo_user",
+                "LocalUpgradePass#2026",
+                &guest_a,
+                true,
+                true,
+                Some("local"),
+                None,
+            )
+            .await
+            .expect("register local-only account");
+        assert_eq!(reg_local.status.sync_mode, "local");
+        assert_eq!(reg_local.status.sync_state, "local_only");
+        assert!(!reg_local.status.needs_cloud_link);
+
+        // 2. Device A switches to remote sync server -> needs_cloud_link becomes true
+        let switched = mgr_a
+            .set_sync_config(SyncMode::Custom, Some(&server_url))
+            .expect("switch to custom server");
+        assert!(switched.needs_cloud_link);
+        assert_eq!(switched.sync_state, "local_only");
+
+        // Health check succeeds on loopback server
+        let health = mgr_a.check_sync_health(&client, Some(&server_url)).await;
+        assert!(health.ok && health.storage_configured && health.zero_knowledge);
+
+        // Wrong password rejected; correct password promotes local vault to cloud
+        assert!(mgr_a
+            .connect_active_account_to_sync(&client, "WrongPassword#99", &reg_local.state)
+            .await
+            .is_err());
+        let promoted = mgr_a
+            .connect_active_account_to_sync(&client, "LocalUpgradePass#2026", &reg_local.state)
+            .await
+            .expect("promote local vault to sync server");
+        assert!(!promoted.status.needs_cloud_link);
+        assert_eq!(promoted.status.sync_state, "synced");
+
+        // 3. Device B signs in with same username + password and gets Device A's local favorite
+        let mgr_b = AccountManager::open(dir_b.clone());
+        let sign_b = mgr_b
+            .sign_in(
+                &client,
+                "promo_user",
+                "LocalUpgradePass#2026",
+                &PersistedState::default(),
+                false,
+                true,
+                Some("custom"),
+                Some(&server_url),
+            )
+            .await
+            .expect("device B sign in after promotion");
+        assert_eq!(sign_b.state.favorites.len(), 1);
+        assert_eq!(sign_b.state.favorites[0].title, "LocalVaultSong");
+        assert_eq!(sign_b.state.theme_id, "midnight-ink");
+
+        // 4. Device C creates a separate local-only account, signs out, switches to sync server,
+        //    then signs back in -> auto-promotes local vault transparently without false 401!
+        let mgr_c = AccountManager::open(dir_c.clone());
+        let mut guest_c = PersistedState::default();
+        guest_c.favorites.push(mk_track("auto-fav-1", "AutoPromotedTrack"));
+        mgr_c
+            .register(
+                &client,
+                "auto_promo",
+                "AutoPromoPass#2026",
+                &guest_c,
+                true,
+                false,
+                Some("local"),
+                None,
+            )
+            .await
+            .expect("device C local register");
+        mgr_c
+            .sign_out(&client, PersistedState::default())
+            .await
+            .expect("device C sign out");
+        let signed_c = mgr_c
+            .sign_in(
+                &client,
+                "auto_promo",
+                "AutoPromoPass#2026",
+                &PersistedState::default(),
+                false,
+                true,
+                Some("custom"),
+                Some(&server_url),
+            )
+            .await
+            .expect("device C auto-promote on sign in");
+        assert_eq!(signed_c.status.sync_state, "synced");
+        assert!(!signed_c.status.needs_cloud_link);
+        assert_eq!(signed_c.state.favorites.len(), 1);
+        assert_eq!(signed_c.state.favorites[0].title, "AutoPromotedTrack");
+
+        let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    #[tokio::test]
+    async fn test_storage_not_configured_503_friendly_error() {
+        use crate::account_sync::AccountManager;
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 2048];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("GET /v1/health") {
+                        let body = r#"{"ok":true,"version":1,"zeroKnowledge":true,"storageConfigured":false}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    } else {
+                        let body = r#"{"error":"Sync storage env vars (KV_REST_API_URL / KV_REST_API_TOKEN) not configured","code":"STORAGE_NOT_CONFIGURED"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                }
+            }
+        });
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cadence-503-sync-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mgr = AccountManager::open(tmp.clone());
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let url = format!("http://{addr}");
+
+        let health = mgr.check_sync_health(&client, Some(&url)).await;
+        assert!(!health.ok);
+        assert!(!health.storage_configured);
+
+        let err = mgr
+            .register(
+                &client,
+                "user_503",
+                "StrongPass#2026",
+                &PersistedState::default(),
+                false,
+                false,
+                Some("custom"),
+                Some(&url),
+            )
+            .await
+            .expect_err("503 must return friendly error");
+        assert!(
+            !err.contains("KV_REST_API_URL"),
+            "Friendly error must never leak raw env var names: {err}"
+        );
+
+        let _ = handle.join();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

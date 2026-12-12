@@ -8,6 +8,7 @@ import {
   Eye,
   EyeOff,
   KeyRound,
+  Laptop,
   Lock,
   LogOut,
   RefreshCw,
@@ -20,16 +21,20 @@ import {
 import {
   AccountAuthResponse,
   AccountStatus,
+  AccountSyncMode,
   changeAccountPassword,
+  checkSyncServerHealth,
+  connectAccountSync,
   deleteAccount,
   describeAccountSyncState,
   formatLastSynced,
   registerAccount,
-  setSyncServerUrl,
+  setSyncConfig,
   signInAccount,
   signOutAccount,
   syncAccountNow,
   SyncResult,
+  SyncServerHealth,
 } from "../api/bridge";
 import {
   createSpringDriver,
@@ -55,6 +60,22 @@ interface AccountModalProps {
 }
 
 const USERNAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{2,31}$/;
+
+function syncModeLabel(mode: AccountSyncMode): string {
+  if (mode === "local") return "This Device Only";
+  if (mode === "custom") return "Custom Server";
+  return "Cadence Cloud";
+}
+
+function syncModeHint(mode: AccountSyncMode): string {
+  if (mode === "local") {
+    return "Encrypted on this PC only. Nothing leaves your device.";
+  }
+  if (mode === "custom") {
+    return "Connect to your own self-hosted Cadence zero-knowledge sync server.";
+  }
+  return "Automatic zero-knowledge sync across your devices — no server setup needed.";
+}
 
 function evaluatePasswordStrength(pw: string): { score: number; label: string } {
   if (!pw) return { score: 0, label: "" };
@@ -88,12 +109,16 @@ export const AccountModal = memo(function AccountModal({
   const [includeGuestData, setIncludeGuestData] = useState(initialTab === "register" && hasGuestData);
   const [rememberDevice, setRememberDevice] = useState(true);
   const [serverExpanded, setServerExpanded] = useState(false);
-  const [serverInput, setServerInput] = useState(status.syncServerUrl || "");
+  const [syncMode, setSyncMode] = useState<AccountSyncMode>(status.syncMode || "cloud");
+  const [customUrlInput, setCustomUrlInput] = useState(status.customSyncServerUrl || "");
+  const [healthCheck, setHealthCheck] = useState<SyncServerHealth | null>(null);
+  const [healthBusy, setHealthBusy] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
 
   // Signed-in sub-panels
+  const [linkPassword, setLinkPassword] = useState("");
   const [changePwOpen, setChangePwOpen] = useState(false);
   const [curPw, setCurPw] = useState("");
   const [newPw, setNewPw] = useState("");
@@ -117,11 +142,15 @@ export const AccountModal = memo(function AccountModal({
     if (!justOpened) return;
     setTab(initialTab);
     setIncludeGuestData(initialTab === "register" ? hasGuestData : false);
-    setServerInput(status.syncServerUrl || "");
+    setSyncMode(status.syncMode || "cloud");
+    setCustomUrlInput(status.customSyncServerUrl || "");
+    setServerExpanded(false);
+    setHealthCheck(null);
     setError(null);
     setInfo(null);
     setPassword("");
     setConfirmPassword("");
+    setLinkPassword("");
     setCurPw("");
     setNewPw("");
     setConfirmNewPw("");
@@ -132,7 +161,7 @@ export const AccountModal = memo(function AccountModal({
       if (!status.signedIn) usernameRef.current?.focus();
     }, 30);
     return () => window.clearTimeout(id);
-  }, [open, initialTab, hasGuestData, status.signedIn, status.syncServerUrl]);
+  }, [open, initialTab, hasGuestData, status.signedIn, status.syncMode, status.customSyncServerUrl]);
 
   useEffect(() => {
     if (!open) return;
@@ -244,6 +273,11 @@ export const AccountModal = memo(function AccountModal({
       setError("Passwords do not match.");
       return;
     }
+    if (syncMode === "custom" && !customUrlInput.trim()) {
+      setServerExpanded(true);
+      setError("Enter a custom sync server URL, or switch Sync Mode back to Cadence Cloud.");
+      return;
+    }
 
     setBusy(true);
     try {
@@ -253,14 +287,15 @@ export const AccountModal = memo(function AccountModal({
           password,
           includeGuestData,
           rememberDevice,
-          syncServerUrl: serverInput.trim() || undefined,
+          syncMode,
+          syncServerUrl: syncMode === "custom" ? customUrlInput.trim() : undefined,
         });
         setPassword("");
         setConfirmPassword("");
         onAuthComplete(
           res,
           res.status.syncState === "synced"
-            ? `Created @${res.status.username} · Encrypted & synced`
+            ? `Created @${res.status.username} · Synced via ${syncModeLabel(res.status.syncMode)}`
             : `Created @${res.status.username} · Encrypted locally`,
         );
         onClose();
@@ -270,7 +305,8 @@ export const AccountModal = memo(function AccountModal({
           password,
           mergeGuestData: includeGuestData,
           rememberDevice,
-          syncServerUrl: serverInput.trim() || undefined,
+          syncMode,
+          syncServerUrl: syncMode === "custom" ? customUrlInput.trim() : undefined,
         });
         setPassword("");
         onAuthComplete(
@@ -298,7 +334,7 @@ export const AccountModal = memo(function AccountModal({
       if (res.status.lastError) {
         setError(res.status.lastError);
       } else if (res.status.syncState === "local_only") {
-        setInfo("Add a Sync Server URL below to sync across your other devices.");
+        setInfo("Switch Sync Mode to Cadence Cloud below to sync across your devices.");
       } else {
         setInfo(res.changed ? "Synced and merged latest changes." : "Already up to date.");
       }
@@ -309,32 +345,98 @@ export const AccountModal = memo(function AccountModal({
     }
   };
 
-  const handleSaveServerUrl = async () => {
+  const handleSaveSyncMode = async () => {
     setError(null);
     setInfo(null);
+    if (syncMode === "custom" && !customUrlInput.trim()) {
+      setError("Enter a custom sync server URL (https://...) or pick Cadence Cloud.");
+      return;
+    }
     setBusy(true);
     try {
-      const nextStatus = await setSyncServerUrl(serverInput.trim());
+      const nextStatus = await setSyncConfig(
+        syncMode,
+        syncMode === "custom" ? customUrlInput.trim() : undefined,
+      );
       onStatusChange(nextStatus);
-      if (nextStatus.signedIn && nextStatus.syncServerUrl) {
+      setHealthCheck(null);
+      if (nextStatus.signedIn && nextStatus.syncServerUrl && !nextStatus.needsCloudLink) {
         const res = await syncAccountNow();
         onSyncComplete(res, false);
         if (res.status.lastError) {
           setError(res.status.lastError);
         } else {
-          setInfo("Sync server connected and encrypted vault synced.");
+          setServerExpanded(false);
+          setInfo(`Connected to ${syncModeLabel(nextStatus.syncMode)} and synced.`);
         }
+      } else if (nextStatus.signedIn && nextStatus.needsCloudLink) {
+        setServerExpanded(false);
+        setInfo(`Confirm your password above to connect this local vault to ${syncModeLabel(nextStatus.syncMode)}.`);
       } else {
+        setServerExpanded(false);
         setInfo(
-          nextStatus.syncServerUrl
-            ? "Sync server URL saved."
-            : "Switched to local encrypted vault only.",
+          nextStatus.syncMode === "local"
+            ? "Switched to This Device Only (local encrypted vault)."
+            : `Sync mode set to ${syncModeLabel(nextStatus.syncMode)}.`,
         );
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleConnectLocalToCloud = async (e: FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setInfo(null);
+    if (linkPassword.length < 8) {
+      setError("Enter your account password (at least 8 characters).");
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await connectAccountSync(linkPassword);
+      setLinkPassword("");
+      onAuthComplete(
+        res,
+        `Connected @${res.status.username} · Syncing via ${syncModeLabel(res.status.syncMode)}`,
+      );
+      setInfo("Encrypted vault connected and synced across your devices.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleKeepLocalOnly = async () => {
+    setError(null);
+    setInfo(null);
+    setBusy(true);
+    try {
+      const nextStatus = await setSyncConfig("local");
+      setSyncMode("local");
+      onStatusChange(nextStatus);
+      setInfo("Kept encrypted vault on this device only.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleTestServer = async () => {
+    setHealthBusy(true);
+    setHealthCheck(null);
+    try {
+      const res = await checkSyncServerHealth(
+        syncMode === "custom" ? customUrlInput.trim() : undefined,
+      );
+      setHealthCheck(res);
+    } finally {
+      setHealthBusy(false);
     }
   };
 
@@ -442,7 +544,9 @@ export const AccountModal = memo(function AccountModal({
               <p className="account-modal__subtitle">
                 {status.signedIn
                   ? `${syncBadge.label} · ${status.encryptionLabel}`
-                  : "Optional encrypted sync across Windows, macOS & Android"}
+                  : syncMode === "local"
+                    ? "Encrypted vault on this device only"
+                    : "Encrypted cross-device sync — just username & password"}
               </p>
             </div>
           </div>
@@ -616,27 +720,74 @@ export const AccountModal = memo(function AccountModal({
                     aria-expanded={serverExpanded}
                   >
                     <span className="account-disclosure__label">
-                      <Server size={14} />
-                      <span>
-                        Sync Server {serverInput.trim() ? "(Configured)" : "(Optional · Cross-Device)"}
-                      </span>
+                      {syncMode === "local" ? (
+                        <Laptop size={14} />
+                      ) : syncMode === "custom" ? (
+                        <Server size={14} />
+                      ) : (
+                        <Cloud size={14} />
+                      )}
+                      <span>Advanced · Sync Mode ({syncModeLabel(syncMode)})</span>
                     </span>
                     {serverExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
                   </button>
                   {serverExpanded && (
                     <div className="account-disclosure__body">
-                      <input
-                        type="url"
-                        className="account-input"
-                        value={serverInput}
-                        onChange={(e) => setServerInput(e.target.value)}
-                        placeholder="https://cadence-sync.your-domain.workers.dev"
-                        spellCheck={false}
-                        disabled={isWorking}
-                      />
-                      <span className="account-field__hint">
-                        Leave blank for an encrypted local-only account, or point all your devices to the same zero-knowledge sync URL.
-                      </span>
+                      <div className="account-mode-pills" role="radiogroup" aria-label="Sync mode">
+                        {(["cloud", "local", "custom"] as AccountSyncMode[]).map((mode) => (
+                          <button
+                            key={mode}
+                            type="button"
+                            role="radio"
+                            aria-checked={syncMode === mode}
+                            className={`account-mode-pill ${syncMode === mode ? "account-mode-pill--active" : ""}`}
+                            onClick={() => {
+                              setSyncMode(mode);
+                              setHealthCheck(null);
+                              setError(null);
+                            }}
+                            disabled={isWorking}
+                          >
+                            {syncModeLabel(mode)}
+                          </button>
+                        ))}
+                      </div>
+                      <span className="account-field__hint">{syncModeHint(syncMode)}</span>
+                      {syncMode === "custom" && (
+                        <>
+                          <div className="account-inline-row">
+                            <input
+                              type="url"
+                              className="account-input"
+                              value={customUrlInput}
+                              onChange={(e) => {
+                                setCustomUrlInput(e.target.value);
+                                setHealthCheck(null);
+                              }}
+                              placeholder="https://cadence-sync.your-domain.workers.dev"
+                              spellCheck={false}
+                              disabled={isWorking}
+                            />
+                            <button
+                              type="button"
+                              className="pill-btn pill-btn--ghost"
+                              onClick={() => void handleTestServer()}
+                              disabled={isWorking || healthBusy || !customUrlInput.trim()}
+                            >
+                              {healthBusy ? "Testing…" : "Test"}
+                            </button>
+                          </div>
+                          {healthCheck && (
+                            <span
+                              className={`account-health-note ${
+                                healthCheck.ok ? "account-health-note--ok" : "account-health-note--bad"
+                              }`}
+                            >
+                              {healthCheck.message}
+                            </span>
+                          )}
+                        </>
+                      )}
                     </div>
                   )}
                 </div>
@@ -659,7 +810,9 @@ export const AccountModal = memo(function AccountModal({
                         ? "Encrypting vault…"
                         : "Unlocking vault…"
                       : tab === "register"
-                        ? "Create Encrypted Account"
+                        ? syncMode === "local"
+                          ? "Create Local Encrypted Account"
+                          : "Create Account & Sync"
                         : "Sign In"}
                   </span>
                 </button>
@@ -710,11 +863,13 @@ export const AccountModal = memo(function AccountModal({
                   type="button"
                   className="pill-btn pill-btn--accent"
                   onClick={handleManualSync}
-                  disabled={isWorking || !status.syncServerUrl}
+                  disabled={isWorking || !status.syncServerUrl || status.needsCloudLink}
                   title={
-                    status.syncServerUrl
-                      ? "Push and merge encrypted vault now"
-                      : "Configure a Sync Server URL below to sync across devices"
+                    status.needsCloudLink
+                      ? "Confirm your password below to connect this local vault to sync"
+                      : status.syncServerUrl
+                        ? "Push and merge encrypted vault now"
+                        : "Switch Sync Mode to Cadence Cloud below to sync across devices"
                   }
                 >
                   <RefreshCw size={14} className={isWorking ? "spin-icon" : ""} />
@@ -732,6 +887,49 @@ export const AccountModal = memo(function AccountModal({
                 </button>
               </div>
 
+              {status.needsCloudLink && (
+                <form className="account-upgrade-card" onSubmit={handleConnectLocalToCloud}>
+                  <div className="account-section-head">
+                    <span className="account-section-title">
+                      <Cloud size={14} style={{ color: "var(--accent)" }} />
+                      <span>Enable Cross-Device Sync</span>
+                    </span>
+                    <span className="account-section-hint">{syncModeLabel(status.syncMode)}</span>
+                  </div>
+                  <p className="account-field__hint">
+                    This vault is currently stored locally. Confirm your password once to upload your encrypted vault to{" "}
+                    {syncModeLabel(status.syncMode)} (merges automatically if @{status.username} already exists on another device).
+                  </p>
+                  <div className="account-inline-row">
+                    <input
+                      type="password"
+                      className="account-input"
+                      value={linkPassword}
+                      onChange={(e) => setLinkPassword(e.target.value)}
+                      placeholder="Enter your account password"
+                      autoComplete="current-password"
+                      disabled={isWorking}
+                    />
+                    <button
+                      type="submit"
+                      className="pill-btn pill-btn--accent"
+                      disabled={isWorking || linkPassword.length < 8}
+                    >
+                      Enable Sync
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    className="account-link-btn"
+                    style={{ alignSelf: "flex-start", paddingLeft: 0 }}
+                    onClick={() => void handleKeepLocalOnly()}
+                    disabled={isWorking}
+                  >
+                    Keep on this device only
+                  </button>
+                </form>
+              )}
+
               {(error || info) && (
                 <div
                   className={`account-alert ${error ? "account-alert--error" : "account-alert--ok"}`}
@@ -748,34 +946,95 @@ export const AccountModal = memo(function AccountModal({
               )}
 
               <div className="account-section-card">
-                <div className="account-section-head">
-                  <span className="account-section-title">
-                    <Cloud size={14} />
-                    <span>Sync Server</span>
+                <button
+                  type="button"
+                  className="account-disclosure__trigger"
+                  onClick={() => {
+                    setServerExpanded((v) => !v);
+                    setChangePwOpen(false);
+                    setDeleteOpen(false);
+                    setError(null);
+                  }}
+                  aria-expanded={serverExpanded}
+                >
+                  <span className="account-disclosure__label">
+                    {status.syncMode === "local" ? (
+                      <Laptop size={14} />
+                    ) : status.syncMode === "custom" ? (
+                      <Server size={14} />
+                    ) : (
+                      <Cloud size={14} />
+                    )}
+                    <span>Sync Mode · {syncModeLabel(status.syncMode)}</span>
                   </span>
-                  <span className="account-section-hint">
-                    {status.syncServerUrl ? "Zero-knowledge cloud sync" : "Local encrypted vault"}
-                  </span>
-                </div>
-                <div className="account-inline-row">
-                  <input
-                    type="url"
-                    className="account-input"
-                    value={serverInput}
-                    onChange={(e) => setServerInput(e.target.value)}
-                    placeholder="https://cadence-sync.your-domain.workers.dev"
-                    spellCheck={false}
-                    disabled={isWorking}
-                  />
-                  <button
-                    type="button"
-                    className="pill-btn pill-btn--ghost"
-                    onClick={handleSaveServerUrl}
-                    disabled={isWorking}
-                  >
-                    Save
-                  </button>
-                </div>
+                  {serverExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                </button>
+
+                {serverExpanded && (
+                  <div className="account-subform">
+                    <div className="account-mode-pills" role="radiogroup" aria-label="Sync mode">
+                      {(["cloud", "local", "custom"] as AccountSyncMode[]).map((mode) => (
+                        <button
+                          key={mode}
+                          type="button"
+                          role="radio"
+                          aria-checked={syncMode === mode}
+                          className={`account-mode-pill ${syncMode === mode ? "account-mode-pill--active" : ""}`}
+                          onClick={() => {
+                            setSyncMode(mode);
+                            setHealthCheck(null);
+                            setError(null);
+                          }}
+                          disabled={isWorking}
+                        >
+                          {syncModeLabel(mode)}
+                        </button>
+                      ))}
+                    </div>
+                    <span className="account-field__hint">{syncModeHint(syncMode)}</span>
+                    {syncMode === "custom" && (
+                      <div className="account-inline-row">
+                        <input
+                          type="url"
+                          className="account-input"
+                          value={customUrlInput}
+                          onChange={(e) => {
+                            setCustomUrlInput(e.target.value);
+                            setHealthCheck(null);
+                          }}
+                          placeholder="https://cadence-sync.your-domain.workers.dev"
+                          spellCheck={false}
+                          disabled={isWorking}
+                        />
+                        <button
+                          type="button"
+                          className="pill-btn pill-btn--ghost"
+                          onClick={() => void handleTestServer()}
+                          disabled={isWorking || healthBusy || !customUrlInput.trim()}
+                        >
+                          {healthBusy ? "Testing…" : "Test"}
+                        </button>
+                      </div>
+                    )}
+                    {healthCheck && (
+                      <span
+                        className={`account-health-note ${
+                          healthCheck.ok ? "account-health-note--ok" : "account-health-note--bad"
+                        }`}
+                      >
+                        {healthCheck.message}
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      className="pill-btn pill-btn--accent"
+                      onClick={() => void handleSaveSyncMode()}
+                      disabled={isWorking}
+                    >
+                      Save Sync Mode
+                    </button>
+                  </div>
+                )}
               </div>
 
               <div className="account-section-card">

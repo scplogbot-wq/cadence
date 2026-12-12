@@ -95,6 +95,7 @@ class UpstashRestStorage implements SyncStorage {
 
 let cachedEdgeKey = "";
 let cachedEdgeHandler: ((req: Request) => Promise<Response>) | null = null;
+let warnedDefaultPepper = false;
 
 export default async function handler(req: Request): Promise<Response> {
   const incomingUrl = new URL(req.url);
@@ -115,7 +116,14 @@ export default async function handler(req: Request): Promise<Response> {
     );
     return new Response(
       JSON.stringify({ ok: true, version: 1, zeroKnowledge: true, storageConfigured: configured }),
-      { status: 200, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } },
+      {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store",
+          "Access-Control-Allow-Origin": "*",
+        },
+      },
     );
   }
 
@@ -123,11 +131,26 @@ export default async function handler(req: Request): Promise<Response> {
   const token = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN || "";
   if (!url || !token) {
     return new Response(
-      JSON.stringify({ error: "Sync storage env vars (KV_REST_API_URL / KV_REST_API_TOKEN) not configured" }),
-      { status: 503, headers: { "Content-Type": "application/json" } },
+      JSON.stringify({
+        error: "Cadence Cloud Sync is temporarily unavailable (storage setup pending).",
+        code: "STORAGE_NOT_CONFIGURED",
+      }),
+      {
+        status: 503,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "no-store",
+          "Access-Control-Allow-Origin": "*",
+        },
+      },
     );
   }
-  const pepper = process.env.SYNC_PEPPER || "cadence-vercel-pepper-v1";
+  const envPepper = (process.env.SYNC_PEPPER || "").trim();
+  if (!envPepper && !warnedDefaultPepper) {
+    warnedDefaultPepper = true;
+    console.warn("[cadence-sync] SYNC_PEPPER is unset; set a random 32-byte secret in Vercel project env vars.");
+  }
+  const pepper = envPepper || "cadence-vercel-pepper-v1";
   const cacheKey = `${url}|${token}|${pepper}`;
   if (!cachedEdgeHandler || cachedEdgeKey !== cacheKey) {
     cachedEdgeKey = cacheKey;

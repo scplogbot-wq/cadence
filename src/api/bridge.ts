@@ -241,18 +241,30 @@ export interface Playlist {
 }
 
 export type AccountSyncState = "guest" | "synced" | "pending" | "offline" | "local_only";
+export type AccountSyncMode = "cloud" | "custom" | "local";
 
 export interface AccountStatus {
   mode: "guest" | "account";
   signedIn: boolean;
   username: string | null;
   syncServerUrl: string;
+  syncMode: AccountSyncMode;
+  customSyncServerUrl: string;
+  needsCloudLink: boolean;
   syncState: AccountSyncState;
   revision: number;
   lastSyncedAt: string | null;
   pendingSync: boolean;
   encryptionLabel: string;
   lastError: string | null;
+}
+
+export interface SyncServerHealth {
+  ok: boolean;
+  storageConfigured: boolean;
+  zeroKnowledge: boolean;
+  url: string;
+  message: string;
 }
 
 export interface AccountAuthResponse {
@@ -271,6 +283,9 @@ export const DEFAULT_ACCOUNT_STATUS: AccountStatus = {
   signedIn: false,
   username: null,
   syncServerUrl: "",
+  syncMode: "cloud",
+  customSyncServerUrl: "",
+  needsCloudLink: false,
   syncState: "guest",
   revision: 0,
   lastSyncedAt: null,
@@ -287,8 +302,19 @@ export function describeAccountSyncState(status: AccountStatus): {
   if (!status.signedIn) {
     return { label: "Guest Mode", shortLabel: "Sign in to sync", tone: "guest" };
   }
+  if (status.needsCloudLink) {
+    return {
+      label: status.syncMode === "custom" ? "Local · Connect Server" : "Local · Enable Cloud",
+      shortLabel: "Enable cloud sync",
+      tone: "pending",
+    };
+  }
   if (status.syncState === "synced") {
-    return { label: "Synced", shortLabel: "Synced", tone: "synced" };
+    return {
+      label: status.syncMode === "custom" ? "Synced · Custom Server" : "Synced · Cadence Cloud",
+      shortLabel: "Synced",
+      tone: "synced",
+    };
   }
   if (status.syncState === "pending") {
     return { label: "Pending sync", shortLabel: "Pending sync", tone: "pending" };
@@ -1052,11 +1078,51 @@ export async function setSyncServerUrl(url: string): Promise<AccountStatus> {
   return await invoke<AccountStatus>("set_sync_server_url", { url });
 }
 
+export async function setSyncConfig(
+  mode: AccountSyncMode,
+  customUrl?: string,
+): Promise<AccountStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      ...DEFAULT_ACCOUNT_STATUS,
+      syncMode: mode,
+      customSyncServerUrl: mode === "custom" ? (customUrl?.trim() ?? "") : "",
+    };
+  }
+  return await invoke<AccountStatus>("set_sync_config", {
+    mode,
+    customUrl: customUrl?.trim() ? customUrl.trim() : null,
+  });
+}
+
+export async function checkSyncServerHealth(url?: string): Promise<SyncServerHealth> {
+  if (!isTauriRuntime()) {
+    return {
+      ok: false,
+      storageConfigured: false,
+      zeroKnowledge: true,
+      url: url?.trim() ?? "",
+      message: "Sync health check requires the native desktop or mobile app.",
+    };
+  }
+  return await invoke<SyncServerHealth>("check_sync_server_health", {
+    url: url?.trim() ? url.trim() : null,
+  });
+}
+
+export async function connectAccountSync(password: string): Promise<AccountAuthResponse> {
+  if (!isTauriRuntime()) {
+    throw new Error("Encrypted Cadence accounts require the native desktop or mobile app.");
+  }
+  return await invoke<AccountAuthResponse>("connect_account_sync", { password });
+}
+
 export async function registerAccount(params: {
   username: string;
   password: string;
   includeGuestData: boolean;
   rememberDevice: boolean;
+  syncMode?: AccountSyncMode;
   syncServerUrl?: string;
 }): Promise<AccountAuthResponse> {
   if (!isTauriRuntime()) {
@@ -1067,6 +1133,7 @@ export async function registerAccount(params: {
     password: params.password,
     includeGuestData: params.includeGuestData,
     rememberDevice: params.rememberDevice,
+    syncMode: params.syncMode ?? null,
     syncServerUrl: params.syncServerUrl?.trim() ? params.syncServerUrl.trim() : null,
   });
 }
@@ -1076,6 +1143,7 @@ export async function signInAccount(params: {
   password: string;
   mergeGuestData: boolean;
   rememberDevice: boolean;
+  syncMode?: AccountSyncMode;
   syncServerUrl?: string;
 }): Promise<AccountAuthResponse> {
   if (!isTauriRuntime()) {
@@ -1086,6 +1154,7 @@ export async function signInAccount(params: {
     password: params.password,
     mergeGuestData: params.mergeGuestData,
     rememberDevice: params.rememberDevice,
+    syncMode: params.syncMode ?? null,
     syncServerUrl: params.syncServerUrl?.trim() ? params.syncServerUrl.trim() : null,
   });
 }

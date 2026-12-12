@@ -539,6 +539,12 @@ pub struct AccountStatus {
     pub signed_in: bool,
     pub username: Option<String>,
     pub sync_server_url: String,
+    /// "cloud" | "custom" | "local"
+    pub sync_mode: String,
+    /// Non-empty only when `sync_mode == "custom"`
+    pub custom_sync_server_url: String,
+    /// True when signed into a legacy/offline local vault with no cloud session while sync_mode != "local"
+    pub needs_cloud_link: bool,
     /// "guest" | "synced" | "pending" | "offline" | "local_only"
     pub sync_state: String,
     pub revision: u64,
@@ -546,6 +552,16 @@ pub struct AccountStatus {
     pub pending_sync: bool,
     pub encryption_label: String,
     pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncServerHealth {
+    pub ok: bool,
+    pub storage_configured: bool,
+    pub zero_knowledge: bool,
+    pub url: String,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

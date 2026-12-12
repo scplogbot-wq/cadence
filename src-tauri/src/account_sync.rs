@@ -21,13 +21,147 @@ use crate::account_crypto::{
 use crate::models::{
     AccountAuthResponse, AccountStatus, AppearanceConfig, CustomThemePreset, EqConfig,
     LinkedAccounts, LyricsChordConfig, PersistedState, Playlist, PluginStateEntry, ShaderConfig,
-    SyncResult, Track,
+    SyncResult, SyncServerHealth, Track,
 };
 use crate::store::atomic_replace_file;
 
 const TOMBSTONE_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 const SYNC_HTTP_TIMEOUT: Duration = Duration::from_secs(14);
-const DEFAULT_COMPILE_SYNC_URL: Option<&str> = option_env!("CADENCE_SYNC_URL");
+const HEALTH_HTTP_TIMEOUT: Duration = Duration::from_secs(6);
+pub const BUILTIN_CLOUD_SYNC_URL: &str = "https://cadence-self-omega.vercel.app/api/sync";
+
+pub fn default_cloud_sync_url() -> &'static str {
+    match option_env!("CADENCE_SYNC_URL") {
+        Some(url) if !url.trim().is_empty() => url.trim(),
+        _ => BUILTIN_CLOUD_SYNC_URL,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncMode {
+    Cloud,
+    Custom,
+    Local,
+}
+
+impl SyncMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SyncMode::Cloud => "cloud",
+            SyncMode::Custom => "custom",
+            SyncMode::Local => "local",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "cloud" | "default" => Ok(SyncMode::Cloud),
+            "custom" => Ok(SyncMode::Custom),
+            "local" | "local_only" => Ok(SyncMode::Local),
+            other => Err(format!("Unsupported sync mode: {other}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedSyncConfig {
+    mode: SyncMode,
+    custom_url: String,
+    effective_url: String,
+}
+
+impl ResolvedSyncConfig {
+    fn cloud() -> Self {
+        let url = validate_sync_server_url(default_cloud_sync_url()).unwrap_or_default();
+        Self {
+            mode: SyncMode::Cloud,
+            custom_url: String::new(),
+            effective_url: url,
+        }
+    }
+
+    fn local() -> Self {
+        Self {
+            mode: SyncMode::Local,
+            custom_url: String::new(),
+            effective_url: String::new(),
+        }
+    }
+
+    fn custom(url: String) -> Self {
+        Self {
+            mode: SyncMode::Custom,
+            custom_url: url.clone(),
+            effective_url: url,
+        }
+    }
+}
+
+fn resolve_sync_config(file: Option<SyncConfigFile>) -> ResolvedSyncConfig {
+    let default_url = validate_sync_server_url(default_cloud_sync_url()).unwrap_or_default();
+    let Some(cfg) = file else {
+        return ResolvedSyncConfig::cloud();
+    };
+    let valid_url = validate_sync_server_url(&cfg.sync_server_url).unwrap_or_default();
+    match cfg.sync_mode {
+        Some(SyncMode::Local) => ResolvedSyncConfig::local(),
+        Some(SyncMode::Cloud) => ResolvedSyncConfig::cloud(),
+        Some(SyncMode::Custom) => {
+            if !valid_url.is_empty() {
+                ResolvedSyncConfig::custom(valid_url)
+            } else {
+                ResolvedSyncConfig::cloud()
+            }
+        }
+        None => {
+            // Migrate pre-v1.3.1 sync_config.json cleanly: preserve custom servers, upgrade blank to Cadence Cloud
+            if !valid_url.is_empty() && valid_url != default_url {
+                ResolvedSyncConfig::custom(valid_url)
+            } else {
+                ResolvedSyncConfig::cloud()
+            }
+        }
+    }
+}
+
+fn is_cloud_sync_url(url: &str) -> bool {
+    let default_url = validate_sync_server_url(default_cloud_sync_url()).unwrap_or_default();
+    !url.is_empty() && url == default_url
+}
+
+fn format_sync_http_error(code: u16, val: &Value, is_cloud: bool, fallback: &str) -> String {
+    let err_code = val.get("code").and_then(|v| v.as_str()).unwrap_or("");
+    let raw_msg = val.get("error").and_then(|v| v.as_str()).unwrap_or("");
+    let storage_unconfigured = err_code == "STORAGE_NOT_CONFIGURED"
+        || (code == 503 && raw_msg.contains("KV_REST_API_URL"));
+    if storage_unconfigured || code == 503 {
+        if is_cloud {
+            return "Cadence Cloud Sync is temporarily unavailable. Try again shortly, or open Advanced → Sync Mode to use This Device Only or a Custom Server.".into();
+        }
+        return "Sync server storage is not configured (HTTP 503). Check your custom server settings.".into();
+    }
+    if code >= 500 {
+        if is_cloud {
+            return format!(
+                "Cadence Cloud Sync is temporarily unavailable (HTTP {code}). Please try again shortly."
+            );
+        }
+        return format!("Sync server temporarily unavailable (HTTP {code})");
+    }
+    if code == 429 {
+        return if !raw_msg.is_empty() {
+            raw_msg.to_string()
+        } else {
+            "Too many requests — please wait a moment and try again.".into()
+        };
+    }
+    if !raw_msg.is_empty() {
+        raw_msg.to_string()
+    } else {
+        fallback.to_string()
+    }
+}
 
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -808,6 +942,8 @@ struct SealedSessionPayload {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 struct SyncConfigFile {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sync_mode: Option<SyncMode>,
     sync_server_url: String,
 }
 
@@ -833,7 +969,7 @@ static VAULT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 pub struct AccountManager {
     data_dir: PathBuf,
     accounts_dir: PathBuf,
-    sync_server_url: RwLock<String>,
+    sync_config: RwLock<ResolvedSyncConfig>,
     active: RwLock<Option<ActiveAccountSession>>,
     sync_lock: AsyncMutex<()>,
     vault_io_lock: StdMutex<u64>,
@@ -864,25 +1000,21 @@ impl AccountManager {
     pub fn open(data_dir: PathBuf) -> Self {
         let accounts_dir = data_dir.join("accounts");
         let _ = fs::create_dir_all(&accounts_dir);
-        let cfg_url = fs::read_to_string(accounts_dir.join("sync_config.json"))
-            .ok()
-            .and_then(|raw| serde_json::from_str::<SyncConfigFile>(&raw).ok())
-            .map(|c| c.sync_server_url)
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| DEFAULT_COMPILE_SYNC_URL.map(str::to_string))
-            .unwrap_or_default();
-        let valid_url = validate_sync_server_url(&cfg_url).unwrap_or_default();
+        let raw_cfg = fs::read_to_string(accounts_dir.join("sync_config.json")).ok();
+        let had_config_file = raw_cfg.is_some();
+        let parsed_cfg = raw_cfg.and_then(|raw| serde_json::from_str::<SyncConfigFile>(&raw).ok());
+        let resolved = resolve_sync_config(parsed_cfg);
 
         let mgr = Self {
             data_dir,
             accounts_dir,
-            sync_server_url: RwLock::new(valid_url),
+            sync_config: RwLock::new(resolved),
             active: RwLock::new(None),
             sync_lock: AsyncMutex::new(()),
             vault_io_lock: StdMutex::new(0),
             edit_gen: AtomicU64::new(0),
         };
-        mgr.try_restore_remembered_session();
+        mgr.try_restore_remembered_session(had_config_file);
         mgr
     }
 
@@ -899,7 +1031,7 @@ impl AccountManager {
         self.accounts_dir.join("sync_config.json")
     }
 
-    fn try_restore_remembered_session(&self) {
+    fn try_restore_remembered_session(&self, had_config_file: bool) {
         let sp = self.session_path();
         let Ok(blob) = fs::read(&sp) else {
             return;
@@ -962,11 +1094,11 @@ impl AccountManager {
             let _ = fs::remove_file(&sp);
             return;
         };
-        if !sess.sync_server_url.trim().is_empty() {
+        if !had_config_file && !sess.sync_server_url.trim().is_empty() {
             if let Ok(clean) = validate_sync_server_url(&sess.sync_server_url) {
-                if let Ok(mut g) = self.sync_server_url.write() {
-                    if g.is_empty() {
-                        *g = clean;
+                if !clean.is_empty() && !is_cloud_sync_url(&clean) {
+                    if let Ok(mut g) = self.sync_config.write() {
+                        *g = ResolvedSyncConfig::custom(clean);
                     }
                 }
             }
@@ -1000,37 +1132,146 @@ impl AccountManager {
         self.active.read().map(|g| g.is_some()).unwrap_or(false)
     }
 
-    pub fn get_sync_server_url(&self) -> String {
-        self.sync_server_url
+    fn get_sync_config(&self) -> ResolvedSyncConfig {
+        self.sync_config
             .read()
             .map(|g| g.clone())
-            .unwrap_or_default()
+            .unwrap_or_else(|_| ResolvedSyncConfig::cloud())
+    }
+
+    pub fn get_sync_server_url(&self) -> String {
+        self.get_sync_config().effective_url
+    }
+
+    pub fn set_sync_config(
+        &self,
+        mode: SyncMode,
+        custom_url: Option<&str>,
+    ) -> Result<AccountStatus, String> {
+        let next = match mode {
+            SyncMode::Cloud => ResolvedSyncConfig::cloud(),
+            SyncMode::Local => ResolvedSyncConfig::local(),
+            SyncMode::Custom => {
+                let valid = validate_sync_server_url(custom_url.unwrap_or(""))?;
+                if valid.is_empty() {
+                    return Err(
+                        "Enter a custom sync server URL (https://...) or switch to Cadence Cloud."
+                            .into(),
+                    );
+                }
+                ResolvedSyncConfig::custom(valid)
+            }
+        };
+        let cfg_file = SyncConfigFile {
+            sync_mode: Some(next.mode),
+            sync_server_url: next.custom_url.clone(),
+        };
+        let bytes = serde_json::to_vec_pretty(&cfg_file)
+            .map_err(|e| format!("Failed serializing sync config: {e}"))?;
+        write_atomic_bytes(&self.sync_config_path(), &bytes)?;
+
+        let prev_effective = {
+            let mut g = self
+                .sync_config
+                .write()
+                .map_err(|_| "Sync config lock poisoned".to_string())?;
+            let prev = g.effective_url.clone();
+            *g = next.clone();
+            prev
+        };
+
+        // Never forward a bearer session token minted by one server to a different server
+        let switched_remote = !prev_effective.is_empty()
+            && !next.effective_url.is_empty()
+            && prev_effective != next.effective_url;
+        let maybe_persist = {
+            let mut g = self
+                .active
+                .write()
+                .map_err(|_| "Account lock poisoned".to_string())?;
+            if let Some(s) = g.as_mut() {
+                if switched_remote {
+                    s.session_token = Zeroizing::new(String::new());
+                    s.expires_at.clear();
+                    s.last_sync_error = None;
+                    s.pending_sync = true;
+                    Some(Self::clone_session(s))
+                } else if next.mode == SyncMode::Local {
+                    s.last_sync_error = None;
+                    None
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(snap) = maybe_persist {
+            let _ = self.persist_session_envelope(&snap);
+        }
+        Ok(self.status())
     }
 
     pub fn set_sync_server_url(&self, raw: &str) -> Result<String, String> {
         let valid = validate_sync_server_url(raw)?;
-        let cfg = SyncConfigFile {
-            sync_server_url: valid.clone(),
-        };
-        let bytes = serde_json::to_vec_pretty(&cfg)
-            .map_err(|e| format!("Failed serializing sync config: {e}"))?;
-        write_atomic_bytes(&self.sync_config_path(), &bytes)?;
-        if let Ok(mut g) = self.sync_server_url.write() {
-            *g = valid.clone();
+        if valid.is_empty() {
+            self.set_sync_config(SyncMode::Local, None)?;
+            return Ok(String::new());
         }
+        if is_cloud_sync_url(&valid) {
+            self.set_sync_config(SyncMode::Cloud, None)?;
+            return Ok(self.get_sync_server_url());
+        }
+        self.set_sync_config(SyncMode::Custom, Some(&valid))?;
         Ok(valid)
     }
 
+    fn apply_sync_override(
+        &self,
+        sync_mode_override: Option<&str>,
+        sync_server_override: Option<&str>,
+    ) -> Result<(), String> {
+        if let Some(mode_raw) = sync_mode_override.filter(|m| !m.trim().is_empty()) {
+            let mode = SyncMode::parse(mode_raw)?;
+            self.set_sync_config(mode, sync_server_override)?;
+        } else if let Some(url_raw) = sync_server_override {
+            self.set_sync_server_url(url_raw)?;
+        }
+        Ok(())
+    }
+
+    fn clone_session(s: &ActiveAccountSession) -> ActiveAccountSession {
+        ActiveAccountSession {
+            username: s.username.clone(),
+            account_id: s.account_id.clone(),
+            kdf_salt: s.kdf_salt,
+            kdf_params: s.kdf_params.clone(),
+            vault_key: Zeroizing::new(*s.vault_key),
+            session_token: Zeroizing::new(s.session_token.to_string()),
+            expires_at: s.expires_at.clone(),
+            remember_device: s.remember_device,
+            revision: s.revision,
+            last_synced_at: s.last_synced_at.clone(),
+            pending_sync: s.pending_sync,
+            last_sync_error: s.last_sync_error.clone(),
+            profile: s.profile.clone(),
+            content_hash: s.content_hash.clone(),
+        }
+    }
+
     pub fn status(&self) -> AccountStatus {
-        let url = self.get_sync_server_url();
-        let has_remote = !url.is_empty();
+        let cfg = self.get_sync_config();
+        let has_remote = !cfg.effective_url.is_empty();
         let guard = self.active.read().ok();
         match guard.as_deref().and_then(|o| o.as_ref()) {
             None => AccountStatus {
                 mode: "guest".into(),
                 signed_in: false,
                 username: None,
-                sync_server_url: url,
+                sync_server_url: cfg.effective_url,
+                sync_mode: cfg.mode.as_str().into(),
+                custom_sync_server_url: cfg.custom_url,
+                needs_cloud_link: false,
                 sync_state: "guest".into(),
                 revision: 0,
                 last_synced_at: None,
@@ -1039,7 +1280,8 @@ impl AccountManager {
                 last_error: None,
             },
             Some(s) => {
-                let sync_state = if !has_remote {
+                let needs_cloud_link = has_remote && s.session_token.is_empty();
+                let sync_state = if !has_remote || needs_cloud_link {
                     "local_only"
                 } else if s.last_sync_error.is_some() {
                     "offline"
@@ -1052,7 +1294,10 @@ impl AccountManager {
                     mode: "account".into(),
                     signed_in: true,
                     username: Some(s.username.clone()),
-                    sync_server_url: url,
+                    sync_server_url: cfg.effective_url,
+                    sync_mode: cfg.mode.as_str().into(),
+                    custom_sync_server_url: cfg.custom_url,
+                    needs_cloud_link,
                     sync_state: sync_state.into(),
                     revision: s.revision,
                     last_synced_at: s.last_synced_at.clone(),
@@ -1061,6 +1306,94 @@ impl AccountManager {
                     last_error: s.last_sync_error.clone(),
                 }
             }
+        }
+    }
+
+    pub async fn check_sync_health(
+        &self,
+        client: &Client,
+        override_url: Option<&str>,
+    ) -> SyncServerHealth {
+        let target_url = match override_url.map(str::trim).filter(|u| !u.is_empty()) {
+            Some(raw) => match validate_sync_server_url(raw) {
+                Ok(u) => u,
+                Err(msg) => {
+                    return SyncServerHealth {
+                        ok: false,
+                        storage_configured: false,
+                        zero_knowledge: true,
+                        url: raw.to_string(),
+                        message: msg,
+                    }
+                }
+            },
+            None => self.get_sync_server_url(),
+        };
+        if target_url.is_empty() {
+            return SyncServerHealth {
+                ok: false,
+                storage_configured: false,
+                zero_knowledge: true,
+                url: String::new(),
+                message: "This Device Only — cloud sync is disabled.".into(),
+            };
+        }
+        let resp = match client
+            .get(format!("{target_url}/v1/health"))
+            .timeout(HEALTH_HTTP_TIMEOUT)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                return SyncServerHealth {
+                    ok: false,
+                    storage_configured: false,
+                    zero_knowledge: true,
+                    url: target_url,
+                    message: format!("Could not reach sync server: {e}"),
+                }
+            }
+        };
+        let code = resp.status().as_u16();
+        let val: Value = match resp.json().await {
+            Ok(v) => v,
+            Err(_) => {
+                return SyncServerHealth {
+                    ok: false,
+                    storage_configured: false,
+                    zero_knowledge: false,
+                    url: target_url,
+                    message: format!("Sync server returned non-JSON health response (HTTP {code})."),
+                }
+            }
+        };
+        let ok = code == 200 && val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+        let zero_knowledge = val
+            .get("zeroKnowledge")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let storage_configured = val
+            .get("storageConfigured")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(ok);
+        let message = if ok && storage_configured {
+            if is_cloud_sync_url(&target_url) {
+                "Cadence Cloud Sync is online and ready.".into()
+            } else {
+                "Connected · Zero-knowledge sync server is ready.".into()
+            }
+        } else if ok && !storage_configured {
+            "Sync server reachable, but cloud database storage is not configured yet.".into()
+        } else {
+            format!("Sync server health check failed (HTTP {code}).")
+        };
+        SyncServerHealth {
+            ok: ok && storage_configured,
+            storage_configured,
+            zero_knowledge,
+            url: target_url,
+            message,
         }
     }
 
@@ -1186,6 +1519,91 @@ impl AccountManager {
         self.record_signed_in_save_with_seq(0, next_state)
     }
 
+    async fn register_remote_vault(
+        &self,
+        client: &Client,
+        server_url: &str,
+        username: &str,
+        kdf_salt: &[u8; 16],
+        kdf_params: &KdfParams,
+        auth_secret: &[u8; 32],
+        nonce_b64: &str,
+        ciphertext_b64: &str,
+        content_hash: &str,
+    ) -> Result<RemoteRegisterData, RemoteRegisterError> {
+        let is_cloud = is_cloud_sync_url(server_url);
+        let body = json!({
+            "username": username,
+            "kdfSaltB64": b64url_encode(kdf_salt),
+            "kdfParams": kdf_params,
+            "authSecretB64": b64url_encode(auth_secret),
+            "initialVault": {
+                "nonceB64": nonce_b64,
+                "ciphertextB64": ciphertext_b64,
+                "contentHash": content_hash,
+            }
+        });
+        let resp = client
+            .post(format!("{server_url}/v1/auth/register"))
+            .timeout(SYNC_HTTP_TIMEOUT)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| {
+                let prefix = if is_cloud {
+                    "Could not reach Cadence Cloud Sync"
+                } else {
+                    "Could not reach sync server"
+                };
+                RemoteRegisterError::Unavailable(format!("{prefix}: {e}"))
+            })?;
+        let code = resp.status().as_u16();
+        let val: Value = resp.json().await.unwrap_or(Value::Null);
+        if code == 409 {
+            return Err(RemoteRegisterError::UsernameTaken);
+        }
+        if code >= 500 || code == 429 {
+            return Err(RemoteRegisterError::Unavailable(format_sync_http_error(
+                code,
+                &val,
+                is_cloud,
+                "Sync server temporarily unavailable",
+            )));
+        }
+        if code != 201 && code != 200 {
+            return Err(RemoteRegisterError::Rejected(format_sync_http_error(
+                code,
+                &val,
+                is_cloud,
+                "Account registration failed",
+            )));
+        }
+        Ok(RemoteRegisterData {
+            account_id: val
+                .get("accountId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            session_token: Zeroizing::new(
+                val.get("sessionToken")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            ),
+            expires_at: val
+                .get("expiresAt")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            revision: val.get("revision").and_then(|v| v.as_u64()).unwrap_or(1),
+            updated_at: val
+                .get("updatedAt")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(now_iso_utc),
+        })
+    }
+
     pub async fn register(
         &self,
         client: &Client,
@@ -1194,13 +1612,12 @@ impl AccountManager {
         guest_state: &PersistedState,
         include_guest_data: bool,
         remember_device: bool,
+        sync_mode_override: Option<&str>,
         sync_server_override: Option<&str>,
     ) -> Result<AccountAuthResponse, String> {
         let username = normalize_username(raw_username)?;
         validate_password(password)?;
-        if let Some(url_raw) = sync_server_override {
-            self.set_sync_server_url(url_raw)?;
-        }
+        self.apply_sync_override(sync_mode_override, sync_server_override)?;
         let server_url = self.get_sync_server_url();
 
         let now_ms = now_epoch_ms();
@@ -1229,58 +1646,34 @@ impl AccountManager {
 
         let (account_id, session_token, expires_at, revision, pending_sync, synced_at) =
             if !server_url.is_empty() {
-                let body = json!({
-                    "username": username,
-                    "kdfSaltB64": b64url_encode(&salt),
-                    "kdfParams": kdf_params,
-                    "authSecretB64": b64url_encode(&*keys.auth_secret),
-                    "initialVault": {
-                        "nonceB64": nonce_b64,
-                        "ciphertextB64": ciphertext_b64,
-                        "contentHash": content_hash,
+                match self
+                    .register_remote_vault(
+                        client,
+                        &server_url,
+                        &username,
+                        &salt,
+                        &kdf_params,
+                        &keys.auth_secret,
+                        &nonce_b64,
+                        &ciphertext_b64,
+                        &content_hash,
+                    )
+                    .await
+                {
+                    Ok(reg) => (
+                        reg.account_id,
+                        reg.session_token.to_string(),
+                        reg.expires_at,
+                        reg.revision,
+                        false,
+                        Some(reg.updated_at),
+                    ),
+                    Err(RemoteRegisterError::UsernameTaken) => {
+                        return Err("That username is already taken".into());
                     }
-                });
-                let resp = client
-                    .post(format!("{server_url}/v1/auth/register"))
-                    .timeout(SYNC_HTTP_TIMEOUT)
-                    .json(&body)
-                    .send()
-                    .await
-                    .map_err(|e| format!("Could not reach sync server: {e}"))?;
-                let code = resp.status().as_u16();
-                let val: Value = resp
-                    .json()
-                    .await
-                    .map_err(|e| format!("Invalid sync server response: {e}"))?;
-                if code != 201 && code != 200 {
-                    let msg = val
-                        .get("error")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("Account registration failed");
-                    return Err(msg.to_string());
+                    Err(RemoteRegisterError::Unavailable(msg))
+                    | Err(RemoteRegisterError::Rejected(msg)) => return Err(msg),
                 }
-                let aid = val
-                    .get("accountId")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let tok = val
-                    .get("sessionToken")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let exp = val
-                    .get("expiresAt")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let rev = val.get("revision").and_then(|v| v.as_u64()).unwrap_or(1);
-                let upd = val
-                    .get("updatedAt")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string)
-                    .unwrap_or_else(now_iso_utc);
-                (aid, tok, exp, rev, false, Some(upd))
             } else {
                 if self.vault_path(&username).exists() {
                     return Err("An account with this username already exists on this device.".into());
@@ -1334,13 +1727,12 @@ impl AccountManager {
         guest_state: &PersistedState,
         merge_guest_data: bool,
         remember_device: bool,
+        sync_mode_override: Option<&str>,
         sync_server_override: Option<&str>,
     ) -> Result<AccountAuthResponse, String> {
         let username = normalize_username(raw_username)?;
         validate_password(password)?;
-        if let Some(url_raw) = sync_server_override {
-            self.set_sync_server_url(url_raw)?;
-        }
+        self.apply_sync_override(sync_mode_override, sync_server_override)?;
         let server_url = self.get_sync_server_url();
         let local_env: Option<LocalVaultEnvelope> = fs::read_to_string(self.vault_path(&username))
             .ok()
@@ -1404,40 +1796,105 @@ impl AccountManager {
                     content_hash: hash,
                 }
             }
-            Some(Err(RemoteSignInError::Auth(msg))) => return Err(msg),
+            Some(Err(RemoteSignInError::Auth(msg))) => {
+                // Auto-promote legacy local-only vault if credentials unlock it on this device
+                if let Some(env) = local_env.filter(|e| e.account_id.starts_with("local-")) {
+                    if let Ok((mut unlocked, auth_secret)) = self
+                        .unlock_local_envelope(
+                            env,
+                            &username,
+                            password,
+                            guest_state,
+                            merge_guest_data,
+                            remember_device,
+                            None,
+                        )
+                        .await
+                    {
+                        let plain_bytes = serde_json::to_vec(&unlocked.profile)
+                            .map_err(|e| format!("Failed serializing vault: {e}"))?;
+                        let (nonce_b64, ciphertext_b64) =
+                            seal_vault_bytes(&unlocked.vault_key, &username, 1, &plain_bytes)?;
+                        match self
+                            .register_remote_vault(
+                                client,
+                                &server_url,
+                                &username,
+                                &unlocked.kdf_salt,
+                                &unlocked.kdf_params,
+                                &auth_secret,
+                                &nonce_b64,
+                                &ciphertext_b64,
+                                &unlocked.content_hash,
+                            )
+                            .await
+                        {
+                            Ok(reg) => {
+                                unlocked.account_id = reg.account_id;
+                                unlocked.session_token = reg.session_token;
+                                unlocked.expires_at = reg.expires_at;
+                                unlocked.revision = reg.revision;
+                                unlocked.pending_sync = false;
+                                unlocked.last_synced_at = Some(reg.updated_at);
+                                unlocked.last_sync_error = None;
+                                unlocked
+                            }
+                            Err(RemoteRegisterError::Unavailable(net_err)) => {
+                                unlocked.pending_sync = true;
+                                unlocked.last_sync_error = Some(net_err);
+                                unlocked
+                            }
+                            Err(RemoteRegisterError::UsernameTaken) => {
+                                return Err(format!(
+                                    "@{username} is already registered on this sync server with a different password."
+                                ));
+                            }
+                            Err(RemoteRegisterError::Rejected(err)) => return Err(err),
+                        }
+                    } else {
+                        return Err(msg);
+                    }
+                } else {
+                    return Err(msg);
+                }
+            }
             Some(Err(RemoteSignInError::Network(net_err))) => {
                 // Graceful offline unlock if an encrypted local vault exists for this user
                 let Some(env) = local_env else {
-                    return Err(format!("Could not reach sync server: {net_err}"));
+                    return Err(net_err);
                 };
-                self.unlock_local_envelope(
-                    env,
-                    &username,
-                    password,
-                    guest_state,
-                    merge_guest_data,
-                    remember_device,
-                    Some(net_err),
-                )
-                .await?
+                let (unlocked, _) = self
+                    .unlock_local_envelope(
+                        env,
+                        &username,
+                        password,
+                        guest_state,
+                        merge_guest_data,
+                        remember_device,
+                        Some(net_err),
+                    )
+                    .await?;
+                unlocked
             }
             None => {
                 let Some(env) = local_env else {
                     return Err(
-                        "No local account found for that username. Configure a Sync Server URL to sign in from another device, or create an account."
+                        "No local account found for that username. Switch Sync Mode to Cadence Cloud in Advanced to sign in from another device, or create an account."
                             .into(),
                     );
                 };
-                self.unlock_local_envelope(
-                    env,
-                    &username,
-                    password,
-                    guest_state,
-                    merge_guest_data,
-                    remember_device,
-                    None,
-                )
-                .await?
+                let (unlocked, _) = self
+                    .unlock_local_envelope(
+                        env,
+                        &username,
+                        password,
+                        guest_state,
+                        merge_guest_data,
+                        remember_device,
+                        None,
+                    )
+                    .await?;
+                unlocked
             }
         };
 
@@ -1466,6 +1923,169 @@ impl AccountManager {
         })
     }
 
+    /// Promotes an active local-only encrypted account (or one switched to a new sync server)
+    /// onto the currently configured sync server, merging cleanly via CRDT if `@username` already
+    /// exists on the server with the same password.
+    pub async fn connect_active_account_to_sync(
+        &self,
+        client: &Client,
+        password: &str,
+        current_device_state: &PersistedState,
+    ) -> Result<AccountAuthResponse, String> {
+        validate_password(password)?;
+        let server_url = self.get_sync_server_url();
+        if server_url.is_empty() {
+            return Err("Switch Sync Mode to Cadence Cloud or a Custom Server first.".into());
+        }
+
+        let (username, salt, kdf_params, active_vk) = {
+            let g = self
+                .active
+                .read()
+                .map_err(|_| "Account lock poisoned".to_string())?;
+            let Some(s) = g.as_ref() else {
+                return Err("Sign in to connect your account to sync.".into());
+            };
+            (
+                s.username.clone(),
+                s.kdf_salt,
+                s.kdf_params.clone(),
+                Zeroizing::new(*s.vault_key),
+            )
+        };
+
+        let u_clone = username.clone();
+        let p_clone = Zeroizing::new(password.to_string());
+        let kdf_clone = kdf_params.clone();
+        let keys = tokio::task::spawn_blocking(move || {
+            derive_keys(&u_clone, &p_clone, &salt, &kdf_clone)
+        })
+        .await
+        .map_err(|e| format!("Key derivation failed: {e}"))??;
+        if *keys.vault_key != *active_vk {
+            return Err("Incorrect password.".into());
+        }
+
+        let sync_guard = self.sync_lock.lock().await;
+        let (local_prof, local_hash) = {
+            let g = self
+                .active
+                .read()
+                .map_err(|_| "Account lock poisoned".to_string())?;
+            let Some(s) = g.as_ref() else {
+                return Err("Not signed in.".into());
+            };
+            if s.username != username {
+                return Err("Active account changed while connecting sync.".into());
+            }
+            (s.profile.clone(), s.content_hash.clone())
+        };
+
+        let plain_bytes = serde_json::to_vec(&local_prof)
+            .map_err(|e| format!("Failed serializing vault: {e}"))?;
+        let (nonce_b64, ciphertext_b64) =
+            seal_vault_bytes(&keys.vault_key, &username, 1, &plain_bytes)?;
+
+        match self
+            .register_remote_vault(
+                client,
+                &server_url,
+                &username,
+                &salt,
+                &kdf_params,
+                &keys.auth_secret,
+                &nonce_b64,
+                &ciphertext_b64,
+                &local_hash,
+            )
+            .await
+        {
+            Ok(reg) => {
+                let (next_state, snap) = {
+                    let mut g = self
+                        .active
+                        .write()
+                        .map_err(|_| "Account lock poisoned".to_string())?;
+                    let Some(s) = g.as_mut() else {
+                        return Err("Not signed in.".into());
+                    };
+                    s.account_id = reg.account_id;
+                    s.session_token = reg.session_token;
+                    s.expires_at = reg.expires_at;
+                    s.revision = reg.revision;
+                    s.last_synced_at = Some(reg.updated_at);
+                    s.pending_sync = false;
+                    s.last_sync_error = None;
+                    let state = s.profile.apply_to_device_state(current_device_state);
+                    (state, Self::clone_session(s))
+                };
+                self.persist_session_envelope(&snap)?;
+                drop(sync_guard);
+                Ok(AccountAuthResponse {
+                    status: self.status(),
+                    state: next_state,
+                })
+            }
+            Err(RemoteRegisterError::UsernameTaken) => {
+                // Username exists on server: try authenticating with same password and CRDT-merging
+                let remote = match self
+                    .sign_in_remote(client, &server_url, &username, password)
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(RemoteSignInError::Auth(_)) => {
+                        return Err(format!(
+                            "@{username} is already registered on this sync server with a different password."
+                        ));
+                    }
+                    Err(RemoteSignInError::Network(net_err)) => return Err(net_err),
+                };
+                let merged = merge_portable_profiles(&local_prof, &remote.profile, now_epoch_ms());
+                let merged_hash = merged.content_hash();
+                let need_push = merged_hash != remote.remote_content_hash;
+                let next_state = merged.apply_to_device_state(current_device_state);
+                let snap = {
+                    let mut g = self
+                        .active
+                        .write()
+                        .map_err(|_| "Account lock poisoned".to_string())?;
+                    let Some(s) = g.as_mut() else {
+                        return Err("Not signed in.".into());
+                    };
+                    s.account_id = remote.account_id;
+                    s.kdf_salt = remote.kdf_salt;
+                    s.kdf_params = remote.kdf_params;
+                    s.vault_key = remote.vault_key;
+                    s.session_token = remote.session_token;
+                    s.expires_at = remote.expires_at;
+                    s.revision = remote.revision;
+                    s.last_synced_at = Some(remote.updated_at);
+                    s.pending_sync = need_push;
+                    s.last_sync_error = None;
+                    s.profile = merged;
+                    s.content_hash = merged_hash;
+                    Self::clone_session(s)
+                };
+                self.persist_session_envelope(&snap)?;
+                drop(sync_guard);
+                if need_push {
+                    if let Ok(sr) = self.sync_now(client, &next_state).await {
+                        return Ok(AccountAuthResponse {
+                            status: sr.status,
+                            state: sr.state.unwrap_or(next_state),
+                        });
+                    }
+                }
+                Ok(AccountAuthResponse {
+                    status: self.status(),
+                    state: next_state,
+                })
+            }
+            Err(RemoteRegisterError::Unavailable(msg))
+            | Err(RemoteRegisterError::Rejected(msg)) => Err(msg),
+        }
+    }
+
     async fn unlock_local_envelope(
         &self,
         env: LocalVaultEnvelope,
@@ -1475,7 +2095,7 @@ impl AccountManager {
         merge_guest_data: bool,
         remember_device: bool,
         offline_err: Option<String>,
-    ) -> Result<ActiveAccountSession, String> {
+    ) -> Result<(ActiveAccountSession, Zeroizing<[u8; 32]>), String> {
         let salt_vec = b64url_decode(&env.kdf_salt_b64)?;
         if salt_vec.len() != 16 {
             return Err("Corrupt local account salt".into());
@@ -1510,22 +2130,25 @@ impl AccountManager {
             pending = true;
         }
         let hash = profile.content_hash();
-        Ok(ActiveAccountSession {
-            username: username.to_string(),
-            account_id: env.account_id,
-            kdf_salt: salt,
-            kdf_params: env.kdf_params,
-            vault_key: keys.vault_key,
-            session_token: Zeroizing::new(String::new()),
-            expires_at: String::new(),
-            remember_device,
-            revision: env.revision,
-            last_synced_at: None,
-            pending_sync: pending,
-            last_sync_error: offline_err,
-            profile,
-            content_hash: hash,
-        })
+        Ok((
+            ActiveAccountSession {
+                username: username.to_string(),
+                account_id: env.account_id,
+                kdf_salt: salt,
+                kdf_params: env.kdf_params,
+                vault_key: keys.vault_key,
+                session_token: Zeroizing::new(String::new()),
+                expires_at: String::new(),
+                remember_device,
+                revision: env.revision,
+                last_synced_at: None,
+                pending_sync: pending,
+                last_sync_error: offline_err,
+                profile,
+                content_hash: hash,
+            },
+            keys.auth_secret,
+        ))
     }
 
     async fn sign_in_remote(
@@ -1535,29 +2158,39 @@ impl AccountManager {
         username: &str,
         password: &str,
     ) -> Result<RemoteLoginData, RemoteSignInError> {
+        let is_cloud = is_cloud_sync_url(server_url);
         let params_resp = client
             .post(format!("{server_url}/v1/auth/params"))
             .timeout(SYNC_HTTP_TIMEOUT)
             .json(&json!({ "username": username }))
             .send()
             .await
-            .map_err(|e| RemoteSignInError::Network(e.to_string()))?;
+            .map_err(|e| {
+                let prefix = if is_cloud {
+                    "Could not reach Cadence Cloud Sync"
+                } else {
+                    "Could not reach sync server"
+                };
+                RemoteSignInError::Network(format!("{prefix}: {e}"))
+            })?;
         let p_code = params_resp.status().as_u16();
-        let p_val: Value = params_resp
-            .json()
-            .await
-            .map_err(|e| RemoteSignInError::Network(e.to_string()))?;
+        let p_val: Value = params_resp.json().await.unwrap_or(Value::Null);
         if p_code >= 500 || p_code == 429 {
-            return Err(RemoteSignInError::Network(format!(
-                "Sync server temporarily unavailable (HTTP {p_code})"
+            return Err(RemoteSignInError::Network(format_sync_http_error(
+                p_code,
+                &p_val,
+                is_cloud,
+                "Sync server temporarily unavailable",
             )));
         }
         if p_code != 200 {
-            let msg = p_val
-                .get("error")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Unable to fetch sign-in parameters");
-            return Err(RemoteSignInError::Auth(msg.to_string()));
+            let msg = format_sync_http_error(
+                p_code,
+                &p_val,
+                is_cloud,
+                "Unable to fetch sign-in parameters",
+            );
+            return Err(RemoteSignInError::Auth(msg));
         }
         let salt_b64 = p_val
             .get("kdfSaltB64")
@@ -1593,23 +2226,32 @@ impl AccountManager {
             }))
             .send()
             .await
-            .map_err(|e| RemoteSignInError::Network(e.to_string()))?;
+            .map_err(|e| {
+                let prefix = if is_cloud {
+                    "Could not reach Cadence Cloud Sync"
+                } else {
+                    "Could not reach sync server"
+                };
+                RemoteSignInError::Network(format!("{prefix}: {e}"))
+            })?;
         let l_code = login_resp.status().as_u16();
-        let l_val: Value = login_resp
-            .json()
-            .await
-            .map_err(|e| RemoteSignInError::Network(e.to_string()))?;
+        let l_val: Value = login_resp.json().await.unwrap_or(Value::Null);
         if l_code >= 500 || l_code == 429 {
-            return Err(RemoteSignInError::Network(format!(
-                "Sync server temporarily unavailable (HTTP {l_code})"
+            return Err(RemoteSignInError::Network(format_sync_http_error(
+                l_code,
+                &l_val,
+                is_cloud,
+                "Sync server temporarily unavailable",
             )));
         }
         if l_code != 200 {
-            let msg = l_val
-                .get("error")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Invalid username or password");
-            return Err(RemoteSignInError::Auth(msg.to_string()));
+            let msg = format_sync_http_error(
+                l_code,
+                &l_val,
+                is_cloud,
+                "Invalid username or password",
+            );
+            return Err(RemoteSignInError::Auth(msg));
         }
 
         let revision = l_val.get("revision").and_then(|v| v.as_u64()).unwrap_or(1);
@@ -1742,8 +2384,22 @@ impl AccountManager {
                 return Err("Session expired — please sign in again.".into());
             }
             if code != 200 {
-                self.set_sync_error(Some(format!("Sync HTTP {code}")));
-                return Err(format!("Sync server returned HTTP {code}"));
+                let err_val: Value = resp.json().await.unwrap_or(Value::Null);
+                let msg = format_sync_http_error(
+                    code,
+                    &err_val,
+                    is_cloud_sync_url(&server_url),
+                    &format!("Sync server returned HTTP {code}"),
+                );
+                self.set_sync_error(Some(msg.clone()));
+                if code >= 500 {
+                    return Ok(SyncResult {
+                        status: self.status(),
+                        state: None,
+                        changed: false,
+                    });
+                }
+                return Err(msg);
             }
             let val: Value = resp
                 .json()
@@ -1894,8 +2550,22 @@ impl AccountManager {
                     self.set_sync_error(Some("Session expired — sign in again".into()));
                     return Err("Session expired — please sign in again.".into());
                 }
-                self.set_sync_error(Some(format!("Sync HTTP {code}")));
-                return Err(format!("Sync push failed with HTTP {code}"));
+                let err_val: Value = resp.json().await.unwrap_or(Value::Null);
+                let msg = format_sync_http_error(
+                    code,
+                    &err_val,
+                    is_cloud_sync_url(&server_url),
+                    &format!("Sync push failed with HTTP {code}"),
+                );
+                self.set_sync_error(Some(msg.clone()));
+                if code >= 500 {
+                    return Ok(SyncResult {
+                        status: self.status(),
+                        state: None,
+                        changed: false,
+                    });
+                }
+                return Err(msg);
             }
             return Err("Sync conflict persisted after 3 merge attempts; please retry.".into());
         }
@@ -2215,6 +2885,20 @@ impl AccountManager {
             state: guest_state,
         })
     }
+}
+
+struct RemoteRegisterData {
+    account_id: String,
+    session_token: Zeroizing<String>,
+    expires_at: String,
+    revision: u64,
+    updated_at: String,
+}
+
+enum RemoteRegisterError {
+    UsernameTaken,
+    Unavailable(String),
+    Rejected(String),
 }
 
 struct RemoteLoginData {

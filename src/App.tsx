@@ -720,7 +720,7 @@ export default function App() {
   const runAccountSync = useCallback(
     async (silent = true) => {
       const cur = accountStatusRef.current;
-      if (!cur.signedIn || !cur.syncServerUrl || accountSyncInFlightRef.current) return;
+      if (!cur.signedIn || !cur.syncServerUrl || cur.needsCloudLink || accountSyncInFlightRef.current) return;
       accountSyncInFlightRef.current = true;
       setAccountSyncing(true);
       try {
@@ -862,7 +862,7 @@ export default function App() {
         setAccountStatus(accStatus);
         applyLoadedState(saved, true);
         setHydrated(true);
-        if (accStatus.signedIn && accStatus.syncServerUrl) {
+        if (accStatus.signedIn && accStatus.syncServerUrl && !accStatus.needsCloudLink) {
           bootSyncTimer = window.setTimeout(() => {
             if (active) void runAccountSync(true);
           }, 900);
@@ -938,7 +938,7 @@ export default function App() {
           return;
         }
         const curAcc = accountStatusRef.current;
-        if (curAcc.signedIn && curAcc.syncServerUrl) {
+        if (curAcc.signedIn && curAcc.syncServerUrl && !curAcc.needsCloudLink) {
           if (syncDebounceTimerRef.current !== null) {
             window.clearTimeout(syncDebounceTimerRef.current);
           }
@@ -1249,6 +1249,7 @@ export default function App() {
         if (
           curAcc.signedIn &&
           curAcc.syncServerUrl &&
+          !curAcc.needsCloudLink &&
           Date.now() - lastAutoSyncMsRef.current >= 60_000
         ) {
           void runAccountSyncRef.current(true);
@@ -1700,6 +1701,7 @@ export default function App() {
         if (
           curAcc.signedIn &&
           curAcc.syncServerUrl &&
+          !curAcc.needsCloudLink &&
           Date.now() - lastAutoSyncMsRef.current >= 60_000
         ) {
           void runAccountSyncRef.current(true);
@@ -2273,7 +2275,11 @@ export default function App() {
           saveBootSnapshot(cur.themeId, cur.shader, cur.appearance);
           await savePersistedState(cur);
         }
-        if (accountStatusRef.current.signedIn && accountStatusRef.current.syncServerUrl) {
+        if (
+          accountStatusRef.current.signedIn &&
+          accountStatusRef.current.syncServerUrl &&
+          !accountStatusRef.current.needsCloudLink
+        ) {
           await withTimeout(syncAccountNow(), 2500, "sync flush timed out").catch(() => {});
         }
       } finally {
@@ -3134,7 +3140,7 @@ export default function App() {
           : "Optional · Guest Mode stays active if skipped",
         run: () => handleOpenAccount("signin"),
       },
-      ...(accountStatus.signedIn && accountStatus.syncServerUrl
+      ...(accountStatus.signedIn && accountStatus.syncServerUrl && !accountStatus.needsCloudLink
         ? [
             {
               id: "account-sync-now",
