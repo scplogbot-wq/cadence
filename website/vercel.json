@@ -1,6 +1,13 @@
 {
   "cleanUrls": true,
   "trailingSlash": false,
+  "redirects": [
+    {
+      "source": "/releases",
+      "destination": "/#releases",
+      "permanent": false
+    }
+  ],
   "rewrites": [
     {
       "source": "/api/sync/:path*",

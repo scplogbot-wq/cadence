@@ -92,6 +92,7 @@
       <div class="nav__item"><a class="nav__link" href="#player">Player</a></div>
       <div class="nav__item"><a class="nav__link" href="#sources">Sources</a></div>
       <div class="nav__item"><a class="nav__link" href="#install">Install</a></div>
+      <div class="nav__item"><a class="nav__link" href="#releases">Releases</a></div>
       <div class="nav__item"><a class="nav__link" href="#faq">Questions</a></div>
     </nav>
     <div class="nav__actions">
@@ -114,7 +115,7 @@
           <p class="hero__lead">Play YouTube Music, SoundCloud, Audius, JioSaavn and local folders inside one 4.43 MiB Rust app. Features Official Plugins, a 10-band preamp equalizer with auto-headroom, and zero-setup built-in Cadence Cloud encrypted sync.</p>
           <div class="btn-row">
             <a class="btn btn--primary" href="downloads/Cadence-1.3.1-Setup.exe" download>Download v1.3.1 for Windows<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path class="m-arrow__stem" d="M1 6h8"/><path class="m-arrow__head" d="M4.5 2.5 8 6l-3.5 3.5"/></svg></a>
-            <a class="btn btn--secondary" href="https://github.com/scplogbot-wq/cadence/releases/tag/v1.3.1" target="_blank" rel="noreferrer">Release notes on GitHub</a>
+            <a class="btn btn--secondary" href="#releases">Browse releases</a>
           </div>
         </div>
         <div class="hero__window cad-hero-ground" data-fx="gradient-mesh" data-fx-seed="120" role="img" aria-label="Cadence 1.3.1 streaming search across YouTube Music, SoundCloud and Audius inside its Windows desktop window">
@@ -509,8 +510,124 @@
             <li><span class="rows__name">Runtime requirements</span><span class="rows__value">Edge WebView2 (bundled)</span></li>
             <li><span class="rows__name">Account encryption</span><span class="rows__value">Optional · Argon2id + AES-256-GCM (Guest-first)</span></li>
             <li><span class="rows__name">Install scope</span><span class="rows__value">Per-user HKCU (no admin)</span></li>
+            <li><span class="rows__name">Release archive</span><span class="rows__value"><a class="link" href="#releases">All versions &amp; changelogs</a></span></li>
             <li><span class="rows__name">Source repository</span><span class="rows__value"><a class="link" href="https://github.com/scplogbot-wq/cadence" target="_blank" rel="noreferrer">scplogbot-wq/cadence</a></span></li>
           </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SCREEN 6.5: RELEASES TAB & ARCHIVE -->
+  <section class="section" id="releases" aria-labelledby="releases-h">
+    <div class="wrap">
+      <div class="section-head section-head--split cad-rel-head">
+        <div>
+          <h2 id="releases-h">Releases</h2>
+          <p class="t-lead muted">Browse every Cadence version, changelog, Windows installer, portable binary and SHA-256 checksum right here. Syncs automatically with GitHub Releases.</p>
+        </div>
+        <div class="cad-rel-head__actions">
+          <span class="cad-rel-sync" id="rel-sync-pill" aria-live="polite"><i class="cad-rel-sync__dot" aria-hidden="true"></i><span id="rel-sync-text">8 releases · v1.3.1 latest</span></span>
+          <button type="button" class="btn btn--secondary btn--sm" id="rel-refresh-btn">Check GitHub</button>
+        </div>
+      </div>
+
+      <div class="cad-rel-toolbar">
+        <div class="cad-rel-filters" id="rel-filters" role="group" aria-label="Filter releases by version line">
+          <button type="button" class="cad-rel-filter is-on" data-series="all" aria-pressed="true">All <span>8</span></button>
+          <button type="button" class="cad-rel-filter" data-series="1.3" aria-pressed="false">v1.3 <span>2</span></button>
+          <button type="button" class="cad-rel-filter" data-series="1.2" aria-pressed="false">v1.2 <span>5</span></button>
+          <button type="button" class="cad-rel-filter" data-series="1.1" aria-pressed="false">v1.1 <span>1</span></button>
+        </div>
+        <a class="link cad-rel-gh-all" href="https://github.com/scplogbot-wq/cadence/releases" target="_blank" rel="noreferrer">All tags on GitHub</a>
+      </div>
+
+      <div class="ui cad-rel-shell" id="cadence-releases">
+        <div class="cad-rel-bar">
+          <span class="cad-win__dots" aria-hidden="true"><i></i><i></i><i></i></span>
+          <span class="cad-win__title"><b>Cadence</b> · Releases</span>
+          <span class="cad-win__pill" id="rel-bar-tag">v1.3.1</span>
+          <span class="cad-win__meta" id="rel-bar-meta">Latest · 2 files</span>
+        </div>
+
+        <div class="cad-rel-body">
+          <aside class="cad-rel-rail" aria-label="Release versions">
+            <div class="cad-rel-rail__head">
+              <span>Versions</span>
+              <span class="mono" id="rel-count-label">8 shown</span>
+            </div>
+            <ul class="cad-rel-list" id="rel-list" role="listbox" aria-label="Cadence release versions">
+              <li>
+                <button type="button" class="cad-rel-item is-selected" data-tag="v1.3.1" role="option" aria-selected="true">
+                  <span class="cad-rel-item__top"><b>v1.3.1</b><span class="cad-rel-badge cad-rel-badge--latest">Latest</span></span>
+                  <span class="cad-rel-item__sub">Built-in zero-setup Cadence Cloud sync</span>
+                  <span class="cad-rel-item__meta mono"><span>Dec 12, 2026</span><span>2 files</span></span>
+                </button>
+              </li>
+            </ul>
+          </aside>
+
+          <article class="cad-rel-detail" id="rel-detail" aria-live="polite" aria-label="Selected release details">
+            <header class="cad-rel-detail__head">
+              <div class="cad-rel-detail__title-wrap">
+                <div class="cad-rel-detail__badges">
+                  <span class="cad-rel-badge cad-rel-badge--latest">Latest</span>
+                  <span class="cad-rel-tag mono">v1.3.1</span>
+                  <time class="t-small muted mono" datetime="2026-12-12T06:16:15Z">Dec 12, 2026</time>
+                </div>
+                <h3>Cadence v1.3.1</h3>
+              </div>
+              <a class="btn btn--secondary btn--sm" href="https://github.com/scplogbot-wq/cadence/releases/tag/v1.3.1" target="_blank" rel="noreferrer">View on GitHub</a>
+            </header>
+
+            <div class="cad-rel-assets">
+              <div class="cad-rel-subhead">
+                <span class="t-label muted">Downloads</span>
+                <span class="t-small muted mono">2 assets</span>
+              </div>
+              <div class="cad-rel-asset-grid">
+                <div class="cad-rel-asset">
+                  <div class="cad-rel-asset__info">
+                    <img src="assets/icons/windows.svg" alt="" width="20" height="20">
+                    <div class="cad-rel-asset__copy">
+                      <b class="mono">Cadence-1.3.1-Setup.exe</b>
+                      <span>Windows Installer (NSIS) · 4.43 MiB</span>
+                    </div>
+                  </div>
+                  <a class="btn btn--primary btn--sm" href="downloads/Cadence-1.3.1-Setup.exe" download>Download</a>
+                </div>
+                <div class="cad-rel-asset">
+                  <div class="cad-rel-asset__info">
+                    <img src="assets/icons/windows.svg" alt="" width="20" height="20">
+                    <div class="cad-rel-asset__copy">
+                      <b class="mono">cadence.exe</b>
+                      <span>Windows Portable Binary · 8.55 MiB</span>
+                    </div>
+                  </div>
+                  <a class="btn btn--secondary btn--sm" href="https://github.com/scplogbot-wq/cadence/releases/download/v1.3.1/cadence.exe" target="_blank" rel="noreferrer">Download</a>
+                </div>
+              </div>
+            </div>
+
+            <div class="cad-rel-notes">
+              <h4>Built-In Zero-Setup Cadence Cloud Sync</h4>
+              <ul>
+                <li><strong>Just Username + Password:</strong> Cadence connects to built-in zero-knowledge Cadence Cloud by default with no server hosting required.</li>
+                <li><strong>Still 100% Zero-Knowledge &amp; Guest-First:</strong> Opens directly in offline Guest Mode and derives encryption keys strictly client-side with Argon2id + HKDF-SHA256 + AES-256-GCM.</li>
+              </ul>
+            </div>
+
+            <div class="cad-rel-hashes">
+              <div class="cad-rel-subhead">
+                <span class="t-label muted">SHA-256 verification</span>
+                <span class="t-small muted mono">Get-FileHash</span>
+              </div>
+              <div class="cad-rel-hash-row">
+                <span class="cad-rel-hash-file mono">Cadence-1.3.1-Setup.exe</span>
+                <code class="cad-rel-hash-val mono">A22E03D14792DC6976577A5DE7A19FBF86425C067395A5197DEF05213C2DD7CE</code>
+              </div>
+            </div>
+          </article>
         </div>
       </div>
     </div>
@@ -599,6 +716,7 @@
           <h3>Install</h3>
           <ul>
             <li><a href="#install">Setup and SHA-256</a></li>
+            <li><a href="#releases">Releases &amp; archive</a></li>
             <li><a href="#faq">Questions</a></li>
           </ul>
         </div>

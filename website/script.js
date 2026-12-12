@@ -180,3 +180,1025 @@ function initShaCopy() {
 
 initDemoConsole();
 initShaCopy();
+
+/* ------------------------------------------------------------------ Releases Hub */
+const RELEASES_API = "https://api.github.com/repos/scplogbot-wq/cadence/releases?per_page=30";
+const RELEASES_CACHE_KEY = "cadence_releases_cache_v1";
+const RELEASES_CACHE_TTL_MS = 5 * 60 * 1000;
+const LOCAL_ASSET_OVERRIDES = {
+  "v1.3.1::Cadence-1.3.1-Setup.exe": "downloads/Cadence-1.3.1-Setup.exe",
+};
+
+const FALLBACK_RELEASES = [
+  {
+    tag_name: "v1.3.1",
+    name: "Cadence v1.3.1",
+    published_at: "2026-12-12T06:16:15Z",
+    prerelease: false,
+    html_url: "https://github.com/scplogbot-wq/cadence/releases/tag/v1.3.1",
+    assets: [
+      {
+        name: "Cadence-1.3.1-Setup.exe",
+        size: 4645358,
+        browser_download_url: "https://github.com/scplogbot-wq/cadence/releases/download/v1.3.1/Cadence-1.3.1-Setup.exe",
+      },
+      {
+        name: "cadence.exe",
+        size: 8961024,
+        browser_download_url: "https://github.com/scplogbot-wq/cadence/releases/download/v1.3.1/cadence.exe",
+      },
+    ],
+    body: [
+      "## Cadence v1.3.1 (Windows)",
+      "",
+      "### Built-In Zero-Setup Cadence Cloud Sync",
+      "- **Just Username + Password:** Cadence now connects to built-in zero-knowledge **Cadence Cloud** (`https://cadence-self-omega.vercel.app/api/sync`) by default — no server hosting or URL pasting required to sync across devices.",
+      "- **Still 100% Zero-Knowledge & Guest-First:** Opens directly in offline Guest Mode with zero network calls on boot. Encrypted accounts still derive keys strictly client-side with **Argon2id + HKDF-SHA256 + AES-256-GCM** so passwords, playlists, themes, EQ, plugins, and tokens never leave your device in plaintext.",
+      "- **Clean Sign-In Modal & Advanced Sync Modes:** Server configuration is tucked inside a collapsed **Advanced · Sync Mode** selector (`Cadence Cloud` · `This Device Only` · `Custom Server` with live connection test).",
+      "- **Seamless Local-Vault Upgrade:** Existing local-only `.cvlt` accounts get a 1-click **Enable Cross-Device Sync** prompt (and automatic cloud promotion + CRDT merge when signing in online). Existing custom/self-hosted servers migrate cleanly to `Custom Server` mode, and explicit `This Device Only` persists across restarts.",
+      "- **Edge Sync Reliability:** Hardened Vercel `/api/sync` with Upstash Redis atomic Lua CAS, `SYNC_PEPPER`, CORS, and friendly offline/503 error messages.",
+      "",
+      "### Windows Checksums (SHA-256)",
+      "- `Cadence-1.3.1-Setup.exe` (`4,645,358` bytes · `4.43 MiB`): `A22E03D14792DC6976577A5DE7A19FBF86425C067395A5197DEF05213C2DD7CE`",
+      "- `cadence.exe` (`8,961,024` bytes · `8.55 MiB`): `F9322D3135D086633408FD984D83363B6DCE3FEF3BDADF3EE5ABD52E6BF09AD9`",
+    ].join("\n"),
+  },
+  {
+    tag_name: "v1.3.0",
+    name: "Cadence v1.3.0",
+    published_at: "2026-12-12T05:11:56Z",
+    prerelease: false,
+    html_url: "https://github.com/scplogbot-wq/cadence/releases/tag/v1.3.0",
+    assets: [
+      {
+        name: "Cadence-1.3.0-Setup.exe",
+        size: 4635617,
+        browser_download_url: "https://github.com/scplogbot-wq/cadence/releases/download/v1.3.0/Cadence-1.3.0-Setup.exe",
+      },
+      {
+        name: "cadence.exe",
+        size: 8908288,
+        browser_download_url: "https://github.com/scplogbot-wq/cadence/releases/download/v1.3.0/cadence.exe",
+      },
+    ],
+    body: [
+      "## Cadence v1.3.0 (Windows)",
+      "",
+      "### Equalizer & Audio DSP",
+      "- Persistent Web Audio DSP pipeline across all direct streams (fixes mid-playback EQ activation, zero-gain init bug, suspended-context automation stacking, and stale detach timers).",
+      "- Added **Preamp (-12 to +6 dB) + Auto Headroom Compensation** so the 12:1 mastering limiter no longer squashes EQ boosts.",
+      "- Honest **YouTube Embed** DSP status banner with 1-click Alternate Source, Accounts (YouTube/Invidious), and Local Library Plugin actions, plus optional read-only Windows WASAPI loopback 64-bin FFT visualizer during embed playback.",
+      "- Fixed MediaSession embed seek handlers, premature embed playback status, and stale FFT bars on stream transitions.",
+      "",
+      "### Official Cadence Plugin System (v1)",
+      "- New **Plugins** view with Official Catalog, Installed Manager, permission consent review, `.cadence-plugin` (`.zip`) & `.json` package installer, optional remote HTTPS catalog URL, and Developer Mode folder loader.",
+      "- 4 verified official starter plugins: **Local Music Library** (FLAC/MP3/WAV/OGG/M4A/Opus with full 10-band EQ), **Studio & Headphone EQ Pack** (8 calibrated curves), **Shader & Theme Atelier** (2 WebGL2 shaders + 2 themes), and **Subsonic / Navidrome** (sandboxed worker provider).",
+      "- Security: zero-JS declarative packs, isolated Web Worker sandbox, zip-slip / size / SHA-256 verification, and Rust SSRF-protected `plugin_http_fetch` host allowlist.",
+      "",
+      "### Bug Fixes & Performance Optimizations",
+      "- Fixed permanent 30 fps throttle deadlock (added 60 fps recovery probe) and eliminated 60 fps absent-row DOM queries on non-list views.",
+      "- Cached FullscreenStage 2D spectrum context/dimensions via `ResizeObserver` (0 layout reads/frame) and added CSS layout containment.",
+      "- Eliminated 2 wasted YouTube Innertube retries on adaptive-only videos, hardened fail-closed secret encryption, fixed signed-in vault save sequencing, added `sync_lock` on password change/delete, replaced JSON-serialization diffing with `PartialEq`, and added HTTP 5xx/429 offline vault fallback.",
+      "",
+      "### Windows Checksums (SHA-256)",
+      "- `Cadence-1.3.0-Setup.exe` (`4,635,617` bytes · `4.42 MiB`): `A60D6A280ACBE741406A94513E7987C83AD80382C4A006FC73290F21505E81C8`",
+      "- `cadence.exe` (`8,908,288` bytes · `8.50 MiB`): `9B757A286DA95879CA4AD90499162C0C5E96AE6611331F21D6857BC639CA0479`",
+    ].join("\n"),
+  },
+  {
+    tag_name: "v1.2.4",
+    name: "Cadence v1.2.4",
+    published_at: "2026-12-11T14:41:58Z",
+    prerelease: false,
+    html_url: "https://github.com/scplogbot-wq/cadence/releases/tag/v1.2.4",
+    assets: [
+      {
+        name: "Cadence-1.2.4-Setup.exe",
+        size: 4538999,
+        browser_download_url: "https://github.com/scplogbot-wq/cadence/releases/download/v1.2.4/Cadence-1.2.4-Setup.exe",
+      },
+    ],
+    body: [
+      "## Cadence v1.2.4",
+      "",
+      "### Highlights",
+      "- **Windows Buffering & Stream Interruption Fix:** Eliminates the Windows-only *\"Stream interrupted while buffering\"* error on PO-token-gated YouTube streams.",
+      "  - Added 1-byte open-ended tail probing on YouTube adaptive formats to detect and fail over away from 403 PO-token boundaries immediately before playback starts.",
+      "  - Forced HTTP/1.1 on Windows media sockets to eliminate SChannel HTTP/2 mid-stream resets, raised WebView2 media cache to 64 MB, and gated low-memory/suspension trims behind paused state so active background audio is never throttled.",
+      "  - Added transparent byte-range auto-resume (up to 3 reconnects) on mid-body drops and `Range`/`206` forwarding for fMP4 HLS segments (SoundCloud AAC).",
+      "  - Upgraded mid-song error recovery to fail over across up to 3 enabled providers while preserving playback position.",
+      "- **Indie OSTs, Fan Songs & Wrapped URLs:**",
+      "  - Broadened search filtering and concurrent YTM Songs + YTM Videos + web fallback + extended SoundCloud streaming merge window so indie game OSTs, UTAU/Vocaloid tracks, and fan songs show up reliably.",
+      "  - Added wrapped URL decoding (`pie.yt/?v=...`), `/live/`, case-insensitive URL parsing, and `&list=RD...` dynamic radio fallback.",
+      "  - Added loopback YouTube IFrame Player API embed fallback (`/yt-embed/{video_id}`) for YouTube-exclusive tracks with no alternate audio mirror.",
+      "  - Fixed punctuation and `\" - Topic\"` normalization in cross-provider matching and lyrics lookup.",
+      "- **Sync, Provider, UI & Cross-Platform Fixes:**",
+      "  - Hardened zero-knowledge account sync (guest-merge default protection, serialized `sync_now`, in-flight local edit CRDT merge, atomic device key creation, streamed 2 MiB body cap, IP/account rate limiting on `DELETE /v1/account`, and persistent rate-limit buckets on Workers & Vercel Edge).",
+      "  - Fixed graceful tray/menu quit flush, React 19 state updater purity, dynamic Source Switcher preserving playback time, recent searches pills, `(G)I-DLE` chord artist parsing, Audius/Archive/Radio-Browser probe validation, and Spotify/Deezer pagination.",
+      "  - Synced all fixes to **macOS** (`player-macos/` v1.2.4) and **Android Beta** (`player-android/` v1.2.4-beta.1), including Android Kotlin buffering-safe `onPause()`, real `playbackRate` reporting, and public-host artwork redirect validation.",
+      "",
+      "### Windows Installer Verification",
+      "- **File:** `Cadence-1.2.4-Setup.exe`",
+      "- **Size:** `4,538,999` bytes (`4.33 MiB`)",
+      "- **SHA-256:** `BE9B20902A9FD679F2699F104970261AF84A10951D21AC0D5FED13D25A1E46F5`",
+    ].join("\n"),
+  },
+  {
+    tag_name: "v1.2.3",
+    name: "Cadence v1.2.3",
+    published_at: "2026-12-10T13:48:48Z",
+    prerelease: false,
+    html_url: "https://github.com/scplogbot-wq/cadence/releases/tag/v1.2.3",
+    assets: [
+      {
+        name: "Cadence-1.2.3-Setup.exe",
+        size: 4498350,
+        browser_download_url: "https://github.com/scplogbot-wq/cadence/releases/download/v1.2.3/Cadence-1.2.3-Setup.exe",
+      },
+    ],
+    body: [
+      "## Cadence v1.2.3",
+      "",
+      "### Highlights",
+      "- **Optional Encrypted Accounts & Cross-Device Sync (Guest-Mode-First):** Cadence always opens straight into full offline Guest Mode with zero login walls. Optional Cadence accounts encrypt favorites, playlists, themes, custom themes, shaders, 10-band EQ/DSP, Lyrics Chord Mode settings, `stats.fm` & linked source handles client-side with **Argon2id + HKDF-SHA256 + AES-256-GCM** and sync conflict-free across Windows, macOS, and Android via CRDT merge.",
+      "- **Zero-Knowledge Sync Relay (`sync-server/` & Vercel `/api/sync`):** Stateless Cloudflare Workers + KV and Vercel Edge sync endpoints storing only opaque ciphertext blobs and server-salted verifier hashes.",
+      "- **31 Bug Fixes & 8 Performance Optimizations:** Fixed HLS startup error masking, graceful quit state+sync flush, tray/visibility playback cache preservation, Web Audio `AudioContext` resume, Repeat-One expired stream recovery, `stats.fm` reactive re-hydration, stale closure mutations, proxy SSRF/LRU/HEAD/size-cap hardening, GLSL `pow()` NaN guards, WebGL2 context restore + real rAF frame-delta governor, sidebar overflow layout, zero-re-render scrub tooltips, and rAF-coalesced EQ faders.",
+      "",
+      "### Windows Installer (`x86_64`)",
+      "- File: `Cadence-1.2.3-Setup.exe` (`4,498,350` bytes / `4.29 MiB`)",
+      "- SHA-256: `CB2B8C5A024D2EFD805C3DB2EAEC1C375EDC51248065AFA0B4EBA57E1D8A89A5`",
+    ].join("\n"),
+  },
+  {
+    tag_name: "CadenceV1.2.2",
+    name: "Cadence V1.2.2",
+    published_at: "2026-12-10T13:23:34Z",
+    prerelease: false,
+    html_url: "https://github.com/scplogbot-wq/cadence/releases/tag/CadenceV1.2.2",
+    assets: [
+      {
+        name: "Cadence-1.2.2-Setup.1.exe",
+        size: 4499836,
+        browser_download_url: "https://github.com/scplogbot-wq/cadence/releases/download/CadenceV1.2.2/Cadence-1.2.2-Setup.1.exe",
+      },
+    ],
+    body: [
+      "Cadence V1.2.2",
+      "",
+      "_What's new?_",
+      "",
+      "- Better Lyrics!",
+      "- Guest Account",
+      "- Fixed up to 32 bugs!",
+    ].join("\n"),
+  },
+  {
+    tag_name: "musicplayerv1.2.1",
+    name: "Cadence V1.2.1",
+    published_at: "2026-12-07T09:17:48Z",
+    prerelease: false,
+    html_url: "https://github.com/scplogbot-wq/cadence/releases/tag/musicplayerv1.2.1",
+    assets: [
+      {
+        name: "Cadence-1.2-Setup.2.exe",
+        size: 4123175,
+        browser_download_url: "https://github.com/scplogbot-wq/cadence/releases/download/musicplayerv1.2.1/Cadence-1.2-Setup.2.exe",
+      },
+    ],
+    body: [
+      "Minor bug fix",
+      "",
+      "_What's fixed?_",
+      "- Archive bug fixed",
+      "- Fixed other bugs",
+      "- Fixed memory leak",
+    ].join("\n"),
+  },
+  {
+    tag_name: "musicplayerv2",
+    name: "Cadence V1.2",
+    published_at: "2026-12-06T16:24:49Z",
+    prerelease: false,
+    html_url: "https://github.com/scplogbot-wq/cadence/releases/tag/musicplayerv2",
+    assets: [
+      {
+        name: "Cadence-1.2-Setup.exe",
+        size: 4157188,
+        browser_download_url: "https://github.com/scplogbot-wq/cadence/releases/download/musicplayerv2/Cadence-1.2-Setup.exe",
+      },
+    ],
+    body: [
+      "Cadence V1.2",
+      "",
+      "_What's New?_",
+      "",
+      "- Closing now minimizes to your system tray",
+      "- Added more themes and Liquid Glass shader",
+      "- More memory efficient — fixed memory and GPU leaks",
+      "- Faster loading times (~1 ms cached)",
+      "- Bug fixes and a simple single-file setup installer",
+    ].join("\n"),
+  },
+  {
+    tag_name: "musicplayer",
+    name: "Cadence V1.1",
+    published_at: "2026-12-06T14:03:24Z",
+    prerelease: false,
+    html_url: "https://github.com/scplogbot-wq/cadence/releases/tag/musicplayer",
+    assets: [],
+    body: [
+      "First version of Cadence! V1.1",
+      "",
+      "_What's in Cadence?_",
+      "- Themes!",
+      "- stats.fm compatibility",
+      "- Lyrics",
+      "- Equalizer",
+      "- Playlists",
+      "- Low RAM footprint",
+      "- Free and ad-free",
+      "",
+      "**Full Changelog**: https://github.com/scplogbot-wq/cadence/commits/musicplayer",
+    ].join("\n"),
+  },
+];
+
+function isSafeHttpUrl(url) {
+  try {
+    const parsed = new URL(String(url));
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
+function formatBytes(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MiB`;
+  if (n >= 1024) return `${(n / 1024).toFixed(1)} KiB`;
+  return `${n} B`;
+}
+
+function formatReleaseDate(iso) {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return new Intl.DateTimeFormat("en-US", {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    timeZone: "UTC",
+  }).format(d);
+}
+
+function parseVersionNumber(rel) {
+  const src = `${rel.name || ""} ${rel.tag_name || ""}`;
+  const m = src.match(/v?(\d+\.\d+(?:\.\d+)?)/i);
+  return m ? m[1] : null;
+}
+
+function getVersionSeries(rel) {
+  const ver = parseVersionNumber(rel);
+  if (!ver) return "other";
+  const parts = ver.split(".");
+  return `${parts[0]}.${parts[1]}`;
+}
+
+function getShortVersionLabel(rel) {
+  const ver = parseVersionNumber(rel);
+  if (ver) return `v${ver}`;
+  return rel.name || rel.tag_name || "Release";
+}
+
+function describeAsset(name) {
+  const lower = String(name || "").toLowerCase();
+  if (/setup.*\.exe$|\.msi$/i.test(lower)) return { label: "Windows Installer (NSIS)", kind: "windows", primary: true };
+  if (/\.exe$/i.test(lower)) return { label: "Windows Portable Binary", kind: "windows", primary: false };
+  if (/\.dmg$|\.pkg$/i.test(lower)) return { label: "macOS Disk Image", kind: "macos", primary: true };
+  if (/\.apk$|\.aab$/i.test(lower)) return { label: "Android Package", kind: "android", primary: true };
+  if (/\.appimage$|\.deb$|\.rpm$/i.test(lower)) return { label: "Linux Package", kind: "linux", primary: true };
+  if (/\.zip$|\.tar\.gz$/i.test(lower)) return { label: "Compressed Archive", kind: "file", primary: false };
+  return { label: "Release Asset", kind: "file", primary: false };
+}
+
+function buildAssetIcon(kind) {
+  if (kind === "windows") {
+    const img = document.createElement("img");
+    img.src = "assets/icons/windows.svg";
+    img.alt = "";
+    img.width = 20;
+    img.height = 20;
+    return img;
+  }
+  const wrap = document.createElement("span");
+  wrap.className = "cad-rel-asset__icon";
+  wrap.setAttribute("aria-hidden", "true");
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("width", "16");
+  svg.setAttribute("height", "16");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.5");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  const p = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  if (kind === "android") {
+    p.setAttribute("d", "M4.5 6.5h7v5.5a1.5 1.5 0 0 1-1.5 1.5H6A1.5 1.5 0 0 1 4.5 12V6.5ZM5.5 6.5a2.5 2.5 0 0 1 5 0M5.5 3.5l1 1.2M10.5 3.5l-1 1.2");
+  } else if (kind === "macos") {
+    p.setAttribute("d", "M3 4.5A1.5 1.5 0 0 1 4.5 3h7A1.5 1.5 0 0 1 13 4.5v5A1.5 1.5 0 0 1 11.5 11h-7A1.5 1.5 0 0 1 3 9.5v-5ZM6 13h4");
+  } else {
+    p.setAttribute("d", "M8 2.5v7.5m0 0L5.2 7.2M8 10l2.8-2.8M3 12.5h10");
+  }
+  svg.append(p);
+  wrap.append(svg);
+  return wrap;
+}
+
+function extractChecksums(body, assets) {
+  const lines = String(body || "").split(/\r?\n/);
+  const found = [];
+  const seen = new Set();
+  let lastFile = "";
+  for (const line of lines) {
+    const fileMatch = line.match(/`([^`]+\.(?:exe|msi|dmg|apk|aab|zip|tar\.gz|deb|AppImage))`/i);
+    if (fileMatch) lastFile = fileMatch[1];
+    const hashMatch = line.match(/\b([A-Fa-f0-9]{64})\b/);
+    if (hashMatch) {
+      const sha = hashMatch[1].toUpperCase();
+      if (seen.has(sha)) continue;
+      seen.add(sha);
+      const file = (fileMatch && fileMatch[1]) || lastFile || (assets?.[0]?.name) || "Installer";
+      found.push({ file, sha });
+    }
+  }
+  return found;
+}
+
+function stripInlineMd(str) {
+  return String(str || "")
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/(^|\s)[*_]([^*_]+)[*_](?=\s|$|[.,!?])/g, "$1$2")
+    .replace(/<[^>]+>/g, "")
+    .trim();
+}
+
+function summarizeRelease(rel) {
+  const lines = String(rel.body || "").split(/\r?\n/);
+  const genericHeading = /^(?:highlights?|what'?s\s+(?:new|fixed|changed|in\s+cadence)\??|changelog|changes|release\s+notes|summary|updates?)$/i;
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line || /^##\s/.test(line) || /^###\s*(?:Windows Checksums|Windows Installer|Checksums)/i.test(line)) continue;
+    if (/^###\s+/.test(line)) {
+      const h = stripInlineMd(line.replace(/^###\s+/, ""));
+      if (!genericHeading.test(h)) return h;
+      continue;
+    }
+    if (/^[-*]\s+/.test(line)) {
+      const item = stripInlineMd(line.replace(/^[-*]\s+/, ""));
+      const lead = item.split(/:\s+/)[0];
+      return lead && lead.length >= 10 && lead.length <= 56 ? lead : item;
+    }
+  }
+  return rel.name || rel.tag_name;
+}
+
+function appendInlineMarkdown(parent, text) {
+  const tokenRe = /(\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|\*\*([^*]+)\*\*|`([^`]+)`|(?<![A-Za-z0-9_])\*([^*]+)\*(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])_([^_]+)_(?![A-Za-z0-9_])|(https?:\/\/[^\s)<>]+))/g;
+  let last = 0;
+  let match;
+  while ((match = tokenRe.exec(text)) !== null) {
+    if (match.index > last) {
+      parent.append(document.createTextNode(text.slice(last, match.index)));
+    }
+    if (match[2] && match[3] && isSafeHttpUrl(match[3])) {
+      const a = document.createElement("a");
+      a.href = match[3];
+      a.target = "_blank";
+      a.rel = "noreferrer";
+      a.textContent = match[2];
+      parent.append(a);
+    } else if (match[4]) {
+      const strong = document.createElement("strong");
+      appendInlineMarkdown(strong, match[4]);
+      parent.append(strong);
+    } else if (match[5]) {
+      const code = document.createElement("code");
+      code.textContent = match[5];
+      parent.append(code);
+    } else if (match[6] || match[7]) {
+      const em = document.createElement("em");
+      em.textContent = (match[6] || match[7]).trim();
+      parent.append(em);
+    } else if (match[8] && isSafeHttpUrl(match[8])) {
+      const url = match[8].replace(/[.,;:]+$/, "");
+      const trail = match[8].slice(url.length);
+      const a = document.createElement("a");
+      a.href = url;
+      a.target = "_blank";
+      a.rel = "noreferrer";
+      a.textContent = url.replace(/^https?:\/\//, "");
+      parent.append(a);
+      if (trail) parent.append(document.createTextNode(trail));
+    } else {
+      parent.append(document.createTextNode(match[0]));
+    }
+    last = tokenRe.lastIndex;
+  }
+  if (last < text.length) {
+    parent.append(document.createTextNode(text.slice(last)));
+  }
+}
+
+function renderReleaseNotes(container, body, hasChecksumCard) {
+  container.replaceChildren();
+  const lines = String(body || "").split(/\r?\n/);
+  let skipChecksumSection = false;
+  let currentList = null;
+  let currentSubList = null;
+  let lastTopLi = null;
+
+  const closeLists = () => {
+    currentList = null;
+    currentSubList = null;
+    lastTopLi = null;
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const trimmed = raw.trim();
+
+    if (!trimmed) {
+      closeLists();
+      continue;
+    }
+
+    if (/^###?\s+/.test(trimmed)) {
+      closeLists();
+      const level2 = /^##\s+/.test(trimmed);
+      const headingText = stripInlineMd(trimmed.replace(/^#{2,4}\s+/, ""));
+      if (hasChecksumCard && /(?:checksum|sha-?256|installer verification|^windows installer)/i.test(headingText)) {
+        skipChecksumSection = true;
+        continue;
+      }
+      skipChecksumSection = false;
+      if (level2 && i <= 2 && /^cadence\b/i.test(headingText)) continue;
+      const h4 = document.createElement("h4");
+      h4.textContent = headingText;
+      container.append(h4);
+      continue;
+    }
+
+    if (skipChecksumSection) continue;
+
+    // Handle raw HTML <img> tags safely as external GitHub preview links
+    const imgMatch = trimmed.match(/<img[^>]+src=["'](https?:\/\/[^"']+)["'][^>]*>/i);
+    if (imgMatch && isSafeHttpUrl(imgMatch[1])) {
+      closeLists();
+      const p = document.createElement("p");
+      const a = document.createElement("a");
+      a.href = imgMatch[1];
+      a.target = "_blank";
+      a.rel = "noreferrer";
+      a.textContent = "Open release preview screenshot";
+      p.append(a);
+      container.append(p);
+      continue;
+    }
+
+    // Nested bullet (`  - ` or `\t- `)
+    const nestedBullet = raw.match(/^(?: {2,}|\t+)[-*]\s+(.*)$/);
+    if (nestedBullet && lastTopLi) {
+      if (!currentSubList) {
+        currentSubList = document.createElement("ul");
+        lastTopLi.append(currentSubList);
+      }
+      const li = document.createElement("li");
+      appendInlineMarkdown(li, nestedBullet[1].trim());
+      currentSubList.append(li);
+      continue;
+    }
+
+    // Top-level bullet
+    const topBullet = trimmed.match(/^[-*]\s+(.*)$/);
+    if (topBullet) {
+      if (!currentList) {
+        currentList = document.createElement("ul");
+        container.append(currentList);
+      }
+      currentSubList = null;
+      const li = document.createElement("li");
+      appendInlineMarkdown(li, topBullet[1].trim());
+      currentList.append(li);
+      lastTopLi = li;
+      continue;
+    }
+
+    closeLists();
+    // Skip duplicate plain title line at the very top (e.g. "Cadence V1.2")
+    if (i === 0 && /^cadence\s+v?\d/i.test(trimmed)) continue;
+
+    // Italicized standalone subheader (e.g. "_What's New?_")
+    const soloEm = trimmed.match(/^_([^_]+)_$/);
+    if (soloEm) {
+      const h4 = document.createElement("h4");
+      h4.textContent = soloEm[1].trim();
+      container.append(h4);
+      continue;
+    }
+
+    const p = document.createElement("p");
+    appendInlineMarkdown(p, trimmed.replace(/<[^>]+>/g, ""));
+    container.append(p);
+  }
+
+  if (!container.childNodes.length) {
+    const p = document.createElement("p");
+    p.className = "muted";
+    p.textContent = "No additional release notes attached to this tag.";
+    container.append(p);
+  }
+}
+
+function normalizeReleases(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  return rawList
+    .filter((r) => r && !r.draft && r.tag_name)
+    .map((r) => ({
+      tag_name: String(r.tag_name),
+      name: String(r.name || r.tag_name),
+      published_at: String(r.published_at || r.created_at || ""),
+      prerelease: Boolean(r.prerelease),
+      html_url: isSafeHttpUrl(r.html_url) ? String(r.html_url) : `https://github.com/scplogbot-wq/cadence/releases/tag/${encodeURIComponent(r.tag_name)}`,
+      body: String(r.body || ""),
+      assets: Array.isArray(r.assets)
+        ? r.assets
+            .filter((a) => a && a.name && isSafeHttpUrl(a.browser_download_url))
+            .map((a) => ({
+              name: String(a.name),
+              size: Number(a.size || 0),
+              browser_download_url: String(a.browser_download_url),
+            }))
+        : [],
+    }));
+}
+
+function readCachedReleases() {
+  try {
+    const raw = window.sessionStorage.getItem(RELEASES_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || !Array.isArray(parsed.releases) || Date.now() - Number(parsed.ts || 0) > RELEASES_CACHE_TTL_MS) {
+      return null;
+    }
+    return parsed.releases;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedReleases(releases) {
+  try {
+    window.sessionStorage.setItem(RELEASES_CACHE_KEY, JSON.stringify({ ts: Date.now(), releases }));
+  } catch {
+    /* storage unavailable */
+  }
+}
+
+function initReleases() {
+  const root = document.getElementById("cadence-releases");
+  const listEl = document.getElementById("rel-list");
+  const detailEl = document.getElementById("rel-detail");
+  const filtersEl = document.getElementById("rel-filters");
+  const syncPill = document.getElementById("rel-sync-pill");
+  const syncText = document.getElementById("rel-sync-text");
+  const refreshBtn = document.getElementById("rel-refresh-btn");
+  const countLabel = document.getElementById("rel-count-label");
+  const barTag = document.getElementById("rel-bar-tag");
+  const barMeta = document.getElementById("rel-bar-meta");
+
+  if (!root || !listEl || !detailEl || !filtersEl) return;
+
+  let releases = normalizeReleases(FALLBACK_RELEASES);
+  let activeSeries = "all";
+  let selectedTag = releases[0]?.tag_name || "";
+  let isLive = false;
+
+  const getLatestStableTag = () => (releases.find((r) => !r.prerelease) || releases[0])?.tag_name || "";
+
+  const getFiltered = () =>
+    activeSeries === "all" ? releases : releases.filter((r) => getVersionSeries(r) === activeSeries);
+
+  const updateSyncStatus = (text, live) => {
+    isLive = Boolean(live);
+    if (syncText) syncText.textContent = text;
+    if (syncPill) syncPill.classList.toggle("is-live", isLive);
+  };
+
+  const renderFilters = () => {
+    const buckets = new Map();
+    for (const rel of releases) {
+      const s = getVersionSeries(rel);
+      buckets.set(s, (buckets.get(s) || 0) + 1);
+    }
+    if (activeSeries !== "all" && !buckets.has(activeSeries)) activeSeries = "all";
+
+    filtersEl.replaceChildren();
+    const makeBtn = (key, label, count) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "cad-rel-filter" + (activeSeries === key ? " is-on" : "");
+      btn.dataset.series = key;
+      btn.setAttribute("aria-pressed", String(activeSeries === key));
+      btn.append(document.createTextNode(`${label} `));
+      const span = document.createElement("span");
+      span.textContent = String(count);
+      btn.append(span);
+      btn.addEventListener("click", () => {
+        if (activeSeries === key) return;
+        activeSeries = key;
+        const visible = getFiltered();
+        if (visible.length && !visible.some((r) => r.tag_name === selectedTag)) {
+          selectedTag = visible[0].tag_name;
+        }
+        renderAll(true);
+      });
+      return btn;
+    };
+
+    filtersEl.append(makeBtn("all", "All", releases.length));
+    for (const [series, count] of buckets.entries()) {
+      const label = series === "other" ? "Other" : `v${series}`;
+      filtersEl.append(makeBtn(series, label, count));
+    }
+  };
+
+  const renderDetail = (rel, animate) => {
+    if (!rel) return;
+    const latestTag = getLatestStableTag();
+    const isLatest = rel.tag_name === latestTag;
+
+    if (barTag) barTag.textContent = getShortVersionLabel(rel);
+    if (barMeta) {
+      const fileCount = rel.assets.length;
+      const filesText = fileCount === 0 ? "Notes only" : `${fileCount} ${fileCount === 1 ? "file" : "files"}`;
+      barMeta.textContent = `${isLatest ? "Latest" : rel.prerelease ? "Pre-release" : formatReleaseDate(rel.published_at)} · ${filesText}`;
+    }
+
+    detailEl.replaceChildren();
+
+    // Header
+    const head = document.createElement("header");
+    head.className = "cad-rel-detail__head";
+
+    const titleWrap = document.createElement("div");
+    titleWrap.className = "cad-rel-detail__title-wrap";
+
+    const badges = document.createElement("div");
+    badges.className = "cad-rel-detail__badges";
+    if (isLatest) {
+      const b = document.createElement("span");
+      b.className = "cad-rel-badge cad-rel-badge--latest";
+      b.textContent = "Latest";
+      badges.append(b);
+    } else if (rel.prerelease) {
+      const b = document.createElement("span");
+      b.className = "cad-rel-badge cad-rel-badge--pre";
+      b.textContent = "Pre-release";
+      badges.append(b);
+    }
+    const tagChip = document.createElement("span");
+    tagChip.className = "cad-rel-tag mono";
+    tagChip.textContent = rel.tag_name;
+    badges.append(tagChip);
+
+    const formattedDate = formatReleaseDate(rel.published_at);
+    if (formattedDate) {
+      const time = document.createElement("time");
+      time.className = "t-small muted mono";
+      time.dateTime = rel.published_at;
+      time.textContent = formattedDate;
+      badges.append(time);
+    }
+
+    const h3 = document.createElement("h3");
+    h3.textContent = rel.name;
+    titleWrap.append(badges, h3);
+
+    const ghLink = document.createElement("a");
+    ghLink.className = "btn btn--secondary btn--sm";
+    ghLink.href = rel.html_url;
+    ghLink.target = "_blank";
+    ghLink.rel = "noreferrer";
+    ghLink.textContent = "View on GitHub";
+
+    head.append(titleWrap, ghLink);
+    detailEl.append(head);
+
+    // Downloads block
+    const assetsWrap = document.createElement("div");
+    assetsWrap.className = "cad-rel-assets";
+    const assetsSub = document.createElement("div");
+    assetsSub.className = "cad-rel-subhead";
+    const assetsLbl = document.createElement("span");
+    assetsLbl.className = "t-label muted";
+    assetsLbl.textContent = "Downloads";
+    const assetsCount = document.createElement("span");
+    assetsCount.className = "t-small muted mono";
+    assetsCount.textContent =
+      rel.assets.length === 0 ? "No binary assets" : `${rel.assets.length} ${rel.assets.length === 1 ? "asset" : "assets"}`;
+    assetsSub.append(assetsLbl, assetsCount);
+    assetsWrap.append(assetsSub);
+
+    if (rel.assets.length) {
+      const grid = document.createElement("div");
+      grid.className = "cad-rel-asset-grid";
+      rel.assets.forEach((asset, idx) => {
+        const info = describeAsset(asset.name);
+        const card = document.createElement("div");
+        card.className = "cad-rel-asset";
+
+        const left = document.createElement("div");
+        left.className = "cad-rel-asset__info";
+        left.append(buildAssetIcon(info.kind));
+
+        const copy = document.createElement("div");
+        copy.className = "cad-rel-asset__copy";
+        const b = document.createElement("b");
+        b.className = "mono";
+        b.textContent = asset.name;
+        b.title = asset.name;
+        const meta = document.createElement("span");
+        const sizeStr = formatBytes(asset.size);
+        meta.textContent = sizeStr ? `${info.label} · ${sizeStr}` : info.label;
+        copy.append(b, meta);
+        left.append(copy);
+
+        const localOverride = LOCAL_ASSET_OVERRIDES[`${rel.tag_name}::${asset.name}`];
+        const dl = document.createElement("a");
+        dl.className = `btn ${info.primary || idx === 0 ? "btn--primary" : "btn--secondary"} btn--sm`;
+        if (localOverride) {
+          dl.href = localOverride;
+          dl.setAttribute("download", "");
+        } else {
+          dl.href = asset.browser_download_url;
+          dl.target = "_blank";
+          dl.rel = "noreferrer";
+        }
+        dl.textContent = "Download";
+
+        card.append(left, dl);
+        grid.append(card);
+      });
+      assetsWrap.append(grid);
+    } else {
+      const empty = document.createElement("p");
+      empty.className = "cad-rel-empty-assets";
+      empty.textContent = "No packaged installer attached to this release tag. Use View on GitHub above to inspect source commits and archived links.";
+      assetsWrap.append(empty);
+    }
+    detailEl.append(assetsWrap);
+
+    // Checksums + Notes
+    const checksums = extractChecksums(rel.body, rel.assets);
+
+    const notesEl = document.createElement("div");
+    notesEl.className = "cad-rel-notes";
+    renderReleaseNotes(notesEl, rel.body, checksums.length > 0);
+    detailEl.append(notesEl);
+
+    if (checksums.length) {
+      const hashBox = document.createElement("div");
+      hashBox.className = "cad-rel-hashes";
+
+      const sub = document.createElement("div");
+      sub.className = "cad-rel-subhead";
+      const lbl = document.createElement("span");
+      lbl.className = "t-label muted";
+      lbl.textContent = "SHA-256 verification";
+      const hint = document.createElement("span");
+      hint.className = "t-small muted mono";
+      hint.textContent = "Get-FileHash";
+      sub.append(lbl, hint);
+      hashBox.append(sub);
+
+      const hList = document.createElement("div");
+      hList.className = "cad-rel-hash-list";
+
+      checksums.forEach(({ file, sha }) => {
+        const row = document.createElement("div");
+        row.className = "cad-rel-hash-row";
+
+        const meta = document.createElement("div");
+        meta.className = "cad-rel-hash-meta";
+        const fSpan = document.createElement("span");
+        fSpan.className = "cad-rel-hash-file mono";
+        fSpan.textContent = file;
+        const code = document.createElement("code");
+        code.className = "cad-rel-hash-val mono";
+        code.textContent = sha;
+        meta.append(fSpan, code);
+
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "cad-rel-copy-btn";
+        copyBtn.textContent = "Copy";
+        copyBtn.setAttribute("aria-label", `Copy SHA-256 for ${file}`);
+        let resetTimer = 0;
+        copyBtn.addEventListener("click", async () => {
+          try {
+            await navigator.clipboard.writeText(sha);
+            copyBtn.textContent = "Copied";
+            copyBtn.classList.add("is-copied");
+          } catch {
+            copyBtn.textContent = "Select hash";
+          }
+          window.clearTimeout(resetTimer);
+          resetTimer = window.setTimeout(() => {
+            copyBtn.textContent = "Copy";
+            copyBtn.classList.remove("is-copied");
+          }, 2200);
+        });
+
+        row.append(meta, copyBtn);
+        hList.append(row);
+      });
+
+      hashBox.append(hList);
+      detailEl.append(hashBox);
+    }
+
+    if (animate) {
+      detailEl.classList.remove("is-switching");
+      void detailEl.offsetWidth;
+      detailEl.classList.add("is-switching");
+      detailEl.scrollTop = 0;
+    }
+  };
+
+  const renderList = () => {
+    const visible = getFiltered();
+    const latestTag = getLatestStableTag();
+    if (countLabel) countLabel.textContent = `${visible.length} shown`;
+
+    listEl.replaceChildren();
+    visible.forEach((rel, idx) => {
+      const li = document.createElement("li");
+      const btn = document.createElement("button");
+      const selected = rel.tag_name === selectedTag;
+      btn.type = "button";
+      btn.className = "cad-rel-item" + (selected ? " is-selected" : "");
+      btn.dataset.tag = rel.tag_name;
+      btn.setAttribute("role", "option");
+      btn.setAttribute("aria-selected", String(selected));
+      btn.tabIndex = selected ? 0 : -1;
+
+      const top = document.createElement("span");
+      top.className = "cad-rel-item__top";
+      const ver = document.createElement("b");
+      ver.textContent = getShortVersionLabel(rel);
+      top.append(ver);
+      if (rel.tag_name === latestTag) {
+        const b = document.createElement("span");
+        b.className = "cad-rel-badge cad-rel-badge--latest";
+        b.textContent = "Latest";
+        top.append(b);
+      } else if (rel.prerelease) {
+        const b = document.createElement("span");
+        b.className = "cad-rel-badge cad-rel-badge--pre";
+        b.textContent = "Beta";
+        top.append(b);
+      }
+
+      const sub = document.createElement("span");
+      sub.className = "cad-rel-item__sub";
+      sub.textContent = summarizeRelease(rel);
+
+      const meta = document.createElement("span");
+      meta.className = "cad-rel-item__meta mono";
+      const dateSpan = document.createElement("span");
+      dateSpan.textContent = formatReleaseDate(rel.published_at) || rel.tag_name;
+      const fileSpan = document.createElement("span");
+      fileSpan.textContent =
+        rel.assets.length === 0 ? "Notes" : `${rel.assets.length} ${rel.assets.length === 1 ? "file" : "files"}`;
+      meta.append(dateSpan, fileSpan);
+
+      btn.append(top, sub, meta);
+
+      btn.addEventListener("click", () => {
+        if (selectedTag === rel.tag_name) return;
+        selectedTag = rel.tag_name;
+        renderList();
+        renderDetail(rel, true);
+      });
+
+      btn.addEventListener("keydown", (e) => {
+        let nextIdx = -1;
+        if (e.key === "ArrowDown" || e.key === "ArrowRight") nextIdx = (idx + 1) % visible.length;
+        else if (e.key === "ArrowUp" || e.key === "ArrowLeft") nextIdx = (idx - 1 + visible.length) % visible.length;
+        else if (e.key === "Home") nextIdx = 0;
+        else if (e.key === "End") nextIdx = visible.length - 1;
+        if (nextIdx < 0) return;
+        e.preventDefault();
+        const target = visible[nextIdx];
+        if (!target) return;
+        selectedTag = target.tag_name;
+        renderList();
+        renderDetail(target, true);
+        listEl.querySelector(`.cad-rel-item[data-tag="${CSS.escape(target.tag_name)}"]`)?.focus();
+      });
+
+      li.append(btn);
+      listEl.append(li);
+    });
+  };
+
+  const renderAll = (animateDetail = false) => {
+    renderFilters();
+    const visible = getFiltered();
+    if (!visible.some((r) => r.tag_name === selectedTag) && visible[0]) {
+      selectedTag = visible[0].tag_name;
+    }
+    renderList();
+    const current = visible.find((r) => r.tag_name === selectedTag) || visible[0];
+    if (current) renderDetail(current, animateDetail);
+  };
+
+  const applyDeepLink = () => {
+    const params = new URLSearchParams(window.location.search);
+    const wanted = params.get("release") || (window.location.hash.startsWith("#release-") ? window.location.hash.slice("#release-".length) : "");
+    if (!wanted) return;
+    const match = releases.find(
+      (r) =>
+        r.tag_name.toLowerCase() === wanted.toLowerCase() ||
+        getShortVersionLabel(r).toLowerCase() === wanted.toLowerCase()
+    );
+    if (match) {
+      activeSeries = "all";
+      selectedTag = match.tag_name;
+    }
+  };
+
+  const syncFromGitHub = async (force = false) => {
+    if (!force) {
+      const cached = readCachedReleases();
+      if (cached && cached.length) {
+        const prevFirst = releases[0]?.tag_name;
+        releases = cached;
+        if (!releases.some((r) => r.tag_name === selectedTag) || (selectedTag === prevFirst && releases[0]?.tag_name !== prevFirst)) {
+          selectedTag = releases[0]?.tag_name || "";
+        }
+        applyDeepLink();
+        renderAll(false);
+        updateSyncStatus(`Live from GitHub · ${releases.length} releases`, true);
+        return;
+      }
+    }
+
+    if (refreshBtn) {
+      refreshBtn.disabled = true;
+      refreshBtn.textContent = "Checking...";
+    }
+    try {
+      const res = await fetch(RELEASES_API, {
+        headers: { Accept: "application/vnd.github+json" },
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = await res.json();
+      const parsed = normalizeReleases(json);
+      if (parsed.length) {
+        const prevFirst = releases[0]?.tag_name;
+        releases = parsed;
+        writeCachedReleases(parsed);
+        if (!releases.some((r) => r.tag_name === selectedTag) || (selectedTag === prevFirst && releases[0]?.tag_name !== prevFirst)) {
+          selectedTag = releases[0].tag_name;
+        }
+        applyDeepLink();
+        renderAll(false);
+        updateSyncStatus(`Live from GitHub · ${releases.length} releases`, true);
+      } else {
+        updateSyncStatus(`Cached snapshot · ${releases.length} releases`, false);
+      }
+    } catch {
+      updateSyncStatus(`Cached snapshot · ${releases.length} releases`, false);
+    } finally {
+      if (refreshBtn) {
+        refreshBtn.disabled = false;
+        refreshBtn.textContent = "Check GitHub";
+      }
+    }
+  };
+
+  if (refreshBtn) {
+    refreshBtn.addEventListener("click", () => syncFromGitHub(true));
+  }
+
+  applyDeepLink();
+  renderAll(false);
+  updateSyncStatus(`${releases.length} releases · ${getShortVersionLabel(releases[0])} latest`, false);
+  syncFromGitHub(false);
+}
+
+initReleases();
