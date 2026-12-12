@@ -1676,9 +1676,10 @@ async fn try_android_player_at(
         }
     }
 
-    // 3. Only on the final attempt (when progressive formats were absent and no auth configured),
-    // probe at most 1 top adaptive candidate with a bounded 6s cap so retries stay fast.
-    if allow_anon_adaptive && !has_auth && !had_prog_formats {
+    // 3. Probe top adaptive audio candidate immediately when progressive formats are absent
+    // (no auth configured) so adaptive-only tracks resolve on attempt 0 instead of burning 2 wasted retries.
+    let mut adaptive_probe_attempted = false;
+    if !has_auth && !had_prog_formats {
         if let Some(formats) = body
             .pointer("/streamingData/adaptiveFormats")
             .and_then(|v| v.as_array())
@@ -1703,6 +1704,7 @@ async fn try_android_player_at(
             let best_audio = audio_cands.into_iter().next();
 
             if let Some((bitrate, mime_type, url)) = best_audio {
+                adaptive_probe_attempted = true;
                 if let Some((final_url, warmed_head)) = probe_and_warm_open_range(
                     media_client,
                     &url,
@@ -1732,6 +1734,15 @@ async fn try_android_player_at(
         }
     }
 
+    let _ = allow_anon_adaptive;
+    // When YouTube returned valid adaptiveFormats whose tail probe failed (PO-token/session gate),
+    // retrying anonymous ANDROID returns the same gate; fail fast to save ~500-900ms startup latency.
+    if adaptive_probe_attempted {
+        return Err(AndroidPlayerErr::HardUnplayable(
+            "YouTube adaptive stream requires session/PO token".into(),
+        ));
+    }
+
     Err(AndroidPlayerErr::Retryable(
         "YouTube returned no open-range playable stream for this video ID".into(),
     ))
@@ -1751,7 +1762,7 @@ async fn try_custom_invidious(
     let url = format!("{clean_base}/api/v1/videos/{video_id}?local=true");
     let res = client
         .get(&url)
-        .timeout(Duration::from_secs(14))
+        .timeout(Duration::from_secs(8))
         .header("User-Agent", UA_WEB)
         .send()
         .await

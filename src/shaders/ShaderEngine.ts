@@ -1,9 +1,9 @@
 import vertSrc from "./glsl/quad.vert?raw";
 import { RgbTriple } from "../themes/themes";
 import { AudioAnalysisFrame } from "../audio/AudioEngine";
-import { SHADER_PRESETS } from "./presets";
+import { getAllShaderPresets, SHADER_PRESETS } from "./presets";
 
-export { SHADER_PRESETS } from "./presets";
+export { getAllShaderPresets, SHADER_PRESETS } from "./presets";
 export type { PerformanceMode, ShaderPreset } from "./presets";
 
 interface UniformMap {
@@ -260,9 +260,41 @@ export class ShaderEngine {
     return shader;
   }
 
+  syncPluginShaders(sources: Map<string, string>): void {
+    // Evict removed plugin shaders cleanly and seed new/updated plugin GLSL sources
+    for (const id of Array.from(this.sourceCache.keys())) {
+      if (!SHADER_PRESETS.some((p) => p.id === id) && !sources.has(id)) {
+        this.sourceCache.delete(id);
+        this.failedIds.delete(id);
+        const prog = this.programs.get(id);
+        if (prog && this.gl) {
+          this.gl.deleteProgram(prog.program);
+        }
+        this.programs.delete(id);
+        if (this.activeId === id) {
+          this.activeId = "liquid-glass";
+          this.dirty = true;
+        }
+      }
+    }
+    for (const [id, src] of sources) {
+      if (this.sourceCache.get(id) !== src) {
+        this.sourceCache.set(id, src);
+        this.failedIds.delete(id);
+        const old = this.programs.get(id);
+        if (old && this.gl) {
+          this.gl.deleteProgram(old.program);
+        }
+        this.programs.delete(id);
+        if (this.activeId === id) this.dirty = true;
+      }
+    }
+    if (this.dirty) this.onDirty?.();
+  }
+
   private ensureSourceLoaded(id: string): void {
     if (this.sourceCache.has(id) || this.loadingIds.has(id) || this.failedIds.has(id)) return;
-    const preset = SHADER_PRESETS.find((p) => p.id === id);
+    const preset = getAllShaderPresets().find((p) => p.id === id);
     if (!preset) {
       this.failedIds.add(id);
       return;
@@ -377,12 +409,13 @@ export class ShaderEngine {
   }
 
   private getActiveFillScale(): number {
-    const preset = SHADER_PRESETS.find((p) => p.id === this.activeId);
+    const preset = getAllShaderPresets().find((p) => p.id === this.activeId);
     return preset?.fillScale ?? 1.0;
   }
 
   setActiveShader(id: string): void {
-    const resolved = SHADER_PRESETS.some((p) => p.id === id) ? id : SHADER_PRESETS[0].id;
+    const all = getAllShaderPresets();
+    const resolved = all.some((p) => p.id === id) ? id : SHADER_PRESETS[0].id;
     const changed = this.activeId !== resolved;
     this.activeId = resolved;
     this.ensureSourceLoaded(resolved);

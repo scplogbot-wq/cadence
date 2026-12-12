@@ -4,10 +4,12 @@ pub mod chords;
 pub mod listenbrainz;
 pub mod lyrics;
 pub mod models;
+pub mod plugins;
 pub mod providers;
 pub mod statsfm;
 pub mod store;
 pub mod stream_proxy;
+pub mod win_loopback_fft;
 
 use reqwest::Client;
 use std::sync::{
@@ -32,12 +34,18 @@ static MEMORY_PRIORITY_LOWERED: AtomicBool = AtomicBool::new(false);
 use crate::account_sync::AccountManager;
 use crate::models::{
     AccountAuthResponse, AccountStatus, AudiusLibrary, ChordChartData, ImportedPlaylist,
-    LyricsData, PersistedState, PlaybackStream, ProcessMemoryEntry, ProviderHealth,
-    RuntimeMemoryStats, SoundCloudLibrary, StatsFmDashboard, SyncResult, Track, YouTubeHomeFeed,
+    LyricsData, PersistedState, PlaybackStream, ProcessMemoryEntry, ProviderHealth, ProviderKind,
+    ResolvedStream, RuntimeMemoryStats, SoundCloudLibrary, StatsFmDashboard, SyncResult, Track,
+    YouTubeHomeFeed,
+};
+use crate::plugins::{
+    InstalledPluginRecord, OfficialCatalogEntry, PluginHttpRequest, PluginHttpResponse,
+    PluginManager,
 };
 use crate::providers::{new_stream_cache, StreamCache};
 use crate::store::Store;
 use crate::stream_proxy::StreamProxyHandle;
+use crate::win_loopback_fft::WinLoopbackFftController;
 
 #[cfg(target_os = "windows")]
 const WEBVIEW_ARGS_LEAN_GPU: &str = r#"--enable-features=NetworkServiceInProcess --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,msEdgeSmartScreen,msEdgeShoppingAssistant,msEdgeCollections,msEdgeWorkspaces,msEdgeSidebarV2,msEdgeDiscover,msEdgeMiniMenu,InterestFeedContentSuggestions,PasswordManager,Translate,MediaRouter,OptimizationHints,AutofillServerCommunication,BackForwardCache,Prerender2,SpareRendererForSitePerProcess,OptimizationGuideModelDownloading,OptimizationGuideOnDeviceModel,AudioServiceOutOfProcess,MetricsReporting,WebRtcHideLocalIpsWithMdns,Spellcheck,CanvasOopRasterization --disable-breakpad --disable-crash-reporter --disable-site-isolation-trials --renderer-process-limit=1 --disable-gpu-shader-disk-cache --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-extensions --disable-speech-api --disable-notifications --disable-logging --no-pings --disable-default-apps --disable-spell-checking --disable-client-side-phishing-detection --disable-metrics --disable-metrics-reporting --disable-hang-monitor --disk-cache-size=4194304 --media-cache-size=67108864 --js-flags="--max-old-space-size=96 --max-semi-space-size=2 --optimize-for-size --memory-reducer""#;
@@ -52,6 +60,8 @@ pub struct AppRuntime {
     pub stream_client: Client,
     pub store: Store,
     pub accounts: AccountManager,
+    pub plugins: PluginManager,
+    pub loopback_fft: WinLoopbackFftController,
     pub cache: StreamCache,
     pub proxy: OnceCell<StreamProxyHandle>,
     pub is_paused: AtomicBool,
@@ -91,6 +101,7 @@ impl AppRuntime {
         let stream_client = stream_builder.build().expect("Stream HTTP client init");
         let store = Store::open();
         let accounts = AccountManager::open(store.dir().to_path_buf());
+        let plugins = PluginManager::open(store.dir().to_path_buf());
         if accounts.is_signed_in() {
             let guest_snapshot = store.get();
             store.set_active_in_memory(accounts.hydrate_initial_state(&guest_snapshot));
@@ -100,6 +111,8 @@ impl AppRuntime {
             stream_client,
             store,
             accounts,
+            plugins,
+            loopback_fft: WinLoopbackFftController::new(),
             cache: new_stream_cache(),
             proxy: OnceCell::new(),
             is_paused: AtomicBool::new(true),
@@ -107,9 +120,14 @@ impl AppRuntime {
     }
 
     async fn get_proxy(&self) -> Result<&StreamProxyHandle, String> {
-        self.proxy
+        let proxy = self
+            .proxy
             .get_or_try_init(|| StreamProxyHandle::start(self.stream_client.clone()))
-            .await
+            .await?;
+        proxy
+            .set_allowed_plugin_hosts(self.plugins.collect_allowed_stream_hosts())
+            .await;
+        Ok(proxy)
     }
 }
 
@@ -138,9 +156,10 @@ async fn save_persisted_state(
     }
     let rt = Arc::clone(&*runtime);
     if rt.accounts.is_signed_in() {
+        let seq = rt.store.next_save_seq();
         tokio::task::spawn_blocking(move || {
             rt.store.save_device_local_fields(&state)?;
-            let _ = rt.accounts.record_signed_in_save(&state)?;
+            let _ = rt.accounts.record_signed_in_save_with_seq(seq, &state)?;
             Ok::<(), String>(())
         })
         .await
@@ -278,8 +297,19 @@ async fn search_tracks(
     provider_filter: Option<String>,
     search_id: Option<u64>,
 ) -> Result<Vec<Track>, String> {
+    if provider_filter
+        .as_deref()
+        .map(|p| p.eq_ignore_ascii_case("local"))
+        .unwrap_or(false)
+    {
+        let rt = Arc::clone(&*runtime);
+        let q = query.clone();
+        return tokio::task::spawn_blocking(move || rt.plugins.scan_local_library(Some(&q)))
+            .await
+            .map_err(|e| format!("Local library scan failed: {e}"))?;
+    }
     let accounts = runtime.store.get_accounts();
-    providers::search_streaming(
+    let mut results = providers::search_streaming(
         &runtime.client,
         &query,
         provider_filter.as_deref(),
@@ -293,7 +323,26 @@ async fn search_tracks(
             }
         },
     )
-    .await
+    .await?;
+    // Merge matching Local Music Library plugin tracks when searching "all"
+    let include_local = provider_filter
+        .as_deref()
+        .map(|f| f.is_empty() || f.eq_ignore_ascii_case("all"))
+        .unwrap_or(true);
+    if include_local {
+        let rt = Arc::clone(&*runtime);
+        let q = query.clone();
+        if let Ok(Ok(local_hits)) =
+            tokio::task::spawn_blocking(move || rt.plugins.scan_local_library(Some(&q))).await
+        {
+            if !local_hits.is_empty() {
+                let mut merged = local_hits.into_iter().take(12).collect::<Vec<_>>();
+                merged.extend(results);
+                results = merged;
+            }
+        }
+    }
+    Ok(results)
 }
 
 #[tauri::command]
@@ -303,6 +352,27 @@ async fn resolve_track_stream(
     force_refresh: Option<bool>,
     preferred_provider: Option<String>,
 ) -> Result<PlaybackStream, String> {
+    if track.provider == ProviderKind::Local {
+        let rt = Arc::clone(&*runtime);
+        let src_id = track.source_id.clone();
+        let resolved = tokio::task::spawn_blocking(move || rt.plugins.resolve_local_track(&src_id))
+            .await
+            .map_err(|e| format!("Local track resolve failed: {e}"))??;
+        let proxy = runtime.get_proxy().await?;
+        let proxy_url = proxy.register_stream(resolved.clone()).await;
+        runtime.is_paused.store(false, Ordering::Relaxed);
+        return Ok(PlaybackStream {
+            proxy_url,
+            mime_type: resolved.mime_type,
+            bitrate: resolved.bitrate,
+            is_hls: false,
+            is_embed: false,
+            quality_label: resolved.quality_label,
+            resolved_provider: ProviderKind::Local,
+            title: track.title,
+            artist: track.artist,
+        });
+    }
     let gen = providers::next_play_generation();
     let accounts = runtime.store.get_accounts();
     let mut resolved = providers::resolve_track_stream_with_gen(
@@ -1129,7 +1199,228 @@ fn exit_app(app: &tauri::AppHandle) {
 }
 
 #[tauri::command]
-fn quit_app(app: tauri::AppHandle) {
+fn list_installed_plugins(runtime: State<'_, Arc<AppRuntime>>) -> Vec<InstalledPluginRecord> {
+    runtime.plugins.list_installed()
+}
+
+#[tauri::command]
+async fn get_official_plugin_catalog(
+    runtime: State<'_, Arc<AppRuntime>>,
+) -> Result<Vec<OfficialCatalogEntry>, String> {
+    Ok(runtime.plugins.get_official_catalog(&runtime.client).await)
+}
+
+#[tauri::command]
+fn get_plugin_catalog_url(runtime: State<'_, Arc<AppRuntime>>) -> String {
+    runtime.plugins.get_catalog_url()
+}
+
+#[tauri::command]
+fn set_plugin_catalog_url(
+    runtime: State<'_, Arc<AppRuntime>>,
+    url: String,
+) -> Result<String, String> {
+    runtime.plugins.set_catalog_url(&url)
+}
+
+#[tauri::command]
+async fn install_official_plugin(
+    runtime: State<'_, Arc<AppRuntime>>,
+    plugin_id: String,
+    approved_permissions: Vec<String>,
+) -> Result<InstalledPluginRecord, String> {
+    let rec = runtime
+        .plugins
+        .install_official(&runtime.client, &plugin_id, approved_permissions)
+        .await?;
+    if let Some(proxy) = runtime.proxy.get() {
+        proxy
+            .set_allowed_plugin_hosts(runtime.plugins.collect_allowed_stream_hosts())
+            .await;
+    }
+    Ok(rec)
+}
+
+#[tauri::command]
+async fn install_plugin_package_b64(
+    runtime: State<'_, Arc<AppRuntime>>,
+    data_b64: String,
+    approved_permissions: Vec<String>,
+) -> Result<InstalledPluginRecord, String> {
+    let bytes = crate::account_crypto::b64url_decode(&data_b64)?;
+    let rt = Arc::clone(&*runtime);
+    let rec = tokio::task::spawn_blocking(move || {
+        rt.plugins
+            .install_package_bytes(&bytes, "local-package", approved_permissions)
+    })
+    .await
+    .map_err(|e| format!("Plugin install task failed: {e}"))??;
+    if let Some(proxy) = runtime.proxy.get() {
+        proxy
+            .set_allowed_plugin_hosts(runtime.plugins.collect_allowed_stream_hosts())
+            .await;
+    }
+    Ok(rec)
+}
+
+#[tauri::command]
+async fn install_plugin_from_folder(
+    runtime: State<'_, Arc<AppRuntime>>,
+    folder_path: String,
+    approved_permissions: Vec<String>,
+) -> Result<InstalledPluginRecord, String> {
+    let rt = Arc::clone(&*runtime);
+    let rec = tokio::task::spawn_blocking(move || {
+        rt.plugins
+            .install_from_local_folder(&folder_path, approved_permissions)
+    })
+    .await
+    .map_err(|e| format!("Plugin folder load failed: {e}"))??;
+    if let Some(proxy) = runtime.proxy.get() {
+        proxy
+            .set_allowed_plugin_hosts(runtime.plugins.collect_allowed_stream_hosts())
+            .await;
+    }
+    Ok(rec)
+}
+
+#[tauri::command]
+async fn uninstall_plugin(
+    runtime: State<'_, Arc<AppRuntime>>,
+    plugin_id: String,
+) -> Result<(), String> {
+    runtime.plugins.uninstall(&plugin_id)?;
+    if let Some(proxy) = runtime.proxy.get() {
+        proxy
+            .set_allowed_plugin_hosts(runtime.plugins.collect_allowed_stream_hosts())
+            .await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_plugin_enabled(
+    runtime: State<'_, Arc<AppRuntime>>,
+    plugin_id: String,
+    enabled: bool,
+) -> Result<(), String> {
+    runtime.plugins.set_enabled(&plugin_id, enabled)?;
+    if let Some(proxy) = runtime.proxy.get() {
+        proxy
+            .set_allowed_plugin_hosts(runtime.plugins.collect_allowed_stream_hosts())
+            .await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn update_plugin_settings(
+    runtime: State<'_, Arc<AppRuntime>>,
+    plugin_id: String,
+    settings: std::collections::HashMap<String, serde_json::Value>,
+) -> Result<(), String> {
+    runtime.plugins.update_settings(&plugin_id, settings)?;
+    if let Some(proxy) = runtime.proxy.get() {
+        proxy
+            .set_allowed_plugin_hosts(runtime.plugins.collect_allowed_stream_hosts())
+            .await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn plugin_http_fetch(
+    runtime: State<'_, Arc<AppRuntime>>,
+    plugin_id: String,
+    request: PluginHttpRequest,
+) -> Result<PluginHttpResponse, String> {
+    runtime
+        .plugins
+        .http_fetch(&runtime.client, &plugin_id, request)
+        .await
+}
+
+#[tauri::command]
+async fn scan_local_library_tracks(
+    runtime: State<'_, Arc<AppRuntime>>,
+    query: Option<String>,
+) -> Result<Vec<Track>, String> {
+    let rt = Arc::clone(&*runtime);
+    tokio::task::spawn_blocking(move || rt.plugins.scan_local_library(query.as_deref()))
+        .await
+        .map_err(|e| format!("Local library scan failed: {e}"))?
+}
+
+#[tauri::command]
+async fn register_plugin_stream(
+    runtime: State<'_, Arc<AppRuntime>>,
+    plugin_id: String,
+    url: String,
+    mime_type: Option<String>,
+    bitrate: Option<u32>,
+    quality_label: Option<String>,
+    title: String,
+    artist: String,
+) -> Result<PlaybackStream, String> {
+    plugins::validate_plugin_id(&plugin_id)?;
+    let installed = runtime.plugins.list_installed();
+    let rec = installed
+        .into_iter()
+        .find(|p| p.manifest.id == plugin_id && p.enabled)
+        .ok_or_else(|| format!("Plugin '{plugin_id}' is not installed or enabled."))?;
+    if !rec.approved_permissions.iter().any(|p| p == "provider:stream") {
+        return Err(format!("Plugin '{plugin_id}' lacks 'provider:stream' permission."));
+    }
+    let parsed = url::Url::parse(url.trim()).map_err(|_| "Invalid plugin stream URL.".to_string())?;
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let allow_local = rec.approved_permissions.iter().any(|p| p == "network:local");
+    if stream_proxy::is_private_or_local_host(&host) && !allow_local {
+        return Err("Plugin stream blocked from private/local host without network:local approval.".into());
+    }
+    let proxy = runtime.get_proxy().await?;
+    let mime = mime_type.unwrap_or_else(|| "audio/mpeg".into());
+    let q_label = quality_label.unwrap_or_else(|| format!("{} · Direct", rec.manifest.name));
+    let resolved = ResolvedStream {
+        url: parsed.to_string(),
+        mime_type: mime.clone(),
+        bitrate: bitrate.unwrap_or(192_000),
+        is_hls: mime.contains("mpegurl") || parsed.path().ends_with(".m3u8"),
+        quality_label: q_label.clone(),
+        user_agent: format!("Cadence-Plugin/{}", rec.manifest.version),
+        referer: None,
+        auth_header: None,
+        provider: ProviderKind::Plugin,
+        cached_at_epoch: 0,
+        warmed_head: None,
+    };
+    let is_hls = resolved.is_hls;
+    let proxy_url = proxy.register_stream(resolved).await;
+    runtime.is_paused.store(false, Ordering::Relaxed);
+    Ok(PlaybackStream {
+        proxy_url,
+        mime_type: mime,
+        bitrate: bitrate.unwrap_or(192_000),
+        is_hls,
+        is_embed: false,
+        quality_label: q_label,
+        resolved_provider: ProviderKind::Plugin,
+        title,
+        artist,
+    })
+}
+
+#[tauri::command]
+fn set_embed_fft_active(
+    app: tauri::AppHandle,
+    runtime: State<'_, Arc<AppRuntime>>,
+    active: bool,
+) {
+    runtime.loopback_fft.set_active(active, app);
+}
+
+#[tauri::command]
+fn quit_app(app: tauri::AppHandle, runtime: State<'_, Arc<AppRuntime>>) {
+    runtime.loopback_fft.set_active(false, app.clone());
     exit_app(&app);
 }
 
@@ -1452,6 +1743,20 @@ pub fn run() {
             prefetch_track_stream,
             get_memory_stats,
             trim_runtime_memory,
+            list_installed_plugins,
+            get_official_plugin_catalog,
+            get_plugin_catalog_url,
+            set_plugin_catalog_url,
+            install_official_plugin,
+            install_plugin_package_b64,
+            install_plugin_from_folder,
+            uninstall_plugin,
+            set_plugin_enabled,
+            update_plugin_settings,
+            plugin_http_fetch,
+            scan_local_library_tracks,
+            register_plugin_stream,
+            set_embed_fft_active,
             quit_app,
         ])
         .run(tauri::generate_context!())
@@ -4085,5 +4390,235 @@ mod tests {
                 .map(|t| format!("{} — {} ({:?})", t.title, t.artist, t.provider))
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_v130_plugins_local_proxy_sync_and_fft() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "cadence-v130-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_root);
+
+        // 1. Official plugin catalog, manifest validation, and zip-slip protection
+        let pm = plugins::PluginManager::open(tmp_root.clone());
+        let client = Client::new();
+        let catalog = pm.get_official_catalog(&client).await;
+        assert_eq!(catalog.len(), 4, "All 4 bundled official plugins must appear");
+
+        // Install official EQ pack & Shader Atelier
+        let eq_rec = pm
+            .install_official(&client, "cadence.audiophile-eq-pack", vec!["eq-presets".into()])
+            .await
+            .expect("install official EQ pack");
+        assert_eq!(eq_rec.manifest.contributions.eq_presets.len(), 8);
+        assert!(eq_rec.enabled);
+
+        let shader_rec = pm
+            .install_official(
+                &client,
+                "cadence.shader-atelier",
+                vec!["themes".into(), "shaders".into()],
+            )
+            .await
+            .expect("install official Shader Atelier");
+        assert_eq!(shader_rec.manifest.contributions.shaders.len(), 2);
+        assert_eq!(shader_rec.manifest.contributions.themes.len(), 2);
+
+        // Manifest validation rejects bad IDs, path traversal entries, and unknown permissions
+        let bad_id = plugins::PluginManifest {
+            schema_version: 1,
+            id: "../bad".into(),
+            name: "Bad".into(),
+            version: "1.0.0".into(),
+            ..Default::default()
+        };
+        assert!(plugins::validate_manifest(&bad_id).is_err());
+
+        let bad_perm = plugins::PluginManifest {
+            schema_version: 1,
+            id: "test.badperm".into(),
+            name: "BadPerm".into(),
+            version: "1.0.0".into(),
+            permissions: vec!["shell:exec".into()],
+            ..Default::default()
+        };
+        assert!(plugins::validate_manifest(&bad_perm).is_err());
+
+        // Minimal stored-ZIP builder to verify zip-slip rejection AND valid zip extraction
+        fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut cd = Vec::new();
+            for (name, data) in entries {
+                let lfh_off = out.len() as u32;
+                let nb = name.as_bytes();
+                // Local file header
+                out.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
+                out.extend_from_slice(&20u16.to_le_bytes()); // version
+                out.extend_from_slice(&0u16.to_le_bytes()); // flags
+                out.extend_from_slice(&0u16.to_le_bytes()); // store
+                out.extend_from_slice(&0u16.to_le_bytes()); // time
+                out.extend_from_slice(&0u16.to_le_bytes()); // date
+                out.extend_from_slice(&0u32.to_le_bytes()); // crc
+                out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(nb);
+                out.extend_from_slice(data);
+                // Central directory entry
+                cd.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+                cd.extend_from_slice(&20u16.to_le_bytes());
+                cd.extend_from_slice(&20u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u32.to_le_bytes());
+                cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                cd.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u32.to_le_bytes());
+                cd.extend_from_slice(&lfh_off.to_le_bytes());
+                cd.extend_from_slice(nb);
+            }
+            let cd_off = out.len() as u32;
+            let cd_size = cd.len() as u32;
+            out.extend_from_slice(&cd);
+            // EOCD
+            out.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            out.extend_from_slice(&cd_size.to_le_bytes());
+            out.extend_from_slice(&cd_off.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out
+        }
+
+        let evil_zip = build_stored_zip(&[("../escape.txt", b"nope")]);
+        assert!(
+            plugins::extract_zip_package(&evil_zip, &tmp_root.join("evil")).is_err(),
+            "Zip-slip traversal entry must be rejected"
+        );
+
+        let good_manifest = serde_json::json!({
+            "schemaVersion": 1,
+            "id": "community.warm-preset",
+            "name": "Warm Preset",
+            "version": "1.0.0",
+            "author": "Tester",
+            "description": "Test zip package",
+            "permissions": ["eq-presets"],
+            "contributions": {
+                "eqPresets": [{ "name": "Test Warm", "bands": [2,1,0,0,0,0,0,0,1,2] }]
+            }
+        })
+        .to_string();
+        let good_zip = build_stored_zip(&[("cadence-plugin.json", good_manifest.as_bytes())]);
+        let zip_rec = pm
+            .install_package_bytes(&good_zip, "local-package", vec!["eq-presets".into()])
+            .expect("valid .cadence-plugin zip must install");
+        assert_eq!(zip_rec.manifest.id, "community.warm-preset");
+
+        // 2. Plugin HTTP SSRF check: plugin without network:local cannot hit 127.0.0.1
+        let ssrf_err = pm
+            .http_fetch(
+                &client,
+                "community.warm-preset",
+                plugins::PluginHttpRequest {
+                    url: "http://127.0.0.1:8080/secret".into(),
+                    method: Some("GET".into()),
+                    headers: None,
+                    body: None,
+                },
+            )
+            .await;
+        assert!(ssrf_err.is_err(), "Plugin lacking network permission must be denied");
+
+        // 3. Local Music Library plugin scan + stream_proxy local-file 206 Range seeking
+        let music_dir = tmp_root.join("music");
+        std::fs::create_dir_all(&music_dir).unwrap();
+        let sample_audio: Vec<u8> = (0u8..=255u8).cycle().take(2048).collect();
+        std::fs::write(music_dir.join("01 - Neon Milkbox - In My Wishings.mp3"), &sample_audio)
+            .unwrap();
+
+        pm.install_official(
+            &client,
+            "cadence.local-library",
+            vec![
+                "provider:search".into(),
+                "provider:stream".into(),
+                "local-folders".into(),
+                "commands".into(),
+            ],
+        )
+        .await
+        .expect("install local-library");
+        let mut local_settings = std::collections::HashMap::new();
+        local_settings.insert(
+            "folderPath".into(),
+            serde_json::json!(music_dir.to_string_lossy().to_string()),
+        );
+        local_settings.insert("recursive".into(), serde_json::json!(true));
+        pm.update_settings("cadence.local-library", local_settings)
+            .unwrap();
+
+        let local_tracks = pm.scan_local_library(Some("wishings")).unwrap();
+        assert_eq!(local_tracks.len(), 1);
+        assert_eq!(local_tracks[0].title, "In My Wishings");
+        assert_eq!(local_tracks[0].artist, "Neon Milkbox");
+
+        let local_stream = pm.resolve_local_track(&local_tracks[0].source_id).unwrap();
+        let proxy = StreamProxyHandle::start(client.clone()).await.unwrap();
+        let proxy_url = proxy.register_stream(local_stream).await;
+        let range_resp = client
+            .get(&proxy_url)
+            .header(reqwest::header::RANGE, "bytes=100-199")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(range_resp.status().as_u16(), 206);
+        assert_eq!(
+            range_resp.headers().get("content-range").and_then(|v| v.to_str().ok()),
+            Some("bytes 100-199/2048")
+        );
+        assert_eq!(range_resp.bytes().await.unwrap().as_ref(), &sample_audio[100..200]);
+
+        // 4. EqConfig preamp/auto_headroom + plugins CRDT sync merge
+        let mut s_local = PersistedState::default();
+        s_local.eq.preamp_db = -3.0;
+        s_local.eq.auto_headroom = true;
+        s_local.plugins = pm.export_sync_entries();
+        let p_local = account_sync::PortableProfileV1::from_persisted(&s_local, 2000);
+        let p_remote = account_sync::PortableProfileV1::from_persisted(&PersistedState::default(), 1000);
+        let merged = account_sync::merge_portable_profiles(&p_local, &p_remote, 2500);
+        assert_eq!(merged.eq.preamp_db, -3.0);
+        assert!(merged.plugins.iter().any(|p| p.id == "cadence.audiophile-eq-pack"));
+
+        // 5. Windows WASAPI 128-pt radix-2 FFT math produces distinct peak for a pure sine wave
+        let mut ring = [0.0f32; 128];
+        for i in 0..128 {
+            ring[i] = (2.0 * std::f32::consts::PI * 8.0 * (i as f32) / 128.0).sin() * 0.8;
+        }
+        let mut smoothed = [0.0f32; 64];
+        let bins = win_loopback_fft::compute_64_bins(&ring, 0, &mut smoothed);
+        assert!(
+            bins[8] > bins[2] && bins[8] > bins[30],
+            "FFT bin 8 ({}) must dominate non-signal bins ({}, {})",
+            bins[8],
+            bins[2],
+            bins[30]
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
     }
 }

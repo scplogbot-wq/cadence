@@ -129,3 +129,13 @@ export const SHADER_PRESETS: ShaderPreset[] = [
     loadSource: () => import("./glsl/event-horizon.frag?raw").then((m) => m.default),
   },
 ];
+
+let pluginShaderPresets: ShaderPreset[] = [];
+
+export function setPluginShaderPresets(presets: ShaderPreset[]): void {
+  pluginShaderPresets = presets;
+}
+
+export function getAllShaderPresets(): ShaderPreset[] {
+  return [...SHADER_PRESETS, ...pluginShaderPresets];
+}

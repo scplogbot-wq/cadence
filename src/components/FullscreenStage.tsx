@@ -668,6 +668,33 @@ export const FullscreenStage = memo(function FullscreenStage({
     }
 
     let lastArtScale = "";
+    // Cache 2D context & CSS dimensions via ResizeObserver so the 60fps loop performs zero layout reads
+    let cachedVizCtx: CanvasRenderingContext2D | null = null;
+    let cachedVizW = 260;
+    let cachedVizH = 20;
+    let vizRo: ResizeObserver | null = null;
+    const syncVizMetrics = () => {
+      const canvas = vizCanvasRef.current;
+      if (!canvas) return;
+      if (!cachedVizCtx) cachedVizCtx = canvas.getContext("2d");
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      cachedVizW = Math.max(120, Math.round(canvas.clientWidth || 260));
+      cachedVizH = Math.max(16, Math.round(canvas.clientHeight || 20));
+      const targetW = Math.round(cachedVizW * dpr);
+      const targetH = Math.round(cachedVizH * dpr);
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+      }
+      cachedVizCtx?.setTransform(dpr, 0, 0, dpr, 0, 0);
+    };
+    if (showHairlineViz && !zenMode && vizCanvasRef.current) {
+      syncVizMetrics();
+      if (typeof ResizeObserver !== "undefined") {
+        vizRo = new ResizeObserver(syncVizMetrics);
+        vizRo.observe(vizCanvasRef.current);
+      }
+    }
 
     registerVisualTick((frame) => {
       const t = audio.getCurrentTime();
@@ -700,42 +727,32 @@ export const FullscreenStage = memo(function FullscreenStage({
         }
       }
 
-      if (showHairlineViz && !zenMode && vizCanvasRef.current) {
-        const canvas = vizCanvasRef.current;
-        const ctx = canvas.getContext("2d");
-        if (ctx) {
-          const dpr = Math.min(window.devicePixelRatio || 1, 2);
-          const w = Math.max(120, Math.round(canvas.clientWidth || 260));
-          const h = Math.max(16, Math.round(canvas.clientHeight || 20));
-          const targetW = Math.round(w * dpr);
-          const targetH = Math.round(h * dpr);
-          if (canvas.width !== targetW || canvas.height !== targetH) {
-            canvas.width = targetW;
-            canvas.height = targetH;
-          }
-          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-          ctx.clearRect(0, 0, w, h);
-          const bars = 28;
-          const gap = 3;
-          const barW = (w - gap * (bars - 1)) / bars;
-          ctx.fillStyle = hairlineInkRef.current;
-          for (let i = 0; i < bars; i++) {
-            const bin = Math.min(63, Math.floor((i / bars) * 40));
-            const mag = frame.fft[bin] / 255;
-            const bh = Math.max(2, mag * h);
-            ctx.globalAlpha = 0.24 + mag * 0.62;
-            const x = i * (barW + gap);
-            const y = (h - bh) * 0.5;
-            ctx.beginPath();
-            ctx.roundRect(x, y, barW, bh, 2);
-            ctx.fill();
-          }
-          ctx.globalAlpha = 1;
+      if (showHairlineViz && !zenMode && cachedVizCtx) {
+        const ctx = cachedVizCtx;
+        const w = cachedVizW;
+        const h = cachedVizH;
+        ctx.clearRect(0, 0, w, h);
+        const bars = 28;
+        const gap = 3;
+        const barW = (w - gap * (bars - 1)) / bars;
+        ctx.fillStyle = hairlineInkRef.current;
+        for (let i = 0; i < bars; i++) {
+          const bin = Math.min(63, Math.floor((i / bars) * 40));
+          const mag = frame.fft[bin] / 255;
+          const bh = Math.max(2, mag * h);
+          ctx.globalAlpha = 0.24 + mag * 0.62;
+          const x = i * (barW + gap);
+          const y = (h - bh) * 0.5;
+          ctx.beginPath();
+          ctx.roundRect(x, y, barW, bh, 2);
+          ctx.fill();
         }
+        ctx.globalAlpha = 1;
       }
     });
 
     return () => {
+      vizRo?.disconnect();
       registerVisualTick(null);
     };
   }, [audio, rendered, playing, showHairlineViz, zenMode, registerVisualTick, paintStageProgress, paintActiveWords]);

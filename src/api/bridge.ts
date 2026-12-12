@@ -11,7 +11,9 @@ export type ProviderKind =
   | "archive"
   | "spotify"
   | "statsfm"
-  | "listenbrainz";
+  | "listenbrainz"
+  | "local"
+  | "plugin";
 
 export interface Track {
   id: string;
@@ -407,6 +409,15 @@ export interface EqConfig {
   playbackRate: number;
   preservesPitch: boolean;
   crossfadeSec: number;
+  preampDb?: number;
+  autoHeadroom?: boolean;
+}
+
+export interface PluginStateEntry {
+  id: string;
+  enabled: boolean;
+  approvedPermissions: string[];
+  settings: Record<string, unknown>;
 }
 
 export interface PersistedState {
@@ -425,6 +436,7 @@ export interface PersistedState {
   favorites: Track[];
   playlists: Playlist[];
   recentSearches: string[];
+  plugins?: PluginStateEntry[];
 }
 
 export const DEFAULT_PERSISTED_STATE: PersistedState = {
@@ -447,6 +459,8 @@ export const DEFAULT_PERSISTED_STATE: PersistedState = {
     playbackRate: 1.0,
     preservesPitch: true,
     crossfadeSec: 0,
+    preampDb: 0,
+    autoHeadroom: true,
   },
   lyricsChords: DEFAULT_LYRICS_CHORDS,
   volume: 0.85,
@@ -459,6 +473,7 @@ export const DEFAULT_PERSISTED_STATE: PersistedState = {
   favorites: [],
   playlists: [],
   recentSearches: [],
+  plugins: [],
 };
 
 export function isTauriRuntime(): boolean {

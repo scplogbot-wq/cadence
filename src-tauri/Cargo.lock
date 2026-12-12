@@ -357,7 +357,7 @@ dependencies = [
 
 [[package]]
 name = "cadence"
-version = "1.2.4"
+version = "1.3.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -367,6 +367,7 @@ dependencies = [
  "des",
  "dirs 6.0.0",
  "ecb",
+ "flate2",
  "futures-core",
  "hkdf",
  "rand_core",

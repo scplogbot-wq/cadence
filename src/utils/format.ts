@@ -65,6 +65,10 @@ export function providerLabel(provider: ProviderKind | string): string {
       return "stats.fm";
     case "listenbrainz":
       return "ListenBrainz";
+    case "local":
+      return "Local";
+    case "plugin":
+      return "Plugin";
     default:
       return provider;
   }

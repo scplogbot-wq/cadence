@@ -223,6 +223,7 @@ pub struct ProxyState {
     pub client: reqwest::Client,
     pub registry: Arc<RwLock<StreamRegistry>>,
     pub hls_hosts: Arc<RwLock<HlsHostCache>>,
+    pub allowed_plugin_hosts: Arc<RwLock<HashSet<String>>>,
     pub warmed_head: Arc<RwLock<Option<WarmedHead>>>,
     pub artwork_cache: Arc<RwLock<ArtworkCache>>,
     pub base_url: Arc<str>,
@@ -260,7 +261,9 @@ fn cors_headers() -> HeaderMap {
     );
     headers.insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static("Content-Length, Content-Range, Accept-Ranges, Content-Type"),
+        HeaderValue::from_static(
+            "Content-Length, Content-Range, Accept-Ranges, Content-Type, X-Cadence-Upstream-Status",
+        ),
     );
     headers.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("86400"));
     headers.insert(
@@ -310,6 +313,7 @@ impl StreamProxyHandle {
                 order: VecDeque::with_capacity(MAX_PROXY_STREAMS),
             })),
             hls_hosts: Arc::new(RwLock::new(HlsHostCache::new())),
+            allowed_plugin_hosts: Arc::new(RwLock::new(HashSet::new())),
             warmed_head: Arc::new(RwLock::new(None)),
             artwork_cache: Arc::new(RwLock::new(ArtworkCache::new())),
             base_url: Arc::from(base_url.as_str()),
@@ -347,6 +351,11 @@ impl StreamProxyHandle {
         });
 
         Ok(Self { base_url, state })
+    }
+
+    pub async fn set_allowed_plugin_hosts(&self, hosts: HashSet<String>) {
+        let mut guard = self.state.allowed_plugin_hosts.write().await;
+        *guard = hosts;
     }
 
     pub async fn register_stream(&self, mut stream: ResolvedStream) -> String {
@@ -550,6 +559,126 @@ fn parse_head_range_request(range_hdr: Option<&str>) -> Option<Option<usize>> {
     Some(Some(end))
 }
 
+async fn serve_local_file(
+    local_path: &str,
+    mime_type: &str,
+    method: Method,
+    range_hdr: Option<&str>,
+) -> axum::response::Response {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let path = std::path::PathBuf::from(local_path);
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return cors_error(StatusCode::NOT_FOUND, "Local audio file not found");
+    };
+    if !meta.is_file() {
+        return cors_error(StatusCode::FORBIDDEN, "Not a regular audio file");
+    }
+    let total = meta.len();
+    if total == 0 {
+        return cors_error(StatusCode::NO_CONTENT, "Empty audio file");
+    }
+
+    let (start, end_incl, is_partial) = if let Some(raw_range) = range_hdr {
+        if let Some(rest) = raw_range.trim().strip_prefix("bytes=") {
+            let first = rest.split(',').next().unwrap_or("").trim();
+            if let Some((a, b)) = first.split_once('-') {
+                let a = a.trim();
+                let b = b.trim();
+                if a.is_empty() {
+                    let suffix = b.parse::<u64>().unwrap_or(0);
+                    if suffix == 0 {
+                        return cors_error(StatusCode::RANGE_NOT_SATISFIABLE, "Invalid suffix range");
+                    }
+                    let s = total.saturating_sub(suffix);
+                    (s, total - 1, true)
+                } else {
+                    let Ok(s) = a.parse::<u64>() else {
+                        return cors_error(StatusCode::RANGE_NOT_SATISFIABLE, "Invalid range start");
+                    };
+                    if s >= total {
+                        return cors_error(StatusCode::RANGE_NOT_SATISFIABLE, "Range out of bounds");
+                    }
+                    let e = if b.is_empty() {
+                        total - 1
+                    } else {
+                        b.parse::<u64>().unwrap_or(total - 1).min(total - 1)
+                    };
+                    if e < s {
+                        return cors_error(StatusCode::RANGE_NOT_SATISFIABLE, "Invalid range end");
+                    }
+                    (s, e, true)
+                }
+            } else {
+                (0, total - 1, false)
+            }
+        } else {
+            (0, total - 1, false)
+        }
+    } else {
+        (0, total - 1, false)
+    };
+
+    let content_len = end_incl - start + 1;
+    let mut out_headers = cors_headers();
+    if let Ok(hv) = HeaderValue::from_str(mime_type) {
+        out_headers.insert(header::CONTENT_TYPE, hv);
+    }
+    if let Ok(hv) = HeaderValue::from_str(&content_len.to_string()) {
+        out_headers.insert(header::CONTENT_LENGTH, hv);
+    }
+    if is_partial {
+        if let Ok(hv) = HeaderValue::from_str(&format!("bytes {start}-{end_incl}/{total}")) {
+            out_headers.insert(header::CONTENT_RANGE, hv);
+        }
+    }
+    out_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    out_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+
+    let status = if is_partial {
+        StatusCode::PARTIAL_CONTENT
+    } else {
+        StatusCode::OK
+    };
+    if method == Method::HEAD {
+        return (status, out_headers, Body::empty()).into_response();
+    }
+
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+    tokio::task::spawn_blocking(move || {
+        let Ok(mut file) = std::fs::File::open(&path) else {
+            let _ = tx.blocking_send(Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "Failed opening local audio file",
+            )));
+            return;
+        };
+        if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+            return;
+        }
+        let mut remaining = content_len;
+        let mut buf = vec![0u8; 64 * 1024];
+        while remaining > 0 {
+            let to_read = (remaining as usize).min(buf.len());
+            match file.read(&mut buf[..to_read]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    remaining = remaining.saturating_sub(n as u64);
+                    if tx.blocking_send(Ok(Bytes::copy_from_slice(&buf[..n]))).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.blocking_send(Err(e));
+                    break;
+                }
+            }
+        }
+    });
+
+    (status, out_headers, Body::from_stream(ChannelStream(rx))).into_response()
+}
+
 async fn serve_stream(
     method: Method,
     State(state): State<ProxyState>,
@@ -559,14 +688,30 @@ async fn serve_stream(
     let Some(spec) = state.registry.read().await.map.get(&token).cloned() else {
         return cors_error(StatusCode::NOT_FOUND, "Unknown stream token");
     };
-    if !state.allow_loopback_upstream && validate_public_http_url(&spec.url).is_err() {
-        return cors_error(StatusCode::FORBIDDEN, "Disallowed stream host");
-    }
-
     let range_hdr = headers
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
         .map(str::trim);
+
+    if let Some(local_path) = spec.url.strip_prefix("local-file:") {
+        return serve_local_file(local_path, &spec.mime_type, method, range_hdr).await;
+    }
+
+    let url_allowed = if state.allow_loopback_upstream {
+        true
+    } else if validate_public_http_url(&spec.url).is_ok() {
+        true
+    } else if let Ok(parsed) = Url::parse(&spec.url) {
+        let h = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+        (parsed.scheme() == "http" || parsed.scheme() == "https")
+            && !h.is_empty()
+            && state.allowed_plugin_hosts.read().await.contains(&h)
+    } else {
+        false
+    };
+    if !url_allowed {
+        return cors_error(StatusCode::FORBIDDEN, "Disallowed stream host");
+    }
 
     // Fast path: serve pre-warmed initial bytes directly from RAM on open `bytes=0-`,
     // bounded head `bytes=0-N` (where N < warmed len), or full un-ranged small response.
@@ -665,15 +810,28 @@ async fn serve_stream(
         }
         Err(msg) => return cors_error(StatusCode::BAD_GATEWAY, msg),
     };
-    if !state.allow_loopback_upstream
-        && validate_public_http_url(upstream.url().as_str()).is_err()
-    {
+    let upstream_redirect_allowed = if state.allow_loopback_upstream {
+        true
+    } else if validate_public_http_url(upstream.url().as_str()).is_ok() {
+        true
+    } else {
+        let h = upstream.url().host_str().unwrap_or("").to_ascii_lowercase();
+        !h.is_empty() && state.allowed_plugin_hosts.read().await.contains(&h)
+    };
+    if !upstream_redirect_allowed {
         return cors_error(StatusCode::FORBIDDEN, "Disallowed stream redirect host");
     }
 
     let raw_status = upstream.status().as_u16();
     if raw_status == 403 || raw_status == 404 || raw_status == 410 {
-        return cors_error(StatusCode::BAD_GATEWAY, "Upstream stream expired");
+        let mut hdrs = cors_headers();
+        if let Ok(hv) = HeaderValue::from_str(&raw_status.to_string()) {
+            hdrs.insert(
+                header::HeaderName::from_static("x-cadence-upstream-status"),
+                hv,
+            );
+        }
+        return (StatusCode::BAD_GATEWAY, hdrs, "Upstream stream expired").into_response();
     }
 
     let status = StatusCode::from_u16(raw_status).unwrap_or(StatusCode::OK);
@@ -1353,6 +1511,7 @@ async fn serve_yt_embed(Path(video_id): Path<String>) -> impl IntoResponse {
             emit("ended", {{ currentTime: cur, duration: dur }});
           }} else {{
             if (st === 1) startTick();
+            else if (st === 2) stopTick();
             emit("state", {{ state: st, playing: st === 1, buffering: st === 3, currentTime: cur, duration: dur }});
           }}
         }},

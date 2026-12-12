@@ -6,6 +6,7 @@ import {
   ListMusic,
   ListOrdered,
   Palette,
+  Puzzle,
   Settings,
   ShieldCheck,
   Sliders,
@@ -22,6 +23,7 @@ export type NavSection =
   | "queue"
   | "equalizer"
   | "themes"
+  | "plugins"
   | "settings";
 
 interface SidebarRailProps {
@@ -30,6 +32,7 @@ interface SidebarRailProps {
   queueCount: number;
   favoritesCount: number;
   linkedAccountsCount: number;
+  pluginsCount?: number;
   statsfmProfile: StatsFmProfile | null;
   statsfmCurrent: Track | null;
   linkedHandle: string;
@@ -45,6 +48,7 @@ export const SidebarRail = memo(function SidebarRail({
   queueCount,
   favoritesCount,
   linkedAccountsCount,
+  pluginsCount = 0,
   statsfmProfile,
   statsfmCurrent,
   linkedHandle,
@@ -63,6 +67,7 @@ export const SidebarRail = memo(function SidebarRail({
     { id: "queue", label: "Up Next & Lyrics", icon: ListOrdered, badge: queueCount || undefined },
     { id: "equalizer", label: "Equalizer", icon: Sliders },
     { id: "themes", label: "Themes & Shaders", icon: Palette },
+    { id: "plugins", label: "Plugins", icon: Puzzle, badge: pluginsCount || undefined },
     { id: "settings", label: "Settings", icon: Settings },
   ];
 

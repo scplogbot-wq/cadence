@@ -15,9 +15,11 @@ pub enum ProviderKind {
     Spotify,
     StatsFm,
     ListenBrainz,
+    Local,
+    Plugin,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Track {
     pub id: String,
@@ -176,7 +178,7 @@ pub struct ChordChartData {
     pub versions: Vec<ChordChartVersion>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct LyricsChordConfig {
     pub enabled: bool,
@@ -304,7 +306,7 @@ pub struct StatsFmDashboard {
     pub warnings: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Playlist {
     pub id: String,
@@ -319,7 +321,7 @@ pub struct Playlist {
     pub tracks: Vec<Track>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct LinkedAccounts {
     pub soundcloud_handle: String,
@@ -364,7 +366,7 @@ impl Default for LinkedAccounts {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ShaderConfig {
     pub id: String,
@@ -388,7 +390,7 @@ impl Default for ShaderConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct EqConfig {
     pub preset: String,
@@ -399,6 +401,8 @@ pub struct EqConfig {
     pub playback_rate: f32,
     pub preserves_pitch: bool,
     pub crossfade_sec: u32,
+    pub preamp_db: f32,
+    pub auto_headroom: bool,
 }
 
 impl Default for EqConfig {
@@ -412,11 +416,13 @@ impl Default for EqConfig {
             playback_rate: 1.0,
             preserves_pitch: true,
             crossfade_sec: 0,
+            preamp_db: 0.0,
+            auto_headroom: true,
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CustomThemePreset {
     pub id: String,
@@ -442,7 +448,7 @@ impl Default for CustomThemePreset {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppearanceConfig {
     pub material: String,
@@ -472,6 +478,15 @@ impl Default for AppearanceConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PluginStateEntry {
+    pub id: String,
+    pub enabled: bool,
+    pub approved_permissions: Vec<String>,
+    pub settings: HashMap<String, serde_json::Value>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PersistedState {
@@ -490,6 +505,7 @@ pub struct PersistedState {
     pub favorites: Vec<Track>,
     pub playlists: Vec<Playlist>,
     pub recent_searches: Vec<String>,
+    pub plugins: Vec<PluginStateEntry>,
 }
 
 impl Default for PersistedState {
@@ -510,6 +526,7 @@ impl Default for PersistedState {
             favorites: Vec::new(),
             playlists: Vec::new(),
             recent_searches: Vec::new(),
+            plugins: Vec::new(),
         }
     }
 }

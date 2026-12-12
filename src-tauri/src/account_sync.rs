@@ -7,7 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    RwLock,
+    Mutex as StdMutex, RwLock,
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex as AsyncMutex;
@@ -20,7 +20,8 @@ use crate::account_crypto::{
 };
 use crate::models::{
     AccountAuthResponse, AccountStatus, AppearanceConfig, CustomThemePreset, EqConfig,
-    LinkedAccounts, LyricsChordConfig, PersistedState, Playlist, ShaderConfig, SyncResult, Track,
+    LinkedAccounts, LyricsChordConfig, PersistedState, Playlist, PluginStateEntry, ShaderConfig,
+    SyncResult, Track,
 };
 use crate::store::atomic_replace_file;
 
@@ -82,7 +83,7 @@ pub fn validate_sync_server_url(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PortableAppearance {
     pub material: String,
@@ -153,6 +154,7 @@ pub struct SectionTimestamps {
     pub statsfm: u64,
     pub accounts: u64,
     pub recent_searches: u64,
+    pub plugins: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -183,6 +185,7 @@ pub struct PortableProfileV1 {
     pub playlists: Vec<Playlist>,
     pub custom_theme_updated_at: HashMap<String, u64>,
     pub recent_searches: Vec<String>,
+    pub plugins: Vec<PluginStateEntry>,
     pub section_timestamps: SectionTimestamps,
     pub tombstones: ProfileTombstones,
 }
@@ -192,10 +195,6 @@ impl Default for PortableProfileV1 {
         let def = PersistedState::default();
         Self::from_persisted(&def, 0)
     }
-}
-
-fn json_eq<T: Serialize>(a: &T, b: &T) -> bool {
-    serde_json::to_vec(a).ok() == serde_json::to_vec(b).ok()
 }
 
 impl PortableProfileV1 {
@@ -232,6 +231,7 @@ impl PortableProfileV1 {
             playlists,
             custom_theme_updated_at: ct_ts,
             recent_searches: state.recent_searches.clone(),
+            plugins: state.plugins.clone(),
             section_timestamps: SectionTimestamps {
                 theme: now_ms,
                 shader: now_ms,
@@ -242,6 +242,7 @@ impl PortableProfileV1 {
                 statsfm: now_ms,
                 accounts: now_ms,
                 recent_searches: now_ms,
+                plugins: now_ms,
             },
             tombstones: ProfileTombstones::default(),
         }
@@ -256,10 +257,10 @@ impl PortableProfileV1 {
         let mut prof = Self::from_persisted(state, now_ms);
         prof.section_timestamps = SectionTimestamps {
             theme: if state.theme_id != def.theme_id { now_ms } else { 0 },
-            shader: if !json_eq(&state.shader, &def.shader) { now_ms } else { 0 },
-            appearance: if !json_eq(&cur_app, &def_app) { now_ms } else { 0 },
-            eq: if !json_eq(&state.eq, &def.eq) { now_ms } else { 0 },
-            lyrics_chords: if !json_eq(&state.lyrics_chords, &def.lyrics_chords) { now_ms } else { 0 },
+            shader: if state.shader != def.shader { now_ms } else { 0 },
+            appearance: if cur_app != def_app { now_ms } else { 0 },
+            eq: if state.eq != def.eq { now_ms } else { 0 },
+            lyrics_chords: if state.lyrics_chords != def.lyrics_chords { now_ms } else { 0 },
             playback_prefs: if state.shuffle != def.shuffle || state.repeat != def.repeat {
                 now_ms
             } else {
@@ -272,8 +273,9 @@ impl PortableProfileV1 {
             } else {
                 0
             },
-            accounts: if !json_eq(&state.accounts, &def.accounts) { now_ms } else { 0 },
+            accounts: if state.accounts != def.accounts { now_ms } else { 0 },
             recent_searches: if !state.recent_searches.is_empty() { now_ms } else { 0 },
+            plugins: if !state.plugins.is_empty() { now_ms } else { 0 },
         };
         prof
     }
@@ -296,6 +298,7 @@ impl PortableProfileV1 {
             favorites: self.favorites.clone(),
             playlists: self.playlists.clone(),
             recent_searches: self.recent_searches.clone(),
+            plugins: self.plugins.clone(),
         }
     }
 
@@ -322,14 +325,14 @@ impl PortableProfileV1 {
             out.section_timestamps.theme = now_ms;
             changed = true;
         }
-        if !json_eq(&out.shader, &next_state.shader) {
+        if out.shader != next_state.shader {
             out.shader = next_state.shader.clone();
             out.section_timestamps.shader = now_ms;
             changed = true;
         }
 
         let next_app = PortableAppearance::from_appearance(&next_state.appearance);
-        if !json_eq(&out.appearance, &next_app) {
+        if out.appearance != next_app {
             // Track custom theme additions/updates/deletes
             let prev_ct: HashMap<&str, &CustomThemePreset> = out
                 .appearance
@@ -353,7 +356,7 @@ impl PortableProfileV1 {
             for ct in &next_app.custom_themes {
                 let modified = prev_ct
                     .get(ct.id.as_str())
-                    .map(|old| !json_eq(*old, ct))
+                    .map(|old| *old != ct)
                     .unwrap_or(true);
                 if modified {
                     out.custom_theme_updated_at.insert(ct.id.clone(), now_ms);
@@ -361,23 +364,26 @@ impl PortableProfileV1 {
                 }
             }
             // Bump scalar appearance timestamp only if non-custom-theme fields changed
-            let mut prev_scalar = out.appearance.clone();
-            prev_scalar.custom_themes.clear();
-            let mut next_scalar = next_app.clone();
-            next_scalar.custom_themes.clear();
-            if !json_eq(&prev_scalar, &next_scalar) {
+            let scalar_changed = out.appearance.material != next_app.material
+                || out.appearance.glass_clarity != next_app.glass_clarity
+                || out.appearance.specular_sheen != next_app.specular_sheen
+                || out.appearance.corner_scale != next_app.corner_scale
+                || out.appearance.density != next_app.density
+                || out.appearance.beat_motion != next_app.beat_motion
+                || out.appearance.custom_accent != next_app.custom_accent;
+            if scalar_changed {
                 out.section_timestamps.appearance = now_ms;
             }
             out.appearance = next_app;
             changed = true;
         }
 
-        if !json_eq(&out.eq, &next_state.eq) {
+        if out.eq != next_state.eq {
             out.eq = next_state.eq.clone();
             out.section_timestamps.eq = now_ms;
             changed = true;
         }
-        if !json_eq(&out.lyrics_chords, &next_state.lyrics_chords) {
+        if out.lyrics_chords != next_state.lyrics_chords {
             out.lyrics_chords = next_state.lyrics_chords.clone();
             out.section_timestamps.lyrics_chords = now_ms;
             changed = true;
@@ -396,7 +402,7 @@ impl PortableProfileV1 {
             out.section_timestamps.statsfm = now_ms;
             changed = true;
         }
-        if !json_eq(&out.accounts, &next_state.accounts) {
+        if out.accounts != next_state.accounts {
             out.accounts = next_state.accounts.clone();
             out.section_timestamps.accounts = now_ms;
             changed = true;
@@ -406,8 +412,13 @@ impl PortableProfileV1 {
             out.section_timestamps.recent_searches = now_ms;
             changed = true;
         }
+        if out.plugins != next_state.plugins {
+            out.plugins = next_state.plugins.clone();
+            out.section_timestamps.plugins = now_ms;
+            changed = true;
+        }
 
-        if !json_eq(&out.favorites, &next_state.favorites) {
+        if out.favorites != next_state.favorites {
             let prev_ids: HashSet<String> = out.favorites.iter().map(|t| t.id.clone()).collect();
             let next_ids: HashSet<String> =
                 next_state.favorites.iter().map(|t| t.id.clone()).collect();
@@ -425,7 +436,7 @@ impl PortableProfileV1 {
             changed = true;
         }
 
-        if !json_eq(&out.playlists, &next_state.playlists) {
+        if out.playlists != next_state.playlists {
             let prev_map: HashMap<String, &Playlist> =
                 out.playlists.iter().map(|p| (p.id.clone(), p)).collect();
             let next_ids: HashSet<String> =
@@ -447,7 +458,7 @@ impl PortableProfileV1 {
                         old.name != copy.name
                             || old.source != copy.source
                             || old.artwork_url != copy.artwork_url
-                            || !json_eq(&old.tracks, &copy.tracks)
+                            || old.tracks != copy.tracks
                     }
                 };
                 if modified {
@@ -653,6 +664,10 @@ pub fn merge_portable_profiles(
         local.section_timestamps.recent_searches,
         remote.section_timestamps.recent_searches,
     );
+    let plug_local = pick_local(
+        local.section_timestamps.plugins,
+        remote.section_timestamps.plugins,
+    );
 
     let mut appearance = if app_local {
         local.appearance.clone()
@@ -715,6 +730,11 @@ pub fn merge_portable_profiles(
         } else {
             remote.recent_searches.clone()
         },
+        plugins: if plug_local {
+            local.plugins.clone()
+        } else {
+            remote.plugins.clone()
+        },
         section_timestamps: SectionTimestamps {
             theme: local.section_timestamps.theme.max(remote.section_timestamps.theme),
             shader: local.section_timestamps.shader.max(remote.section_timestamps.shader),
@@ -743,6 +763,10 @@ pub fn merge_portable_profiles(
                 .section_timestamps
                 .recent_searches
                 .max(remote.section_timestamps.recent_searches),
+            plugins: local
+                .section_timestamps
+                .plugins
+                .max(remote.section_timestamps.plugins),
         },
         tombstones,
     }
@@ -812,6 +836,7 @@ pub struct AccountManager {
     sync_server_url: RwLock<String>,
     active: RwLock<Option<ActiveAccountSession>>,
     sync_lock: AsyncMutex<()>,
+    vault_io_lock: StdMutex<u64>,
     edit_gen: AtomicU64,
 }
 
@@ -854,6 +879,7 @@ impl AccountManager {
             sync_server_url: RwLock::new(valid_url),
             active: RwLock::new(None),
             sync_lock: AsyncMutex::new(()),
+            vault_io_lock: StdMutex::new(0),
             edit_gen: AtomicU64::new(0),
         };
         mgr.try_restore_remembered_session();
@@ -898,9 +924,16 @@ impl AccountManager {
         vk.copy_from_slice(&vk_vec);
 
         let vp = self.vault_path(&sess.username);
-        let Ok(raw_env) = fs::read_to_string(&vp) else {
-            let _ = fs::remove_file(&sp);
-            return;
+        let raw_env = match fs::read_to_string(&vp) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let _ = fs::remove_file(&sp);
+                return;
+            }
+            Err(_) => {
+                // Keep session.enc intact on transient OS file/lock errors
+                return;
+            }
         };
         let Ok(env) = serde_json::from_str::<LocalVaultEnvelope>(&raw_env) else {
             let _ = fs::remove_file(&sp);
@@ -1084,30 +1117,73 @@ impl AccountManager {
     }
 
     /// Updates the signed-in account's encrypted `.cvlt` file when portable fields change.
-    /// Returns `Ok(true)` if portable state changed (and should trigger debounced remote sync).
-    pub fn record_signed_in_save(&self, next_state: &PersistedState) -> Result<bool, String> {
-        let mut guard = self
-            .active
-            .write()
-            .map_err(|_| "Account lock poisoned".to_string())?;
-        let Some(sess) = guard.as_mut() else {
+    /// Serializes disk writes under `vault_io_lock` with monotonic sequence numbers and executes
+    /// AES-256-GCM + `sync_all()` outside the `active` RwLock so readers never stall on disk I/O.
+    pub fn record_signed_in_save_with_seq(
+        &self,
+        seq: u64,
+        next_state: &PersistedState,
+    ) -> Result<bool, String> {
+        let mut io_seq = self
+            .vault_io_lock
+            .lock()
+            .map_err(|_| "Vault I/O lock poisoned".to_string())?;
+        if seq != 0 && seq < *io_seq {
             return Ok(false);
+        }
+        let snapshot = {
+            let mut guard = self
+                .active
+                .write()
+                .map_err(|_| "Account lock poisoned".to_string())?;
+            let Some(sess) = guard.as_mut() else {
+                return Ok(false);
+            };
+            let now_ms = now_epoch_ms();
+            let (updated_profile, changed) = sess.profile.apply_local_mutation(next_state, now_ms);
+            if !changed {
+                if seq != 0 {
+                    *io_seq = seq;
+                }
+                return Ok(false);
+            }
+            let next_hash = updated_profile.content_hash();
+            if next_hash == sess.content_hash {
+                if seq != 0 {
+                    *io_seq = seq;
+                }
+                return Ok(false);
+            }
+            sess.profile = updated_profile;
+            sess.content_hash = next_hash;
+            sess.pending_sync = true;
+            self.edit_gen.fetch_add(1, Ordering::SeqCst);
+            ActiveAccountSession {
+                username: sess.username.clone(),
+                account_id: sess.account_id.clone(),
+                kdf_salt: sess.kdf_salt,
+                kdf_params: sess.kdf_params.clone(),
+                vault_key: Zeroizing::new(*sess.vault_key),
+                session_token: Zeroizing::new(sess.session_token.to_string()),
+                expires_at: sess.expires_at.clone(),
+                remember_device: sess.remember_device,
+                revision: sess.revision,
+                last_synced_at: sess.last_synced_at.clone(),
+                pending_sync: sess.pending_sync,
+                last_sync_error: sess.last_sync_error.clone(),
+                profile: sess.profile.clone(),
+                content_hash: sess.content_hash.clone(),
+            }
         };
-        let now_ms = now_epoch_ms();
-        let (updated_profile, changed) = sess.profile.apply_local_mutation(next_state, now_ms);
-        if !changed {
-            return Ok(false);
+        self.persist_session_envelope(&snapshot)?;
+        if seq != 0 {
+            *io_seq = seq;
         }
-        let next_hash = updated_profile.content_hash();
-        if next_hash == sess.content_hash {
-            return Ok(false);
-        }
-        sess.profile = updated_profile;
-        sess.content_hash = next_hash;
-        sess.pending_sync = true;
-        self.edit_gen.fetch_add(1, Ordering::SeqCst);
-        self.persist_session_envelope(sess)?;
         Ok(true)
+    }
+
+    pub fn record_signed_in_save(&self, next_state: &PersistedState) -> Result<bool, String> {
+        self.record_signed_in_save_with_seq(0, next_state)
     }
 
     pub async fn register(
@@ -1471,6 +1547,11 @@ impl AccountManager {
             .json()
             .await
             .map_err(|e| RemoteSignInError::Network(e.to_string()))?;
+        if p_code >= 500 || p_code == 429 {
+            return Err(RemoteSignInError::Network(format!(
+                "Sync server temporarily unavailable (HTTP {p_code})"
+            )));
+        }
         if p_code != 200 {
             let msg = p_val
                 .get("error")
@@ -1518,6 +1599,11 @@ impl AccountManager {
             .json()
             .await
             .map_err(|e| RemoteSignInError::Network(e.to_string()))?;
+        if l_code >= 500 || l_code == 429 {
+            return Err(RemoteSignInError::Network(format!(
+                "Sync server temporarily unavailable (HTTP {l_code})"
+            )));
+        }
         if l_code != 200 {
             let msg = l_val
                 .get("error")
@@ -1931,6 +2017,7 @@ impl AccountManager {
     ) -> Result<AccountStatus, String> {
         validate_password(current_password)?;
         validate_password(new_password)?;
+        let _sync_guard = self.sync_lock.lock().await;
         let server_url = self.get_sync_server_url();
 
         let (username, old_salt, old_kdf, cur_rev, cur_profile, cur_hash, cur_token, remember) = {
@@ -2071,6 +2158,7 @@ impl AccountManager {
         guest_state: PersistedState,
     ) -> Result<AccountAuthResponse, String> {
         validate_password(password)?;
+        let _sync_guard = self.sync_lock.lock().await;
         let server_url = self.get_sync_server_url();
         let (username, salt, kdf, active_vk, token) = {
             let g = self

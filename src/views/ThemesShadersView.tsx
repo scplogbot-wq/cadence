@@ -25,12 +25,11 @@ import {
   ShaderConfig,
   UiDensity,
 } from "../api/bridge";
-import { SHADER_PRESETS } from "../shaders/presets";
+import { getAllShaderPresets, SHADER_PRESETS } from "../shaders/presets";
 import {
   CURATED_ACCENT_CHIPS,
   getAllThemes,
   measureHexContrast,
-  THEME_WORLDS,
 } from "../themes/themes";
 
 interface ThemesShadersViewProps {
@@ -94,10 +93,11 @@ export const ThemesShadersView = memo(function ThemesShadersView({
     return allThemes.filter((t) => t.polarity === effectiveThemeFilter);
   }, [allThemes, effectiveThemeFilter]);
 
+  const allShaders = getAllShaderPresets();
   const filteredShaders = useMemo(() => {
-    if (shaderFilter === "all") return SHADER_PRESETS;
-    return SHADER_PRESETS.filter((s) => s.category === shaderFilter);
-  }, [shaderFilter]);
+    if (shaderFilter === "all") return allShaders;
+    return allShaders.filter((s) => s.category === shaderFilter);
+  }, [shaderFilter, allShaders]);
 
   const draftContrast = useMemo(
     () => measureHexContrast(draftAccent, draftPolarity === "light" ? "#eef3f7" : draftBase),
@@ -131,7 +131,7 @@ export const ThemesShadersView = memo(function ThemesShadersView({
         <div>
           <h1 className="view-title">Appearance, Liquid Glass & Shaders</h1>
           <p className="view-subtitle">
-            {THEME_WORLDS.length} curated theme worlds, custom theme studio, Apple Liquid Glass optics, and {SHADER_PRESETS.length} GPU shaders
+            {allThemes.length} theme worlds, custom theme studio, Apple Liquid Glass optics, and {allShaders.length} GPU shaders
           </p>
         </div>
 

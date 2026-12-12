@@ -921,13 +921,25 @@ export function applyAccentOverride(theme: ThemeWorld, customAccentHex: string):
   };
 }
 
+let pluginThemesCache: CustomThemePreset[] = [];
+
+export function setPluginThemes(presets: CustomThemePreset[]): void {
+  pluginThemesCache = presets;
+}
+
 export function getAllThemes(customThemes: CustomThemePreset[] = []): ThemeWorld[] {
-  return [...THEME_WORLDS, ...customThemes.map(buildCustomTheme)];
+  return [
+    ...THEME_WORLDS,
+    ...pluginThemesCache.map((p) => ({ ...buildCustomTheme(p), custom: false, tagline: "Official Plugin Theme" })),
+    ...customThemes.map(buildCustomTheme),
+  ];
 }
 
 export function getThemeById(id: string, customThemes: CustomThemePreset[] = []): ThemeWorld {
   const foundCustom = customThemes.find((c) => c.id === id);
   if (foundCustom) return buildCustomTheme(foundCustom);
+  const foundPlugin = pluginThemesCache.find((p) => p.id === id);
+  if (foundPlugin) return { ...buildCustomTheme(foundPlugin), custom: false, tagline: "Official Plugin Theme" };
   return THEME_WORLDS.find((t) => t.id === id) ?? THEME_WORLDS[0];
 }
 

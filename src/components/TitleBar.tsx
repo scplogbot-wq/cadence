@@ -42,6 +42,7 @@ const PROVIDERS: Array<{ id: ProviderKind | "all"; label: string }> = [
   { id: "radio", label: "Live Radio" },
   { id: "jamendo", label: "Jamendo" },
   { id: "archive", label: "Archive.org" },
+  { id: "local", label: "Local Files" },
 ];
 
 export const TitleBar = memo(function TitleBar({

@@ -1,19 +1,61 @@
 import { memo, useEffect, useRef } from "react";
-import { Gauge, Radio, RotateCcw, ShieldCheck, Sliders, Sparkles } from "lucide-react";
+import {
+  AlertTriangle,
+  Gauge,
+  KeyRound,
+  Puzzle,
+  Radio,
+  RefreshCw,
+  RotateCcw,
+  ShieldCheck,
+  Sliders,
+  Sparkles,
+  Volume2,
+} from "lucide-react";
 import { EqConfig } from "../api/bridge";
-import { EQ_FREQUENCIES, EQ_PRESETS } from "../audio/AudioEngine";
+import {
+  computePreampGainDb,
+  DspMode,
+  EQ_FREQUENCIES,
+  EQ_PRESETS,
+} from "../audio/AudioEngine";
+
+export interface PluginEqPreset {
+  name: string;
+  bands: number[];
+  preampDb?: number;
+  pluginName?: string;
+}
 
 interface EqualizerViewProps {
   eq: EqConfig;
   themeKey?: string;
+  dspMode?: DspMode;
+  dspNote?: string;
+  activeTrackTitle?: string;
+  extraPresets?: PluginEqPreset[];
   onChangeEq: (next: EqConfig) => void;
+  onFindAlternateSource?: () => void;
+  onOpenAccounts?: () => void;
+  onOpenPlugins?: () => void;
 }
 
 function formatFreq(hz: number): string {
   return hz >= 1000 ? `${hz / 1000}k` : `${hz}`;
 }
 
-export const EqualizerView = memo(function EqualizerView({ eq, themeKey = "", onChangeEq }: EqualizerViewProps) {
+export const EqualizerView = memo(function EqualizerView({
+  eq,
+  themeKey = "",
+  dspMode = "web-audio",
+  dspNote = "",
+  activeTrackTitle = "",
+  extraPresets = [],
+  onChangeEq,
+  onFindAlternateSource,
+  onOpenAccounts,
+  onOpenPlugins,
+}: EqualizerViewProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const draggingBandRef = useRef<number | null>(null);
   const themeColorsRef = useRef<{ key: string; accent: string; muted: string }>({
@@ -144,11 +186,23 @@ export const EqualizerView = memo(function EqualizerView({ eq, themeKey = "", on
     onChangeEqRef.current({ ...cur, enabled: true, preset: "Custom", bands: nextBands });
   };
 
-  const applyPreset = (name: string) => {
-    const values = EQ_PRESETS[name];
+  const applyPreset = (name: string, customBands?: number[], customPreampDb?: number) => {
+    const values = customBands ?? EQ_PRESETS[name];
     if (!values) return;
-    onChangeEq({ ...eq, enabled: true, preset: name, bands: [...values] });
+    onChangeEq({
+      ...eq,
+      enabled: true,
+      preset: name,
+      bands: EQ_FREQUENCIES.map((_, i) => values[i] ?? 0),
+      preampDb: typeof customPreampDb === "number" ? customPreampDb : (eq.preampDb ?? 0),
+    });
   };
+
+  const preampDb = eq.preampDb ?? 0;
+  const autoHeadroom = eq.autoHeadroom !== false;
+  const effectivePreamp = computePreampGainDb(eq.enabled, eq.bands, preampDb, autoHeadroom);
+  const isEmbedMode = dspMode === "embed-unavailable";
+  const isDspError = dspMode === "error";
 
   const handleFaderPointer = (
     index: number,
@@ -186,26 +240,94 @@ export const EqualizerView = memo(function EqualizerView({ eq, themeKey = "", on
           </p>
         </div>
 
-        <div style={{ display: "flex", gap: 8 }}>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
           <button
             type="button"
-            className={`pill-btn ${eq.enabled ? "pill-btn--accent" : ""}`}
+            className={`pill-btn ${eq.enabled && !isEmbedMode && !isDspError ? "pill-btn--accent" : ""}`}
             onClick={() => onChangeEq({ ...eq, enabled: !eq.enabled })}
           >
             <Sliders size={14} />
-            <span>{eq.enabled ? "EQ Active" : "EQ Bypassed"}</span>
+            <span>
+              {isEmbedMode
+                ? "Embed Mode · No Web EQ"
+                : isDspError
+                  ? "DSP Inactive"
+                  : eq.enabled
+                    ? "EQ Active"
+                    : "EQ Off"}
+            </span>
           </button>
 
           <button
             type="button"
             className="pill-btn"
-            onClick={() => applyPreset("Flat")}
+            onClick={() =>
+              onChangeEq({
+                ...eq,
+                enabled: true,
+                preset: "Flat",
+                bands: [...EQ_PRESETS.Flat],
+                preampDb: 0,
+              })
+            }
           >
             <RotateCcw size={14} />
             <span>Reset Flat</span>
           </button>
         </div>
       </div>
+
+      {(isEmbedMode || isDspError) && (
+        <div
+          className="glass-raised"
+          role="status"
+          style={{
+            marginBottom: 16,
+            padding: "14px 16px",
+            borderColor: "color-mix(in srgb, #f59e0b 45%, var(--border-soft))",
+            display: "flex",
+            flexDirection: "column",
+            gap: 10,
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
+            <AlertTriangle size={17} style={{ color: "#f59e0b", flexShrink: 0, marginTop: 2 }} />
+            <div style={{ fontSize: 12.5, lineHeight: 1.45 }}>
+              <div style={{ fontWeight: 700, color: "var(--ink)" }}>
+                {isEmbedMode
+                  ? `YouTube Embed active${activeTrackTitle ? ` for "${activeTrackTitle}"` : ""} — Web Audio EQ cannot modify cross-origin YouTube iframes`
+                  : "Web Audio DSP could not attach to this stream"}
+              </div>
+              <div style={{ color: "var(--ink-muted)", marginTop: 2 }}>
+                {dspNote ||
+                  "Switch to a direct audio source, configure a YouTube/Invidious direct stream in Accounts, or play a local file via the Official Local Music Library plugin to engage full 10-band EQ."}
+              </div>
+            </div>
+          </div>
+          {isEmbedMode && (
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+              {onFindAlternateSource && (
+                <button type="button" className="pill-btn pill-btn--accent" onClick={onFindAlternateSource}>
+                  <RefreshCw size={13} />
+                  <span>Try Alternate Direct Source</span>
+                </button>
+              )}
+              {onOpenAccounts && (
+                <button type="button" className="pill-btn" onClick={onOpenAccounts}>
+                  <KeyRound size={13} />
+                  <span>Link YouTube / Invidious</span>
+                </button>
+              )}
+              {onOpenPlugins && (
+                <button type="button" className="pill-btn" onClick={onOpenPlugins}>
+                  <Puzzle size={13} />
+                  <span>Local Library Plugin</span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 18 }}>
         {Object.keys(EQ_PRESETS).map((name) => (
@@ -216,6 +338,18 @@ export const EqualizerView = memo(function EqualizerView({ eq, themeKey = "", on
             onClick={() => applyPreset(name)}
           >
             {name}
+          </button>
+        ))}
+        {extraPresets.map((p) => (
+          <button
+            key={`plugin:${p.pluginName ?? ""}:${p.name}`}
+            type="button"
+            className={`pill-btn ${eq.preset === p.name ? "pill-btn--accent" : ""}`}
+            title={p.pluginName ? `Provided by ${p.pluginName}` : undefined}
+            onClick={() => applyPreset(p.name, p.bands, p.preampDb)}
+          >
+            <Puzzle size={12} />
+            <span>{p.name}</span>
           </button>
         ))}
       </div>
@@ -246,6 +380,8 @@ export const EqualizerView = memo(function EqualizerView({ eq, themeKey = "", on
                     e.currentTarget.setPointerCapture(e.pointerId);
                     handleFaderPointer(i, e.currentTarget, e.clientY, true);
                   }}
+                  onDoubleClick={() => updateBand(i, 0)}
+                  title="Drag to adjust · Double-click to reset to 0 dB"
                   onPointerMove={(e) => {
                     if (draggingBandRef.current !== i) return;
                     handleFaderPointer(i, e.currentTarget, e.clientY);
@@ -316,6 +452,40 @@ export const EqualizerView = memo(function EqualizerView({ eq, themeKey = "", on
           gap: 16,
         }}
       >
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 13, fontWeight: 700 }}>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              <Volume2 size={14} /> Preamp & Headroom
+            </span>
+            <span className="mono-num" style={{ color: "var(--accent)", fontSize: 12 }}>
+              {preampDb > 0 ? `+${preampDb.toFixed(1)}` : preampDb.toFixed(1)} dB
+              {autoHeadroom && Math.abs(effectivePreamp - preampDb) > 0.05
+                ? ` (${effectivePreamp.toFixed(1)} eff)`
+                : ""}
+            </span>
+          </div>
+          <input
+            type="range"
+            min={-12}
+            max={6}
+            step={0.5}
+            aria-label="Preamp gain in decibels"
+            value={preampDb}
+            onDoubleClick={() => onChangeEq({ ...eq, preampDb: 0 })}
+            onChange={(e) => onChangeEq({ ...eq, preampDb: Number(e.target.value) })}
+            style={{ width: "100%", accentColor: "var(--accent)" }}
+          />
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 7, fontSize: 12, color: "var(--ink-muted)", cursor: "pointer" }}>
+            <input
+              type="checkbox"
+              checked={autoHeadroom}
+              onChange={(e) => onChangeEq({ ...eq, autoHeadroom: e.target.checked })}
+              style={{ accentColor: "var(--accent)" }}
+            />
+            Auto headroom compensation (keeps EQ boosts punchy before limiter)
+          </label>
+        </div>
+
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 13, fontWeight: 700 }}>
             <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>

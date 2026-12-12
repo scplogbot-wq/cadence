@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 
-use crate::account_crypto::{decrypt_secret_field, encrypt_secret_field, SECRET_FIELD_PREFIX};
+use crate::account_crypto::{
+    decrypt_secret_field, try_encrypt_secret_field, SECRET_FIELD_PREFIX,
+};
 use crate::models::{LinkedAccounts, PersistedState};
 
 static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -103,14 +105,14 @@ fn has_plaintext_secrets(s: &PersistedState) -> bool {
     .any(|v| !v.trim().is_empty() && !v.trim().starts_with(SECRET_FIELD_PREFIX))
 }
 
-fn encrypt_state_secrets(dir: &Path, state: &PersistedState) -> PersistedState {
+fn encrypt_state_secrets(dir: &Path, state: &PersistedState) -> Result<PersistedState, String> {
     let mut out = state.clone();
-    out.statsfm_token = encrypt_secret_field(dir, &out.statsfm_token);
-    out.accounts.soundcloud_token = encrypt_secret_field(dir, &out.accounts.soundcloud_token);
-    out.accounts.spotify_token = encrypt_secret_field(dir, &out.accounts.spotify_token);
-    out.accounts.youtube_cookie = encrypt_secret_field(dir, &out.accounts.youtube_cookie);
-    out.accounts.youtube_po_token = encrypt_secret_field(dir, &out.accounts.youtube_po_token);
-    out
+    out.statsfm_token = try_encrypt_secret_field(dir, &out.statsfm_token)?;
+    out.accounts.soundcloud_token = try_encrypt_secret_field(dir, &out.accounts.soundcloud_token)?;
+    out.accounts.spotify_token = try_encrypt_secret_field(dir, &out.accounts.spotify_token)?;
+    out.accounts.youtube_cookie = try_encrypt_secret_field(dir, &out.accounts.youtube_cookie)?;
+    out.accounts.youtube_po_token = try_encrypt_secret_field(dir, &out.accounts.youtube_po_token)?;
+    Ok(out)
 }
 
 fn decrypt_state_secrets(dir: &Path, state: &mut PersistedState) {
@@ -270,7 +272,7 @@ impl Store {
         if seq < guard_io.0 {
             return Ok(false);
         }
-        let encrypted = encrypt_state_secrets(&self.dir, state_to_write);
+        let encrypted = encrypt_state_secrets(&self.dir, state_to_write)?;
         let json = serde_json::to_vec(&encrypted)
             .map_err(|e| format!("Failed serializing state: {e}"))?;
         let sig = (fnv1a_64(&json), json.len());

@@ -256,7 +256,9 @@ pub(crate) fn should_try_direct_provider(kind: ProviderKind, accounts: &LinkedAc
         | ProviderKind::Radio
         | ProviderKind::Spotify
         | ProviderKind::StatsFm
-        | ProviderKind::ListenBrainz => None,
+        | ProviderKind::ListenBrainz
+        | ProviderKind::Local
+        | ProviderKind::Plugin => None,
     };
     id.map(|p| is_provider_enabled(accounts, p)).unwrap_or(true)
 }
@@ -843,8 +845,10 @@ async fn resolve_direct(
         ProviderKind::Spotify
         | ProviderKind::Deezer
         | ProviderKind::StatsFm
-        | ProviderKind::ListenBrainz => {
-            Err("Catalog track requires cross-provider audio matching".into())
+        | ProviderKind::ListenBrainz
+        | ProviderKind::Local
+        | ProviderKind::Plugin => {
+            Err("Catalog or plugin track requires dedicated stream resolver".into())
         }
     }
 }

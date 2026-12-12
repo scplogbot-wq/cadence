@@ -629,6 +629,7 @@
   border-radius: var(--r-row);
   background: transparent;
   cursor: pointer;
+  contain: layout style paint;
   content-visibility: auto;
   contain-intrinsic-size: 0 58px;
   transition: background-color 140ms ease, transform 90ms ease-out;
@@ -781,6 +782,7 @@
     inset 0 1px 0.5px var(--glass-rim-top),
     0 0 0 1px var(--glass-edge);
   cursor: pointer;
+  contain: layout style paint;
   content-visibility: auto;
   contain-intrinsic-size: 0 230px;
   transition: transform 160ms ease-out, background-color 140ms ease, box-shadow 160ms ease;
@@ -2371,6 +2373,11 @@
   flex-direction: column;
   align-items: center;
   gap: 8px;
+  contain: layout style;
+}
+
+.plugin-card {
+  contain: layout style paint;
 }
 
 .eq-fader-track {

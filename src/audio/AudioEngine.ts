@@ -21,6 +21,41 @@ export const EQ_PRESETS: Record<string, number[]> = {
   Acoustic: [1.5, 2.0, 1.5, 0.5, 0.5, 1.0, 2.0, 2.5, 3.0, 2.0],
 };
 
+export type DspMode = "web-audio" | "embed-unavailable" | "passthrough-hls" | "error";
+
+export interface PluginDspFilterSpec {
+  type: BiquadFilterType;
+  frequency: number;
+  Q?: number;
+  gain?: number;
+}
+
+export function dbToLinear(db: number): number {
+  return Math.pow(10, db / 20);
+}
+
+/**
+ * Computes effective preamp gain (dB) placed before the 10-band EQ & mastering limiter.
+ * Auto-headroom attenuates input proportionally to the highest positive EQ boost so the
+ * 12:1 peak limiter does not flatten intentional bass/treble boosts on loud mastered tracks.
+ */
+export function computePreampGainDb(
+  eqEnabled: boolean,
+  bands: number[],
+  preampDb: number,
+  autoHeadroom: boolean,
+): number {
+  const manual = Number.isFinite(preampDb) ? Math.max(-12, Math.min(6, preampDb)) : 0;
+  if (!eqEnabled) return manual;
+  let maxBoost = 0;
+  for (let i = 0; i < bands.length; i++) {
+    const v = bands[i];
+    if (Number.isFinite(v) && v > maxBoost) maxBoost = v;
+  }
+  const autoCut = autoHeadroom && maxBoost > 0.05 ? -Math.min(12, maxBoost * 0.75) : 0;
+  return Math.max(-18, Math.min(6, Math.round((manual + autoCut) * 10) / 10));
+}
+
 const PLAY_START_TIMEOUT_MS = 24_000;
 
 export interface AudioStateSnapshot {
@@ -29,6 +64,9 @@ export interface AudioStateSnapshot {
   currentTime: number;
   duration: number;
   error: string | null;
+  dspMode: DspMode;
+  dspNote: string;
+  effectivePreampDb: number;
 }
 
 export class AudioEngine {
@@ -37,7 +75,10 @@ export class AudioEngine {
   private hls: HlsType | null = null;
   private ctx: AudioContext | null = null;
   private sourceNode: MediaElementAudioSourceNode | null = null;
+  private preampNode: GainNode | null = null;
   private filters: BiquadFilterNode[] = [];
+  private pluginDspSpecs: PluginDspFilterSpec[] = [];
+  private pluginDspNodes: BiquadFilterNode[] = [];
   private limiterNode: DynamicsCompressorNode | null = null;
   private stereoBus: GainNode | null = null;
   private splitterNode: ChannelSplitterNode | null = null;
@@ -49,6 +90,7 @@ export class AudioEngine {
   private gainNode: GainNode | null = null;
   private analyser: AnalyserNode | null = null;
   private fftData: Uint8Array<ArrayBuffer>;
+  private _externalFftTs = 0;
   private _chainSignature = "";
   private _chainEqActive = false;
   private _chainSpatialActive = false;
@@ -60,8 +102,11 @@ export class AudioEngine {
 
   private eqEnabled = true;
   private eqBands: number[] = [...EQ_PRESETS.Flat];
+  private preampDb = 0;
+  private autoHeadroom = true;
   private limiterEnabled = true;
   private spatialWidth = 0;
+  private _dspError: string | null = null;
   private playbackRate = 1.0;
   private preservesPitch = true;
   private crossfadeSec = 0;
@@ -216,23 +261,7 @@ export class AudioEngine {
     }, { signal });
   }
 
-  private needsWebAudioGraph(): boolean {
-    return (
-      this.isEqEffectivelyActive() ||
-      this.spatialWidth > 0.001 ||
-      this.limiterEnabled ||
-      this._visualsActive ||
-      this.crossfadeSec > 0
-    );
-  }
-
-  /**
-   * Closes an unused Web Audio context and swaps to a clean HTMLAudioElement so
-   * Chromium tears down the Web Audio render thread and native buffers when no DSP/FFT is active.
-   */
-  private releaseGraph(): void {
-    if (!this.ctx) return;
-    this.cancelIdleSuspend();
+  private clearDetachTimers(): void {
     if (this._eqDetachTimer !== null) {
       window.clearTimeout(this._eqDetachTimer);
       this._eqDetachTimer = null;
@@ -241,6 +270,57 @@ export class AudioEngine {
       window.clearTimeout(this._spatialDetachTimer);
       this._spatialDetachTimer = null;
     }
+  }
+
+  private applyParam(param: AudioParam, target: number, timeConstant: number): void {
+    if (!this.ctx || this.ctx.state !== "running") {
+      try {
+        if (this.ctx) param.cancelScheduledValues(this.ctx.currentTime);
+      } catch {
+        // Ignore
+      }
+      param.value = target;
+      return;
+    }
+    const now = this.ctx.currentTime;
+    param.cancelScheduledValues(now);
+    param.setValueAtTime(param.value, now);
+    param.setTargetAtTime(target, now, timeConstant);
+  }
+
+  private computeEffectivePreampDb(): number {
+    return computePreampGainDb(this.eqEnabled, this.eqBands, this.preampDb, this.autoHeadroom);
+  }
+
+  private syncPreampGain(): void {
+    if (!this.preampNode) return;
+    const lin = dbToLinear(this.computeEffectivePreampDb());
+    this.applyParam(this.preampNode.gain, lin, 0.018);
+  }
+
+  private resetVisualFft(): void {
+    this.fftData.fill(0);
+    this._fftNonZero = false;
+    this._externalFftTs = 0;
+    this.rollingBass = 0.1;
+    this.beatPulse = 0;
+    this._lastFrame.bass = 0;
+    this._lastFrame.mid = 0;
+    this._lastFrame.treble = 0;
+    this._lastFrame.energy = 0;
+    this._lastFrame.beatPulse = 0;
+    this._lastFrame.fftActive = false;
+  }
+
+  /**
+   * Releases Web Audio graph when switching to cross-origin YouTube Embed playback or disposing.
+   * Direct streams intentionally retain a single persistent graph (suspended on pause) so
+   * mid-playback EQ adjustments never re-invoke createMediaElementSource outside a user gesture.
+   */
+  private releaseGraph(): void {
+    if (!this.ctx) return;
+    this.cancelIdleSuspend();
+    this.clearDetachTimers();
     try {
       this.sourceNode?.disconnect();
     } catch {
@@ -249,7 +329,9 @@ export class AudioEngine {
     void this.ctx.close();
     this.ctx = null;
     this.sourceNode = null;
+    this.preampNode = null;
     this.filters = [];
+    this.pluginDspNodes = [];
     this.limiterNode = null;
     this.stereoBus = null;
     this.splitterNode = null;
@@ -342,7 +424,10 @@ export class AudioEngine {
     const AudioCtx =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
+    if (!AudioCtx) {
+      this._dspError = "Web Audio API unavailable";
+      return;
+    }
 
     // Reset element volume to unity so gainNode is the sole volume authority (avoids squared volume or permanent mute)
     this.audio.volume = 1.0;
@@ -358,6 +443,8 @@ export class AudioEngine {
       } catch {
         this.audio.volume = this.effectiveVolume();
         this.audio.muted = this.muted;
+        this._dspError = "Could not initialize AudioContext";
+        this.notify();
         return;
       }
     }
@@ -368,10 +455,15 @@ export class AudioEngine {
       this.audio.volume = this.effectiveVolume();
       this.audio.muted = this.muted;
       void ctx.close();
+      this._dspError = "Audio element already bound — reload track to re-attach EQ";
+      this.notify();
       return;
     }
+    this._dspError = null;
     this.ctx = ctx;
     this.sourceNode = src;
+    this.preampNode = ctx.createGain();
+    this.preampNode.gain.value = dbToLinear(this.computeEffectivePreampDb());
     this._chainSignature = "";
     this._chainEqActive = false;
     this._chainSpatialActive = false;
@@ -430,13 +522,42 @@ export class AudioEngine {
             : "peaking";
       f.frequency.value = freq;
       f.Q.value = 1.35;
-      f.gain.value = 0;
+      f.gain.value = this.eqEnabled ? (this.eqBands[index] ?? 0) : 0;
       return f;
     });
     for (let i = 0; i < this.filters.length - 1; i++) {
       this.filters[i].connect(this.filters[i + 1]);
     }
     return this.filters;
+  }
+
+  private rebuildPluginDspNodes(): BiquadFilterNode[] {
+    for (const node of this.pluginDspNodes) {
+      try {
+        node.disconnect();
+      } catch {
+        // Ignore
+      }
+    }
+    this.pluginDspNodes = [];
+    if (!this.ctx || this.pluginDspSpecs.length === 0) return this.pluginDspNodes;
+    const ctx = this.ctx;
+    this.pluginDspNodes = this.pluginDspSpecs.slice(0, 12).map((spec) => {
+      const node = ctx.createBiquadFilter();
+      node.type = spec.type;
+      node.frequency.value = Math.max(20, Math.min(20_000, spec.frequency));
+      if (typeof spec.Q === "number" && Number.isFinite(spec.Q)) {
+        node.Q.value = Math.max(0.1, Math.min(24, spec.Q));
+      }
+      if (typeof spec.gain === "number" && Number.isFinite(spec.gain)) {
+        node.gain.value = Math.max(-18, Math.min(18, spec.gain));
+      }
+      return node;
+    });
+    for (let i = 0; i < this.pluginDspNodes.length - 1; i++) {
+      this.pluginDspNodes[i].connect(this.pluginDspNodes[i + 1]);
+    }
+    return this.pluginDspNodes;
   }
 
   private ensureLimiterNode(): DynamicsCompressorNode {
@@ -489,9 +610,10 @@ export class AudioEngine {
     if (!this.ctx || !this.sourceNode || !this.gainNode) return;
 
     const wantEq = this.isEqEffectivelyActive() || this._eqDetachTimer !== null;
+    const wantPluginDsp = this.pluginDspSpecs.length > 0;
     const wantLimiter = this.limiterEnabled;
     const wantSpatial = this.spatialWidth > 0.001 || this._spatialDetachTimer !== null;
-    const sig = `${wantEq ? 1 : 0}${wantLimiter ? 1 : 0}${wantSpatial ? 1 : 0}`;
+    const sig = `${wantEq ? 1 : 0}${wantPluginDsp ? this.pluginDspSpecs.length : 0}${wantLimiter ? 1 : 0}${wantSpatial ? 1 : 0}`;
     if (!initial && sig === this._chainSignature) return;
 
     // Disconnect only upstream links (gainNode -> destination stays permanently connected)
@@ -500,9 +622,23 @@ export class AudioEngine {
     } catch {
       // Ignore
     }
+    if (this.preampNode) {
+      try {
+        this.preampNode.disconnect();
+      } catch {
+        // Ignore
+      }
+    }
     if (this.filters.length === EQ_FREQUENCIES.length) {
       try {
         this.filters[this.filters.length - 1].disconnect();
+      } catch {
+        // Ignore
+      }
+    }
+    if (this.pluginDspNodes.length > 0) {
+      try {
+        this.pluginDspNodes[this.pluginDspNodes.length - 1].disconnect();
       } catch {
         // Ignore
       }
@@ -524,15 +660,33 @@ export class AudioEngine {
 
     let cursor: AudioNode = this.sourceNode;
 
+    if (this.preampNode) {
+      this.preampNode.gain.value = dbToLinear(this.computeEffectivePreampDb());
+      cursor.connect(this.preampNode);
+      cursor = this.preampNode;
+    }
+
     if (wantEq) {
+      const hadFilters = this.filters.length === EQ_FREQUENCIES.length;
       const filters = this.ensureEqNodes();
-      if (initial) {
+      if (initial || !hadFilters) {
         for (let i = 0; i < filters.length; i++) {
-          filters[i].gain.value = this.eqEnabled ? this.eqBands[i] ?? 0 : 0;
+          filters[i].gain.value = this.eqEnabled ? (this.eqBands[i] ?? 0) : 0;
         }
       }
       cursor.connect(filters[0]);
       cursor = filters[filters.length - 1];
+    }
+
+    if (wantPluginDsp) {
+      const pluginNodes =
+        this.pluginDspNodes.length === this.pluginDspSpecs.length
+          ? this.pluginDspNodes
+          : this.rebuildPluginDspNodes();
+      if (pluginNodes.length > 0) {
+        cursor.connect(pluginNodes[0]);
+        cursor = pluginNodes[pluginNodes.length - 1];
+      }
     }
 
     if (wantLimiter) {
@@ -543,9 +697,10 @@ export class AudioEngine {
     }
 
     if (wantSpatial) {
+      const hadSpatial = Boolean(this.stereoBus && this.splitterNode && this.mergerNode);
       this.ensureSpatialNodes();
       if (
-        initial &&
+        (initial || !hadSpatial) &&
         this.spatialDirectL &&
         this.spatialDirectR &&
         this.spatialCrossLR &&
@@ -589,7 +744,7 @@ export class AudioEngine {
   setVisualsActive(active: boolean): void {
     if (this._visualsActive === active) return;
     this._visualsActive = active;
-    if (active && this._hasActiveSrc && !this.embedActive && !this.ctx && this.needsWebAudioGraph()) {
+    if (active && this._hasActiveSrc && !this.embedActive && !this.ctx) {
       this.ensureGraph();
     } else {
       this.syncAnalyserTap();
@@ -648,10 +803,10 @@ export class AudioEngine {
         }
       });
       navigator.mediaSession.setActionHandler("seekbackward", (details) => {
-        this.seek(Math.max(0, this.audio.currentTime - (details.seekOffset ?? 10)));
+        this.seek(Math.max(0, this.getCurrentTime() - (details.seekOffset ?? 10)));
       });
       navigator.mediaSession.setActionHandler("seekforward", (details) => {
-        this.seek(this.audio.currentTime + (details.seekOffset ?? 10));
+        this.seek(this.getCurrentTime() + (details.seekOffset ?? 10));
       });
     } catch {
       // Optional
@@ -770,14 +925,22 @@ export class AudioEngine {
     this._loadingStream = true;
     const hadHls = this.hls !== null;
     this.abortPendingPlay();
+    this.clearDetachTimers();
     this.destroyEmbed();
     this.destroyHls();
+    this.resetVisualFft();
     this.audio.pause();
     this.cancelIdleSuspend();
-    if (!isEmbed && this.needsWebAudioGraph()) {
+    this.clearDetachTimers();
+    if (!isEmbed) {
       this.ensureGraph();
+      if (!this.ctx) {
+        this.audio.volume = this.effectiveVolume();
+        this.audio.muted = this.muted;
+      }
     } else {
       this.releaseGraph();
+      this.resetVisualFft();
       this.audio.volume = this.effectiveVolume();
       this.audio.muted = this.muted;
     }
@@ -816,23 +979,28 @@ export class AudioEngine {
         await new Promise<void>((resolve, reject) => {
           let settled = false;
           let watchdog: number | null = null;
-          const clearWatchdog = () => {
+          let readyNudge: number | null = null;
+          const clearTimers = () => {
             if (watchdog !== null) {
               window.clearTimeout(watchdog);
               watchdog = null;
+            }
+            if (readyNudge !== null) {
+              window.clearTimeout(readyNudge);
+              readyNudge = null;
             }
           };
           const finishOk = () => {
             if (settled) return;
             settled = true;
-            clearWatchdog();
+            clearTimers();
             if (this._abortPendingEmbed === finishOk) this._abortPendingEmbed = null;
             resolve();
           };
           const finishErr = (msg: string) => {
             if (settled) return;
             settled = true;
-            clearWatchdog();
+            clearTimers();
             if (this._abortPendingEmbed === finishOk) this._abortPendingEmbed = null;
             this.destroyEmbed();
             this._hasActiveSrc = false;
@@ -882,13 +1050,18 @@ export class AudioEngine {
                 this.postEmbed({ action: "seek", seconds: seekToSec });
               }
               this.postEmbed({ action: "play" });
-              this._buffering = false;
-              this.embedPlaying = true;
-              this.updatePlaybackState("playing");
+              // Keep buffering=true until YouTube reports state=PLAYING (1) so blocked embeds fail cleanly
+              if (readyNudge === null) {
+                readyNudge = window.setTimeout(() => {
+                  readyNudge = null;
+                  if (!settled && seq === this._playSeq && this.embedActive && !this.embedPlaying) {
+                    this.postEmbed({ action: "play" });
+                  }
+                }, 2200);
+              }
               this.syncPositionState(true);
               this.notify();
               this.notifyTime();
-              finishOk();
             } else if (data.kind === "state") {
               this.embedPlaying = Boolean(data.playing);
               this._buffering = Boolean(data.buffering);
@@ -903,6 +1076,14 @@ export class AudioEngine {
               this.notify();
               this.notifyTime();
             } else if (data.kind === "time") {
+              if (!settled && this.embedCurrentTime > 0.15) {
+                this.embedPlaying = true;
+                this._buffering = false;
+                this._error = null;
+                this.updatePlaybackState("playing");
+                finishOk();
+                this.notify();
+              }
               this.syncPositionState(false);
               this.notifyTime();
             } else if (data.kind === "ended") {
@@ -1223,9 +1404,7 @@ export class AudioEngine {
       this.notify();
       return true;
     }
-    if (this.needsWebAudioGraph()) {
-      this.ensureGraph();
-    }
+    this.ensureGraph();
     await this.ensureContextRunning();
     if (!this._hasActiveSrc) return false;
     this.applyPlaybackRateToElement();
@@ -1262,8 +1441,10 @@ export class AudioEngine {
     this._pendingFadeIn = false;
     this._hasActiveSrc = false;
     this.abortPendingPlay();
+    this.clearDetachTimers();
     this.destroyEmbed();
     this.destroyHls();
+    this.resetVisualFft();
     this.audio.pause();
     this.audio.removeAttribute("src");
     this.audio.load();
@@ -1307,9 +1488,7 @@ export class AudioEngine {
     if (this.gainNode && this.ctx) {
       this.audio.volume = 1.0;
       this.audio.muted = false;
-      const now = this.ctx.currentTime;
-      this.gainNode.gain.cancelScheduledValues(now);
-      this.gainNode.gain.setTargetAtTime(target, now, 0.015);
+      this.applyParam(this.gainNode.gain, target, 0.015);
     } else {
       this.audio.volume = target;
       this.audio.muted = muted;
@@ -1325,36 +1504,42 @@ export class AudioEngine {
     }
     if (this.gainNode && this.ctx) {
       this.audio.volume = 1.0;
-      const now = this.ctx.currentTime;
-      this.gainNode.gain.cancelScheduledValues(now);
-      this.gainNode.gain.setTargetAtTime(target, now, 0.08);
+      this.applyParam(this.gainNode.gain, target, 0.08);
     } else {
       this.audio.volume = target;
     }
   }
 
-  setEq(enabled: boolean, bands: number[]): void {
+  setEq(enabled: boolean, bands: number[], preampDb?: number, autoHeadroom?: boolean): void {
     this.eqEnabled = enabled;
     this.eqBands = bands.slice(0, EQ_FREQUENCIES.length);
+    if (typeof preampDb === "number" && Number.isFinite(preampDb)) {
+      this.preampDb = Math.max(-12, Math.min(6, preampDb));
+    }
+    if (typeof autoHeadroom === "boolean") {
+      this.autoHeadroom = autoHeadroom;
+    }
     const needsEq = this.isEqEffectivelyActive();
     if (!this.ctx) {
-      if (needsEq && this._hasActiveSrc && !this.embedActive) this.ensureGraph();
+      if (this._hasActiveSrc && !this.embedActive) {
+        this.ensureGraph();
+      }
+      this.notify();
       return;
     }
+    this.syncPreampGain();
     if (needsEq) {
       if (this._eqDetachTimer !== null) {
         window.clearTimeout(this._eqDetachTimer);
         this._eqDetachTimer = null;
       }
       this.rewireChain();
-      const now = this.ctx.currentTime;
       this.filters.forEach((node, idx) => {
-        node.gain.setTargetAtTime(this.eqBands[idx] ?? 0, now, 0.018);
+        this.applyParam(node.gain, this.eqBands[idx] ?? 0, 0.018);
       });
     } else if (this._chainEqActive && this.filters.length === EQ_FREQUENCIES.length) {
-      const now = this.ctx.currentTime;
       this.filters.forEach((node) => {
-        node.gain.setTargetAtTime(0, now, 0.018);
+        this.applyParam(node.gain, 0, 0.018);
       });
       if (this._eqDetachTimer !== null) window.clearTimeout(this._eqDetachTimer);
       this._eqDetachTimer = window.setTimeout(() => {
@@ -1362,6 +1547,30 @@ export class AudioEngine {
         this.rewireChain();
       }, 120);
     }
+    this.notify();
+  }
+
+  setPluginDspChain(specs: PluginDspFilterSpec[]): void {
+    this.pluginDspSpecs = specs.slice(0, 12);
+    if (!this.ctx) return;
+    this.rebuildPluginDspNodes();
+    this._chainSignature = "";
+    this.rewireChain();
+  }
+
+  feedExternalFft(bins: ArrayLike<number>): void {
+    const n = Math.min(this.fftData.length, bins.length);
+    let any = false;
+    for (let i = 0; i < n; i++) {
+      const v = Math.max(0, Math.min(255, Math.round(bins[i] || 0)));
+      this.fftData[i] = v;
+      if (v > 0) any = true;
+    }
+    for (let i = n; i < this.fftData.length; i++) {
+      this.fftData[i] = 0;
+    }
+    this._fftNonZero = any;
+    this._externalFftTs = performance.now();
   }
 
   setDspOptions(opts: {
@@ -1370,7 +1579,17 @@ export class AudioEngine {
     playbackRate?: number;
     preservesPitch?: boolean;
     crossfadeSec?: number;
+    preampDb?: number;
+    autoHeadroom?: boolean;
   }): void {
+    if (typeof opts.preampDb === "number" && Number.isFinite(opts.preampDb)) {
+      this.preampDb = Math.max(-12, Math.min(6, opts.preampDb));
+      this.syncPreampGain();
+    }
+    if (typeof opts.autoHeadroom === "boolean") {
+      this.autoHeadroom = opts.autoHeadroom;
+      this.syncPreampGain();
+    }
     if (typeof opts.limiter === "boolean") {
       this.limiterEnabled = opts.limiter;
       if (!this.ctx && opts.limiter && this._hasActiveSrc && !this.embedActive) {
@@ -1399,12 +1618,11 @@ export class AudioEngine {
             this.spatialCrossLR &&
             this.spatialCrossRL
           ) {
-            const now = this.ctx.currentTime;
             const w = this.spatialWidth * 0.25;
-            this.spatialDirectL.gain.setTargetAtTime(1 + w, now, 0.02);
-            this.spatialDirectR.gain.setTargetAtTime(1 + w, now, 0.02);
-            this.spatialCrossLR.gain.setTargetAtTime(-w, now, 0.02);
-            this.spatialCrossRL.gain.setTargetAtTime(-w, now, 0.02);
+            this.applyParam(this.spatialDirectL.gain, 1 + w, 0.02);
+            this.applyParam(this.spatialDirectR.gain, 1 + w, 0.02);
+            this.applyParam(this.spatialCrossLR.gain, -w, 0.02);
+            this.applyParam(this.spatialCrossRL.gain, -w, 0.02);
           }
         } else if (
           this._chainSpatialActive &&
@@ -1413,11 +1631,10 @@ export class AudioEngine {
           this.spatialCrossLR &&
           this.spatialCrossRL
         ) {
-          const now = this.ctx.currentTime;
-          this.spatialDirectL.gain.setTargetAtTime(1, now, 0.02);
-          this.spatialDirectR.gain.setTargetAtTime(1, now, 0.02);
-          this.spatialCrossLR.gain.setTargetAtTime(0, now, 0.02);
-          this.spatialCrossRL.gain.setTargetAtTime(0, now, 0.02);
+          this.applyParam(this.spatialDirectL.gain, 1, 0.02);
+          this.applyParam(this.spatialDirectR.gain, 1, 0.02);
+          this.applyParam(this.spatialCrossLR.gain, 0, 0.02);
+          this.applyParam(this.spatialCrossRL.gain, 0, 0.02);
           if (this._spatialDetachTimer !== null) window.clearTimeout(this._spatialDetachTimer);
           this._spatialDetachTimer = window.setTimeout(() => {
             this._spatialDetachTimer = null;
@@ -1442,24 +1659,50 @@ export class AudioEngine {
     if (typeof opts.crossfadeSec === "number") {
       this.crossfadeSec = Math.max(0, Math.min(6, Math.round(opts.crossfadeSec)));
     }
+    this.notify();
+  }
+
+  getDspMode(): { mode: DspMode; note: string } {
+    if (this.embedActive) {
+      return {
+        mode: "embed-unavailable",
+        note: "Playing via YouTube IFrame Embed — browser cross-origin isolation prevents Web Audio EQ on this stream.",
+      };
+    }
+    if (this._dspError) {
+      return { mode: "error", note: this._dspError };
+    }
+    return {
+      mode: "web-audio",
+      note: "10-Band Web Audio biquad DSP active",
+    };
   }
 
   getSnapshot(): AudioStateSnapshot {
+    const dsp = this.getDspMode();
     return {
       playing: this.isPlaying(),
       buffering: this._buffering,
       currentTime: this.getCurrentTime(),
       duration: this.getDuration(),
       error: this._error,
+      dspMode: dsp.mode,
+      dspNote: dsp.note,
+      effectivePreampDb: this.computeEffectivePreampDb(),
     };
   }
 
   sampleAudioFrame(dtSeconds: number): AudioAnalysisFrame {
     const frame = this._lastFrame;
     const isPlaying = this.isPlaying();
+    const hasFreshExternalFft =
+      this.embedActive && isPlaying && this._externalFftTs > 0 && performance.now() - this._externalFftTs < 350;
 
     if (this.analyser && this._analyserConnected && isPlaying) {
       this.analyser.getByteFrequencyData(this.fftData);
+      this._fftNonZero = true;
+    } else if (hasFreshExternalFft) {
+      // External Windows WASAPI process loopback FFT already populates this.fftData
       this._fftNonZero = true;
     } else if (this._fftNonZero) {
       let any = false;

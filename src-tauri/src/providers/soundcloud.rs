@@ -65,12 +65,9 @@ fn write_disk_client_id(cid: &str) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let tmp = path.with_extension("txt.tmp");
+    let tmp = path.with_extension(format!("txt.{}.tmp", std::process::id()));
     if std::fs::write(&tmp, format!("{}:{cid}", epoch_now())).is_ok() {
-        if std::fs::rename(&tmp, &path).is_err() {
-            let _ = std::fs::remove_file(&path);
-            let _ = std::fs::rename(&tmp, &path);
-        }
+        let _ = crate::store::atomic_replace_file(&tmp, &path);
     }
 }
 

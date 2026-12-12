@@ -418,15 +418,17 @@ pub fn open_device_secret(data_dir: &Path, blob: &[u8]) -> Result<Vec<u8>, Strin
     Err("Unknown sealed secret format".into())
 }
 
-pub fn encrypt_secret_field(data_dir: &Path, plain: &str) -> String {
+pub fn try_encrypt_secret_field(data_dir: &Path, plain: &str) -> Result<String, String> {
     let trimmed = plain.trim();
     if trimmed.is_empty() || trimmed.starts_with(SECRET_FIELD_PREFIX) {
-        return plain.to_string();
+        return Ok(plain.to_string());
     }
-    match seal_device_secret(data_dir, plain.as_bytes()) {
-        Ok(sealed) => format!("{SECRET_FIELD_PREFIX}{}", b64url_encode(&sealed)),
-        Err(_) => plain.to_string(),
-    }
+    let sealed = seal_device_secret(data_dir, plain.as_bytes())?;
+    Ok(format!("{SECRET_FIELD_PREFIX}{}", b64url_encode(&sealed)))
+}
+
+pub fn encrypt_secret_field(data_dir: &Path, plain: &str) -> String {
+    try_encrypt_secret_field(data_dir, plain).unwrap_or_default()
 }
 
 pub fn decrypt_secret_field(data_dir: &Path, stored: &str) -> String {

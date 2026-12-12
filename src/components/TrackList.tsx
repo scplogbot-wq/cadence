@@ -37,11 +37,15 @@ export function useVirtualWindow(
     if (!scroller) return;
 
     let raf = 0;
-    const measureAndUpdate = () => {
+    let strideMeasured = false;
+    const measureAndUpdate = (remeasureStride = false) => {
       raf = 0;
-      const sampleRow = container.querySelector(".track-row") as HTMLElement | null;
-      if (sampleRow && sampleRow.offsetHeight >= 36) {
-        strideRef.current = sampleRow.offsetHeight + 4; // row height + 4px flex gap
+      if (remeasureStride || !strideMeasured) {
+        const sampleRow = container.querySelector(".track-row") as HTMLElement | null;
+        if (sampleRow && sampleRow.offsetHeight >= 36) {
+          strideRef.current = sampleRow.offsetHeight + 4; // row height + 4px flex gap
+          strideMeasured = true;
+        }
       }
       const stride = strideRef.current;
       const scrollerRect = scroller.getBoundingClientRect();
@@ -61,16 +65,21 @@ export function useVirtualWindow(
       );
     };
 
-    const schedule = () => {
-      if (raf === 0) raf = requestAnimationFrame(measureAndUpdate);
+    const scheduleScroll = () => {
+      if (raf === 0) raf = requestAnimationFrame(() => measureAndUpdate(false));
+    };
+    const scheduleResize = () => {
+      strideMeasured = false;
+      if (raf === 0) raf = requestAnimationFrame(() => measureAndUpdate(true));
     };
 
-    measureAndUpdate();
-    scroller.addEventListener("scroll", schedule, { passive: true });
-    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(schedule) : null;
+    measureAndUpdate(true);
+    scroller.addEventListener("scroll", scheduleScroll, { passive: true });
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(scheduleResize) : null;
     ro?.observe(scroller);
+    ro?.observe(container);
     return () => {
-      scroller.removeEventListener("scroll", schedule);
+      scroller.removeEventListener("scroll", scheduleScroll);
       ro?.disconnect();
       if (raf !== 0) cancelAnimationFrame(raf);
     };
