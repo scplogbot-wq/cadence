@@ -59,6 +59,7 @@ The public project site is maintained under [`website/`](./website/) and can be 
 ## Extras
 - https://github.com/Pythonern/Experimental-Cadence/
 - https://github.com/Pythonern/Cadence-Mobile
+- https://github.com/Pythonern/Cadence-Web
 
 ## License
 
