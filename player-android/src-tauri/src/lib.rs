@@ -49,6 +49,7 @@ impl AppRuntime {
         let client = Client::builder()
             .connect_timeout(std::time::Duration::from_secs(20))
             .read_timeout(std::time::Duration::from_secs(25))
+            .redirect(stream_proxy::build_public_redirect_policy(8))
             .tcp_nodelay(true)
             .tcp_keepalive(std::time::Duration::from_secs(30))
             .http2_keep_alive_interval(Some(std::time::Duration::from_secs(20)))
@@ -61,6 +62,7 @@ impl AppRuntime {
         // and media CDN probes leave hot TLS/HTTP2 sockets ready for immediate <audio> streaming.
         let stream_client = Client::builder()
             .connect_timeout(std::time::Duration::from_secs(20))
+            .redirect(stream_proxy::build_public_redirect_policy(8))
             .tcp_nodelay(true)
             .tcp_keepalive(std::time::Duration::from_secs(30))
             .http2_keep_alive_interval(Some(std::time::Duration::from_secs(20)))
@@ -993,6 +995,7 @@ mod tests {
         let proxied = proxy.register_stream(stream.clone()).await;
         let resp = client
             .get(&proxied)
+            .header(reqwest::header::ORIGIN, "http://tauri.localhost")
             .header(reqwest::header::RANGE, "bytes=0-")
             .send()
             .await
@@ -1006,7 +1009,7 @@ mod tests {
             resp.headers()
                 .get("access-control-allow-origin")
                 .and_then(|v| v.to_str().ok()),
-            Some("*")
+            Some("http://tauri.localhost")
         );
         if !stream.is_hls {
             let cont = client
@@ -1164,6 +1167,7 @@ mod tests {
 
         let res = client
             .get(&proxy_url)
+            .header(reqwest::header::ORIGIN, "http://tauri.localhost")
             .header(reqwest::header::RANGE, "bytes=0-3")
             .send()
             .await
@@ -1174,7 +1178,7 @@ mod tests {
             res.headers()
                 .get("access-control-allow-origin")
                 .and_then(|v| v.to_str().ok()),
-            Some("*")
+            Some("http://tauri.localhost")
         );
         let bytes = res.bytes().await.unwrap();
         assert_eq!(&bytes[..], b"0123");
@@ -1192,13 +1196,13 @@ mod tests {
             opt.headers()
                 .get("access-control-allow-origin")
                 .and_then(|v| v.to_str().ok()),
-            Some("*")
+            Some("http://tauri.localhost")
         );
         assert_eq!(
             opt.headers()
                 .get("access-control-allow-private-network")
                 .and_then(|v| v.to_str().ok()),
-            Some("true")
+            None
         );
 
         let head = client.head(&proxy_url).send().await.unwrap();
@@ -2201,6 +2205,7 @@ mod tests {
         let client = Client::builder()
             .connect_timeout(std::time::Duration::from_secs(20))
             .read_timeout(std::time::Duration::from_secs(25))
+            .redirect(stream_proxy::build_public_redirect_policy(8))
             .tcp_nodelay(true)
             .tcp_keepalive(std::time::Duration::from_secs(30))
             .http2_keep_alive_interval(Some(std::time::Duration::from_secs(20)))
@@ -2211,6 +2216,7 @@ mod tests {
             .unwrap();
         let stream_client = Client::builder()
             .connect_timeout(std::time::Duration::from_secs(20))
+            .redirect(stream_proxy::build_public_redirect_policy(8))
             .tcp_nodelay(true)
             .tcp_keepalive(std::time::Duration::from_secs(30))
             .http2_keep_alive_interval(Some(std::time::Duration::from_secs(20)))
@@ -2442,6 +2448,7 @@ mod tests {
         let client = Client::builder()
             .connect_timeout(std::time::Duration::from_secs(20))
             .read_timeout(std::time::Duration::from_secs(25))
+            .redirect(stream_proxy::build_public_redirect_policy(8))
             .tcp_nodelay(true)
             .tcp_keepalive(std::time::Duration::from_secs(30))
             .http2_keep_alive_interval(Some(std::time::Duration::from_secs(20)))

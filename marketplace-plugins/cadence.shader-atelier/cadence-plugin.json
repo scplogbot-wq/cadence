@@ -1,0 +1,62 @@
+{
+  "schemaVersion": 1,
+  "id": "cadence.shader-atelier",
+  "name": "Shader & Theme Atelier",
+  "version": "1.0.0",
+  "author": "Cadence Official",
+  "description": "Adds two curated WebGL2 shaders (Prism Caustics & Velvet Ribbon) paired with Obsidian Gold and Kyoto Cedar theme worlds. Pure declarative pack.",
+  "minAppVersion": "1.3.0",
+  "official": true,
+  "category": "visuals",
+  "license": "MIT",
+  "homepage": "https://cadence-self-omega.vercel.app/#plugins",
+  "entry": null,
+  "permissions": ["themes", "shaders"],
+  "allowedHosts": [],
+  "contributions": {
+    "themes": [
+      {
+        "id": "plugin-obsidian-gold",
+        "name": "Obsidian Gold",
+        "polarity": "dark",
+        "accent": "#e2b857",
+        "base": "#0b0a09",
+        "secondary": "#f4d793",
+        "defaultShader": "plugin-prism-caustics"
+      },
+      {
+        "id": "plugin-kyoto-cedar",
+        "name": "Kyoto Cedar",
+        "polarity": "dark",
+        "accent": "#d97757",
+        "base": "#100d0b",
+        "secondary": "#8ab89c",
+        "defaultShader": "plugin-velvet-ribbon"
+      }
+    ],
+    "shaders": [
+      {
+        "id": "plugin-prism-caustics",
+        "name": "Prism Caustics",
+        "description": "Iterative harmonic caustic ridges reacting softly to bass and beats",
+        "category": "optical",
+        "fillScale": 0.75,
+        "fragmentSource": "#version 300 es\nprecision highp float;\nin vec2 vUv;\nout vec4 fragColor;\nuniform float uTime;\nuniform vec2 uResolution;\nuniform float uBass;\nuniform float uMid;\nuniform float uTreble;\nuniform float uBeatPulse;\nuniform float uReactivity;\nuniform float uCalm;\nuniform float uPolarity;\nuniform vec3 uColor0;\nuniform vec3 uColor1;\nuniform vec3 uColor2;\nuniform vec3 uColor3;\n\nvoid main() {\n  vec2 uv = (vUv - 0.5) * vec2(uResolution.x / max(uResolution.y, 1.0), 1.0);\n  float t = uTime * 0.24;\n  float energy = (uBass * 0.55 + uMid * 0.3 + uTreble * 0.15) * uReactivity;\n  vec2 p = uv * (2.6 + energy * 0.45);\n  float c = 0.0;\n  for (int i = 0; i < 4; i++) {\n    float fi = float(i) + 1.0;\n    p += vec2(\n      sin(p.y * (1.2 + fi * 0.35) + t * (0.7 + fi * 0.18)),\n      cos(p.x * (1.1 + fi * 0.28) - t * (0.6 + fi * 0.15))\n    ) * (0.36 / fi);\n    c += abs(sin(p.x + p.y + t * 0.4)) / fi;\n  }\n  float ridge = pow(clamp(1.0 - abs(c - 1.15) * 0.9, 0.0, 1.0), 2.4);\n  vec3 base = mix(uColor0, uColor1, smoothstep(-0.6, 0.7, uv.y + sin(t + uv.x) * 0.2));\n  vec3 accent = mix(uColor2, uColor3, clamp(ridge + uBeatPulse * 0.35, 0.0, 1.0));\n  vec3 col = mix(base, accent, ridge * (0.38 + energy * 0.32) * (1.0 - uCalm * 0.45));\n  col = mix(col, 1.0 - (1.0 - col) * 0.85, uPolarity * 0.25);\n  fragColor = vec4(col, 1.0);\n}\n"
+      },
+      {
+        "id": "plugin-velvet-ribbon",
+        "name": "Velvet Ribbon",
+        "description": "Dual luminous satin ribbons flowing smoothly across the stage",
+        "category": "organic",
+        "fillScale": 0.68,
+        "fragmentSource": "#version 300 es\nprecision highp float;\nin vec2 vUv;\nout vec4 fragColor;\nuniform float uTime;\nuniform vec2 uResolution;\nuniform float uBass;\nuniform float uMid;\nuniform float uBeatPulse;\nuniform float uReactivity;\nuniform float uCalm;\nuniform vec3 uColor0;\nuniform vec3 uColor1;\nuniform vec3 uColor2;\nuniform vec3 uColor3;\n\nvoid main() {\n  vec2 uv = vUv;\n  float t = uTime * 0.28;\n  float react = (uBass * 0.65 + uMid * 0.35 + uBeatPulse * 0.4) * uReactivity;\n  float wave1 = sin(uv.x * 4.5 + t) * 0.16 + sin(uv.x * 9.0 - t * 1.4) * (0.04 + react * 0.05);\n  float wave2 = cos(uv.x * 3.8 - t * 0.85) * 0.18 + sin(uv.x * 7.2 + t * 1.1) * 0.04;\n  float d1 = exp(-abs(uv.y - (0.46 + wave1)) * 7.5);\n  float d2 = exp(-abs(uv.y - (0.56 + wave2)) * 6.5);\n  vec3 bg = mix(uColor0, uColor1, smoothstep(0.0, 1.0, uv.y * 0.8 + uv.x * 0.2));\n  vec3 ribbon = uColor2 * d1 * (0.65 + react * 0.4) + uColor3 * d2 * (0.5 + uMid * 0.35);\n  vec3 col = bg + ribbon * (1.0 - uCalm * 0.45);\n  fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);\n}\n"
+      }
+    ],
+    "eqPresets": [],
+    "audioDsp": [],
+    "providers": [],
+    "commands": [],
+    "apps": []
+  },
+  "settingsSchema": []
+}

@@ -3,6 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { createSyncHandler, MemorySyncStorage } from "./src/core.ts";
 
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
+
 export function createFileBackedStorage(filePath) {
   const mem = new MemorySyncStorage();
   if (filePath && fs.existsSync(filePath)) {
@@ -18,7 +20,7 @@ export function createFileBackedStorage(filePath) {
     if (!filePath) return;
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     const tmp = `${filePath}.${++flushSeq}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(mem.exportSnapshot()), "utf8");
+    fs.writeFileSync(tmp, JSON.stringify(mem.exportSnapshot()), { encoding: "utf8", mode: 0o600 });
     try {
       fs.renameSync(tmp, filePath);
     } catch {
@@ -55,6 +57,9 @@ export function createFileBackedStorage(filePath) {
       await mem.deleteSession(h);
       flush();
     },
+    incrementRateLimit: (k, w) => mem.incrementRateLimit(k, w),
+    getRateLimitCount: (k) => mem.getRateLimitCount(k),
+    clearRateLimit: (k) => mem.clearRateLimit(k),
   };
 }
 
@@ -62,11 +67,17 @@ export async function startSyncDevServer({
   port = 8787,
   host = "127.0.0.1",
   dataFile = null,
-  pepper = "cadence-local-dev-pepper",
+  pepper = "cadence-local-dev-pepper-0123456789",
   rateLimitDisabled = false,
 } = {}) {
+  const isLoopback = LOOPBACK_HOSTS.has(String(host).trim().toLowerCase());
+  const effectiveDisableRateLimit = Boolean(rateLimitDisabled) && isLoopback;
   const storage = dataFile ? createFileBackedStorage(dataFile) : new MemorySyncStorage();
-  const handle = createSyncHandler({ storage, pepper, rateLimitDisabled });
+  const handle = createSyncHandler({
+    storage,
+    pepper,
+    rateLimitDisabled: effectiveDisableRateLimit,
+  });
   let actualPort = port;
 
   const server = http.createServer(async (req, res) => {
@@ -79,7 +90,10 @@ export async function startSyncDevServer({
         for await (const chunk of req) {
           total += chunk.length;
           if (total > 2 * 1024 * 1024 + 65536) {
-            res.writeHead(413, { "Content-Type": "application/json" });
+            res.writeHead(413, {
+              "Content-Type": "application/json",
+              "X-Content-Type-Options": "nosniff",
+            });
             res.end(JSON.stringify({ error: "Payload too large" }));
             req.destroy();
             return;
@@ -99,9 +113,12 @@ export async function startSyncDevServer({
       res.writeHead(webRes.status, Object.fromEntries(webRes.headers.entries()));
       const outBuf = Buffer.from(await webRes.arrayBuffer());
       res.end(outBuf);
-    } catch (err) {
-      res.writeHead(500, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: err instanceof Error ? err.message : "Internal error" }));
+    } catch {
+      res.writeHead(500, {
+        "Content-Type": "application/json",
+        "X-Content-Type-Options": "nosniff",
+      });
+      res.end(JSON.stringify({ error: "Internal server error" }));
     }
   });
 
@@ -117,12 +134,13 @@ export async function startSyncDevServer({
 
 if (import.meta.url === `file://${process.argv[1]?.replace(/\\/g, "/")}` || process.argv[1]?.endsWith("dev-server.mjs")) {
   const port = process.env.PORT !== undefined ? Number(process.env.PORT) : 8787;
+  const host = process.env.HOST || "127.0.0.1";
   const dataFile =
     process.env.SYNC_MEMORY_ONLY === "1"
       ? null
       : process.env.SYNC_DATA_FILE || path.resolve(process.cwd(), ".cadence-sync-data.json");
-  const rateLimitDisabled = process.env.SYNC_DISABLE_RATE_LIMIT === "1";
-  startSyncDevServer({ port, dataFile, rateLimitDisabled }).then(({ url }) => {
+  const rateLimitDisabled = process.env.SYNC_DISABLE_RATE_LIMIT === "1" && LOOPBACK_HOSTS.has(host.toLowerCase());
+  startSyncDevServer({ port, host, dataFile, rateLimitDisabled }).then(({ url }) => {
     console.log(`Cadence zero-knowledge sync server listening on ${url} (data: ${dataFile ?? "memory"})`);
   });
 }

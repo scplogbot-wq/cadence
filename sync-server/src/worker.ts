@@ -1,4 +1,11 @@
-import { createSyncHandler, StoredAccount, StoredSession, SyncStorage } from "./core.ts";
+import {
+  buildSyncSecurityHeaders,
+  createSyncHandler,
+  DEFAULT_SYNC_ALLOWED_ORIGINS,
+  StoredAccount,
+  StoredSession,
+  SyncStorage,
+} from "./core.ts";
 
 interface KvNamespaceLike {
   get(key: string): Promise<string | null>;
@@ -9,7 +16,10 @@ interface KvNamespaceLike {
 export interface Env {
   CADENCE_SYNC: KvNamespaceLike;
   SYNC_PEPPER?: string;
+  ALLOWED_ORIGINS?: string;
 }
+
+const te = new TextEncoder();
 
 function safeJsonParse<T>(raw: string | null): T | null {
   if (!raw) return null;
@@ -18,6 +28,19 @@ function safeJsonParse<T>(raw: string | null): T | null {
   } catch {
     return null;
   }
+}
+
+async function digestHex(input: string): Promise<string> {
+  const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", te.encode(input)));
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function parseAllowedOrigins(raw: string | undefined): string[] {
+  const extra = (raw || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  return extra.length > 0 ? [...DEFAULT_SYNC_ALLOWED_ORIGINS, ...extra] : DEFAULT_SYNC_ALLOWED_ORIGINS;
 }
 
 class KvSyncStorage implements SyncStorage {
@@ -73,13 +96,44 @@ let cachedKvRef: KvNamespaceLike | null = null;
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    const pepper = env.SYNC_PEPPER || "cadence-cf-pepper-v1";
-    if (!cachedWorkerHandler || cachedKvRef !== env.CADENCE_SYNC || cachedWorkerKey !== pepper) {
+    const allowedOrigins = parseAllowedOrigins(env.ALLOWED_ORIGINS);
+    const allowedSet = new Set(allowedOrigins.map((o) => o.trim().replace(/\/+$/, "").toLowerCase()));
+    const reqOrigin = request.headers.get("origin");
+    const pepper = (env.SYNC_PEPPER || "").trim();
+
+    const url = new URL(request.url);
+    const path = url.pathname.replace(/\/+$/, "") || "/";
+    if (request.method === "GET" && (path === "/v1/health" || path === "/health")) {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          version: 1,
+          zeroKnowledge: true,
+          pepperConfigured: pepper.length >= 32,
+        }),
+        { status: 200, headers: buildSyncSecurityHeaders(reqOrigin, allowedSet) },
+      );
+    }
+
+    if (pepper.length < 32) {
+      return new Response(
+        JSON.stringify({
+          error: "Cadence Cloud Sync is temporarily unavailable (security configuration pending).",
+          code: "PEPPER_NOT_CONFIGURED",
+        }),
+        { status: 503, headers: buildSyncSecurityHeaders(reqOrigin, allowedSet) },
+      );
+    }
+
+    const workerKey = await digestHex(`${pepper}|${allowedOrigins.join(",")}`);
+    if (!cachedWorkerHandler || cachedKvRef !== env.CADENCE_SYNC || cachedWorkerKey !== workerKey) {
       cachedKvRef = env.CADENCE_SYNC;
-      cachedWorkerKey = pepper;
+      cachedWorkerKey = workerKey;
       cachedWorkerHandler = createSyncHandler({
         storage: new KvSyncStorage(env.CADENCE_SYNC),
         pepper,
+        allowedOrigins,
+        requireStrongPepper: true,
       });
     }
     return cachedWorkerHandler(request);

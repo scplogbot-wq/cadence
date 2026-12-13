@@ -223,3 +223,110 @@ test("rate limiting, chunked body cap, and delete rate limit hold cleanly", asyn
   }
   assert.equal(lastStatus, 429);
 });
+
+test("security controls: strict CORS, security headers, account lockout, strong pepper gate, and v1->v2 hash migration", async () => {
+  const storage = new MemorySyncStorage();
+  const pepper = "0123456789abcdef0123456789abcdef-strong-pepper";
+  const handle = createSyncHandler({ storage, pepper, requireStrongPepper: true });
+
+  // Disallowed origin gets no ACAO and 403 on preflight
+  const badOpt = await handle(
+    new Request("https://sync.example/v1/health", {
+      method: "OPTIONS",
+      headers: { Origin: "https://evil.example" },
+    }),
+  );
+  assert.equal(badOpt.status, 403);
+  assert.equal(badOpt.headers.get("access-control-allow-origin"), null);
+
+  // Allowed origin gets exact ACAO + security headers
+  const goodRes = await handle(
+    new Request("https://sync.example/v1/health", {
+      headers: { Origin: "https://cadence-self-omega.vercel.app" },
+    }),
+  );
+  assert.equal(goodRes.status, 200);
+  assert.equal(goodRes.headers.get("access-control-allow-origin"), "https://cadence-self-omega.vercel.app");
+  assert.equal(goodRes.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(goodRes.headers.get("x-frame-options"), "DENY");
+  assert.ok((goodRes.headers.get("strict-transport-security") || "").includes("max-age="));
+
+  // Weak pepper fails closed on auth routes
+  const weakHandle = createSyncHandler({ storage: new MemorySyncStorage(), pepper: "short", requireStrongPepper: true });
+  const weakRes = await weakHandle(
+    new Request("https://sync.example/v1/auth/params", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: "alice" }),
+    }),
+  );
+  assert.equal(weakRes.status, 503);
+
+  // Register account (stores authHashVer = 2)
+  const salt = b64u(crypto.randomBytes(16));
+  const authSecret = b64u(crypto.randomBytes(32));
+  const regRes = await handle(
+    new Request("https://sync.example/v1/auth/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.10" },
+      body: JSON.stringify({
+        username: "sec_user",
+        kdfSaltB64: salt,
+        kdfParams: { alg: "argon2id", m: 49152, t: 3, p: 1 },
+        authSecretB64: authSecret,
+        initialVault: makeVault("sec-v1"),
+      }),
+    }),
+  );
+  assert.equal(regRes.status, 201);
+  const storedAfterReg = await storage.getAccount("sec_user");
+  assert.equal(storedAfterReg?.authHashVer, 2);
+
+  // 8 failed sign-ins trigger account-level lockout across distinct IPs
+  for (let i = 0; i < 8; i++) {
+    const r = await handle(
+      new Request("https://sync.example/v1/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "CF-Connecting-IP": `198.51.100.${20 + i}` },
+        body: JSON.stringify({ username: "sec_user", authSecretB64: b64u(crypto.randomBytes(32)) }),
+      }),
+    );
+    assert.equal(r.status, 401);
+  }
+  const lockedRes = await handle(
+    new Request("https://sync.example/v1/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.99" },
+      body: JSON.stringify({ username: "sec_user", authSecretB64: authSecret }),
+    }),
+  );
+  assert.equal(lockedRes.status, 429);
+  assert.ok(lockedRes.headers.get("retry-after"));
+
+  // Legacy v1 account record transparently upgrades to v2 on successful login
+  const legacySecretBuf = crypto.randomBytes(32);
+  const legacySalt = crypto.randomBytes(16);
+  const legacyHash = crypto.pbkdf2Sync(legacySecretBuf, legacySalt, 100_000, 32, "sha256");
+  await storage.createAccountIfAbsent("legacy_user", {
+    accountId: "acc-legacy-1",
+    username: "legacy_user",
+    kdfSaltB64: salt,
+    kdfParams: { alg: "argon2id", m: 32768, t: 3, p: 1 },
+    serverSaltB64: b64u(legacySalt),
+    authHashB64: b64u(legacyHash),
+    sessionGeneration: 1,
+    revision: 1,
+    updatedAt: new Date().toISOString(),
+    vault: makeVault("legacy-v1"),
+  });
+  const legLogin = await handle(
+    new Request("https://sync.example/v1/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.77" },
+      body: JSON.stringify({ username: "legacy_user", authSecretB64: b64u(legacySecretBuf) }),
+    }),
+  );
+  assert.equal(legLogin.status, 200);
+  const upgraded = await storage.getAccount("legacy_user");
+  assert.equal(upgraded?.authHashVer, 2);
+});

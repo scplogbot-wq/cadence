@@ -1,0 +1,63 @@
+{
+  "schemaVersion": 1,
+  "id": "cadence.local-library",
+  "name": "Local Music Library",
+  "version": "1.0.0",
+  "author": "Cadence Official",
+  "description": "Index and play local MP3, FLAC, WAV, OGG, M4A, and Opus music folders directly through Cadence's 10-band Web Audio EQ.",
+  "minAppVersion": "1.3.0",
+  "official": true,
+  "category": "providers",
+  "license": "MIT",
+  "homepage": "https://cadence-self-omega.vercel.app/#plugins",
+  "entry": null,
+  "permissions": [
+    "provider:search",
+    "provider:stream",
+    "local-folders",
+    "commands"
+  ],
+  "allowedHosts": [],
+  "contributions": {
+    "themes": [],
+    "shaders": [],
+    "eqPresets": [],
+    "audioDsp": [],
+    "providers": [
+      {
+        "id": "local",
+        "label": "Local Files",
+        "badge": "LOCAL",
+        "kind": "local-folder"
+      }
+    ],
+    "commands": [
+      {
+        "id": "rescan",
+        "title": "Rescan Local Music Folder",
+        "hint": "Refresh tracks from your configured folder"
+      }
+    ],
+    "apps": []
+  },
+  "settingsSchema": [
+    {
+      "key": "folderPath",
+      "type": "folder",
+      "label": "Music Folder Path",
+      "description": "Full path to a local folder containing audio files (MP3, FLAC, WAV, OGG, M4A, Opus).",
+      "default": "",
+      "placeholder": "C:\\Users\\You\\Music",
+      "secret": false
+    },
+    {
+      "key": "recursive",
+      "type": "boolean",
+      "label": "Scan Subfolders",
+      "description": "Include nested album and artist folders.",
+      "default": true,
+      "placeholder": null,
+      "secret": false
+    }
+  ]
+}

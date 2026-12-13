@@ -1,0 +1,46 @@
+{
+  "schemaVersion": 1,
+  "id": "cadence.vinyl-clicker",
+  "name": "Vinyl Clicker",
+  "version": "1.0.0",
+  "author": "Cadence Official",
+  "description": "Cookie Clicker reimagined around a tactile spinning 12-inch Vinyl Record. Press and spin the vinyl to earn Grooves, build an analog studio empire, catch Golden 45rpm Vinyl frenzies, earn a +15% Live Listening Boost from Cadence music, and press Platinum Discs.",
+  "minAppVersion": "1.3.0",
+  "official": true,
+  "category": "apps",
+  "license": "MIT",
+  "homepage": "https://cadence-self-omega.vercel.app/#plugins",
+  "entry": null,
+  "permissions": [
+    "ui:app",
+    "audio:reactive",
+    "storage",
+    "commands"
+  ],
+  "allowedHosts": [],
+  "contributions": {
+    "themes": [],
+    "shaders": [],
+    "eqPresets": [],
+    "audioDsp": [],
+    "providers": [],
+    "commands": [
+      {
+        "id": "launch-vinyl-clicker",
+        "title": "Launch Vinyl Clicker",
+        "hint": "Press the vinyl record and build your studio empire"
+      }
+    ],
+    "apps": [
+      {
+        "id": "vinyl-clicker",
+        "title": "Vinyl Clicker",
+        "subtitle": "Press the Vinyl · Analog Idle Empire",
+        "icon": "disc",
+        "entryHtml": "app.html",
+        "badge": "IDLE"
+      }
+    ]
+  },
+  "settingsSchema": []
+}

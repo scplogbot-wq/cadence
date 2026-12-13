@@ -29,3 +29,17 @@ npm-debug.log*
 plan.md
 .DS_Store
 Thumbs.db
+
+# Environment variables, credentials & local vaults
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+.cadence-sync-data.json
+*.cvlt
+session.enc
+.cadence_dk
+state.json
+.vercel/

@@ -15,13 +15,13 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 use std::sync::{LazyLock, Mutex};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::store::atomic_replace_file;
 
 static DEVICE_KEY_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
-pub const DEFAULT_ARGON2_MEM_KIB: u32 = 32_768; // 32 MiB: fast & safe on desktop + Android
+pub const DEFAULT_ARGON2_MEM_KIB: u32 = 49_152; // 48 MiB (OWASP minimum >=46 MiB @ t=3, p=1)
 pub const DEFAULT_ARGON2_TIME: u32 = 3;
 pub const DEFAULT_ARGON2_LANES: u32 = 1;
 pub const SECRET_FIELD_PREFIX: &str = "enc:v1:";
@@ -294,8 +294,9 @@ fn dpapi_unprotect(payload: &[u8]) -> Result<Vec<u8>, String> {
     if ok == 0 || out_blob.pbData.is_null() {
         return Err("Windows DPAPI unseal failed".into());
     }
-    let slice = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
+    let slice = unsafe { std::slice::from_raw_parts_mut(out_blob.pbData, out_blob.cbData as usize) };
     let out = slice.to_vec();
+    slice.zeroize();
     unsafe {
         LocalFree(out_blob.pbData as _);
     }

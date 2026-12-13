@@ -349,9 +349,9 @@ export class AudioEngine {
 
   private postEmbed(msg: Record<string, unknown>): void {
     const win = this.embedFrame?.contentWindow;
-    if (!win || !this.embedActive) return;
+    if (!win || !this.embedActive || !this.embedOrigin || this.embedOrigin === "*") return;
     try {
-      win.postMessage(msg, this.embedOrigin || "*");
+      win.postMessage(msg, this.embedOrigin);
     } catch {
       // Ignore cross-origin postMessage failures during iframe teardown
     }
@@ -860,11 +860,15 @@ export class AudioEngine {
         if (typeof document === "undefined") {
           throw new Error("Embed playback unavailable in headless context");
         }
-        let targetOrigin = "*";
+        let targetOrigin = "";
         try {
-          targetOrigin = new URL(streamUrl).origin;
+          const parsedUrl = new URL(streamUrl);
+          if (parsedUrl.protocol !== "http:" || parsedUrl.hostname !== "127.0.0.1") {
+            throw new Error("Disallowed embed origin");
+          }
+          targetOrigin = parsedUrl.origin;
         } catch {
-          targetOrigin = "*";
+          throw new Error("Invalid loopback embed stream URL");
         }
         this.embedOrigin = targetOrigin;
         this.embedActive = true;
@@ -913,7 +917,8 @@ export class AudioEngine {
 
           const onMessage = (ev: MessageEvent) => {
             if (seq !== this._playSeq || !this.embedActive) return;
-            if (this.embedOrigin !== "*" && ev.origin !== this.embedOrigin) return;
+            if (!this.embedOrigin || ev.origin !== this.embedOrigin) return;
+            if (this.embedFrame?.contentWindow && ev.source !== this.embedFrame.contentWindow) return;
             const data = ev.data as {
               source?: string;
               kind?: string;

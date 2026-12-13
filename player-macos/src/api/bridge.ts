@@ -687,7 +687,20 @@ export async function loadPersistedState(): Promise<PersistedState> {
 export async function savePersistedState(state: PersistedState): Promise<void> {
   if (!isTauriRuntime()) {
     try {
-      localStorage.setItem("cadence.preview.state", JSON.stringify(state));
+      const sanitized: PersistedState = {
+        ...state,
+        statsfmToken: "",
+        accounts: {
+          ...state.accounts,
+          soundcloudToken: "",
+          soundcloudClientId: "",
+          spotifyToken: "",
+          youtubeCookie: "",
+          youtubePoToken: "",
+          jamendoClientId: "",
+        },
+      };
+      localStorage.setItem("cadence.preview.state", JSON.stringify(sanitized));
     } catch {
       // Ignore storage quota errors
     }

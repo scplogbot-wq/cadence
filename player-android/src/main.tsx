@@ -17,7 +17,9 @@ class AppErrorBoundary extends Component<
   }
 
   componentDidCatch(error: Error, info: ErrorInfo) {
-    console.error("Cadence UI crash:", error, info);
+    if (import.meta.env.DEV) {
+      console.error("Cadence UI crash:", error, info);
+    }
   }
 
   render() {
@@ -40,7 +42,9 @@ class AppErrorBoundary extends Component<
             Cadence hit an unexpected error
           </div>
           <div style={{ fontSize: 13, color: "var(--ink-muted)", marginBottom: 18, wordBreak: "break-word" }}>
-            {this.state.error.message || "Unexpected rendering failure"}
+            {import.meta.env.DEV
+              ? this.state.error.message || "Unexpected rendering failure"
+              : "An unexpected error occurred. Reload Cadence to continue."}
           </div>
           <div style={{ display: "flex", justifyContent: "center", gap: 10 }}>
             <button

@@ -91,13 +91,23 @@ pub fn atomic_replace_file(src: &Path, dst: &Path) -> Result<(), String> {
     }
 }
 
+fn sanitize_secret_header_value(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| c != '\r' && c != '\n' && c != '\0')
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 fn has_plaintext_secrets(s: &PersistedState) -> bool {
     [
         s.statsfm_token.as_str(),
         s.accounts.soundcloud_token.as_str(),
+        s.accounts.soundcloud_client_id.as_str(),
         s.accounts.spotify_token.as_str(),
         s.accounts.youtube_cookie.as_str(),
         s.accounts.youtube_po_token.as_str(),
+        s.accounts.jamendo_client_id.as_str(),
     ]
     .iter()
     .any(|v| !v.trim().is_empty() && !v.trim().starts_with(SECRET_FIELD_PREFIX))
@@ -105,20 +115,31 @@ fn has_plaintext_secrets(s: &PersistedState) -> bool {
 
 fn encrypt_state_secrets(dir: &Path, state: &PersistedState) -> PersistedState {
     let mut out = state.clone();
-    out.statsfm_token = encrypt_secret_field(dir, &out.statsfm_token);
-    out.accounts.soundcloud_token = encrypt_secret_field(dir, &out.accounts.soundcloud_token);
-    out.accounts.spotify_token = encrypt_secret_field(dir, &out.accounts.spotify_token);
-    out.accounts.youtube_cookie = encrypt_secret_field(dir, &out.accounts.youtube_cookie);
-    out.accounts.youtube_po_token = encrypt_secret_field(dir, &out.accounts.youtube_po_token);
+    out.statsfm_token = encrypt_secret_field(dir, &sanitize_secret_header_value(&out.statsfm_token));
+    out.accounts.soundcloud_token =
+        encrypt_secret_field(dir, &sanitize_secret_header_value(&out.accounts.soundcloud_token));
+    out.accounts.soundcloud_client_id =
+        encrypt_secret_field(dir, &sanitize_secret_header_value(&out.accounts.soundcloud_client_id));
+    out.accounts.spotify_token =
+        encrypt_secret_field(dir, &sanitize_secret_header_value(&out.accounts.spotify_token));
+    out.accounts.youtube_cookie =
+        encrypt_secret_field(dir, &sanitize_secret_header_value(&out.accounts.youtube_cookie));
+    out.accounts.youtube_po_token =
+        encrypt_secret_field(dir, &sanitize_secret_header_value(&out.accounts.youtube_po_token));
+    out.accounts.jamendo_client_id =
+        encrypt_secret_field(dir, &sanitize_secret_header_value(&out.accounts.jamendo_client_id));
     out
 }
 
 fn decrypt_state_secrets(dir: &Path, state: &mut PersistedState) {
     state.statsfm_token = decrypt_secret_field(dir, &state.statsfm_token);
     state.accounts.soundcloud_token = decrypt_secret_field(dir, &state.accounts.soundcloud_token);
+    state.accounts.soundcloud_client_id =
+        decrypt_secret_field(dir, &state.accounts.soundcloud_client_id);
     state.accounts.spotify_token = decrypt_secret_field(dir, &state.accounts.spotify_token);
     state.accounts.youtube_cookie = decrypt_secret_field(dir, &state.accounts.youtube_cookie);
     state.accounts.youtube_po_token = decrypt_secret_field(dir, &state.accounts.youtube_po_token);
+    state.accounts.jamendo_client_id = decrypt_secret_field(dir, &state.accounts.jamendo_client_id);
 }
 
 impl Store {

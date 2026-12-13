@@ -46,7 +46,7 @@ use crate::store::Store;
 use crate::stream_proxy::StreamProxyHandle;
 
 #[cfg(target_os = "windows")]
-const WEBVIEW_ARGS_LEAN_GPU: &str = r#"--enable-features=NetworkServiceInProcess --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,msEdgeSmartScreen,msEdgeShoppingAssistant,msEdgeCollections,msEdgeWorkspaces,msEdgeSidebarV2,msEdgeDiscover,msEdgeMiniMenu,InterestFeedContentSuggestions,PasswordManager,Translate,MediaRouter,OptimizationHints,AutofillServerCommunication,BackForwardCache,Prerender2,SpareRendererForSitePerProcess,OptimizationGuideModelDownloading,OptimizationGuideOnDeviceModel,AudioServiceOutOfProcess,MetricsReporting,WebRtcHideLocalIpsWithMdns,Spellcheck,CanvasOopRasterization --disable-breakpad --disable-crash-reporter --disable-site-isolation-trials --renderer-process-limit=1 --disable-gpu-shader-disk-cache --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-extensions --disable-speech-api --disable-notifications --disable-logging --no-pings --disable-default-apps --disable-spell-checking --disable-client-side-phishing-detection --disable-metrics --disable-metrics-reporting --disable-hang-monitor --disk-cache-size=4194304 --media-cache-size=67108864 --js-flags="--max-old-space-size=96 --max-semi-space-size=2 --optimize-for-size --memory-reducer""#;
+const WEBVIEW_ARGS_LEAN_GPU: &str = r#"--enable-features=NetworkServiceInProcess --disable-features=msWebOOUI,msPdfOOUI,msEdgeShoppingAssistant,msEdgeCollections,msEdgeWorkspaces,msEdgeSidebarV2,msEdgeDiscover,msEdgeMiniMenu,InterestFeedContentSuggestions,PasswordManager,Translate,MediaRouter,OptimizationHints,AutofillServerCommunication,BackForwardCache,Prerender2,SpareRendererForSitePerProcess,OptimizationGuideModelDownloading,OptimizationGuideOnDeviceModel,AudioServiceOutOfProcess,MetricsReporting,WebRtcHideLocalIpsWithMdns,Spellcheck,CanvasOopRasterization --disable-breakpad --disable-crash-reporter --renderer-process-limit=1 --disable-gpu-shader-disk-cache --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-extensions --disable-speech-api --disable-notifications --disable-logging --no-pings --disable-default-apps --disable-spell-checking --disable-metrics --disable-metrics-reporting --disable-hang-monitor --disk-cache-size=4194304 --media-cache-size=67108864 --js-flags="--max-old-space-size=96 --max-semi-space-size=2 --optimize-for-size --memory-reducer""#;
 
 #[cfg(target_os = "windows")]
 fn webview_browser_args() -> String {
@@ -68,6 +68,7 @@ impl AppRuntime {
         let client = Client::builder()
             .connect_timeout(std::time::Duration::from_secs(20))
             .read_timeout(std::time::Duration::from_secs(25))
+            .redirect(stream_proxy::build_public_redirect_policy(8))
             .tcp_nodelay(true)
             .tcp_keepalive(std::time::Duration::from_secs(30))
             .http2_keep_alive_interval(Some(std::time::Duration::from_secs(20)))
@@ -81,6 +82,7 @@ impl AppRuntime {
         // Force HTTP/1.1 on Windows to eliminate SChannel HTTP/2 mid-stream RST_STREAM drops.
         let mut stream_builder = Client::builder()
             .connect_timeout(std::time::Duration::from_secs(20))
+            .redirect(stream_proxy::build_public_redirect_policy(8))
             .tcp_nodelay(true)
             .tcp_keepalive(std::time::Duration::from_secs(30))
             .pool_max_idle_per_host(6)
@@ -1906,6 +1908,7 @@ mod tests {
         let proxied = proxy.register_stream(stream.clone()).await;
         let resp = client
             .get(&proxied)
+            .header(reqwest::header::ORIGIN, "http://tauri.localhost")
             .header(reqwest::header::RANGE, "bytes=0-")
             .send()
             .await
@@ -1919,7 +1922,7 @@ mod tests {
             resp.headers()
                 .get("access-control-allow-origin")
                 .and_then(|v| v.to_str().ok()),
-            Some("*")
+            Some("http://tauri.localhost")
         );
         if !stream.is_hls {
             let cont = client
@@ -2077,6 +2080,7 @@ mod tests {
 
         let res = client
             .get(&proxy_url)
+            .header(reqwest::header::ORIGIN, "http://tauri.localhost")
             .header(reqwest::header::RANGE, "bytes=0-3")
             .send()
             .await
@@ -2087,7 +2091,7 @@ mod tests {
             res.headers()
                 .get("access-control-allow-origin")
                 .and_then(|v| v.to_str().ok()),
-            Some("*")
+            Some("http://tauri.localhost")
         );
         let bytes = res.bytes().await.unwrap();
         assert_eq!(&bytes[..], b"0123");
@@ -2105,13 +2109,13 @@ mod tests {
             opt.headers()
                 .get("access-control-allow-origin")
                 .and_then(|v| v.to_str().ok()),
-            Some("*")
+            Some("http://tauri.localhost")
         );
         assert_eq!(
             opt.headers()
                 .get("access-control-allow-private-network")
                 .and_then(|v| v.to_str().ok()),
-            Some("true")
+            None
         );
 
         let head = client.head(&proxy_url).send().await.unwrap();
@@ -3130,6 +3134,7 @@ mod tests {
         let client = Client::builder()
             .connect_timeout(std::time::Duration::from_secs(20))
             .read_timeout(std::time::Duration::from_secs(25))
+            .redirect(stream_proxy::build_public_redirect_policy(8))
             .tcp_nodelay(true)
             .tcp_keepalive(std::time::Duration::from_secs(30))
             .http2_keep_alive_interval(Some(std::time::Duration::from_secs(20)))
@@ -3371,6 +3376,7 @@ mod tests {
         let client = Client::builder()
             .connect_timeout(std::time::Duration::from_secs(20))
             .read_timeout(std::time::Duration::from_secs(25))
+            .redirect(stream_proxy::build_public_redirect_policy(8))
             .tcp_nodelay(true)
             .tcp_keepalive(std::time::Duration::from_secs(30))
             .http2_keep_alive_interval(Some(std::time::Duration::from_secs(20)))
@@ -3640,7 +3646,12 @@ mod tests {
             })
             .await;
 
-        let head_resp = client.head(&hls_url).send().await.unwrap();
+        let head_resp = client
+            .head(&hls_url)
+            .header(reqwest::header::ORIGIN, "http://tauri.localhost")
+            .send()
+            .await
+            .unwrap();
         assert_eq!(head_resp.status(), StatusCode::OK);
         assert_eq!(
             head_resp
@@ -3654,7 +3665,7 @@ mod tests {
                 .headers()
                 .get(reqwest::header::ACCESS_CONTROL_ALLOW_ORIGIN)
                 .and_then(|v| v.to_str().ok()),
-            Some("*")
+            Some("http://tauri.localhost")
         );
 
         let manifest = client.get(&hls_url).send().await.unwrap().text().await.unwrap();

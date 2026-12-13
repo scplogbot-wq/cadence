@@ -1,0 +1,66 @@
+{
+  "schemaVersion": 1,
+  "id": "cadence.subsonic-navidrome",
+  "name": "Subsonic / Navidrome",
+  "version": "1.0.1",
+  "author": "Cadence Official",
+  "description": "Stream your self-hosted Navidrome, Subsonic, or OpenSubsonic music library directly through Cadence's 10-band Web Audio EQ.",
+  "minAppVersion": "1.3.0",
+  "official": true,
+  "category": "providers",
+  "license": "MIT",
+  "homepage": "https://cadence-self-omega.vercel.app/#plugins",
+  "entry": "index.js",
+  "permissions": [
+    "provider:search",
+    "provider:stream",
+    "network",
+    "network:local"
+  ],
+  "allowedHosts": [],
+  "contributions": {
+    "themes": [],
+    "shaders": [],
+    "eqPresets": [],
+    "audioDsp": [],
+    "providers": [
+      {
+        "id": "cadence.subsonic-navidrome",
+        "label": "Navidrome",
+        "badge": "SUBSONIC",
+        "kind": "worker"
+      }
+    ],
+    "commands": [],
+    "apps": []
+  },
+  "settingsSchema": [
+    {
+      "key": "serverUrl",
+      "type": "url",
+      "label": "Server URL",
+      "description": "Base URL of your Navidrome / Subsonic server (e.g. http://192.168.1.10:4533 or https://music.yourdomain.com).",
+      "default": "",
+      "placeholder": "http://127.0.0.1:4533",
+      "secret": false
+    },
+    {
+      "key": "username",
+      "type": "text",
+      "label": "Username",
+      "description": null,
+      "default": "",
+      "placeholder": "listener",
+      "secret": false
+    },
+    {
+      "key": "password",
+      "type": "password",
+      "label": "Password / Token",
+      "description": "Encrypted locally via Windows DPAPI and authenticated with salted Subsonic 1.16.1 tokens.",
+      "default": "",
+      "placeholder": "••••••••",
+      "secret": true
+    }
+  ]
+}

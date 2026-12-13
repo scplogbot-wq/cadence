@@ -1,4 +1,4 @@
-export const CADENCE_VERSION = "1.2.4-beta.1";
+export const CADENCE_VERSION = "1.3.3-beta.1";
 export const CADENCE_CHANNEL = "BETA";
 
 export interface AndroidDeviceInfo {
