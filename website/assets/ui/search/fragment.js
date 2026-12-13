@@ -4,7 +4,9 @@
 // title, meta]]}] if any; with none, it types its own query again.
 import { loop } from '../ui.js';
 
-const rowsHTML = rows => rows.map(([ico, t, m]) => `<li class="ui-search__row"><span class="ui-search__ico">${ico}</span><span class="ui-search__t">${t}</span><span class="ui-search__m">${m}</span></li>`).join('');
+const escHtml = (s) =>
+  String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const rowsHTML = rows => rows.map(([ico, t, m]) => `<li class="ui-search__row"><span class="ui-search__ico">${escHtml(ico)}</span><span class="ui-search__t">${escHtml(t)}</span><span class="ui-search__m">${escHtml(m)}</span></li>`).join('');
 
 export default function init(root, opts = {}) {
   const q = root.querySelector('[data-search-q]');

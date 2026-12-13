@@ -183,13 +183,52 @@ initShaCopy();
 
 /* ------------------------------------------------------------------ Releases Hub */
 const RELEASES_API = "https://api.github.com/repos/scplogbot-wq/cadence/releases?per_page=30";
-const RELEASES_CACHE_KEY = "cadence_releases_cache_v2";
+const RELEASES_CACHE_KEY = "cadence_releases_cache_v3";
 const RELEASES_CACHE_TTL_MS = 5 * 60 * 1000;
 const LOCAL_ASSET_OVERRIDES = {
-  "v1.3.2::Cadence-1.3.2-Setup.exe": "downloads/Cadence-1.3.2-Setup.exe",
+  "v1.3.3::Cadence-1.3.3-Setup.exe": "downloads/Cadence-1.3.3-Setup.exe",
 };
 
 const FALLBACK_RELEASES = [
+  {
+    tag_name: "v1.3.3",
+    name: "Cadence v1.3.3",
+    published_at: "2026-12-13T07:57:32Z",
+    prerelease: false,
+    html_url: "https://github.com/scplogbot-wq/cadence/releases/tag/v1.3.3",
+    assets: [
+      {
+        name: "Cadence-1.3.3-Setup.exe",
+        size: 4682926,
+        browser_download_url: "https://github.com/scplogbot-wq/cadence/releases/download/v1.3.3/Cadence-1.3.3-Setup.exe",
+      },
+      {
+        name: "cadence.exe",
+        size: 9092608,
+        browser_download_url: "https://github.com/scplogbot-wq/cadence/releases/download/v1.3.3/cadence.exe",
+      },
+    ],
+    body: [
+      "## Cadence v1.3.3 (Security Hardening Release)",
+      "",
+      "### Desktop Player & WebView2 Security",
+      "- **Strict CSP & Release Lockdown:** Enabled non-null Tauri CSP (`script-src 'self'`, zero `'unsafe-eval'`), locked down WebView2 DevTools, status bar, context menu, and accelerator keys in release builds, restricted main/auth window navigation to trusted origins, and restored SmartScreen and Chromium site isolation.",
+      "- **Authenticated Local Proxy & SSRF Defense:** Mounted loopback proxy routes under a per-launch 128-bit `OsRng` session secret with random 128-bit stream tokens, strict Origin CORS (zero wildcard `*` and zero Private Network Access headers), DNS + redirect-hop public-IP validation, and raster-only artwork proxying (rejects SVG/HTML).",
+      "- **Stronger Auth, DPAPI Secrets & Input Sanitization:** Upgraded Argon2id vault derivation to 48 MiB with a 10-character non-trivial password policy, zeroized decrypted secret buffers, encrypted SoundCloud/Jamendo client IDs and secret plugin settings via Windows DPAPI, and sanitized all forms and IPC inputs.",
+      "",
+      "### Plugin Sandbox & Official Plugins (`v1.0.1`)",
+      "- **Zero-Default Permissions & Package Integrity:** Local `.cadence-plugin` packages and developer folders are inspected before showing consent prompts, empty approvals grant zero permissions, ZIP extraction verifies CRC32 integrity and blocks Windows reserved names/symlinks, and worker sandboxes remove `new Function` and lock down worker/network globals before loading plugin code.",
+      "- **Hardened Official Plugins:** Removed all `innerHTML` sinks in `cadence.youtube-player` (`v1.0.1`) and migrated `cadence.subsonic-navidrome` (`v1.0.1`) from plaintext passwords to Subsonic 1.16.1 salted MD5 token auth.",
+      "",
+      "### Website & Edge API Security (`/api/sync` & `/api/marketplace`)",
+      "- **Headers, CSP & XSS Fixes:** Deployed strict `vercel.json` CSP, HSTS, `X-Frame-Options`, `X-Content-Type-Options`, and `Permissions-Policy`, extracted inline scripts, eliminated DOM/SVG XSS sinks, and pinned GitHub release URLs.",
+      "- **Auth, Lockouts & Distributed Rate Limiting:** Enforced `>= 32`-char `SYNC_PEPPER` and `MARKETPLACE_ADMIN_TOKEN` (fail-closed `503`), upgraded sync auth to HMAC-peppered v2 hashes with transparent v1 migration, added distributed Redis rate limits, account/admin lockouts, disabled CORS on admin routes, and converted multi-key Redis mutations to atomic Lua scripts.",
+      "",
+      "### Windows Checksums (SHA-256)",
+      "- `Cadence-1.3.3-Setup.exe` (`4,682,926` bytes · `4.47 MiB`): `EB5F0FADE70F82D433E9C66B1A40A8345EA8CC52331DE6A598D68F6E764D14DD`",
+      "- `cadence.exe` (`9,092,608` bytes · `8.67 MiB`): `D360D70C0D1C1A3DD43FC0359A75C0C5B97442F810347433E9090845D86BA375`",
+    ].join("\n"),
+  },
   {
     tag_name: "v1.3.2",
     name: "Cadence v1.3.2",
@@ -467,6 +506,27 @@ function isSafeHttpUrl(url) {
   }
 }
 
+const ALLOWED_RELEASE_HOSTS = new Set([
+  "github.com",
+  "objects.githubusercontent.com",
+  "release-assets.githubusercontent.com",
+]);
+
+function isTrustedReleaseUrl(url) {
+  try {
+    const parsed = new URL(String(url));
+    if (parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.toLowerCase();
+    if (!ALLOWED_RELEASE_HOSTS.has(host)) return false;
+    if (host === "github.com") {
+      return parsed.pathname.toLowerCase().startsWith("/scplogbot-wq/cadence/");
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function formatBytes(bytes) {
   const n = Number(bytes);
   if (!Number.isFinite(n) || n <= 0) return "";
@@ -612,7 +672,7 @@ function appendInlineMarkdown(parent, text) {
       const a = document.createElement("a");
       a.href = match[3];
       a.target = "_blank";
-      a.rel = "noreferrer";
+      a.rel = "noopener noreferrer";
       a.textContent = match[2];
       parent.append(a);
     } else if (match[4]) {
@@ -633,7 +693,7 @@ function appendInlineMarkdown(parent, text) {
       const a = document.createElement("a");
       a.href = url;
       a.target = "_blank";
-      a.rel = "noreferrer";
+      a.rel = "noopener noreferrer";
       a.textContent = url.replace(/^https?:\/\//, "");
       parent.append(a);
       if (trail) parent.append(document.createTextNode(trail));
@@ -696,7 +756,7 @@ function renderReleaseNotes(container, body, hasChecksumCard) {
       const a = document.createElement("a");
       a.href = imgMatch[1];
       a.target = "_blank";
-      a.rel = "noreferrer";
+      a.rel = "noopener noreferrer";
       a.textContent = "Open release preview screenshot";
       p.append(a);
       container.append(p);
@@ -766,11 +826,11 @@ function normalizeReleases(rawList) {
       name: String(r.name || r.tag_name),
       published_at: String(r.published_at || r.created_at || ""),
       prerelease: Boolean(r.prerelease),
-      html_url: isSafeHttpUrl(r.html_url) ? String(r.html_url) : `https://github.com/scplogbot-wq/cadence/releases/tag/${encodeURIComponent(r.tag_name)}`,
+      html_url: isTrustedReleaseUrl(r.html_url) ? String(r.html_url) : `https://github.com/scplogbot-wq/cadence/releases/tag/${encodeURIComponent(r.tag_name)}`,
       body: String(r.body || ""),
       assets: Array.isArray(r.assets)
         ? r.assets
-            .filter((a) => a && a.name && isSafeHttpUrl(a.browser_download_url))
+            .filter((a) => a && a.name && isTrustedReleaseUrl(a.browser_download_url))
             .map((a) => ({
               name: String(a.name),
               size: Number(a.size || 0),
@@ -937,7 +997,7 @@ function initReleases() {
     ghLink.className = "btn btn--secondary btn--sm";
     ghLink.href = rel.html_url;
     ghLink.target = "_blank";
-    ghLink.rel = "noreferrer";
+    ghLink.rel = "noopener noreferrer";
     ghLink.textContent = "View on GitHub";
 
     head.append(titleWrap, ghLink);
@@ -991,7 +1051,7 @@ function initReleases() {
         } else {
           dl.href = asset.browser_download_url;
           dl.target = "_blank";
-          dl.rel = "noreferrer";
+          dl.rel = "noopener noreferrer";
         }
         dl.textContent = "Download";
 

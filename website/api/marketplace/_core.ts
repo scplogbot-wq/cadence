@@ -41,17 +41,38 @@ export interface MarketplaceStorage {
   putPlugin(id: string, meta: StoredMarketplaceMeta, packageBase64: string): Promise<void>;
   deletePlugin(id: string): Promise<boolean>;
   setIndexOrder(ids: string[]): Promise<void>;
+  incrementRateLimit?(key: string, windowSec: number): Promise<number>;
+  getRateLimitCount?(key: string): Promise<number>;
+  clearRateLimit?(key: string): Promise<void>;
+  claimDownloadMetric?(pluginId: string, ipHash: string, windowSec: number): Promise<boolean>;
 }
 
 export interface MarketplaceHandlerOptions {
   storage: MarketplaceStorage;
   adminToken: string;
   publicOrigin?: string;
+  allowedOrigins?: string[];
+  rateLimitDisabled?: boolean;
 }
 
 const MAX_PACKAGE_BYTES = 5 * 1024 * 1024; // 5 MiB per .cadence-plugin zip
 const MAX_PUBLISH_BODY_BYTES = 8 * 1024 * 1024;
+const MAX_REORDER_BODY_BYTES = 64 * 1024;
+const MIN_ADMIN_TOKEN_LEN = 32;
+const ADMIN_LOCKOUT_MAX_FAILURES = 5;
+const ADMIN_LOCKOUT_WINDOW_SEC = 15 * 60;
+const DOWNLOAD_DEDUPE_WINDOW_SEC = 10 * 60;
+const DEFAULT_PUBLIC_ORIGIN = "https://cadence-self-omega.vercel.app";
 const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9._-]{2,63}$/;
+const TAG_RE = /^[a-z0-9._ -]{1,32}$/i;
+const SAFE_ENTRY_RE = /^[a-zA-Z0-9._/-]{1,128}\.m?js$/;
+
+export const DEFAULT_MARKETPLACE_ALLOWED_ORIGINS = [
+  "https://cadence-self-omega.vercel.app",
+  "http://tauri.localhost",
+  "https://tauri.localhost",
+  "tauri://localhost",
+];
 
 const VALID_PERMISSIONS = new Set([
   "themes",
@@ -74,32 +95,72 @@ const VALID_PERMISSIONS = new Set([
 
 const te = new TextEncoder();
 
-function corsHeaders(extra?: Record<string, string>): HeadersInit {
-  return {
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Methods": "GET, HEAD, POST, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Authorization, Content-Type, If-None-Match",
-    "Access-Control-Expose-Headers": "ETag, X-Plugin-Sha256, Content-Disposition",
-    ...extra,
-  };
+function normalizeOrigin(origin: string): string {
+  return origin.trim().replace(/\/+$/, "").toLowerCase();
 }
 
-function jsonRes(body: unknown, status = 200, cacheControl = "no-store"): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: corsHeaders({
-      "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": cacheControl,
-    }),
+function extractClientIp(req: Request): string {
+  const cfIp = req.headers.get("cf-connecting-ip")?.trim();
+  if (cfIp) return cfIp;
+  const vercelIp = req.headers.get("x-vercel-forwarded-for")?.split(",")[0]?.trim();
+  if (vercelIp) return vercelIp;
+  const realIp = req.headers.get("x-real-ip")?.trim();
+  if (realIp) return realIp;
+  const xff = req.headers.get("x-forwarded-for");
+  if (xff) {
+    const parts = xff
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parts.length > 0) return parts[parts.length - 1];
+  }
+  return "local";
+}
+
+export function buildMarketplaceSecurityHeaders(
+  reqOrigin: string | null,
+  allowedOriginsSet: Set<string>,
+  allowCors: boolean,
+  extra?: Record<string, string>,
+): Headers {
+  const h = new Headers({
+    "Strict-Transport-Security": "max-age=63072000; includeSubDomains; preload",
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+    Vary: "Origin",
   });
+  if (allowCors && reqOrigin && allowedOriginsSet.has(normalizeOrigin(reqOrigin))) {
+    h.set("Access-Control-Allow-Origin", reqOrigin.trim());
+    h.set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
+    h.set("Access-Control-Allow-Headers", "Content-Type, If-None-Match");
+    h.set("Access-Control-Expose-Headers", "ETag, X-Plugin-Sha256, Content-Disposition");
+  }
+  if (extra) {
+    for (const [k, v] of Object.entries(extra)) h.set(k, v);
+  }
+  return h;
 }
 
-function timingSafeEqualStr(a: string, b: string): boolean {
-  const ab = te.encode(a);
-  const bb = te.encode(b);
-  if (ab.length === 0 || ab.length !== bb.length) return false;
+async function sha256Bytes(input: Uint8Array): Promise<Uint8Array> {
+  return new Uint8Array(await crypto.subtle.digest("SHA-256", input as BufferSource));
+}
+
+async function sha256HexBytes(bytes: Uint8Array): Promise<string> {
+  const digest = await sha256Bytes(bytes);
+  return Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function sha256HexStr(str: string): Promise<string> {
+  return sha256HexBytes(te.encode(str));
+}
+
+async function timingSafeEqualSecret(supplied: string, expected: string): Promise<boolean> {
+  if (!supplied || !expected) return false;
+  const [ha, hb] = await Promise.all([sha256Bytes(te.encode(supplied)), sha256Bytes(te.encode(expected))]);
   let diff = 0;
-  for (let i = 0; i < ab.length; i++) diff |= ab[i] ^ bb[i];
+  for (let i = 0; i < ha.length; i++) diff |= ha[i] ^ hb[i];
   return diff === 0;
 }
 
@@ -115,17 +176,82 @@ function decodeBase64(raw: string): Uint8Array | null {
   }
 }
 
-async function sha256HexBytes(bytes: Uint8Array): Promise<string> {
-  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes as BufferSource));
-  return Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
+function safeDecodeSegment(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
+async function readTextWithLimit(
+  req: Request,
+  maxBytes: number,
+): Promise<{ ok: true; text: string } | { ok: false; status: number; error: string }> {
+  const cl = Number(req.headers.get("content-length") || "0");
+  if (Number.isFinite(cl) && cl > maxBytes) {
+    return { ok: false, status: 413, error: "Request body exceeds size cap." };
+  }
+  let buf: Uint8Array;
+  if (req.body && typeof req.body.getReader === "function") {
+    const reader = req.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          void reader.cancel().catch(() => {});
+          return { ok: false, status: 413, error: "Request body exceeds size cap." };
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    buf = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) {
+      buf.set(c, offset);
+      offset += c.byteLength;
+    }
+  } else {
+    buf = new Uint8Array(await req.arrayBuffer());
+    if (buf.byteLength > maxBytes) {
+      return { ok: false, status: 413, error: "Request body exceeds size cap." };
+    }
+  }
+  return { ok: true, text: new TextDecoder().decode(buf) };
 }
 
 export function isValidPluginId(id: string): boolean {
   return PLUGIN_ID_RE.test(id) && !id.includes("..");
 }
 
-function validatePublishManifest(raw: unknown): { ok: true; manifest: MarketplaceManifest } | { ok: false; error: string } {
-  if (!raw || typeof raw !== "object") {
+function validateHomepageUrl(raw: string): boolean {
+  if (!raw) return true;
+  if (raw.length > 256) return false;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function validateEntryPath(raw: string): boolean {
+  if (!SAFE_ENTRY_RE.test(raw)) return false;
+  if (raw.startsWith("/") || raw.includes("..") || raw.includes("\\")) return false;
+  return true;
+}
+
+function validatePublishManifest(
+  raw: unknown,
+): { ok: true; manifest: MarketplaceManifest } | { ok: false; error: string } {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return { ok: false, error: "Manifest must be a JSON object." };
   }
   const m = raw as Partial<MarketplaceManifest>;
@@ -144,18 +270,59 @@ function validatePublishManifest(raw: unknown): { ok: true; manifest: Marketplac
   if (!version || version.length > 32) {
     return { ok: false, error: "Manifest version must be 1-32 characters." };
   }
+  const author = typeof m.author === "string" && m.author.trim() ? m.author.trim() : "Cadence Official";
+  if (author.length > 80) {
+    return { ok: false, error: "Manifest author must be <= 80 characters." };
+  }
+  const description = typeof m.description === "string" ? m.description.trim() : "";
+  if (description.length > 500) {
+    return { ok: false, error: "Manifest description must be <= 500 characters." };
+  }
+  const category = typeof m.category === "string" && m.category.trim() ? m.category.trim() : "apps";
+  if (category.length > 40) {
+    return { ok: false, error: "Manifest category must be <= 40 characters." };
+  }
+  const license = typeof m.license === "string" && m.license.trim() ? m.license.trim() : "MIT";
+  if (license.length > 40) {
+    return { ok: false, error: "Manifest license must be <= 40 characters." };
+  }
+  const homepage = typeof m.homepage === "string" ? m.homepage.trim() : "";
+  if (!validateHomepageUrl(homepage)) {
+    return { ok: false, error: "Manifest homepage must be empty or a valid https:// URL." };
+  }
+  const entry = typeof m.entry === "string" && m.entry.trim() ? m.entry.trim() : null;
+  if (entry !== null && !validateEntryPath(entry)) {
+    return { ok: false, error: "Manifest entry must be a safe relative .js/.mjs path." };
+  }
   const permissions = Array.isArray(m.permissions) ? m.permissions.map(String) : [];
+  if (permissions.length > 20) {
+    return { ok: false, error: "Too many permissions declared." };
+  }
   for (const perm of permissions) {
     if (!VALID_PERMISSIONS.has(perm)) {
       return { ok: false, error: `Unknown plugin permission: '${perm}'` };
     }
   }
   const allowedHosts = Array.isArray(m.allowedHosts) ? m.allowedHosts.map(String) : [];
+  if (allowedHosts.length > 32) {
+    return { ok: false, error: "Too many allowedHosts declared." };
+  }
   for (const host of allowedHosts) {
     const h = host.trim().toLowerCase();
-    if (!h || h.includes("/") || h.includes(" ") || h === "*") {
+    if (!h || h.length > 253 || h.includes("/") || h.includes(" ") || h === "*") {
       return { ok: false, error: `Invalid allowedHost: '${host}'` };
     }
+  }
+  const contributions =
+    m.contributions && typeof m.contributions === "object" && !Array.isArray(m.contributions)
+      ? (m.contributions as Record<string, unknown>)
+      : {};
+  if (JSON.stringify(contributions).length > 65536) {
+    return { ok: false, error: "Manifest contributions payload exceeds 64 KiB cap." };
+  }
+  const settingsSchema = Array.isArray(m.settingsSchema) ? m.settingsSchema : [];
+  if (JSON.stringify(settingsSchema).length > 32768) {
+    return { ok: false, error: "Manifest settingsSchema payload exceeds 32 KiB cap." };
   }
 
   return {
@@ -165,53 +332,210 @@ function validatePublishManifest(raw: unknown): { ok: true; manifest: Marketplac
       id,
       name,
       version,
-      author: typeof m.author === "string" && m.author.trim() ? m.author.trim() : "Cadence Official",
-      description: typeof m.description === "string" ? m.description.trim() : "",
-      minAppVersion: typeof m.minAppVersion === "string" && m.minAppVersion.trim() ? m.minAppVersion.trim() : "1.3.0",
+      author,
+      description,
+      minAppVersion:
+        typeof m.minAppVersion === "string" && m.minAppVersion.trim() && m.minAppVersion.trim().length <= 32
+          ? m.minAppVersion.trim()
+          : "1.3.0",
       official: true,
-      category: typeof m.category === "string" && m.category.trim() ? m.category.trim() : "apps",
-      license: typeof m.license === "string" && m.license.trim() ? m.license.trim() : "MIT",
-      homepage: typeof m.homepage === "string" ? m.homepage.trim() : "",
-      entry: typeof m.entry === "string" && m.entry.trim() ? m.entry.trim() : null,
+      category,
+      license,
+      homepage,
+      entry,
       sha256: null,
       permissions,
       allowedHosts,
-      contributions:
-        m.contributions && typeof m.contributions === "object"
-          ? (m.contributions as Record<string, unknown>)
-          : {},
-      settingsSchema: Array.isArray(m.settingsSchema) ? m.settingsSchema : [],
+      contributions,
+      settingsSchema,
     },
   };
 }
 
-function checkAdminAuth(req: Request, adminToken: string): Response | null {
-  if (!adminToken.trim()) {
-    return jsonRes({ error: "Marketplace admin publishing is not configured.", code: "ADMIN_NOT_CONFIGURED" }, 503);
-  }
-  const header = req.headers.get("authorization") || "";
-  const match = header.match(/^Bearer\s+(.+)$/i);
-  if (!match || !timingSafeEqualStr(match[1].trim(), adminToken.trim())) {
-    return jsonRes({ error: "Unauthorized marketplace admin token.", code: "UNAUTHORIZED" }, 401);
-  }
-  return null;
-}
-
 export function createMarketplaceHandler(opts: MarketplaceHandlerOptions) {
-  const { storage, adminToken } = opts;
+  const { storage, adminToken, rateLimitDisabled = false } = opts;
+  const trimmedAdmin = adminToken.trim();
+  const allowedOriginsSet = new Set(
+    (opts.allowedOrigins && opts.allowedOrigins.length > 0
+      ? opts.allowedOrigins
+      : DEFAULT_MARKETPLACE_ALLOWED_ORIGINS
+    ).map(normalizeOrigin),
+  );
+  const pinnedOrigin = (opts.publicOrigin || DEFAULT_PUBLIC_ORIGIN).replace(/\/+$/, "");
+
+  const localBuckets = new Map<string, { count: number; resetAt: number }>();
+  const localDownloadClaims = new Map<string, number>();
+
+  const localIncrement = (key: string, windowSec: number): number => {
+    const now = Date.now();
+    if (localBuckets.size > 4096) {
+      for (const [k, v] of localBuckets) {
+        if (v.resetAt <= now) localBuckets.delete(k);
+      }
+    }
+    const cur = localBuckets.get(key);
+    if (!cur || cur.resetAt <= now) {
+      localBuckets.set(key, { count: 1, resetAt: now + windowSec * 1000 });
+      return 1;
+    }
+    cur.count += 1;
+    return cur.count;
+  };
+
+  const localCount = (key: string): number => {
+    const cur = localBuckets.get(key);
+    if (!cur || cur.resetAt <= Date.now()) {
+      localBuckets.delete(key);
+      return 0;
+    }
+    return cur.count;
+  };
+
+  const checkRate = async (key: string, limit: number, windowSec = 60): Promise<boolean> => {
+    if (rateLimitDisabled) return true;
+    try {
+      const count = storage.incrementRateLimit
+        ? await storage.incrementRateLimit(key, windowSec)
+        : localIncrement(key, windowSec);
+      return count <= limit;
+    } catch {
+      return localIncrement(key, windowSec) <= limit;
+    }
+  };
+
+  const claimDownload = async (pluginId: string, ip: string): Promise<boolean> => {
+    const ipHash = (await sha256HexStr(ip)).slice(0, 24);
+    if (storage.claimDownloadMetric) {
+      try {
+        return await storage.claimDownloadMetric(pluginId, ipHash, DOWNLOAD_DEDUPE_WINDOW_SEC);
+      } catch {
+        // Fall through to local dedupe
+      }
+    }
+    const now = Date.now();
+    if (localDownloadClaims.size > 4096) {
+      for (const [k, exp] of localDownloadClaims) {
+        if (exp <= now) localDownloadClaims.delete(k);
+      }
+    }
+    const claimKey = `${pluginId}:${ipHash}`;
+    const exp = localDownloadClaims.get(claimKey);
+    if (exp && exp > now) return false;
+    localDownloadClaims.set(claimKey, now + DOWNLOAD_DEDUPE_WINDOW_SEC * 1000);
+    return true;
+  };
+
+  const isAdminLocked = async (ip: string): Promise<boolean> => {
+    if (rateLimitDisabled) return false;
+    const key = `admin-lock:${ip}`;
+    try {
+      const count = storage.getRateLimitCount ? await storage.getRateLimitCount(key) : localCount(key);
+      return count >= ADMIN_LOCKOUT_MAX_FAILURES;
+    } catch {
+      return localCount(key) >= ADMIN_LOCKOUT_MAX_FAILURES;
+    }
+  };
+
+  const recordAdminFailure = async (ip: string): Promise<void> => {
+    if (rateLimitDisabled) return;
+    const key = `admin-lock:${ip}`;
+    try {
+      if (storage.incrementRateLimit) {
+        await storage.incrementRateLimit(key, ADMIN_LOCKOUT_WINDOW_SEC);
+      } else {
+        localIncrement(key, ADMIN_LOCKOUT_WINDOW_SEC);
+      }
+    } catch {
+      localIncrement(key, ADMIN_LOCKOUT_WINDOW_SEC);
+    }
+  };
+
+  const clearAdminFailures = async (ip: string): Promise<void> => {
+    const key = `admin-lock:${ip}`;
+    localBuckets.delete(key);
+    if (storage.clearRateLimit) {
+      try {
+        await storage.clearRateLimit(key);
+      } catch {
+        // Non-critical cleanup
+      }
+    }
+  };
 
   return async function handleMarketplace(req: Request): Promise<Response> {
-    if (req.method === "OPTIONS") {
-      return new Response(null, { status: 204, headers: corsHeaders() });
-    }
-
     const url = new URL(req.url);
     const cleanPath = url.pathname.replace(/^\/api\/marketplace/, "").replace(/\/+$/, "") || "/";
-    const origin = (opts.publicOrigin || url.origin).replace(/\/+$/, "");
+    const isAdminRoute = cleanPath === "/v1/admin" || cleanPath.startsWith("/v1/admin/");
+    const allowCors = !isAdminRoute;
+    const reqOrigin = req.headers.get("origin");
+    const ip = extractClientIp(req);
+
+    const headersFor = (extra?: Record<string, string>) =>
+      buildMarketplaceSecurityHeaders(reqOrigin, allowedOriginsSet, allowCors, extra);
+
+    const jsonRes = (
+      body: unknown,
+      status = 200,
+      cacheControl = "no-store",
+      extra?: Record<string, string>,
+    ): Response =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: headersFor({
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": cacheControl,
+          ...extra,
+        }),
+      });
+
+    if (req.method === "OPTIONS") {
+      if (!allowCors) {
+        return jsonRes({ error: "CORS is disabled on admin endpoints." }, 403);
+      }
+      if (reqOrigin && !allowedOriginsSet.has(normalizeOrigin(reqOrigin))) {
+        return jsonRes({ error: "Origin not allowed." }, 403);
+      }
+      return new Response(null, { status: 204, headers: headersFor() });
+    }
+
+    const verifyAdmin = async (): Promise<Response | null> => {
+      if (!(await checkRate(`admin:${ip}`, 20, 60))) {
+        return jsonRes({ error: "Too many admin requests; try again shortly." }, 429, "no-store", {
+          "Retry-After": "60",
+        });
+      }
+      if (await isAdminLocked(ip)) {
+        return jsonRes(
+          { error: "Admin access temporarily locked due to repeated failed attempts.", code: "ADMIN_LOCKED" },
+          429,
+          "no-store",
+          { "Retry-After": String(ADMIN_LOCKOUT_WINDOW_SEC) },
+        );
+      }
+      if (trimmedAdmin.length < MIN_ADMIN_TOKEN_LEN) {
+        return jsonRes(
+          { error: "Marketplace admin publishing is not configured.", code: "ADMIN_NOT_CONFIGURED" },
+          503,
+        );
+      }
+      const header = req.headers.get("authorization") || "";
+      const match = header.match(/^Bearer\s+(.+)$/i);
+      const supplied = match ? match[1].trim() : "";
+      const ok = supplied ? await timingSafeEqualSecret(supplied, trimmedAdmin) : false;
+      if (!ok) {
+        await recordAdminFailure(ip);
+        return jsonRes({ error: "Unauthorized marketplace admin token.", code: "UNAUTHORIZED" }, 401);
+      }
+      await clearAdminFailures(ip);
+      return null;
+    };
 
     try {
       // GET /v1/health
       if (req.method === "GET" && (cleanPath === "/v1/health" || cleanPath === "/health")) {
+        if (!(await checkRate(`health:${ip}`, 60, 60))) {
+          return jsonRes({ error: "Rate limit exceeded." }, 429, "no-store", { "Retry-After": "60" });
+        }
         const ids = await storage.listIds();
         return jsonRes({
           ok: true,
@@ -223,6 +547,9 @@ export function createMarketplaceHandler(opts: MarketplaceHandlerOptions) {
 
       // GET /v1/catalog
       if (req.method === "GET" && (cleanPath === "/v1/catalog" || cleanPath === "/catalog")) {
+        if (!(await checkRate(`catalog:${ip}`, 60, 60))) {
+          return jsonRes({ error: "Catalog rate limit exceeded." }, 429, "no-store", { "Retry-After": "60" });
+        }
         const ids = await storage.listIds();
         if (ids.length === 0) {
           return jsonRes(
@@ -235,10 +562,7 @@ export function createMarketplaceHandler(opts: MarketplaceHandlerOptions) {
             "public, max-age=30, stale-while-revalidate=120",
           );
         }
-        const [metas, downloads] = await Promise.all([
-          storage.getMetas(ids),
-          storage.getDownloads(ids),
-        ]);
+        const [metas, downloads] = await Promise.all([storage.getMetas(ids), storage.getDownloads(ids)]);
         let latestUpdated = "";
         const plugins: Array<Record<string, unknown>> = [];
         for (let i = 0; i < ids.length; i++) {
@@ -251,7 +575,7 @@ export function createMarketplaceHandler(opts: MarketplaceHandlerOptions) {
               official: true,
               sha256: meta.sha256,
             },
-            downloadUrl: `${origin}/api/marketplace/v1/packages/${encodeURIComponent(meta.manifest.id)}`,
+            downloadUrl: `${pinnedOrigin}/api/marketplace/v1/packages/${encodeURIComponent(meta.manifest.id)}`,
             sha256: meta.sha256,
             packageSize: meta.packageSize,
             downloads: downloads[i] || 0,
@@ -274,8 +598,14 @@ export function createMarketplaceHandler(opts: MarketplaceHandlerOptions) {
 
       // GET|HEAD /v1/packages/:pluginId
       if ((req.method === "GET" || req.method === "HEAD") && cleanPath.startsWith("/v1/packages/")) {
-        const rawSeg = decodeURIComponent(cleanPath.slice("/v1/packages/".length));
-        const pluginId = rawSeg.replace(/\.cadence-plugin$/i, "").trim();
+        if (!(await checkRate(`pkg:${ip}`, 30, 60))) {
+          return jsonRes({ error: "Package download rate limit exceeded." }, 429, "no-store", { "Retry-After": "60" });
+        }
+        const decoded = safeDecodeSegment(cleanPath.slice("/v1/packages/".length));
+        if (decoded === null) {
+          return jsonRes({ error: "Malformed plugin ID encoding." }, 400);
+        }
+        const pluginId = decoded.replace(/\.cadence-plugin$/i, "").trim();
         if (!isValidPluginId(pluginId)) {
           return jsonRes({ error: "Invalid plugin ID." }, 400);
         }
@@ -288,7 +618,7 @@ export function createMarketplaceHandler(opts: MarketplaceHandlerOptions) {
         if (inm && inm.replace(/^W\//, "").trim() === etag) {
           return new Response(null, {
             status: 304,
-            headers: corsHeaders({
+            headers: headersFor({
               ETag: etag,
               "X-Plugin-Sha256": meta.sha256,
               "Cache-Control": "public, max-age=300",
@@ -298,7 +628,7 @@ export function createMarketplaceHandler(opts: MarketplaceHandlerOptions) {
         if (req.method === "HEAD") {
           return new Response(null, {
             status: 200,
-            headers: corsHeaders({
+            headers: headersFor({
               "Content-Type": "application/zip",
               "Content-Length": String(meta.packageSize),
               "Content-Disposition": `attachment; filename="${pluginId}.cadence-plugin"`,
@@ -316,15 +646,16 @@ export function createMarketplaceHandler(opts: MarketplaceHandlerOptions) {
         if (!bytes) {
           return jsonRes({ error: "Corrupted package payload in storage." }, 500);
         }
-        // Best-effort download counter increment
         try {
-          await storage.incrementDownloads(pluginId);
+          if (await claimDownload(pluginId, ip)) {
+            await storage.incrementDownloads(pluginId);
+          }
         } catch {
           // Never fail a package download on a metric counter hiccup
         }
         return new Response(bytes as BodyInit, {
           status: 200,
-          headers: corsHeaders({
+          headers: headersFor({
             "Content-Type": "application/zip",
             "Content-Length": String(bytes.byteLength),
             "Content-Disposition": `attachment; filename="${pluginId}.cadence-plugin"`,
@@ -337,12 +668,12 @@ export function createMarketplaceHandler(opts: MarketplaceHandlerOptions) {
 
       // POST /v1/admin/publish
       if (req.method === "POST" && cleanPath === "/v1/admin/publish") {
-        const authErr = checkAdminAuth(req, adminToken);
+        const authErr = await verifyAdmin();
         if (authErr) return authErr;
 
-        const rawText = await req.text();
-        if (rawText.length > MAX_PUBLISH_BODY_BYTES) {
-          return jsonRes({ error: "Publish payload exceeds size cap." }, 413);
+        const bodyRead = await readTextWithLimit(req, MAX_PUBLISH_BODY_BYTES);
+        if (!bodyRead.ok) {
+          return jsonRes({ error: bodyRead.error }, bodyRead.status);
         }
         let body: {
           manifest?: unknown;
@@ -351,7 +682,11 @@ export function createMarketplaceHandler(opts: MarketplaceHandlerOptions) {
           tags?: unknown;
         };
         try {
-          body = JSON.parse(rawText);
+          const parsed = JSON.parse(bodyRead.text);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            return jsonRes({ error: "Invalid JSON object body." }, 400);
+          }
+          body = parsed as typeof body;
         } catch {
           return jsonRes({ error: "Invalid JSON body." }, 400);
         }
@@ -367,13 +702,16 @@ export function createMarketplaceHandler(opts: MarketplaceHandlerOptions) {
         if (!pkgBytes || pkgBytes.byteLength < 22 || pkgBytes.byteLength > MAX_PACKAGE_BYTES) {
           return jsonRes({ error: "Invalid or oversized .cadence-plugin archive (max 5 MiB)." }, 400);
         }
-        if (
-          pkgBytes[0] !== 0x50 ||
-          pkgBytes[1] !== 0x4b ||
-          pkgBytes[2] !== 0x03 ||
-          pkgBytes[3] !== 0x04
-        ) {
+        if (pkgBytes[0] !== 0x50 || pkgBytes[1] !== 0x4b || pkgBytes[2] !== 0x03 || pkgBytes[3] !== 0x04) {
           return jsonRes({ error: "Package payload must be a valid ZIP archive." }, 400);
+        }
+
+        const sanitizedTags: string[] = [];
+        if (Array.isArray(body.tags)) {
+          for (const t of body.tags.slice(0, 12)) {
+            const s = String(t).trim();
+            if (TAG_RE.test(s)) sanitizedTags.push(s);
+          }
         }
 
         const sha256 = await sha256HexBytes(pkgBytes);
@@ -391,7 +729,7 @@ export function createMarketplaceHandler(opts: MarketplaceHandlerOptions) {
           publishedAt: existing?.publishedAt || nowIso,
           updatedAt: nowIso,
           featured: Boolean(body.featured),
-          tags: Array.isArray(body.tags) ? body.tags.map(String).slice(0, 12) : [],
+          tags: sanitizedTags,
         };
         const cleanB64 = body.packageBase64.replace(/\s+/g, "");
         await storage.putPlugin(manifest.id, meta, cleanB64);
@@ -402,23 +740,32 @@ export function createMarketplaceHandler(opts: MarketplaceHandlerOptions) {
           version: manifest.version,
           sha256,
           packageSize: meta.packageSize,
-          downloadUrl: `${origin}/api/marketplace/v1/packages/${encodeURIComponent(manifest.id)}`,
+          downloadUrl: `${pinnedOrigin}/api/marketplace/v1/packages/${encodeURIComponent(manifest.id)}`,
           updatedAt: nowIso,
         });
       }
 
       // POST /v1/admin/reorder
       if (req.method === "POST" && cleanPath === "/v1/admin/reorder") {
-        const authErr = checkAdminAuth(req, adminToken);
+        const authErr = await verifyAdmin();
         if (authErr) return authErr;
+
+        const bodyRead = await readTextWithLimit(req, MAX_REORDER_BODY_BYTES);
+        if (!bodyRead.ok) {
+          return jsonRes({ error: bodyRead.error }, bodyRead.status);
+        }
         let body: { ids?: unknown };
         try {
-          body = await req.json();
+          const parsed = JSON.parse(bodyRead.text);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            return jsonRes({ error: "Invalid JSON object body." }, 400);
+          }
+          body = parsed as { ids?: unknown };
         } catch {
           return jsonRes({ error: "Invalid JSON body." }, 400);
         }
-        if (!Array.isArray(body.ids)) {
-          return jsonRes({ error: "Expected { ids: string[] }." }, 400);
+        if (!Array.isArray(body.ids) || body.ids.length > 500) {
+          return jsonRes({ error: "Expected { ids: string[] } (max 500 entries)." }, 400);
         }
         const validIds = body.ids.map(String).filter(isValidPluginId);
         await storage.setIndexOrder(validIds);
@@ -427,9 +774,13 @@ export function createMarketplaceHandler(opts: MarketplaceHandlerOptions) {
 
       // DELETE /v1/admin/plugins/:pluginId
       if (req.method === "DELETE" && cleanPath.startsWith("/v1/admin/plugins/")) {
-        const authErr = checkAdminAuth(req, adminToken);
+        const authErr = await verifyAdmin();
         if (authErr) return authErr;
-        const pluginId = decodeURIComponent(cleanPath.slice("/v1/admin/plugins/".length)).trim();
+        const decoded = safeDecodeSegment(cleanPath.slice("/v1/admin/plugins/".length));
+        if (decoded === null) {
+          return jsonRes({ error: "Malformed plugin ID encoding." }, 400);
+        }
+        const pluginId = decoded.trim();
         if (!isValidPluginId(pluginId)) {
           return jsonRes({ error: "Invalid plugin ID." }, 400);
         }
@@ -441,13 +792,8 @@ export function createMarketplaceHandler(opts: MarketplaceHandlerOptions) {
       }
 
       return jsonRes({ error: "Marketplace endpoint not found." }, 404);
-    } catch (err) {
-      return jsonRes(
-        {
-          error: err instanceof Error ? err.message : "Marketplace internal error",
-        },
-        500,
-      );
+    } catch {
+      return jsonRes({ error: "Marketplace internal error." }, 500);
     }
   };
 }

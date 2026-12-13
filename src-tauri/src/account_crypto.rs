@@ -15,13 +15,13 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 use std::sync::{LazyLock, Mutex};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::store::atomic_replace_file;
 
 static DEVICE_KEY_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
-pub const DEFAULT_ARGON2_MEM_KIB: u32 = 32_768; // 32 MiB: fast & safe on desktop + Android
+pub const DEFAULT_ARGON2_MEM_KIB: u32 = 49_152; // 48 MiB (OWASP minimum >=46 MiB @ t=3, p=1)
 pub const DEFAULT_ARGON2_TIME: u32 = 3;
 pub const DEFAULT_ARGON2_LANES: u32 = 1;
 pub const SECRET_FIELD_PREFIX: &str = "enc:v1:";
@@ -79,6 +79,39 @@ pub fn validate_password(password: &str) -> Result<(), String> {
     }
     if len > 128 {
         return Err("Password must be 128 characters or fewer.".into());
+    }
+    Ok(())
+}
+
+pub fn validate_new_password(username_norm: &str, password: &str) -> Result<(), String> {
+    let len = password.chars().count();
+    if len < 10 {
+        return Err("Password must be at least 10 characters long.".into());
+    }
+    if len > 128 {
+        return Err("Password must be 128 characters or fewer.".into());
+    }
+    let lower = password.trim().to_ascii_lowercase();
+    if !username_norm.is_empty() && lower == username_norm {
+        return Err("Password cannot match your username.".into());
+    }
+    let mut chars = password.chars();
+    if let Some(first) = chars.next() {
+        if chars.all(|c| c == first) {
+            return Err("Password cannot be a single repeated character.".into());
+        }
+    }
+    const WEAK_PASSWORDS: &[&str] = &[
+        "1234567890",
+        "0123456789",
+        "password123",
+        "password1234",
+        "qwertyuiop",
+        "abcdefghij",
+        "cadence1234",
+    ];
+    if WEAK_PASSWORDS.contains(&lower.as_str()) {
+        return Err("Choose a stronger password (avoid common sequences).".into());
     }
     Ok(())
 }
@@ -294,8 +327,9 @@ fn dpapi_unprotect(payload: &[u8]) -> Result<Vec<u8>, String> {
     if ok == 0 || out_blob.pbData.is_null() {
         return Err("Windows DPAPI unseal failed".into());
     }
-    let slice = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
+    let slice = unsafe { std::slice::from_raw_parts_mut(out_blob.pbData, out_blob.cbData as usize) };
     let out = slice.to_vec();
+    slice.zeroize();
     unsafe {
         LocalFree(out_blob.pbData as _);
     }
@@ -345,6 +379,7 @@ fn load_or_create_device_key(data_dir: &Path) -> Result<Zeroizing<[u8; 32]>, Str
     Ok(key)
 }
 
+#[cfg(not(all(target_os = "windows", feature = "win-dpapi")))]
 fn dkey_seal(data_dir: &Path, plaintext: &[u8]) -> Result<Vec<u8>, String> {
     let key = load_or_create_device_key(data_dir)?;
     let cipher = Aes256Gcm::new_from_slice(&*key)
@@ -389,11 +424,13 @@ fn dkey_open(data_dir: &Path, payload: &[u8]) -> Result<Vec<u8>, String> {
 pub fn seal_device_secret(data_dir: &Path, plaintext: &[u8]) -> Result<Vec<u8>, String> {
     #[cfg(all(target_os = "windows", feature = "win-dpapi"))]
     {
-        if let Ok(sealed) = dpapi_protect(plaintext) {
-            return Ok(sealed);
-        }
+        let _ = data_dir;
+        dpapi_protect(plaintext)
     }
-    dkey_seal(data_dir, plaintext)
+    #[cfg(not(all(target_os = "windows", feature = "win-dpapi")))]
+    {
+        dkey_seal(data_dir, plaintext)
+    }
 }
 
 pub fn open_device_secret(data_dir: &Path, blob: &[u8]) -> Result<Vec<u8>, String> {

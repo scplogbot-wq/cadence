@@ -5,6 +5,7 @@ import type { Track } from "../api/bridge";
 import { renderPluginAppIcon } from "../plugins/icons";
 import { pluginHost, type RegisteredPluginApp } from "../plugins/PluginHost";
 import type { PluginHttpRequest } from "../plugins/types";
+import { sanitizeSafeImageUrl, sanitizeSingleLine } from "../utils/sanitize";
 
 const SYNCED_CSS_VARS = [
   "--accent",
@@ -115,20 +116,33 @@ export const PluginAppHost = memo(function PluginAppHost({
   const allowStorage = app.approvedPermissions.includes("storage");
   const allowNetwork = app.approvedPermissions.includes("network");
 
-  const iframeSrc = useMemo(() => {
+  const iframeOrigin = useMemo(() => {
     if (!resolvedProxy) return "";
+    try {
+      const parsed = new URL(resolvedProxy);
+      if (parsed.protocol !== "http:" || parsed.hostname !== "127.0.0.1") return "";
+      return parsed.origin;
+    } catch {
+      return "";
+    }
+  }, [resolvedProxy]);
+
+  const iframeSrc = useMemo(() => {
+    if (!resolvedProxy || !iframeOrigin) return "";
     const cleanBase = resolvedProxy.replace(/\/+$/, "");
     const cleanEntry = app.entryHtml.replace(/^\/+/, "");
-    return `${cleanBase}/plugin-app/${encodeURIComponent(app.pluginId)}/${cleanEntry}?token=${encodeURIComponent(sessionToken)}&proxy=${encodeURIComponent(cleanBase)}`;
-  }, [resolvedProxy, app.pluginId, app.entryHtml, sessionToken]);
+    const hostOrigin = typeof window !== "undefined" ? window.location.origin : "";
+    const hostPart = hostOrigin ? `&hostOrigin=${encodeURIComponent(hostOrigin)}` : "";
+    return `${cleanBase}/plugin-app/${encodeURIComponent(app.pluginId)}/${cleanEntry}?token=${encodeURIComponent(sessionToken)}${hostPart}`;
+  }, [resolvedProxy, iframeOrigin, app.pluginId, app.entryHtml, sessionToken]);
 
   const postToPlugin = useCallback(
     (payload: Record<string, unknown>) => {
       const win = iframeRef.current?.contentWindow;
-      if (!win) return;
-      win.postMessage({ source: "cadence-host", token: sessionToken, ...payload }, "*");
+      if (!win || !iframeOrigin) return;
+      win.postMessage({ source: "cadence-host", token: sessionToken, ...payload }, iframeOrigin);
     },
-    [sessionToken],
+    [sessionToken, iframeOrigin],
   );
 
   // Sync Cadence theme CSS custom properties whenever theme/Chameleon changes
@@ -177,10 +191,13 @@ export const PluginAppHost = memo(function PluginAppHost({
         params?: Record<string, unknown>;
         message?: string;
       };
+      if (!iframeOrigin || ev.origin !== iframeOrigin) {
+        return;
+      }
       if (!data || data.source !== "cadence-plugin-app" || data.token !== sessionToken) {
         return;
       }
-      if (iframeRef.current?.contentWindow && ev.source !== iframeRef.current.contentWindow) {
+      if (!iframeRef.current?.contentWindow || ev.source !== iframeRef.current.contentWindow) {
         return;
       }
 
@@ -248,12 +265,15 @@ export const PluginAppHost = memo(function PluginAppHost({
             if (!/^[A-Za-z0-9_-]{11}$/.test(videoId)) {
               throw new Error("Invalid YouTube video ID.");
             }
+            const safeArt =
+              sanitizeSafeImageUrl(String(params.artworkUrl || "")) ||
+              `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
             onPlayYtRef.current({
               videoId,
-              title: String(params.title || "YouTube Audio"),
-              artist: String(params.artist || "YouTube"),
+              title: sanitizeSingleLine(String(params.title || "YouTube Audio"), 240) || "YouTube Audio",
+              artist: sanitizeSingleLine(String(params.artist || "YouTube"), 240) || "YouTube",
               durationMs: Math.max(0, Number(params.durationMs) || 0),
-              artworkUrl: String(params.artworkUrl || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`),
+              artworkUrl: safeArt,
             });
             reply({ ok: true });
           } else {
@@ -269,6 +289,7 @@ export const PluginAppHost = memo(function PluginAppHost({
     return () => window.removeEventListener("message", onMessage);
   }, [
     sessionToken,
+    iframeOrigin,
     resolvedProxy,
     app.pluginId,
     allowStorage,
@@ -278,7 +299,7 @@ export const PluginAppHost = memo(function PluginAppHost({
   ]);
 
   const sandboxAttr = allowEmbedVideo
-    ? "allow-scripts allow-same-origin allow-forms allow-presentation allow-popups"
+    ? "allow-scripts allow-same-origin allow-forms allow-presentation"
     : "allow-scripts allow-forms";
 
   return (

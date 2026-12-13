@@ -28,6 +28,7 @@ import {
   SoundCloudLibrary,
   Track,
 } from "../api/bridge";
+import { sanitizeExternalUrl, sanitizeHandle, sanitizeHeaderToken } from "../utils/sanitize";
 import { ArtworkImg } from "../components/ArtworkImg";
 import { CadenceSwitch } from "../components/CadenceControls";
 import { TrackList } from "../components/TrackList";
@@ -105,8 +106,32 @@ export const AccountsView = memo(function AccountsView({
     }
   }, [accounts]);
 
+  const sanitizeAccountsDraft = (src: LinkedAccounts): LinkedAccounts => {
+    const invTrim = src.invidiousInstance.trim();
+    const safeInv = invTrim ? sanitizeExternalUrl(invTrim, { allowHttp: false }) ?? "" : "";
+    return {
+      ...src,
+      soundcloudHandle: sanitizeHandle(src.soundcloudHandle, 120),
+      soundcloudToken: sanitizeHeaderToken(src.soundcloudToken, 4096),
+      soundcloudClientId: sanitizeHeaderToken(src.soundcloudClientId, 256),
+      spotifyToken: sanitizeHeaderToken(src.spotifyToken, 4096),
+      youtubeCookie: sanitizeHeaderToken(src.youtubeCookie, 16384),
+      youtubePoToken: sanitizeHeaderToken(src.youtubePoToken, 4096),
+      invidiousInstance: safeInv,
+      audiusHandle: sanitizeHandle(src.audiusHandle, 120),
+      jamendoClientId: sanitizeHeaderToken(src.jamendoClientId, 256),
+      listenbrainzUser: sanitizeHandle(src.listenbrainzUser, 120),
+    };
+  };
+
   const saveDraft = (override?: LinkedAccounts, message = "Saved source settings") => {
-    const next = override ?? draft;
+    const raw = override ?? draft;
+    if (raw.invidiousInstance.trim() && !sanitizeExternalUrl(raw.invidiousInstance, { allowHttp: false })) {
+      onToast("Invidious instance URL must use https://");
+      return;
+    }
+    const next = sanitizeAccountsDraft(raw);
+    setDraft(next);
     void onUpdateAccounts(next)
       .then(() => onToast(message))
       .catch((err) => onToast(err instanceof Error ? err.message : "Failed to save source settings"));
@@ -167,10 +192,14 @@ export const AccountsView = memo(function AccountsView({
 
   const handleImportSpotify = async (e: FormEvent) => {
     e.preventDefault();
-    if (!spotifyUrl.trim() || spotifyBusy) return;
+    const cleanUrl = sanitizeExternalUrl(spotifyUrl, { allowHttp: true });
+    if (!cleanUrl || spotifyBusy) {
+      if (spotifyUrl.trim() && !cleanUrl) onToast("Enter a valid https:// playlist URL");
+      return;
+    }
     setSpotifyBusy(true);
     try {
-      const ok = await onImportUrl(spotifyUrl.trim());
+      const ok = await onImportUrl(cleanUrl);
       if (ok) setSpotifyUrl("");
     } finally {
       setSpotifyBusy(false);

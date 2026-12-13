@@ -1,9 +1,17 @@
+.env
+.env.*
+.vercel/
 .taste-skill/
 README.md
+tsconfig.json
+*.map
+*.log
 assets/photos/
 assets/objects/
 assets/scenes/
 assets/components/
+assets/ui/_lab/
+assets/**/*.mjs
 assets/**/*.html
 assets/**/*.md
 assets/**/*.jpg
@@ -12,3 +20,7 @@ assets/**/*.png
 assets/**/*.webp
 assets/**/*.glb
 assets/**/*.psd
+assets/**/credits.json
+assets/**/icons-credits.json
+assets/layout/heroes.json
+assets/backgrounds/index.json

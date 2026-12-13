@@ -13,7 +13,19 @@ export default function init(root, opts = {}) {
   const fresh = opts.items ? opts.items.map(([ico, title, body]) => {
     const li = document.createElement('li');
     li.className = 'ui-note';
-    li.innerHTML = `${ico}<span class="ui-note__text"><span class="ui-note__title">${title}<time></time></span><span class="ui-note__body">${body}</span></span>`;
+    const icoSpan = document.createElement('span');
+    icoSpan.className = 'ui-note__ico';
+    icoSpan.textContent = String(ico ?? '');
+    const textSpan = document.createElement('span');
+    textSpan.className = 'ui-note__text';
+    const titleSpan = document.createElement('span');
+    titleSpan.className = 'ui-note__title';
+    titleSpan.append(document.createTextNode(String(title ?? '')), document.createElement('time'));
+    const bodySpan = document.createElement('span');
+    bodySpan.className = 'ui-note__body';
+    bodySpan.textContent = String(body ?? '');
+    textSpan.append(titleSpan, bodySpan);
+    li.append(icoSpan, textSpan);
     return li;
   }) : null;
   // the finished picture is the stack as written

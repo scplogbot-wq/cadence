@@ -44,6 +44,7 @@ import {
   SpringDriverHandle,
   VelocityTracker,
 } from "../motion/spring";
+import { sanitizeExternalUrl, validateNewPasswordStrength } from "../utils/sanitize";
 
 export type AccountModalTab = "signin" | "register";
 
@@ -80,11 +81,11 @@ function syncModeHint(mode: AccountSyncMode): string {
 function evaluatePasswordStrength(pw: string): { score: number; label: string } {
   if (!pw) return { score: 0, label: "" };
   let score = 0;
-  if (pw.length >= 8) score += 1;
-  if (pw.length >= 12) score += 1;
+  if (pw.length >= 10) score += 1;
+  if (pw.length >= 14) score += 1;
   if (/[a-z]/.test(pw) && /[A-Z]/.test(pw)) score += 1;
   if (/\d/.test(pw) || /[^a-zA-Z0-9]/.test(pw)) score += 1;
-  if (pw.length < 8) return { score: 1, label: "Too short (min 8 characters)" };
+  if (pw.length < 10) return { score: 1, label: "Too short (min 10 characters)" };
   if (score <= 2) return { score: 2, label: "Fair" };
   if (score === 3) return { score: 3, label: "Strong" };
   return { score: 4, label: "Excellent" };
@@ -265,17 +266,27 @@ export const AccountModal = memo(function AccountModal({
       setError("Username must be 3–32 characters (letters, numbers, _, ., -).");
       return;
     }
-    if (password.length < 8) {
+    if (tab === "register") {
+      const pwErr = validateNewPasswordStrength(usernameTrimmed, password);
+      if (pwErr) {
+        setError(pwErr);
+        return;
+      }
+      if (password !== confirmPassword) {
+        setError("Passwords do not match.");
+        return;
+      }
+    } else if (password.length < 8) {
       setError("Password must be at least 8 characters.");
       return;
     }
-    if (tab === "register" && password !== confirmPassword) {
-      setError("Passwords do not match.");
-      return;
-    }
-    if (syncMode === "custom" && !customUrlInput.trim()) {
+    const cleanCustomUrl =
+      syncMode === "custom"
+        ? sanitizeExternalUrl(customUrlInput, { allowHttpLocal: true })
+        : null;
+    if (syncMode === "custom" && !cleanCustomUrl) {
       setServerExpanded(true);
-      setError("Enter a custom sync server URL, or switch Sync Mode back to Cadence Cloud.");
+      setError("Enter a valid https:// sync server URL (or http://127.0.0.1 for local dev), or pick Cadence Cloud.");
       return;
     }
 
@@ -288,7 +299,7 @@ export const AccountModal = memo(function AccountModal({
           includeGuestData,
           rememberDevice,
           syncMode,
-          syncServerUrl: syncMode === "custom" ? customUrlInput.trim() : undefined,
+          syncServerUrl: syncMode === "custom" && cleanCustomUrl ? cleanCustomUrl : undefined,
         });
         setPassword("");
         setConfirmPassword("");
@@ -306,7 +317,7 @@ export const AccountModal = memo(function AccountModal({
           mergeGuestData: includeGuestData,
           rememberDevice,
           syncMode,
-          syncServerUrl: syncMode === "custom" ? customUrlInput.trim() : undefined,
+          syncServerUrl: syncMode === "custom" && cleanCustomUrl ? cleanCustomUrl : undefined,
         });
         setPassword("");
         onAuthComplete(
@@ -348,15 +359,19 @@ export const AccountModal = memo(function AccountModal({
   const handleSaveSyncMode = async () => {
     setError(null);
     setInfo(null);
-    if (syncMode === "custom" && !customUrlInput.trim()) {
-      setError("Enter a custom sync server URL (https://...) or pick Cadence Cloud.");
+    const cleanCustomUrl =
+      syncMode === "custom"
+        ? sanitizeExternalUrl(customUrlInput, { allowHttpLocal: true })
+        : null;
+    if (syncMode === "custom" && !cleanCustomUrl) {
+      setError("Enter a valid https:// sync server URL (or http://127.0.0.1 for local dev), or pick Cadence Cloud.");
       return;
     }
     setBusy(true);
     try {
       const nextStatus = await setSyncConfig(
         syncMode,
-        syncMode === "custom" ? customUrlInput.trim() : undefined,
+        syncMode === "custom" && cleanCustomUrl ? cleanCustomUrl : undefined,
       );
       onStatusChange(nextStatus);
       setHealthCheck(null);
@@ -444,8 +459,9 @@ export const AccountModal = memo(function AccountModal({
     e.preventDefault();
     setError(null);
     setInfo(null);
-    if (newPw.length < 8) {
-      setError("New password must be at least 8 characters.");
+    const pwErr = validateNewPasswordStrength(status.username || "", newPw);
+    if (pwErr) {
+      setError(pwErr);
       return;
     }
     if (newPw !== confirmNewPw) {

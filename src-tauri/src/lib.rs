@@ -40,7 +40,7 @@ use crate::models::{
 };
 use crate::plugins::{
     InstalledPluginRecord, OfficialCatalogResponse, PluginHttpRequest, PluginHttpResponse,
-    PluginManager,
+    PluginManager, PluginManifest,
 };
 use crate::providers::{new_stream_cache, StreamCache};
 use crate::store::Store;
@@ -48,7 +48,7 @@ use crate::stream_proxy::StreamProxyHandle;
 use crate::win_loopback_fft::WinLoopbackFftController;
 
 #[cfg(target_os = "windows")]
-const WEBVIEW_ARGS_LEAN_GPU: &str = r#"--enable-features=NetworkServiceInProcess --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,msEdgeSmartScreen,msEdgeShoppingAssistant,msEdgeCollections,msEdgeWorkspaces,msEdgeSidebarV2,msEdgeDiscover,msEdgeMiniMenu,InterestFeedContentSuggestions,PasswordManager,Translate,MediaRouter,OptimizationHints,AutofillServerCommunication,BackForwardCache,Prerender2,SpareRendererForSitePerProcess,OptimizationGuideModelDownloading,OptimizationGuideOnDeviceModel,AudioServiceOutOfProcess,MetricsReporting,WebRtcHideLocalIpsWithMdns,Spellcheck,CanvasOopRasterization --disable-breakpad --disable-crash-reporter --disable-site-isolation-trials --renderer-process-limit=1 --disable-gpu-shader-disk-cache --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-extensions --disable-speech-api --disable-notifications --disable-logging --no-pings --disable-default-apps --disable-spell-checking --disable-client-side-phishing-detection --disable-metrics --disable-metrics-reporting --disable-hang-monitor --disk-cache-size=4194304 --media-cache-size=67108864 --js-flags="--max-old-space-size=96 --max-semi-space-size=2 --optimize-for-size --memory-reducer""#;
+const WEBVIEW_ARGS_LEAN_GPU: &str = r#"--enable-features=NetworkServiceInProcess --disable-features=msWebOOUI,msPdfOOUI,msEdgeShoppingAssistant,msEdgeCollections,msEdgeWorkspaces,msEdgeSidebarV2,msEdgeDiscover,msEdgeMiniMenu,InterestFeedContentSuggestions,PasswordManager,Translate,MediaRouter,OptimizationHints,AutofillServerCommunication,BackForwardCache,Prerender2,SpareRendererForSitePerProcess,OptimizationGuideModelDownloading,OptimizationGuideOnDeviceModel,AudioServiceOutOfProcess,MetricsReporting,WebRtcHideLocalIpsWithMdns,Spellcheck,CanvasOopRasterization --disable-breakpad --disable-crash-reporter --renderer-process-limit=1 --disable-gpu-shader-disk-cache --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-extensions --disable-speech-api --disable-notifications --disable-logging --no-pings --disable-default-apps --disable-spell-checking --disable-metrics --disable-metrics-reporting --disable-hang-monitor --disk-cache-size=4194304 --media-cache-size=67108864 --js-flags="--max-old-space-size=96 --max-semi-space-size=2 --optimize-for-size --memory-reducer""#;
 
 #[cfg(target_os = "windows")]
 fn webview_browser_args() -> String {
@@ -72,6 +72,7 @@ impl AppRuntime {
         let client = Client::builder()
             .connect_timeout(std::time::Duration::from_secs(20))
             .read_timeout(std::time::Duration::from_secs(25))
+            .redirect(stream_proxy::build_public_redirect_policy(8))
             .tcp_nodelay(true)
             .tcp_keepalive(std::time::Duration::from_secs(30))
             .http2_keep_alive_interval(Some(std::time::Duration::from_secs(20)))
@@ -84,6 +85,7 @@ impl AppRuntime {
         // On Windows, force HTTP/1.1 on media connections to avoid SChannel HTTP/2 RST_STREAM mid-song drops.
         let mut stream_builder = Client::builder()
             .connect_timeout(std::time::Duration::from_secs(20))
+            .redirect(stream_proxy::build_public_redirect_policy(8))
             .tcp_nodelay(true)
             .tcp_keepalive(std::time::Duration::from_secs(30))
             .pool_max_idle_per_host(6)
@@ -331,6 +333,42 @@ async fn delete_account(
     Ok(res)
 }
 
+fn sanitize_short_text(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control() || *c == ' ')
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn validate_plugin_stream_mime(raw: Option<String>) -> Result<String, String> {
+    let candidate = raw.unwrap_or_else(|| "audio/mpeg".into());
+    let base = candidate
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let allowed = matches!(
+        base.as_str(),
+        "audio/mpeg"
+            | "audio/mp4"
+            | "audio/aac"
+            | "audio/ogg"
+            | "audio/flac"
+            | "audio/wav"
+            | "audio/webm"
+            | "audio/opus"
+            | "application/vnd.apple.mpegurl"
+            | "application/x-mpegurl"
+    );
+    if !allowed {
+        return Err(format!("Unsupported plugin stream MIME type: '{base}'"));
+    }
+    Ok(base)
+}
+
 #[tauri::command]
 async fn search_tracks(
     app: tauri::AppHandle,
@@ -339,6 +377,10 @@ async fn search_tracks(
     provider_filter: Option<String>,
     search_id: Option<u64>,
 ) -> Result<Vec<Track>, String> {
+    let query = sanitize_short_text(&query, 200);
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
     if provider_filter
         .as_deref()
         .map(|p| p.eq_ignore_ascii_case("local"))
@@ -466,8 +508,10 @@ async fn import_playlist_url(
     runtime: State<'_, Arc<AppRuntime>>,
     url: String,
 ) -> Result<ImportedPlaylist, String> {
+    let clean_url = sanitize_short_text(&url, 2048);
+    stream_proxy::validate_public_http_url(&clean_url)?;
     let accounts = runtime.store.get_accounts();
-    providers::import_playlist_url(&runtime.client, &url, &accounts).await
+    providers::import_playlist_url(&runtime.client, &clean_url, &accounts).await
 }
 
 #[tauri::command]
@@ -590,11 +634,16 @@ async fn statsfm_dashboard(
     range: Option<String>,
     token: Option<String>,
 ) -> Result<StatsFmDashboard, String> {
+    let clean_handle = sanitize_short_text(&handle, 100);
+    if clean_handle.is_empty() {
+        return Err("Enter a stats.fm username first.".into());
+    }
+    let clean_token = token.map(|t| sanitize_short_text(&t, 4096));
     statsfm::fetch_dashboard(
         &runtime.client,
-        &handle,
+        &clean_handle,
         range.as_deref().unwrap_or("weeks"),
-        token.as_deref(),
+        clean_token.as_deref(),
     )
     .await
 }
@@ -623,12 +672,18 @@ fn open_auth_window(app: tauri::AppHandle, service: String) -> Result<(), String
     let builder = tauri::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::External(url))
         .title(title)
         .inner_size(560.0, 760.0)
+        .on_navigation(|nav_url| {
+            nav_url.scheme() == "https" || nav_url.as_str() == "about:blank"
+        })
         .center();
     #[cfg(target_os = "windows")]
     let builder = builder.additional_browser_args(&webview_browser_args());
-    builder
+    let win = builder
         .build()
         .map_err(|e| format!("Could not open {title} window: {e}"))?;
+    #[cfg(all(target_os = "windows", not(debug_assertions)))]
+    harden_webview_release_settings(&win, false);
+    let _ = win;
     Ok(())
 }
 
@@ -1284,6 +1339,29 @@ async fn install_official_plugin(
 }
 
 #[tauri::command]
+async fn inspect_plugin_package_b64(
+    runtime: State<'_, Arc<AppRuntime>>,
+    data_b64: String,
+) -> Result<PluginManifest, String> {
+    let bytes = crate::account_crypto::b64url_decode(&data_b64)?;
+    let rt = Arc::clone(&*runtime);
+    tokio::task::spawn_blocking(move || rt.plugins.inspect_package_bytes(&bytes))
+        .await
+        .map_err(|e| format!("Plugin inspection task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn inspect_plugin_folder(
+    runtime: State<'_, Arc<AppRuntime>>,
+    folder_path: String,
+) -> Result<PluginManifest, String> {
+    let rt = Arc::clone(&*runtime);
+    tokio::task::spawn_blocking(move || rt.plugins.inspect_local_folder(&folder_path))
+        .await
+        .map_err(|e| format!("Plugin folder inspection failed: {e}"))?
+}
+
+#[tauri::command]
 async fn install_plugin_package_b64(
     runtime: State<'_, Arc<AppRuntime>>,
     data_b64: String,
@@ -1421,29 +1499,31 @@ async fn register_plugin_stream(
     title: String,
     artist: String,
 ) -> Result<PlaybackStream, String> {
-    plugins::validate_plugin_id(&plugin_id)?;
+    let allow_local = runtime
+        .plugins
+        .validate_plugin_stream_registration(&plugin_id, &url)?;
+    if !allow_local {
+        stream_proxy::validate_public_http_url_dns(&url).await?;
+    }
+    let parsed = url::Url::parse(url.trim()).map_err(|_| "Invalid plugin stream URL.".to_string())?;
+    let mime = validate_plugin_stream_mime(mime_type)?;
     let installed = runtime.plugins.list_installed();
     let rec = installed
         .into_iter()
         .find(|p| p.manifest.id == plugin_id && p.enabled)
         .ok_or_else(|| format!("Plugin '{plugin_id}' is not installed or enabled."))?;
-    if !rec.approved_permissions.iter().any(|p| p == "provider:stream") {
-        return Err(format!("Plugin '{plugin_id}' lacks 'provider:stream' permission."));
-    }
-    let parsed = url::Url::parse(url.trim()).map_err(|_| "Invalid plugin stream URL.".to_string())?;
-    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
-    let allow_local = rec.approved_permissions.iter().any(|p| p == "network:local");
-    if stream_proxy::is_private_or_local_host(&host) && !allow_local {
-        return Err("Plugin stream blocked from private/local host without network:local approval.".into());
-    }
     let proxy = runtime.get_proxy().await?;
-    let mime = mime_type.unwrap_or_else(|| "audio/mpeg".into());
-    let q_label = quality_label.unwrap_or_else(|| format!("{} · Direct", rec.manifest.name));
+    let q_label = sanitize_short_text(
+        &quality_label.unwrap_or_else(|| format!("{} · Direct", rec.manifest.name)),
+        80,
+    );
+    let clean_title = sanitize_short_text(&title, 240);
+    let clean_artist = sanitize_short_text(&artist, 240);
     let resolved = ResolvedStream {
         url: parsed.to_string(),
         mime_type: mime.clone(),
         bitrate: bitrate.unwrap_or(192_000),
-        is_hls: mime.contains("mpegurl") || parsed.path().ends_with(".m3u8"),
+        is_hls: mime.contains("mpegurl") || parsed.path().to_ascii_lowercase().ends_with(".m3u8"),
         quality_label: q_label.clone(),
         user_agent: format!("Cadence-Plugin/{}", rec.manifest.version),
         referer: None,
@@ -1463,8 +1543,8 @@ async fn register_plugin_stream(
         is_embed: false,
         quality_label: q_label,
         resolved_provider: ProviderKind::Plugin,
-        title,
-        artist,
+        title: clean_title,
+        artist: clean_artist,
     })
 }
 
@@ -1554,6 +1634,48 @@ fn spawn_wake_listener(wake_event: usize, handle: tauri::AppHandle) {
             restore_main_window(&handle);
         }
     });
+}
+
+#[cfg(all(target_os = "windows", not(debug_assertions)))]
+fn harden_webview_release_settings(window: &tauri::WebviewWindow, lock_context_menu: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
+    use windows_core::Interface;
+
+    let _ = window.with_webview(move |wv| unsafe {
+        if let Ok(core) = wv.controller().CoreWebView2() {
+            if let Ok(settings) = core.Settings() {
+                let _ = settings.SetAreDevToolsEnabled(false);
+                let _ = settings.SetIsStatusBarEnabled(false);
+                if lock_context_menu {
+                    let _ = settings.SetAreDefaultContextMenusEnabled(false);
+                    if let Ok(s3) = settings.cast::<ICoreWebView2Settings3>() {
+                        let _ = s3.SetAreBrowserAcceleratorKeysEnabled(false);
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn is_allowed_main_navigation(url: &url::Url) -> bool {
+    let scheme = url.scheme();
+    let host = url.host_str().unwrap_or("");
+    if scheme == "tauri" && host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if (scheme == "http" || scheme == "https") && host.eq_ignore_ascii_case("tauri.localhost") {
+        return true;
+    }
+    #[cfg(debug_assertions)]
+    {
+        if scheme == "http"
+            && (host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1")
+            && url.port() == Some(1420)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(target_os = "windows")]
@@ -1654,6 +1776,7 @@ pub fn run() {
             .decorations(false)
             .transparent(false)
             .shadow(true)
+            .on_navigation(is_allowed_main_navigation)
             .center();
             #[cfg(target_os = "windows")]
             let builder = builder.additional_browser_args(&webview_browser_args());
@@ -1662,6 +1785,8 @@ pub fn run() {
             #[cfg(target_os = "windows")]
             {
                 apply_rounded_corners(&win);
+                #[cfg(not(debug_assertions))]
+                harden_webview_release_settings(&win, true);
                 spawn_wake_listener(wake_event, app.handle().clone());
                 // One-shot post-boot working-set trim (normal priority, zero GPU/shader throttling)
                 let trim_app = app.handle().clone();
@@ -1810,6 +1935,8 @@ pub fn run() {
             get_plugin_catalog_url,
             set_plugin_catalog_url,
             install_official_plugin,
+            inspect_plugin_package_b64,
+            inspect_plugin_folder,
             install_plugin_package_b64,
             install_plugin_from_folder,
             uninstall_plugin,
@@ -1990,6 +2117,7 @@ mod tests {
         let proxied = proxy.register_stream(stream.clone()).await;
         let resp = client
             .get(&proxied)
+            .header(reqwest::header::ORIGIN, "http://tauri.localhost")
             .header(reqwest::header::RANGE, "bytes=0-")
             .send()
             .await
@@ -2003,7 +2131,7 @@ mod tests {
             resp.headers()
                 .get("access-control-allow-origin")
                 .and_then(|v| v.to_str().ok()),
-            Some("*")
+            Some("http://tauri.localhost")
         );
         if !stream.is_hls {
             let cont = client
@@ -2161,6 +2289,7 @@ mod tests {
 
         let res = client
             .get(&proxy_url)
+            .header(reqwest::header::ORIGIN, "http://tauri.localhost")
             .header(reqwest::header::RANGE, "bytes=0-3")
             .send()
             .await
@@ -2171,7 +2300,7 @@ mod tests {
             res.headers()
                 .get("access-control-allow-origin")
                 .and_then(|v| v.to_str().ok()),
-            Some("*")
+            Some("http://tauri.localhost")
         );
         let bytes = res.bytes().await.unwrap();
         assert_eq!(&bytes[..], b"0123");
@@ -2189,13 +2318,13 @@ mod tests {
             opt.headers()
                 .get("access-control-allow-origin")
                 .and_then(|v| v.to_str().ok()),
-            Some("*")
+            Some("http://tauri.localhost")
         );
         assert_eq!(
             opt.headers()
                 .get("access-control-allow-private-network")
                 .and_then(|v| v.to_str().ok()),
-            Some("true")
+            None
         );
 
         let head = client.head(&proxy_url).send().await.unwrap();
@@ -4483,13 +4612,16 @@ mod tests {
             for (name, data) in entries {
                 let lfh_off = out.len() as u32;
                 let nb = name.as_bytes();
+                let mut crc = flate2::Crc::new();
+                crc.update(data);
+                let crc_sum = crc.sum();
                 out.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
                 out.extend_from_slice(&20u16.to_le_bytes());
                 out.extend_from_slice(&0u16.to_le_bytes());
                 out.extend_from_slice(&0u16.to_le_bytes());
                 out.extend_from_slice(&0u16.to_le_bytes());
                 out.extend_from_slice(&0u16.to_le_bytes());
-                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&crc_sum.to_le_bytes());
                 out.extend_from_slice(&(data.len() as u32).to_le_bytes());
                 out.extend_from_slice(&(data.len() as u32).to_le_bytes());
                 out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
@@ -4504,7 +4636,7 @@ mod tests {
                 cd.extend_from_slice(&0u16.to_le_bytes());
                 cd.extend_from_slice(&0u16.to_le_bytes());
                 cd.extend_from_slice(&0u16.to_le_bytes());
-                cd.extend_from_slice(&0u32.to_le_bytes());
+                cd.extend_from_slice(&crc_sum.to_le_bytes());
                 cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
                 cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
                 cd.extend_from_slice(&(nb.len() as u16).to_le_bytes());
@@ -4738,6 +4870,9 @@ mod tests {
             for (name, data) in entries {
                 let lfh_off = out.len() as u32;
                 let nb = name.as_bytes();
+                let mut crc_calc = flate2::Crc::new();
+                crc_calc.update(data);
+                let crc = crc_calc.sum();
                 // Local file header
                 out.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
                 out.extend_from_slice(&20u16.to_le_bytes()); // version
@@ -4745,7 +4880,7 @@ mod tests {
                 out.extend_from_slice(&0u16.to_le_bytes()); // store
                 out.extend_from_slice(&0u16.to_le_bytes()); // time
                 out.extend_from_slice(&0u16.to_le_bytes()); // date
-                out.extend_from_slice(&0u32.to_le_bytes()); // crc
+                out.extend_from_slice(&crc.to_le_bytes()); // crc
                 out.extend_from_slice(&(data.len() as u32).to_le_bytes());
                 out.extend_from_slice(&(data.len() as u32).to_le_bytes());
                 out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
@@ -4760,7 +4895,7 @@ mod tests {
                 cd.extend_from_slice(&0u16.to_le_bytes());
                 cd.extend_from_slice(&0u16.to_le_bytes());
                 cd.extend_from_slice(&0u16.to_le_bytes());
-                cd.extend_from_slice(&0u32.to_le_bytes());
+                cd.extend_from_slice(&crc.to_le_bytes());
                 cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
                 cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
                 cd.extend_from_slice(&(nb.len() as u16).to_le_bytes());
@@ -5364,6 +5499,206 @@ mod tests {
         );
 
         let _ = handle.join();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_security_hardening_v133_controls() {
+        use crate::account_crypto::{validate_new_password, DEFAULT_ARGON2_MEM_KIB, SECRET_FIELD_PREFIX};
+        use crate::store::Store;
+
+        // 1. Password strength & OWASP Argon2id memory floor
+        assert!(DEFAULT_ARGON2_MEM_KIB >= 49_152);
+        assert!(validate_new_password("julio", "short9chr").is_err());
+        assert!(validate_new_password("julio", "julio").is_err());
+        assert!(validate_new_password("julio", "aaaaaaaaaa").is_err());
+        assert!(validate_new_password("julio", "1234567890").is_err());
+        assert!(validate_new_password("julio", "CorrectHorse#2026").is_ok());
+
+        // 2. Store encrypts client IDs and strips CRLF on secret tokens
+        let tmp = std::env::temp_dir().join(format!(
+            "cadence-sec-v133-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let state_path = tmp.join("state.json");
+        let st = Store::open_at(state_path.clone());
+        let mut s = PersistedState::default();
+        s.accounts.soundcloud_client_id = "sc-secret-id-xyz\r\nInjected: 1".into();
+        s.accounts.jamendo_client_id = "jam-secret-id-999".into();
+        st.save(s).unwrap();
+        let disk_raw = std::fs::read_to_string(&state_path).unwrap();
+        assert!(!disk_raw.contains("sc-secret-id-xyz"), "soundcloudClientId must be encrypted on disk");
+        assert!(!disk_raw.contains("jam-secret-id-999"), "jamendoClientId must be encrypted on disk");
+        assert!(disk_raw.contains(SECRET_FIELD_PREFIX));
+        let st2 = Store::open_at(state_path);
+        assert_eq!(st2.get().accounts.soundcloud_client_id, "sc-secret-id-xyzInjected: 1");
+        assert_eq!(st2.get().accounts.jamendo_client_id, "jam-secret-id-999");
+
+        // 3. StreamProxy session-secret mount, strict Origin CORS, zero PNA, SVG rejection, random tokens
+        let svg_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let svg_addr = svg_listener.local_addr().unwrap();
+        let svg_app = Router::new().route(
+            "/img.svg",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "image/svg+xml")],
+                    "<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>",
+                )
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(svg_listener, svg_app).await;
+        });
+
+        let test_client = Client::builder()
+            .resolve("art.cadence.test", svg_addr)
+            .build()
+            .unwrap();
+        let proxy = StreamProxyHandle::start_allow_loopback_for_test(test_client.clone())
+            .await
+            .unwrap();
+        let origin_only = proxy.state.origin.as_ref().to_string();
+        assert!(proxy.base_url.starts_with(&format!("{origin_only}/")));
+        assert!(proxy.base_url.len() > origin_only.len() + 20);
+
+        // Unauthenticated root route without session secret must 404
+        let unauth_art = test_client
+            .get(format!("{origin_only}/artwork?url=https://example.com/a.jpg"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_art.status().as_u16(), 404);
+
+        // Disallowed Origin on OPTIONS must return 403 and no ACAO / PNA
+        let bad_opt = test_client
+            .request(reqwest::Method::OPTIONS, format!("{}/artwork", proxy.base_url))
+            .header("Origin", "https://evil.example")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_opt.status().as_u16(), 403);
+        assert!(bad_opt.headers().get("access-control-allow-origin").is_none());
+        assert!(bad_opt.headers().get("access-control-allow-private-network").is_none());
+
+        // Allowed Tauri origin gets exact ACAO and Vary: Origin
+        let ok_opt = test_client
+            .request(reqwest::Method::OPTIONS, format!("{}/artwork", proxy.base_url))
+            .header("Origin", "https://tauri.localhost")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_opt.status().as_u16(), 204);
+        assert_eq!(
+            ok_opt.headers().get("access-control-allow-origin").and_then(|v| v.to_str().ok()),
+            Some("https://tauri.localhost")
+        );
+        assert!(ok_opt.headers().get("access-control-allow-private-network").is_none());
+
+        // /artwork rejects image/svg+xml with 415
+        let svg_url = format!(
+            "{}/artwork?url={}",
+            proxy.base_url,
+            url::form_urlencoded::byte_serialize(
+                format!("http://art.cadence.test:{}/img.svg", svg_addr.port()).as_bytes()
+            )
+            .collect::<String>()
+        );
+        let svg_resp = test_client.get(&svg_url).send().await.unwrap();
+        assert_eq!(svg_resp.status().as_u16(), 415);
+
+        // Stream token must be 32-char random hex (no timestamp-counter dash)
+        let reg_url = proxy
+            .register_stream(ResolvedStream {
+                url: "https://example.com/song.mp3".into(),
+                mime_type: "audio/mpeg".into(),
+                bitrate: 192_000,
+                is_hls: false,
+                quality_label: "Test".into(),
+                user_agent: "CadenceTest".into(),
+                referer: None,
+                auth_header: None,
+                provider: ProviderKind::Radio,
+                cached_at_epoch: 0,
+                warmed_head: None,
+            })
+            .await;
+        let tok = reg_url.rsplit('/').next().unwrap();
+        assert_eq!(tok.len(), 32);
+        assert!(tok.chars().all(|c| c.is_ascii_hexdigit()));
+
+        // 4. Plugin permission intersection (empty approval grants ZERO permissions) + secret settings + stream validation
+        let pm = PluginManager::open(tmp.clone());
+        let manifest_json = serde_json::json!({
+            "schemaVersion": 1,
+            "id": "test.sec.plugin",
+            "name": "Sec Plugin",
+            "version": "1.0.0",
+            "permissions": ["provider:stream", "network", "storage"],
+            "allowedHosts": ["audio.example.com"],
+            "settingsSchema": [
+                { "key": "apiKey", "type": "string", "label": "API Key", "default": "", "secret": true }
+            ]
+        })
+        .to_string();
+        let rec_empty = pm
+            .install_package_bytes(manifest_json.as_bytes(), "local-package", vec![])
+            .unwrap();
+        assert!(
+            rec_empty.approved_permissions.is_empty(),
+            "Empty approval must grant zero permissions"
+        );
+        // Without provider:stream approval, stream registration must fail
+        assert!(pm
+            .validate_plugin_stream_registration("test.sec.plugin", "https://audio.example.com/a.mp3")
+            .is_err());
+
+        // Re-install with explicit approval, then verify local-file: and disallowed hosts are rejected
+        pm.install_package_bytes(
+            manifest_json.as_bytes(),
+            "local-package",
+            vec!["provider:stream".into()],
+        )
+        .unwrap();
+        assert!(pm
+            .validate_plugin_stream_registration("test.sec.plugin", "local-file:C:/Windows/win.ini")
+            .is_err());
+        assert!(pm
+            .validate_plugin_stream_registration("test.sec.plugin", "https://evil.example.org/a.mp3")
+            .is_err());
+        assert!(pm
+            .validate_plugin_stream_registration("test.sec.plugin", "https://audio.example.com/a.mp3")
+            .is_ok());
+
+        // Secret plugin setting encrypted on disk and decrypted on read
+        let mut pset = std::collections::HashMap::new();
+        pset.insert("apiKey".into(), serde_json::json!("my-top-secret-key"));
+        pm.update_settings("test.sec.plugin", pset).unwrap();
+        let reg_disk = std::fs::read_to_string(tmp.join("plugins").join("registry.json")).unwrap();
+        assert!(!reg_disk.contains("my-top-secret-key"), "Plugin secret setting must be encrypted on disk");
+        let listed = pm.list_installed();
+        let found = listed.iter().find(|p| p.manifest.id == "test.sec.plugin").unwrap();
+        assert_eq!(
+            found.settings.get("apiKey").and_then(|v| v.as_str()),
+            Some("my-top-secret-key")
+        );
+
+        // MIME allowlist rejects text/html and image/svg+xml
+        assert!(validate_plugin_stream_mime(Some("text/html".into())).is_err());
+        assert!(validate_plugin_stream_mime(Some("image/svg+xml".into())).is_err());
+        assert_eq!(
+            validate_plugin_stream_mime(Some("audio/mpeg; charset=binary".into())).unwrap(),
+            "audio/mpeg"
+        );
+
+        // Windows reserved filename in relative plugin subpath rejected
+        assert!(plugins::validate_relative_subpath("CON.txt").is_err());
+        assert!(plugins::validate_relative_subpath("sub/NUL").is_err());
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

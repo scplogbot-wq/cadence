@@ -12,9 +12,14 @@ export default defineConfig({
     },
   },
   assetsInclude: ["**/*.frag", "**/*.vert"],
+  esbuild: {
+    drop: ["debugger"],
+    pure: ["console.debug", "console.log"],
+  },
   build: {
     target: "es2022",
     cssCodeSplit: true,
+    sourcemap: false,
     minify: "esbuild",
     rollupOptions: {
       output: {

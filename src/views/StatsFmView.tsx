@@ -17,6 +17,7 @@ import {
 import { ArtworkImg } from "../components/ArtworkImg";
 import { TrackList } from "../components/TrackList";
 import { formatClock, formatHoursTotal } from "../utils/format";
+import { sanitizeHandle, sanitizeHeaderToken } from "../utils/sanitize";
 
 export type StatsRange = "today" | "weeks" | "months" | "lifetime";
 
@@ -90,8 +91,9 @@ export const StatsFmView = memo(function StatsFmView({
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
-    if (handleInput.trim()) {
-      onLinkAccount(handleInput.trim(), tokenInput.trim());
+    const cleanHandle = sanitizeHandle(handleInput, 100);
+    if (cleanHandle) {
+      onLinkAccount(cleanHandle, sanitizeHeaderToken(tokenInput, 4096));
     }
   };
 

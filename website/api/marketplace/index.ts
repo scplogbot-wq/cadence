@@ -1,5 +1,7 @@
 import {
+  buildMarketplaceSecurityHeaders,
   createMarketplaceHandler,
+  DEFAULT_MARKETPLACE_ALLOWED_ORIGINS,
   MarketplaceStorage,
   StoredMarketplaceMeta,
 } from "./_core";
@@ -9,9 +11,11 @@ declare const process: { env: Record<string, string | undefined> };
 export const config = { runtime: "edge" };
 
 const INDEX_KEY = "cadence:mkt:index";
+const UPSTASH_TIMEOUT_MS = 8000;
 const metaKey = (id: string) => `cadence:mkt:meta:${id}`;
 const pkgKey = (id: string) => `cadence:mkt:pkg:${id}`;
 const dlKey = (id: string) => `cadence:mkt:downloads:${id}`;
+const te = new TextEncoder();
 
 function safeJsonParse<T>(raw: unknown): T | null {
   if (typeof raw !== "string" || !raw) return null;
@@ -22,12 +26,31 @@ function safeJsonParse<T>(raw: unknown): T | null {
   }
 }
 
+async function digestHex(input: string): Promise<string> {
+  const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", te.encode(input)));
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function parseAllowedOrigins(raw: string | undefined): string[] {
+  const extra = (raw || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  return extra.length > 0
+    ? [...DEFAULT_MARKETPLACE_ALLOWED_ORIGINS, ...extra]
+    : DEFAULT_MARKETPLACE_ALLOWED_ORIGINS;
+}
+
 class UpstashMarketplaceStorage implements MarketplaceStorage {
   private baseUrl: string;
   private token: string;
 
   constructor(baseUrl: string, token: string) {
-    this.baseUrl = baseUrl.replace(/\/+$/, "");
+    const normalized = baseUrl.trim().replace(/\/+$/, "");
+    if (!normalized.startsWith("https://")) {
+      throw new Error("Marketplace KV URL must use HTTPS");
+    }
+    this.baseUrl = normalized;
     this.token = token;
   }
 
@@ -39,6 +62,7 @@ class UpstashMarketplaceStorage implements MarketplaceStorage {
         "Content-Type": "application/json",
       },
       body: JSON.stringify(args),
+      signal: AbortSignal.timeout(UPSTASH_TIMEOUT_MS),
     });
     if (!res.ok) throw new Error(`Marketplace KV HTTP ${res.status}`);
     const body = (await res.json()) as { result?: unknown; error?: string };
@@ -86,28 +110,81 @@ class UpstashMarketplaceStorage implements MarketplaceStorage {
     return Number.isFinite(n) ? n : 0;
   }
 
-  async putPlugin(id: string, meta: StoredMarketplaceMeta, packageBase64: string): Promise<void> {
-    await Promise.all([
-      this.cmd(["SET", metaKey(id), JSON.stringify(meta)]),
-      this.cmd(["SET", pkgKey(id), packageBase64]),
+  async claimDownloadMetric(pluginId: string, ipHash: string, windowSec: number): Promise<boolean> {
+    const res = await this.cmd([
+      "SET",
+      `cadence:mkt:dlseen:${pluginId}:${ipHash}`,
+      "1",
+      "NX",
+      "EX",
+      windowSec,
     ]);
-    const currentIds = await this.listIds();
-    if (!currentIds.includes(id)) {
-      currentIds.push(id);
-      await this.cmd(["SET", INDEX_KEY, JSON.stringify(currentIds)]);
-    }
+    return res === "OK";
+  }
+
+  async putPlugin(id: string, meta: StoredMarketplaceMeta, packageBase64: string): Promise<void> {
+    const script = `
+      redis.call('SET', KEYS[1], ARGV[1])
+      redis.call('SET', KEYS[2], ARGV[2])
+      local raw = redis.call('GET', KEYS[3])
+      local list = {}
+      if raw then
+        local ok, decoded = pcall(cjson.decode, raw)
+        if ok and type(decoded) == 'table' then
+          list = decoded
+        end
+      end
+      local found = false
+      for _, v in ipairs(list) do
+        if v == ARGV[3] then
+          found = true
+          break
+        end
+      end
+      if not found then
+        table.insert(list, ARGV[3])
+        redis.call('SET', KEYS[3], cjson.encode(list))
+      end
+      return 1
+    `;
+    await this.cmd([
+      "EVAL",
+      script,
+      3,
+      metaKey(id),
+      pkgKey(id),
+      INDEX_KEY,
+      JSON.stringify(meta),
+      packageBase64,
+      id,
+    ]);
   }
 
   async deletePlugin(id: string): Promise<boolean> {
-    const currentIds = await this.listIds();
-    const existed = currentIds.includes(id) || (await this.getMeta(id)) !== null;
-    if (!existed) return false;
-    const nextIds = currentIds.filter((x) => x !== id);
-    await Promise.all([
-      this.cmd(["DEL", metaKey(id), pkgKey(id), dlKey(id)]),
-      this.cmd(["SET", INDEX_KEY, JSON.stringify(nextIds)]),
-    ]);
-    return true;
+    const script = `
+      local raw = redis.call('GET', KEYS[4])
+      local list = {}
+      local inIndex = false
+      if raw then
+        local ok, decoded = pcall(cjson.decode, raw)
+        if ok and type(decoded) == 'table' then
+          for _, v in ipairs(decoded) do
+            if v == ARGV[1] then
+              inIndex = true
+            else
+              table.insert(list, v)
+            end
+          end
+        end
+      end
+      local existed = inIndex or (redis.call('EXISTS', KEYS[1]) == 1)
+      if not existed then return 0 end
+      redis.call('DEL', KEYS[1], KEYS[2], KEYS[3])
+      redis.call('SET', KEYS[4], cjson.encode(list))
+      return 1
+    `;
+    const res = await this.cmd(["EVAL", script, 4, metaKey(id), pkgKey(id), dlKey(id), INDEX_KEY, id]);
+    return Number(res) === 1;
   }
 
   async setIndexOrder(ids: string[]): Promise<void> {
@@ -125,6 +202,29 @@ class UpstashMarketplaceStorage implements MarketplaceStorage {
     }
     await this.cmd(["SET", INDEX_KEY, JSON.stringify(ordered)]);
   }
+
+  async incrementRateLimit(key: string, windowSec: number): Promise<number> {
+    const script = `
+      local c = redis.call('INCR', KEYS[1])
+      if c == 1 then
+        redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
+      end
+      return c
+    `;
+    const res = await this.cmd(["EVAL", script, 1, `cadence:mkt:rl:${key}`, String(windowSec)]);
+    const n = Number(res);
+    return Number.isFinite(n) ? n : 1;
+  }
+
+  async getRateLimitCount(key: string): Promise<number> {
+    const raw = await this.cmd(["GET", `cadence:mkt:rl:${key}`]);
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+  }
+
+  async clearRateLimit(key: string): Promise<void> {
+    await this.cmd(["DEL", `cadence:mkt:rl:${key}`]);
+  }
 }
 
 let cachedKey = "";
@@ -140,11 +240,18 @@ export default async function handler(req: Request): Promise<Response> {
     effectiveReq = new Request(incomingUrl.toString(), req);
   }
 
-  const url = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || "";
-  const token = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN || "";
-  const adminToken = (process.env.MARKETPLACE_ADMIN_TOKEN || "").trim();
+  const allowedOrigins = parseAllowedOrigins(process.env.ALLOWED_ORIGINS);
+  const allowedSet = new Set(allowedOrigins.map((o) => o.trim().replace(/\/+$/, "").toLowerCase()));
+  const reqOrigin = req.headers.get("origin");
+  const cleanPath = incomingUrl.pathname.replace(/^\/api\/marketplace/, "").replace(/\/+$/, "") || "/";
+  const isAdminRoute = cleanPath === "/v1/admin" || cleanPath.startsWith("/v1/admin/");
 
-  if (!url || !token) {
+  const url = (process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || "").trim();
+  const token = (process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN || "").trim();
+  const adminToken = (process.env.MARKETPLACE_ADMIN_TOKEN || "").trim();
+  const publicOrigin = (process.env.PUBLIC_ORIGIN || "https://cadence-self-omega.vercel.app").trim();
+
+  if (!url.startsWith("https://") || !token) {
     return new Response(
       JSON.stringify({
         error: "Cadence Plugin Marketplace database is temporarily unavailable.",
@@ -153,21 +260,22 @@ export default async function handler(req: Request): Promise<Response> {
       }),
       {
         status: 503,
-        headers: {
+        headers: buildMarketplaceSecurityHeaders(reqOrigin, allowedSet, !isAdminRoute, {
           "Content-Type": "application/json; charset=utf-8",
           "Cache-Control": "no-store",
-          "Access-Control-Allow-Origin": "*",
-        },
+        }),
       },
     );
   }
 
-  const cacheKey = `${url}|${token}|${adminToken.length}`;
+  const cacheKey = await digestHex(`${url}|${token}|${adminToken}|${publicOrigin}|${allowedOrigins.join(",")}`);
   if (!cachedHandler || cachedKey !== cacheKey) {
     cachedKey = cacheKey;
     cachedHandler = createMarketplaceHandler({
       storage: new UpstashMarketplaceStorage(url, token),
       adminToken,
+      publicOrigin,
+      allowedOrigins,
     });
   }
   return cachedHandler(effectiveReq);

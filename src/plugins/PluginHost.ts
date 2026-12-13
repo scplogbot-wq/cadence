@@ -12,6 +12,7 @@ import type {
   PluginCommandContribution,
   PluginHttpRequest,
   PluginHttpResponse,
+  PluginManifest,
   PluginProviderContribution,
 } from "./types";
 
@@ -245,6 +246,26 @@ export class PluginHost {
     if (!isTauriRuntime()) return;
     await invoke("install_official_plugin", { pluginId, approvedPermissions });
     await this.refresh();
+  }
+
+  async inspectPackageBytes(bytes: Uint8Array): Promise<PluginManifest> {
+    if (!isTauriRuntime()) {
+      throw new Error("Plugin inspection requires the Cadence desktop app.");
+    }
+    let binary = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+    }
+    const dataB64 = btoa(binary);
+    return invoke<PluginManifest>("inspect_plugin_package_b64", { dataB64 });
+  }
+
+  async inspectLocalFolder(folderPath: string): Promise<PluginManifest> {
+    if (!isTauriRuntime()) {
+      throw new Error("Plugin inspection requires the Cadence desktop app.");
+    }
+    return invoke<PluginManifest>("inspect_plugin_folder", { folderPath });
   }
 
   async installPackageBytes(bytes: Uint8Array, approvedPermissions: string[]): Promise<void> {

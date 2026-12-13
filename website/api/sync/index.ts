@@ -1,8 +1,18 @@
-import { createSyncHandler, StoredAccount, StoredSession, SyncStorage } from "./_core";
+import {
+  buildSyncSecurityHeaders,
+  createSyncHandler,
+  DEFAULT_SYNC_ALLOWED_ORIGINS,
+  StoredAccount,
+  StoredSession,
+  SyncStorage,
+} from "./_core";
 
 declare const process: { env: Record<string, string | undefined> };
 
 export const config = { runtime: "edge" };
+
+const UPSTASH_TIMEOUT_MS = 8000;
+const te = new TextEncoder();
 
 function safeJsonParse<T>(raw: unknown): T | null {
   if (typeof raw !== "string" || !raw) return null;
@@ -13,12 +23,29 @@ function safeJsonParse<T>(raw: unknown): T | null {
   }
 }
 
+async function digestHex(input: string): Promise<string> {
+  const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", te.encode(input)));
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function parseAllowedOrigins(raw: string | undefined): string[] {
+  const extra = (raw || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  return extra.length > 0 ? [...DEFAULT_SYNC_ALLOWED_ORIGINS, ...extra] : DEFAULT_SYNC_ALLOWED_ORIGINS;
+}
+
 class UpstashRestStorage implements SyncStorage {
   private baseUrl: string;
   private token: string;
 
   constructor(baseUrl: string, token: string) {
-    this.baseUrl = baseUrl.replace(/\/+$/, "");
+    const normalized = baseUrl.trim().replace(/\/+$/, "");
+    if (!normalized.startsWith("https://")) {
+      throw new Error("Sync KV URL must use HTTPS");
+    }
+    this.baseUrl = normalized;
     this.token = token;
   }
 
@@ -30,6 +57,7 @@ class UpstashRestStorage implements SyncStorage {
         "Content-Type": "application/json",
       },
       body: JSON.stringify(args),
+      signal: AbortSignal.timeout(UPSTASH_TIMEOUT_MS),
     });
     if (!res.ok) throw new Error(`Sync KV HTTP ${res.status}`);
     const body = (await res.json()) as { result?: unknown; error?: string };
@@ -91,11 +119,33 @@ class UpstashRestStorage implements SyncStorage {
   async deleteSession(tokenHash: string): Promise<void> {
     await this.cmd(["DEL", `cadence:sess:${tokenHash}`]);
   }
+
+  async incrementRateLimit(key: string, windowSec: number): Promise<number> {
+    const script = `
+      local c = redis.call('INCR', KEYS[1])
+      if c == 1 then
+        redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
+      end
+      return c
+    `;
+    const res = await this.cmd(["EVAL", script, 1, `cadence:sync:rl:${key}`, String(windowSec)]);
+    const n = Number(res);
+    return Number.isFinite(n) ? n : 1;
+  }
+
+  async getRateLimitCount(key: string): Promise<number> {
+    const raw = await this.cmd(["GET", `cadence:sync:rl:${key}`]);
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+  }
+
+  async clearRateLimit(key: string): Promise<void> {
+    await this.cmd(["DEL", `cadence:sync:rl:${key}`]);
+  }
 }
 
 let cachedEdgeKey = "";
 let cachedEdgeHandler: ((req: Request) => Promise<Response>) | null = null;
-let warnedDefaultPepper = false;
 
 export default async function handler(req: Request): Promise<Response> {
   const incomingUrl = new URL(req.url);
@@ -107,29 +157,34 @@ export default async function handler(req: Request): Promise<Response> {
     effectiveReq = new Request(incomingUrl.toString(), req);
   }
 
-  // Allow /v1/health even before KV env vars are configured so deployments self-check cleanly
+  const allowedOrigins = parseAllowedOrigins(process.env.ALLOWED_ORIGINS);
+  const allowedSet = new Set(allowedOrigins.map((o) => o.trim().replace(/\/+$/, "").toLowerCase()));
+  const reqOrigin = req.headers.get("origin");
+
+  const url = (process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || "").trim();
+  const token = (process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN || "").trim();
+  const envPepper = (process.env.SYNC_PEPPER || "").trim();
+  const storageReady = Boolean(url.startsWith("https://") && token);
+  const pepperReady = envPepper.length >= 32;
+
   const cleanPath = incomingUrl.pathname.replace(/^\/api\/sync/, "").replace(/\/+$/, "") || "/";
   if (req.method === "GET" && (cleanPath === "/v1/health" || cleanPath === "/health")) {
-    const configured = Boolean(
-      (process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL) &&
-        (process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN),
-    );
     return new Response(
-      JSON.stringify({ ok: true, version: 1, zeroKnowledge: true, storageConfigured: configured }),
+      JSON.stringify({
+        ok: true,
+        version: 1,
+        zeroKnowledge: true,
+        storageConfigured: storageReady,
+        pepperConfigured: pepperReady,
+      }),
       {
         status: 200,
-        headers: {
-          "Content-Type": "application/json; charset=utf-8",
-          "Cache-Control": "no-store",
-          "Access-Control-Allow-Origin": "*",
-        },
+        headers: buildSyncSecurityHeaders(reqOrigin, allowedSet),
       },
     );
   }
 
-  const url = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || "";
-  const token = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN || "";
-  if (!url || !token) {
+  if (!storageReady) {
     return new Response(
       JSON.stringify({
         error: "Cadence Cloud Sync is temporarily unavailable (storage setup pending).",
@@ -137,26 +192,32 @@ export default async function handler(req: Request): Promise<Response> {
       }),
       {
         status: 503,
-        headers: {
-          "Content-Type": "application/json; charset=utf-8",
-          "Cache-Control": "no-store",
-          "Access-Control-Allow-Origin": "*",
-        },
+        headers: buildSyncSecurityHeaders(reqOrigin, allowedSet),
       },
     );
   }
-  const envPepper = (process.env.SYNC_PEPPER || "").trim();
-  if (!envPepper && !warnedDefaultPepper) {
-    warnedDefaultPepper = true;
-    console.warn("[cadence-sync] SYNC_PEPPER is unset; set a random 32-byte secret in Vercel project env vars.");
+
+  if (!pepperReady) {
+    return new Response(
+      JSON.stringify({
+        error: "Cadence Cloud Sync is temporarily unavailable (security configuration pending).",
+        code: "PEPPER_NOT_CONFIGURED",
+      }),
+      {
+        status: 503,
+        headers: buildSyncSecurityHeaders(reqOrigin, allowedSet),
+      },
+    );
   }
-  const pepper = envPepper || "cadence-vercel-pepper-v1";
-  const cacheKey = `${url}|${token}|${pepper}`;
+
+  const cacheKey = await digestHex(`${url}|${token}|${envPepper}|${allowedOrigins.join(",")}`);
   if (!cachedEdgeHandler || cachedEdgeKey !== cacheKey) {
     cachedEdgeKey = cacheKey;
     cachedEdgeHandler = createSyncHandler({
       storage: new UpstashRestStorage(url, token),
-      pepper,
+      pepper: envPepper,
+      allowedOrigins,
+      requireStrongPepper: true,
     });
   }
   return cachedEdgeHandler(effectiveReq);

@@ -1,20 +1,26 @@
-use flate2::read::DeflateDecoder;
+use flate2::{read::DeflateDecoder, Crc};
+use rand_core::{OsRng, RngCore};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::RwLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use url::Url;
 
-use crate::account_crypto::sha256_hex;
+use crate::account_crypto::{
+    decrypt_secret_field, sha256_hex, try_encrypt_secret_field, SECRET_FIELD_PREFIX,
+};
 use crate::models::{PluginStateEntry, ProviderKind, ResolvedStream, Track};
 use crate::store::atomic_replace_file;
-use crate::stream_proxy::{is_private_or_local_host, validate_public_http_url};
+use crate::stream_proxy::{
+    is_private_or_local_host, is_private_or_local_ip, validate_public_http_url,
+    validate_public_http_url_dns,
+};
 
 pub const BUILTIN_MARKETPLACE_URL: &str =
     "https://cadence-self-omega.vercel.app/api/marketplace/v1/catalog";
@@ -31,6 +37,12 @@ const MAX_ZIP_ENTRIES: usize = 128;
 const MAX_ZIP_FILE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_ZIP_TOTAL_BYTES: usize = 25 * 1024 * 1024;
 const MAX_PLUGIN_HTTP_BODY_BYTES: usize = 5 * 1024 * 1024;
+const MAX_PLUGIN_HTTP_REQ_PER_MIN: usize = 30;
+const MAX_PLUGIN_HTTP_HEADERS: usize = 16;
+const MAX_PLUGIN_HTTP_HEADER_NAME_LEN: usize = 64;
+const MAX_PLUGIN_HTTP_HEADER_VAL_LEN: usize = 1024;
+const MAX_PLUGIN_HTTP_REDIRECTS: usize = 5;
+const MAX_CATALOG_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PLUGIN_STORAGE_BYTES: usize = 512 * 1024;
 const MAX_LOCAL_SCAN_TRACKS: usize = 4_000;
 
@@ -280,15 +292,64 @@ pub fn validate_plugin_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn random_stage_hex() -> String {
+    let mut b = [0u8; 16];
+    OsRng.fill_bytes(&mut b);
+    let mut out = String::with_capacity(32);
+    for byte in b {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn is_windows_reserved_name(segment: &str) -> bool {
+    let trimmed = segment.trim_end_matches('.');
+    let stem = trimmed.split('.').next().unwrap_or(trimmed);
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 pub fn validate_relative_subpath(rel: &str) -> Result<PathBuf, String> {
     let cleaned = rel.trim().replace('\\', "/");
-    if cleaned.is_empty() || cleaned.starts_with('/') || cleaned.contains(':') {
+    if cleaned.is_empty() || cleaned.starts_with('/') || cleaned.contains(':') || cleaned.contains('\0') {
         return Err(format!("Unsafe relative plugin path: {rel}"));
     }
     let mut out = PathBuf::new();
     for comp in Path::new(&cleaned).components() {
         match comp {
-            Component::Normal(seg) => out.push(seg),
+            Component::Normal(seg) => {
+                let Some(s) = seg.to_str() else {
+                    return Err(format!("Non-UTF-8 plugin path segment: {rel}"));
+                };
+                if s.ends_with('.') || s.ends_with(' ') || is_windows_reserved_name(s) {
+                    return Err(format!("Disallowed filename in plugin package: {rel}"));
+                }
+                out.push(seg);
+            }
             Component::CurDir => {}
             _ => return Err(format!("Path traversal rejected in plugin entry: {rel}")),
         }
@@ -312,6 +373,17 @@ pub fn validate_manifest(m: &PluginManifest) -> Result<(), String> {
     }
     if m.version.trim().is_empty() || m.version.len() > 32 {
         return Err("Plugin version must be 1–32 characters.".into());
+    }
+    let homepage = m.homepage.trim();
+    if !homepage.is_empty() {
+        if homepage.len() > 256 {
+            return Err("Plugin homepage URL must be 256 characters or fewer.".into());
+        }
+        let parsed_hp = Url::parse(homepage)
+            .map_err(|_| "Plugin homepage must be a valid https:// URL.".to_string())?;
+        if parsed_hp.scheme() != "https" {
+            return Err("Plugin homepage must use https://.".into());
+        }
     }
     for perm in &m.permissions {
         if !VALID_PERMISSIONS.contains(&perm.as_str()) {
@@ -445,6 +517,12 @@ pub fn extract_zip_package(zip_bytes: &[u8], dest_dir: &Path) -> Result<(), Stri
             return Err("Corrupted plugin zip central directory header.".into());
         }
         let method = u16::from_le_bytes([zip_bytes[cursor + 10], zip_bytes[cursor + 11]]);
+        let expected_crc = u32::from_le_bytes([
+            zip_bytes[cursor + 16],
+            zip_bytes[cursor + 17],
+            zip_bytes[cursor + 18],
+            zip_bytes[cursor + 19],
+        ]);
         let comp_size = u32::from_le_bytes([
             zip_bytes[cursor + 20],
             zip_bytes[cursor + 21],
@@ -533,6 +611,14 @@ pub fn extract_zip_package(zip_bytes: &[u8], dest_dir: &Path) -> Result<(), Stri
                 ))
             }
         };
+        if out_bytes.len() != uncomp_size {
+            return Err(format!("ZIP size mismatch for {raw_name}."));
+        }
+        let mut crc = Crc::new();
+        crc.update(&out_bytes);
+        if crc.sum() != expected_crc {
+            return Err(format!("ZIP CRC32 integrity mismatch for {raw_name}."));
+        }
         total_written = total_written.saturating_add(out_bytes.len());
         if total_written > MAX_ZIP_TOTAL_BYTES {
             return Err("Plugin archive exceeds 25 MiB total decompressed limit.".into());
@@ -547,9 +633,12 @@ pub fn extract_zip_package(zip_bytes: &[u8], dest_dir: &Path) -> Result<(), Stri
 }
 
 pub struct PluginManager {
+    data_dir: PathBuf,
     plugins_dir: PathBuf,
     registry: RwLock<PluginRegistryFile>,
     local_track_index: RwLock<HashMap<String, (PathBuf, String)>>,
+    http_rate: Mutex<HashMap<String, VecDeque<Instant>>>,
+    no_redirect_client: Client,
     allow_loopback_catalog: AtomicBool,
 }
 
@@ -562,11 +651,96 @@ impl PluginManager {
             .ok()
             .and_then(|s| serde_json::from_str::<PluginRegistryFile>(&s).ok())
             .unwrap_or_default();
-        Self {
+        let no_redirect_client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(6))
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| Client::new());
+        let pm = Self {
+            data_dir,
             plugins_dir,
             registry: RwLock::new(reg),
             local_track_index: RwLock::new(HashMap::new()),
+            http_rate: Mutex::new(HashMap::new()),
+            no_redirect_client,
             allow_loopback_catalog: AtomicBool::new(false),
+        };
+        pm.migrate_plaintext_secret_settings();
+        pm
+    }
+
+    fn secret_setting_keys(manifest: &PluginManifest) -> HashSet<&str> {
+        manifest
+            .settings_schema
+            .iter()
+            .filter(|f| f.secret)
+            .map(|f| f.key.as_str())
+            .collect()
+    }
+
+    fn encrypt_settings_for_disk(
+        &self,
+        manifest: &PluginManifest,
+        settings: &HashMap<String, Value>,
+    ) -> Result<HashMap<String, Value>, String> {
+        let secret_keys = Self::secret_setting_keys(manifest);
+        let mut out = settings.clone();
+        for key in secret_keys {
+            if let Some(Value::String(raw)) = out.get(key) {
+                let clean: String = raw
+                    .chars()
+                    .filter(|&c| c != '\r' && c != '\n' && c != '\0')
+                    .collect();
+                let enc = try_encrypt_secret_field(&self.data_dir, &clean)?;
+                out.insert(key.to_string(), Value::String(enc));
+            }
+        }
+        Ok(out)
+    }
+
+    fn decrypt_settings_for_runtime(
+        &self,
+        manifest: &PluginManifest,
+        settings: &HashMap<String, Value>,
+    ) -> HashMap<String, Value> {
+        let secret_keys = Self::secret_setting_keys(manifest);
+        let mut out = settings.clone();
+        for key in secret_keys {
+            if let Some(Value::String(stored)) = out.get(key) {
+                let dec = decrypt_secret_field(&self.data_dir, stored);
+                out.insert(key.to_string(), Value::String(dec));
+            }
+        }
+        out
+    }
+
+    fn migrate_plaintext_secret_settings(&self) {
+        let Ok(mut guard) = self.registry.write() else {
+            return;
+        };
+        let mut changed = false;
+        for meta in guard.installed.values_mut() {
+            let Ok(manifest) = self.read_manifest_at(Path::new(&meta.install_path)) else {
+                continue;
+            };
+            let secret_keys = Self::secret_setting_keys(&manifest);
+            let needs_enc = secret_keys.iter().any(|k| {
+                meta.settings
+                    .get(*k)
+                    .and_then(|v| v.as_str())
+                    .map(|s| !s.trim().is_empty() && !s.trim().starts_with(SECRET_FIELD_PREFIX))
+                    .unwrap_or(false)
+            });
+            if needs_enc {
+                if let Ok(encrypted) = self.encrypt_settings_for_disk(&manifest, &meta.settings) {
+                    meta.settings = encrypted;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            let _ = self.save_registry(&guard);
         }
     }
 
@@ -709,13 +883,14 @@ impl PluginManager {
                             }
                         }
                     }
+                    let runtime_settings = self.decrypt_settings_for_runtime(&manifest, &meta.settings);
                     out.push(InstalledPluginRecord {
                         manifest,
                         enabled: meta.enabled,
                         source: meta.source,
                         install_path: meta.install_path,
                         approved_permissions: meta.approved_permissions,
-                        settings: meta.settings,
+                        settings: runtime_settings,
                         entry_source,
                         error: err,
                     });
@@ -873,22 +1048,42 @@ impl PluginManager {
             .await;
 
         let err_msg = match fetch_res {
-            Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-                Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
-                    Ok(val) => {
-                        let entries = self.parse_catalog_value(&val);
-                        self.save_catalog_cache(&bytes);
-                        return OfficialCatalogResponse {
-                            entries,
-                            source: "live".into(),
-                            catalog_url,
-                            error: None,
-                        };
+            Ok(mut resp) if resp.status().is_success() => {
+                let mut bytes = Vec::new();
+                let mut read_err: Option<String> = None;
+                loop {
+                    match resp.chunk().await {
+                        Ok(Some(chunk)) => {
+                            if bytes.len() + chunk.len() > MAX_CATALOG_BYTES {
+                                read_err = Some("Marketplace catalog exceeds 2 MiB size cap.".into());
+                                break;
+                            }
+                            bytes.extend_from_slice(&chunk);
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            read_err = Some(format!("Failed reading marketplace catalog body: {e}"));
+                            break;
+                        }
                     }
-                    Err(e) => format!("Marketplace catalog returned invalid JSON: {e}"),
-                },
-                Err(e) => format!("Failed reading marketplace catalog body: {e}"),
-            },
+                }
+                match read_err {
+                    Some(e) => e,
+                    None => match serde_json::from_slice::<Value>(&bytes) {
+                        Ok(val) => {
+                            let entries = self.parse_catalog_value(&val);
+                            self.save_catalog_cache(&bytes);
+                            return OfficialCatalogResponse {
+                                entries,
+                                source: "live".into(),
+                                catalog_url,
+                                error: None,
+                            };
+                        }
+                        Err(e) => format!("Marketplace catalog returned invalid JSON: {e}"),
+                    },
+                }
+            }
             Ok(resp) => format!(
                 "Official marketplace returned HTTP {}.",
                 resp.status().as_u16()
@@ -980,6 +1175,78 @@ impl PluginManager {
         self.install_package_bytes(&bytes, "official", approved_permissions)
     }
 
+    pub fn inspect_package_bytes(&self, bytes: &[u8]) -> Result<PluginManifest, String> {
+        if bytes.is_empty() || bytes.len() > MAX_ZIP_TOTAL_BYTES {
+            return Err("Plugin package must be between 1 byte and 25 MiB.".into());
+        }
+        let trimmed_start = bytes
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .unwrap_or(0);
+        if bytes.get(trimmed_start) == Some(&b'{') {
+            let manifest: PluginManifest = serde_json::from_slice(bytes)
+                .map_err(|e| format!("Invalid plugin JSON manifest: {e}"))?;
+            validate_manifest(&manifest)?;
+            return Ok(manifest);
+        }
+        let inspect_dir = self
+            .plugins_dir
+            .join(format!(".inspect-{}", random_stage_hex()));
+        let _ = fs::remove_dir_all(&inspect_dir);
+        let res = (|| -> Result<PluginManifest, String> {
+            extract_zip_package(bytes, &inspect_dir)?;
+            let manifest = self.read_manifest_at(&inspect_dir)?;
+            for app in &manifest.contributions.apps {
+                let rel = validate_relative_subpath(&app.entry_html)?;
+                if !inspect_dir.join(&rel).is_file() {
+                    return Err(format!(
+                        "Plugin app '{}' entryHtml '{}' missing in archive.",
+                        app.id, app.entry_html
+                    ));
+                }
+            }
+            Ok(manifest)
+        })();
+        let _ = fs::remove_dir_all(&inspect_dir);
+        res
+    }
+
+    pub fn inspect_local_folder(&self, folder_path: &str) -> Result<PluginManifest, String> {
+        let dir = PathBuf::from(folder_path.trim());
+        if !dir.is_dir() {
+            return Err("Selected plugin folder does not exist.".into());
+        }
+        let canonical = fs::canonicalize(&dir)
+            .map_err(|e| format!("Could not resolve plugin folder: {e}"))?;
+        let manifest = self.read_manifest_at(&canonical)?;
+        if let Some(ref entry) = manifest.entry {
+            if !entry.trim().is_empty() {
+                let rel = validate_relative_subpath(entry)?;
+                let canon_entry = fs::canonicalize(canonical.join(&rel))
+                    .map_err(|_| format!("Plugin entry script '{}' not found in folder.", entry))?;
+                if !canon_entry.starts_with(&canonical) || !canon_entry.is_file() {
+                    return Err("Plugin entry script escapes plugin folder.".into());
+                }
+            }
+        }
+        for app in &manifest.contributions.apps {
+            let rel = validate_relative_subpath(&app.entry_html)?;
+            let canon_app = fs::canonicalize(canonical.join(&rel)).map_err(|_| {
+                format!(
+                    "Plugin app '{}' entryHtml '{}' missing in folder.",
+                    app.id, app.entry_html
+                )
+            })?;
+            if !canon_app.starts_with(&canonical) || !canon_app.is_file() {
+                return Err(format!(
+                    "Plugin app '{}' entryHtml escapes plugin folder.",
+                    app.id
+                ));
+            }
+        }
+        Ok(manifest)
+    }
+
     pub fn install_package_bytes(
         &self,
         bytes: &[u8],
@@ -1022,7 +1289,9 @@ impl PluginManager {
             );
         }
 
-        let stage_dir = self.plugins_dir.join(format!(".stage-{}", epoch_now()));
+        let stage_dir = self
+            .plugins_dir
+            .join(format!(".stage-{}", random_stage_hex()));
         let _ = fs::remove_dir_all(&stage_dir);
         if let Err(e) = extract_zip_package(bytes, &stage_dir) {
             let _ = fs::remove_dir_all(&stage_dir);
@@ -1072,12 +1341,28 @@ impl PluginManager {
         let canonical = fs::canonicalize(&dir)
             .map_err(|e| format!("Could not resolve plugin folder: {e}"))?;
         let manifest = self.read_manifest_at(&canonical)?;
+        if let Some(ref entry) = manifest.entry {
+            if !entry.trim().is_empty() {
+                let rel = validate_relative_subpath(entry)?;
+                let canon_entry = fs::canonicalize(canonical.join(&rel))
+                    .map_err(|_| format!("Plugin entry script '{}' missing in folder.", entry))?;
+                if !canon_entry.starts_with(&canonical) || !canon_entry.is_file() {
+                    return Err("Plugin entry script escapes plugin folder.".into());
+                }
+            }
+        }
         for app in &manifest.contributions.apps {
             let rel = validate_relative_subpath(&app.entry_html)?;
-            if !canonical.join(&rel).is_file() {
-                return Err(format!(
+            let canon_app = fs::canonicalize(canonical.join(&rel)).map_err(|_| {
+                format!(
                     "Plugin app '{}' entryHtml '{}' missing in folder.",
                     app.id, app.entry_html
+                )
+            })?;
+            if !canon_app.starts_with(&canonical) || !canon_app.is_file() {
+                return Err(format!(
+                    "Plugin app '{}' entryHtml escapes plugin folder.",
+                    app.id
                 ));
             }
         }
@@ -1100,21 +1385,29 @@ impl PluginManager {
         for field in &manifest.settings_schema {
             settings.insert(field.key.clone(), field.default.clone());
         }
-        let effective_approved = if approved_permissions.is_empty() {
-            manifest.permissions.clone()
-        } else {
-            approved_permissions
-        };
-        {
+        // Strict explicit intersection: never auto-grant manifest permissions when caller passes empty list.
+        let declared: HashSet<&str> = manifest.permissions.iter().map(String::as_str).collect();
+        let mut seen = HashSet::new();
+        let effective_approved: Vec<String> = approved_permissions
+            .into_iter()
+            .filter(|p| {
+                VALID_PERMISSIONS.contains(&p.as_str())
+                    && declared.contains(p.as_str())
+                    && seen.insert(p.clone())
+            })
+            .collect();
+        let runtime_settings = {
             let mut guard = self
                 .registry
                 .write()
                 .map_err(|_| "Plugin lock poisoned".to_string())?;
             if let Some(prev) = guard.installed.get(&manifest.id) {
-                for (k, v) in &prev.settings {
-                    settings.insert(k.clone(), v.clone());
+                let prev_dec = self.decrypt_settings_for_runtime(&manifest, &prev.settings);
+                for (k, v) in prev_dec {
+                    settings.insert(k, v);
                 }
             }
+            let disk_settings = self.encrypt_settings_for_disk(&manifest, &settings)?;
             guard.installed.insert(
                 manifest.id.clone(),
                 InstalledMeta {
@@ -1122,11 +1415,12 @@ impl PluginManager {
                     source: source.clone(),
                     install_path: dir.to_string_lossy().to_string(),
                     approved_permissions: effective_approved.clone(),
-                    settings: settings.clone(),
+                    settings: disk_settings,
                 },
             );
             self.save_registry(&guard)?;
-        }
+            settings
+        };
         let entry_source = manifest
             .entry
             .as_deref()
@@ -1139,7 +1433,7 @@ impl PluginManager {
             source,
             install_path: dir.to_string_lossy().to_string(),
             approved_permissions: effective_approved,
-            settings,
+            settings: runtime_settings,
             entry_source,
             error: None,
         })
@@ -1198,7 +1492,11 @@ impl PluginManager {
         let Some(meta) = guard.installed.get_mut(plugin_id) else {
             return Err(format!("Plugin '{plugin_id}' is not installed."));
         };
-        meta.settings = settings;
+        let disk_settings = match self.read_manifest_at(Path::new(&meta.install_path)) {
+            Ok(manifest) => self.encrypt_settings_for_disk(&manifest, &settings)?,
+            Err(_) => settings,
+        };
+        meta.settings = disk_settings;
         self.save_registry(&guard)
     }
 
@@ -1333,10 +1631,112 @@ impl PluginManager {
             .collect()
     }
 
+    /// Validates a stream URL submitted by a `provider:stream` plugin before registering it in the proxy.
+    /// Returns `Ok(allow_local)` if the plugin is enabled, approved for `provider:stream`, and the target
+    /// host matches the plugin's declared `allowedHosts` or user-configured `serverUrl` host.
+    pub fn validate_plugin_stream_registration(
+        &self,
+        plugin_id: &str,
+        raw_url: &str,
+    ) -> Result<bool, String> {
+        validate_plugin_id(plugin_id)?;
+        let parsed = Url::parse(raw_url.trim())
+            .map_err(|_| "Plugin stream URL must be a valid http:// or https:// URL.".to_string())?;
+        if parsed.scheme() != "http" && parsed.scheme() != "https" {
+            return Err("Plugin stream URL must use http:// or https://.".into());
+        }
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| "Missing hostname in plugin stream URL.".to_string())?
+            .to_ascii_lowercase();
+
+        let (manifest, meta) = {
+            let guard = self
+                .registry
+                .read()
+                .map_err(|_| "Plugin lock poisoned".to_string())?;
+            let meta = guard
+                .installed
+                .get(plugin_id)
+                .cloned()
+                .ok_or_else(|| format!("Plugin '{plugin_id}' is not installed."))?;
+            if !meta.enabled {
+                return Err(format!("Plugin '{plugin_id}' is disabled."));
+            }
+            let manifest = self.read_manifest_at(Path::new(&meta.install_path))?;
+            (manifest, meta)
+        };
+
+        if !manifest.permissions.iter().any(|p| p == "provider:stream")
+            || !meta
+                .approved_permissions
+                .iter()
+                .any(|p| p == "provider:stream")
+        {
+            return Err(format!(
+                "Plugin '{plugin_id}' lacks approved 'provider:stream' permission."
+            ));
+        }
+
+        let allow_local = manifest.permissions.iter().any(|p| p == "network:local")
+            && meta
+                .approved_permissions
+                .iter()
+                .any(|p| p == "network:local");
+
+        if is_private_or_local_host(&host) && !allow_local {
+            return Err(format!(
+                "Plugin '{plugin_id}' blocked from private/local stream host '{host}' (missing network:local approval)."
+            ));
+        }
+
+        let mut allowed_hosts: Vec<String> = manifest.allowed_hosts.clone();
+        if let Some(cfg_url) = meta.settings.get("serverUrl").and_then(|v| v.as_str()) {
+            if let Ok(u) = Url::parse(cfg_url.trim()) {
+                if let Some(h) = u.host_str() {
+                    allowed_hosts.push(h.to_ascii_lowercase());
+                }
+            }
+        }
+        if !allowed_hosts
+            .iter()
+            .any(|pat| host_matches_pattern(&host, pat))
+        {
+            return Err(format!(
+                "Stream host '{host}' is not in plugin '{plugin_id}' allowedHosts."
+            ));
+        }
+        Ok(allow_local)
+    }
+
+    fn check_plugin_http_rate_limit(&self, plugin_id: &str) -> Result<(), String> {
+        let mut map = self
+            .http_rate
+            .lock()
+            .map_err(|_| "Plugin rate limiter lock poisoned".to_string())?;
+        let now = Instant::now();
+        let window = Duration::from_secs(60);
+        let q = map.entry(plugin_id.to_string()).or_default();
+        while let Some(&front) = q.front() {
+            if now.duration_since(front) >= window {
+                q.pop_front();
+            } else {
+                break;
+            }
+        }
+        if q.len() >= MAX_PLUGIN_HTTP_REQ_PER_MIN {
+            return Err(format!(
+                "Plugin '{plugin_id}' exceeded HTTP rate limit ({MAX_PLUGIN_HTTP_REQ_PER_MIN} req/min)."
+            ));
+        }
+        q.push_back(now);
+        Ok(())
+    }
+
     /// SSRF-protected, per-plugin host-allowlisted HTTP proxy for sandboxed JS/app plugins.
     pub async fn http_fetch(
         &self,
-        client: &Client,
+        _client: &Client,
         plugin_id: &str,
         req: PluginHttpRequest,
     ) -> Result<PluginHttpResponse, String> {
@@ -1364,24 +1764,10 @@ impl PluginManager {
             return Err(format!("Plugin '{plugin_id}' lacks 'network' permission."));
         }
 
-        let parsed =
-            Url::parse(req.url.trim()).map_err(|_| "Invalid plugin request URL.".to_string())?;
-        if parsed.scheme() != "http" && parsed.scheme() != "https" {
-            return Err("Plugin HTTP requests must use http:// or https://.".into());
-        }
-        let host = parsed
-            .host_str()
-            .ok_or_else(|| "Missing hostname in plugin URL.".to_string())?
-            .to_ascii_lowercase();
+        self.check_plugin_http_rate_limit(plugin_id)?;
 
         let allow_local = manifest.permissions.iter().any(|p| p == "network:local")
             && meta.approved_permissions.iter().any(|p| p == "network:local");
-
-        if is_private_or_local_host(&host) && !allow_local {
-            return Err(format!(
-                "Plugin '{plugin_id}' blocked from private/local host '{host}' (missing network:local approval)."
-            ));
-        }
 
         let mut allowed_hosts: Vec<String> = manifest.allowed_hosts.clone();
         if let Some(cfg_url) = meta.settings.get("serverUrl").and_then(|v| v.as_str()) {
@@ -1391,16 +1777,8 @@ impl PluginManager {
                 }
             }
         }
-        if !allowed_hosts
-            .iter()
-            .any(|pat| host_matches_pattern(&host, pat))
-        {
-            return Err(format!(
-                "Host '{host}' is not in plugin '{plugin_id}' allowedHosts."
-            ));
-        }
 
-        let method = match req
+        let mut current_method = match req
             .method
             .as_deref()
             .unwrap_or("GET")
@@ -1412,37 +1790,151 @@ impl PluginManager {
             "HEAD" => reqwest::Method::HEAD,
             other => return Err(format!("Unsupported plugin HTTP method: {other}")),
         };
-        let mut builder = client
-            .request(method, parsed.as_str())
-            .timeout(Duration::from_secs(15))
-            .header(
-                "User-Agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
-            );
+
+        let mut sanitized_headers: Vec<(String, String)> = Vec::new();
         if let Some(headers) = req.headers {
+            if headers.len() > MAX_PLUGIN_HTTP_HEADERS {
+                return Err(format!(
+                    "Plugin HTTP request exceeds {MAX_PLUGIN_HTTP_HEADERS} header cap."
+                ));
+            }
             for (k, v) in headers {
-                let kl = k.to_ascii_lowercase();
-                if matches!(kl.as_str(), "host" | "cookie" | "origin" | "referer") {
+                let kt = k.trim();
+                let kl = kt.to_ascii_lowercase();
+                if kt.is_empty()
+                    || kt.len() > MAX_PLUGIN_HTTP_HEADER_NAME_LEN
+                    || v.len() > MAX_PLUGIN_HTTP_HEADER_VAL_LEN
+                    || kt.contains('\r')
+                    || kt.contains('\n')
+                    || kt.contains('\0')
+                    || v.contains('\r')
+                    || v.contains('\n')
+                    || v.contains('\0')
+                {
                     continue;
                 }
-                builder = builder.header(k, v);
+                if matches!(
+                    kl.as_str(),
+                    "host"
+                        | "cookie"
+                        | "origin"
+                        | "referer"
+                        | "proxy-authorization"
+                        | "x-forwarded-for"
+                        | "x-real-ip"
+                        | "cf-connecting-ip"
+                        | "connection"
+                        | "transfer-encoding"
+                        | "content-length"
+                        | "upgrade"
+                        | "te"
+                ) {
+                    continue;
+                }
+                sanitized_headers.push((kt.to_string(), v));
             }
-        }
-        if let Some(body) = req.body {
-            if body.len() > MAX_PLUGIN_HTTP_BODY_BYTES {
-                return Err("Plugin HTTP request body exceeds 5 MiB limit.".into());
-            }
-            builder = builder.body(body);
         }
 
-        let resp = builder
-            .send()
-            .await
-            .map_err(|e| format!("Plugin HTTP request failed: {e}"))?;
-        let final_host = resp.url().host_str().unwrap_or("").to_ascii_lowercase();
-        if is_private_or_local_host(&final_host) && !allow_local {
-            return Err("Plugin HTTP redirect to private host blocked.".into());
+        let mut current_body = req.body;
+        if let Some(ref b) = current_body {
+            if b.len() > MAX_PLUGIN_HTTP_BODY_BYTES {
+                return Err("Plugin HTTP request body exceeds 5 MiB limit.".into());
+            }
         }
+
+        let mut current_url =
+            Url::parse(req.url.trim()).map_err(|_| "Invalid plugin request URL.".to_string())?;
+        let initial_host = current_url
+            .host_str()
+            .ok_or_else(|| "Missing hostname in plugin URL.".to_string())?
+            .to_ascii_lowercase();
+
+        let mut final_resp = None;
+        for hop in 0..=MAX_PLUGIN_HTTP_REDIRECTS {
+            if current_url.scheme() != "http" && current_url.scheme() != "https" {
+                return Err("Plugin HTTP requests must use http:// or https://.".into());
+            }
+            let host = current_url
+                .host_str()
+                .ok_or_else(|| "Missing hostname in plugin URL.".to_string())?
+                .to_ascii_lowercase();
+            if !allowed_hosts
+                .iter()
+                .any(|pat| host_matches_pattern(&host, pat))
+            {
+                return Err(format!(
+                    "Host '{host}' is not in plugin '{plugin_id}' allowedHosts."
+                ));
+            }
+            if !allow_local {
+                validate_public_http_url_dns(current_url.as_str()).await.map_err(|_| {
+                    format!(
+                        "Plugin '{plugin_id}' blocked from private/local host '{host}' (missing network:local approval)."
+                    )
+                })?;
+            }
+
+            let mut builder = self
+                .no_redirect_client
+                .request(current_method.clone(), current_url.as_str())
+                .timeout(Duration::from_secs(15))
+                .header(
+                    "User-Agent",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+                );
+            let same_host = host == initial_host;
+            for (k, v) in &sanitized_headers {
+                if !same_host && k.eq_ignore_ascii_case("authorization") {
+                    continue;
+                }
+                builder = builder.header(k.as_str(), v.as_str());
+            }
+            if let Some(ref body) = current_body {
+                builder = builder.body(body.clone());
+            }
+
+            let resp = builder
+                .send()
+                .await
+                .map_err(|e| format!("Plugin HTTP request failed: {e}"))?;
+
+            if !allow_local {
+                if let Some(remote) = resp.remote_addr() {
+                    if is_private_or_local_ip(remote.ip()) {
+                        return Err("Plugin HTTP connection to private IP blocked.".into());
+                    }
+                }
+            }
+
+            let status_code = resp.status().as_u16();
+            if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+                if hop == MAX_PLUGIN_HTTP_REDIRECTS {
+                    return Err("Plugin HTTP request exceeded maximum redirects.".into());
+                }
+                let Some(loc) = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                else {
+                    final_resp = Some(resp);
+                    break;
+                };
+                current_url = current_url
+                    .join(loc.trim())
+                    .map_err(|_| "Invalid redirect Location URL.".to_string())?;
+                if matches!(status_code, 301 | 302 | 303) && current_method == reqwest::Method::POST
+                {
+                    current_method = reqwest::Method::GET;
+                    current_body = None;
+                }
+                continue;
+            }
+
+            final_resp = Some(resp);
+            break;
+        }
+
+        let mut resp = final_resp.ok_or_else(|| "Plugin HTTP request produced no response.".to_string())?;
         let status = resp.status().as_u16();
         let content_type = resp
             .headers()
@@ -1450,12 +1942,26 @@ impl PluginManager {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("text/plain")
             .to_string();
-        let bytes = resp
-            .bytes()
+        if let Some(cl) = resp
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            if cl > MAX_PLUGIN_HTTP_BODY_BYTES {
+                return Err("Plugin HTTP response exceeds 5 MiB cap.".into());
+            }
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map_err(|e| format!("Failed reading plugin HTTP response: {e}"))?;
-        if bytes.len() > MAX_PLUGIN_HTTP_BODY_BYTES {
-            return Err("Plugin HTTP response exceeds 5 MiB cap.".into());
+            .map_err(|e| format!("Failed reading plugin HTTP response: {e}"))?
+        {
+            if bytes.len() + chunk.len() > MAX_PLUGIN_HTTP_BODY_BYTES {
+                return Err("Plugin HTTP response exceeds 5 MiB cap.".into());
+            }
+            bytes.extend_from_slice(&chunk);
         }
         let body = String::from_utf8_lossy(&bytes).into_owned();
         Ok(PluginHttpResponse {

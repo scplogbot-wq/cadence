@@ -23,7 +23,8 @@ import {
 import type { Track } from "../api/bridge";
 import { CadenceSwitch } from "../components/CadenceControls";
 import { renderPluginAppIcon } from "../plugins/icons";
-import { DEFAULT_MARKETPLACE_CATALOG_URL, PluginHostSnapshot } from "../plugins/PluginHost";
+import { DEFAULT_MARKETPLACE_CATALOG_URL, pluginHost, PluginHostSnapshot } from "../plugins/PluginHost";
+import { sanitizeExternalUrl, sanitizeSingleLine } from "../utils/sanitize";
 import {
   InstalledPluginRecord,
   OfficialCatalogEntry,
@@ -48,8 +49,8 @@ interface PluginsViewProps {
 
 type PendingConsent =
   | { kind: "official"; manifest: PluginManifest }
-  | { kind: "package"; manifest: PluginManifest | null; fileName: string; bytes: Uint8Array }
-  | { kind: "folder"; folderPath: string };
+  | { kind: "package"; manifest: PluginManifest; fileName: string; bytes: Uint8Array }
+  | { kind: "folder"; manifest: PluginManifest; folderPath: string };
 
 const CATEGORIES = [
   { id: "all", label: "All Official" },
@@ -153,16 +154,25 @@ export const PluginsView = memo(function PluginsView({
     setError(null);
     setNotice(null);
     const bytes = new Uint8Array(await file.arrayBuffer());
-    let parsedManifest: PluginManifest | null = null;
-    if (file.name.toLowerCase().endsWith(".json")) {
-      try {
-        parsedManifest = JSON.parse(new TextDecoder().decode(bytes)) as PluginManifest;
-      } catch {
-        setError("Selected .json file is not valid JSON.");
-        return;
-      }
+    try {
+      const manifest = await pluginHost.inspectPackageBytes(bytes);
+      setConsent({ kind: "package", manifest, fileName: file.name, bytes });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     }
-    setConsent({ kind: "package", manifest: parsedManifest, fileName: file.name, bytes });
+  };
+
+  const handleInspectFolder = async () => {
+    const cleanPath = sanitizeSingleLine(devFolderInput, 512);
+    if (!cleanPath) return;
+    setError(null);
+    setNotice(null);
+    try {
+      const manifest = await pluginHost.inspectLocalFolder(cleanPath);
+      setConsent({ kind: "folder", manifest, folderPath: cleanPath });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const confirmConsent = async () => {
@@ -176,18 +186,17 @@ export const PluginsView = memo(function PluginsView({
         `Installed ${current.manifest.name}`,
       );
     } else if (current.kind === "package") {
-      const perms = current.manifest?.permissions ?? [];
       await runAction(
         "import-package",
-        () => onInstallPackageBytes(current.bytes, perms),
-        `Installed package ${current.fileName}`,
+        () => onInstallPackageBytes(current.bytes, current.manifest.permissions),
+        `Installed package ${current.manifest.name}`,
       );
       setTab("installed");
     } else {
       await runAction(
         "import-folder",
-        () => onInstallFromFolder(current.folderPath, []),
-        `Loaded developer plugin from ${current.folderPath}`,
+        () => onInstallFromFolder(current.folderPath, current.manifest.permissions),
+        `Loaded developer plugin ${current.manifest.name}`,
       );
       setDevFolderInput("");
       setTab("installed");
@@ -711,7 +720,7 @@ export const PluginsView = memo(function PluginsView({
                 type="button"
                 className="pill-btn pill-btn--sm"
                 disabled={!devFolderInput.trim() || busyId === "import-folder"}
-                onClick={() => setConsent({ kind: "folder", folderPath: devFolderInput.trim() })}
+                onClick={() => void handleInspectFolder()}
               >
                 <FolderOpen size={13} />
                 <span>Load Folder</span>
@@ -741,15 +750,20 @@ export const PluginsView = memo(function PluginsView({
                 type="button"
                 className="pill-btn pill-btn--sm"
                 disabled={busyId === "catalog-url"}
-                onClick={() =>
+                onClick={() => {
+                  const trimmed = catalogUrlDraft.trim();
+                  if (trimmed && !sanitizeExternalUrl(trimmed, { allowHttp: false })) {
+                    setError("Custom marketplace catalog URL must be a valid https:// URL.");
+                    return;
+                  }
                   void runAction(
                     "catalog-url",
-                    () => onSetCatalogUrl(catalogUrlDraft.trim()),
-                    catalogUrlDraft.trim()
+                    () => onSetCatalogUrl(trimmed),
+                    trimmed
                       ? "Custom marketplace catalog URL saved"
                       : "Using Cadence Official Marketplace",
-                  )
-                }
+                  );
+                }}
               >
                 Save Endpoint
               </button>
@@ -797,11 +811,7 @@ export const PluginsView = memo(function PluginsView({
                     Approve Permissions
                   </h2>
                   <p className="account-modal__subtitle">
-                    {consent.kind === "official"
-                      ? `${consent.manifest.name} v${consent.manifest.version}`
-                      : consent.kind === "package"
-                        ? consent.manifest?.name || consent.fileName
-                        : consent.folderPath}
+                    {`${consent.manifest.name} v${consent.manifest.version}`}
                   </p>
                 </div>
               </div>
@@ -821,25 +831,29 @@ export const PluginsView = memo(function PluginsView({
               </p>
 
               <div className="plugin-perm-list">
-                {(consent.kind === "official"
-                  ? consent.manifest.permissions
-                  : consent.kind === "package" && consent.manifest
-                    ? consent.manifest.permissions
-                    : ["themes", "shaders", "eq-presets", "provider:search", "provider:stream"]
-                ).map((perm) => {
-                  const info = PERMISSION_DESCRIPTIONS[perm];
-                  return (
-                    <div
-                      key={perm}
-                      className={`plugin-perm-card ${info?.sensitive ? "plugin-perm-card--sensitive" : ""}`}
-                    >
-                      <div className="plugin-perm-card__label">{info?.label ?? perm}</div>
-                      <div className="plugin-perm-card__detail">
-                        {info?.detail ?? "Capability requested by plugin manifest."}
-                      </div>
+                {consent.manifest.permissions.length === 0 ? (
+                  <div className="plugin-perm-card">
+                    <div className="plugin-perm-card__label">No elevated permissions requested</div>
+                    <div className="plugin-perm-card__detail">
+                      This plugin does not request network, storage, or playback control capabilities.
                     </div>
-                  );
-                })}
+                  </div>
+                ) : (
+                  consent.manifest.permissions.map((perm) => {
+                    const info = PERMISSION_DESCRIPTIONS[perm];
+                    return (
+                      <div
+                        key={perm}
+                        className={`plugin-perm-card ${info?.sensitive ? "plugin-perm-card--sensitive" : ""}`}
+                      >
+                        <div className="plugin-perm-card__label">{info?.label ?? perm}</div>
+                        <div className="plugin-perm-card__detail">
+                          {info?.detail ?? "Capability requested by plugin manifest."}
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
               </div>
 
               <div className="modal-footer-actions">

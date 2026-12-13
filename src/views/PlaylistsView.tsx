@@ -2,6 +2,7 @@ import { FormEvent, memo, useCallback, useState } from "react";
 import { Download, Heart, ListMusic, Play, Plus, Trash2 } from "lucide-react";
 import { Playlist, Track } from "../api/bridge";
 import { TrackList } from "../components/TrackList";
+import { sanitizeExternalUrl, sanitizeSingleLine } from "../utils/sanitize";
 
 interface PlaylistsViewProps {
   favorites: Track[];
@@ -53,18 +54,20 @@ export const PlaylistsView = memo(function PlaylistsView({
 
   const handleCreate = (e: FormEvent) => {
     e.preventDefault();
-    if (!newName.trim()) return;
-    const createdId = onCreatePlaylist(newName.trim());
+    const clean = sanitizeSingleLine(newName, 120);
+    if (!clean) return;
+    const createdId = onCreatePlaylist(clean);
     setSelectedId(createdId);
     setNewName("");
   };
 
   const handleImport = async (e: FormEvent) => {
     e.preventDefault();
-    if (!importUrl.trim() || importing) return;
+    const clean = sanitizeExternalUrl(importUrl, { allowHttp: true });
+    if (!clean || importing) return;
     setImporting(true);
     try {
-      const importedId = await onImportPlaylistUrl(importUrl.trim());
+      const importedId = await onImportPlaylistUrl(clean);
       if (importedId) {
         setSelectedId(importedId);
         setImportUrl("");

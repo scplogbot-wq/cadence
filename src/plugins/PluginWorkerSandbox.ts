@@ -1,4 +1,5 @@
 import type { Track } from "../api/bridge";
+import { sanitizeExternalUrl, sanitizeSafeImageUrl, sanitizeSingleLine } from "../utils/sanitize";
 import type { PluginHttpRequest, PluginHttpResponse } from "./types";
 
 export interface PluginResolvedStream {
@@ -8,15 +9,12 @@ export interface PluginResolvedStream {
   qualityLabel?: string;
 }
 
-const WORKER_BOOTSTRAP = `
+const WORKER_PREAMBLE = `
 "use strict";
-// Remove direct network/import globals so all outbound I/O MUST pass through Rust SSRF/allowlist proxy
-for (const k of ["fetch", "XMLHttpRequest", "WebSocket", "EventSource", "importScripts"]) {
-  try { Object.defineProperty(self, k, { value: undefined, writable: false, configurable: false }); } catch (_) {}
-}
 let _rpcSeq = 1;
 const _hostPending = new Map();
 let _provider = null;
+let _initError = null;
 
 function _hostCall(method, params) {
   return new Promise((resolve, reject) => {
@@ -53,8 +51,7 @@ self.onmessage = async (ev) => {
     const reply = (result, error) => self.postMessage({ dir: "plugin-reply", id: msg.id, result, error });
     try {
       if (msg.method === "init") {
-        const fn = new Function("cadence", String(msg.params.source || ""));
-        fn(cadence);
+        if (_initError) throw new Error(_initError);
         reply({ ok: true, hasProvider: Boolean(_provider) });
       } else if (msg.method === "search") {
         if (!_provider || typeof _provider.search !== "function") {
@@ -77,7 +74,35 @@ self.onmessage = async (ev) => {
     }
   }
 };
+
+// Lock direct network, IPC, storage, worker-spawning, and dynamic-eval globals BEFORE plugin code runs
+for (const k of [
+  "fetch",
+  "XMLHttpRequest",
+  "WebSocket",
+  "EventSource",
+  "importScripts",
+  "Worker",
+  "SharedWorker",
+  "BroadcastChannel",
+  "caches",
+  "indexedDB",
+  "WebTransport",
+  "RTCPeerConnection",
+  "RTCDataChannel",
+  "navigator",
+  "eval",
+  "Function",
+]) {
+  try {
+    Object.defineProperty(self, k, { value: undefined, writable: false, configurable: false });
+  } catch (_) {}
+}
 `;
+
+function buildSandboxedWorkerScript(source: string): string {
+  return `${WORKER_PREAMBLE}\ntry {\n(function(cadence) {\n"use strict";\n${source}\n})(cadence);\n} catch (_e) {\n  _initError = _e instanceof Error ? _e.message : String(_e);\n}\n`;
+}
 
 export class PluginWorkerSandbox {
   readonly pluginId: string;
@@ -97,7 +122,9 @@ export class PluginWorkerSandbox {
   ) {
     this.pluginId = pluginId;
     this.httpHandler = httpHandler;
-    const blob = new Blob([WORKER_BOOTSTRAP], { type: "application/javascript" });
+    const blob = new Blob([buildSandboxedWorkerScript(source)], {
+      type: "application/javascript",
+    });
     const url = URL.createObjectURL(blob);
     const worker = new Worker(url);
     URL.revokeObjectURL(url);
@@ -147,7 +174,7 @@ export class PluginWorkerSandbox {
       this.rejectAll(new Error(msg));
     };
 
-    this.readyPromise = this.call("init", { source }, 6000).then(() => undefined);
+    this.readyPromise = this.call("init", {}, 6000).then(() => undefined);
   }
 
   private call<T>(method: string, params: unknown, timeoutMs = 15_000): Promise<T> {
@@ -175,15 +202,21 @@ export class PluginWorkerSandbox {
     const raw = await this.call<Track[]>("search", { query, settings });
     if (!Array.isArray(raw)) return [];
     return raw.slice(0, 50).map((t) => ({
-      id: String(t.id || `plugin:${this.pluginId}:${Math.random().toString(36).slice(2)}`),
-      title: String(t.title || "Untitled"),
-      artist: String(t.artist || "Unknown Artist"),
-      album: String(t.album || ""),
+      id: sanitizeSingleLine(
+        String(t.id || `plugin:${this.pluginId}:${Math.random().toString(36).slice(2)}`),
+        160,
+      ),
+      title: sanitizeSingleLine(String(t.title || "Untitled"), 240) || "Untitled",
+      artist: sanitizeSingleLine(String(t.artist || "Unknown Artist"), 240) || "Unknown Artist",
+      album: sanitizeSingleLine(String(t.album || ""), 240),
       durationMs: Math.max(0, Number(t.durationMs) || 0),
-      artworkUrl: typeof t.artworkUrl === "string" ? t.artworkUrl : "",
+      artworkUrl: typeof t.artworkUrl === "string" ? sanitizeSafeImageUrl(t.artworkUrl) : "",
       provider: "plugin",
-      sourceId: String(t.sourceId || ""),
-      externalUrl: typeof t.externalUrl === "string" ? t.externalUrl : "",
+      sourceId: sanitizeSingleLine(String(t.sourceId || ""), 240),
+      externalUrl:
+        typeof t.externalUrl === "string"
+          ? sanitizeExternalUrl(t.externalUrl, { allowHttp: false }) ?? ""
+          : "",
     }));
   }
 

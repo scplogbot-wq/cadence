@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 use crate::account_crypto::{
     b64url_decode, b64url_encode, derive_keys, normalize_username, open_device_secret,
     open_vault_bytes, random_salt_16, seal_device_secret, seal_vault_bytes, sha256_hex,
-    validate_password, KdfParams,
+    validate_new_password, validate_password, KdfParams,
 };
 use crate::models::{
     AccountAuthResponse, AccountStatus, AppearanceConfig, CustomThemePreset, EqConfig,
@@ -1036,7 +1036,7 @@ impl AccountManager {
         let Ok(blob) = fs::read(&sp) else {
             return;
         };
-        let Ok(plain) = open_device_secret(&self.data_dir, &blob) else {
+        let Ok(plain) = open_device_secret(&self.data_dir, &blob).map(Zeroizing::new) else {
             let _ = fs::remove_file(&sp);
             return;
         };
@@ -1086,7 +1086,8 @@ impl AccountManager {
             env.revision,
             &env.vault.nonce_b64,
             &env.vault.ciphertext_b64,
-        ) else {
+        )
+        .map(Zeroizing::new) else {
             let _ = fs::remove_file(&sp);
             return;
         };
@@ -1407,8 +1408,10 @@ impl AccountManager {
     }
 
     fn persist_session_envelope(&self, sess: &ActiveAccountSession) -> Result<(), String> {
-        let plain = serde_json::to_vec(&sess.profile)
-            .map_err(|e| format!("Failed serializing portable profile: {e}"))?;
+        let plain = Zeroizing::new(
+            serde_json::to_vec(&sess.profile)
+                .map_err(|e| format!("Failed serializing portable profile: {e}"))?,
+        );
         let (nonce_b64, ciphertext_b64) =
             seal_vault_bytes(&sess.vault_key, &sess.username, sess.revision, &plain)?;
         let env = LocalVaultEnvelope {
@@ -1439,8 +1442,10 @@ impl AccountManager {
                 expires_at: sess.expires_at.clone(),
                 sync_server_url: self.get_sync_server_url(),
             };
-            let sess_json = serde_json::to_vec(&sealed_payload)
-                .map_err(|e| format!("Failed serializing session: {e}"))?;
+            let sess_json = Zeroizing::new(
+                serde_json::to_vec(&sealed_payload)
+                    .map_err(|e| format!("Failed serializing session: {e}"))?,
+            );
             let sealed = seal_device_secret(&self.data_dir, &sess_json)?;
             write_atomic_bytes(&self.session_path(), &sealed)?;
         } else {
@@ -1616,7 +1621,7 @@ impl AccountManager {
         sync_server_override: Option<&str>,
     ) -> Result<AccountAuthResponse, String> {
         let username = normalize_username(raw_username)?;
-        validate_password(password)?;
+        validate_new_password(&username, password)?;
         self.apply_sync_override(sync_mode_override, sync_server_override)?;
         let server_url = self.get_sync_server_url();
 
@@ -1639,8 +1644,10 @@ impl AccountManager {
         .await
         .map_err(|e| format!("Key derivation task failed: {e}"))??;
 
-        let plain_bytes = serde_json::to_vec(&initial_profile)
-            .map_err(|e| format!("Failed serializing initial profile: {e}"))?;
+        let plain_bytes = Zeroizing::new(
+            serde_json::to_vec(&initial_profile)
+                .map_err(|e| format!("Failed serializing initial profile: {e}"))?,
+        );
         let (nonce_b64, ciphertext_b64) =
             seal_vault_bytes(&keys.vault_key, &username, 1, &plain_bytes)?;
 
@@ -1731,7 +1738,7 @@ impl AccountManager {
         sync_server_override: Option<&str>,
     ) -> Result<AccountAuthResponse, String> {
         let username = normalize_username(raw_username)?;
-        validate_password(password)?;
+        validate_new_password(&username, password)?;
         self.apply_sync_override(sync_mode_override, sync_server_override)?;
         let server_url = self.get_sync_server_url();
         let local_env: Option<LocalVaultEnvelope> = fs::read_to_string(self.vault_path(&username))
@@ -2686,7 +2693,7 @@ impl AccountManager {
         new_password: &str,
     ) -> Result<AccountStatus, String> {
         validate_password(current_password)?;
-        validate_password(new_password)?;
+        validate_new_password("", new_password)?;
         let _sync_guard = self.sync_lock.lock().await;
         let server_url = self.get_sync_server_url();
 
@@ -2709,6 +2716,8 @@ impl AccountManager {
                 s.remember_device,
             )
         };
+
+        validate_new_password(&username, new_password)?;
 
         let new_salt = random_salt_16();
         let new_kdf = KdfParams::default();
@@ -2739,8 +2748,10 @@ impl AccountManager {
         }
 
         let next_rev = cur_rev + 1;
-        let plain = serde_json::to_vec(&cur_profile)
-            .map_err(|e| format!("Serialize profile failed: {e}"))?;
+        let plain = Zeroizing::new(
+            serde_json::to_vec(&cur_profile)
+                .map_err(|e| format!("Serialize profile failed: {e}"))?,
+        );
         let (nonce_b64, ciphertext_b64) =
             seal_vault_bytes(&new_keys.vault_key, &username, next_rev, &plain)?;
 

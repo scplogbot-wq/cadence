@@ -884,10 +884,11 @@ export class AudioEngine {
 
   private postEmbed(payload: Record<string, unknown>): void {
     if (!this.embedActive || !this.embedFrame?.contentWindow) return;
+    if (!this.embedOrigin || this.embedOrigin === "*") return;
     try {
       this.embedFrame.contentWindow.postMessage(
         { target: "cadence-yt-embed", ...payload },
-        this.embedOrigin || "*",
+        this.embedOrigin,
       );
     } catch {
       // Ignore cross-frame race during teardown
@@ -963,11 +964,20 @@ export class AudioEngine {
         if (typeof document === "undefined") {
           throw new Error("Embed playback unavailable in headless context");
         }
-        let targetOrigin = "*";
+        let targetOrigin = "";
+        let embedSrc = streamUrl;
         try {
-          targetOrigin = new URL(streamUrl).origin;
+          const parsedUrl = new URL(streamUrl);
+          if (parsedUrl.protocol !== "http:" || parsedUrl.hostname !== "127.0.0.1") {
+            throw new Error("Disallowed embed origin");
+          }
+          targetOrigin = parsedUrl.origin;
+          if (typeof window !== "undefined" && window.location?.origin) {
+            parsedUrl.searchParams.set("hostOrigin", window.location.origin);
+            embedSrc = parsedUrl.toString();
+          }
         } catch {
-          targetOrigin = "*";
+          throw new Error("Invalid loopback embed stream URL");
         }
         this.embedOrigin = targetOrigin;
         this.embedActive = true;
@@ -1021,7 +1031,8 @@ export class AudioEngine {
 
           const onMessage = (ev: MessageEvent) => {
             if (seq !== this._playSeq || !this.embedActive) return;
-            if (this.embedOrigin !== "*" && ev.origin !== this.embedOrigin) return;
+            if (!this.embedOrigin || ev.origin !== this.embedOrigin) return;
+            if (this.embedFrame?.contentWindow && ev.source !== this.embedFrame.contentWindow) return;
             const data = ev.data as {
               source?: string;
               kind?: string;
@@ -1116,7 +1127,7 @@ export class AudioEngine {
           window.addEventListener("message", onMessage);
 
           const iframe = document.createElement("iframe");
-          iframe.src = streamUrl;
+          iframe.src = embedSrc;
           iframe.allow = "autoplay; encrypted-media";
           iframe.referrerPolicy = "strict-origin-when-cross-origin";
           iframe.setAttribute("aria-hidden", "true");
