@@ -43,7 +43,7 @@ export function useVirtualWindow(
       if (remeasureStride || !strideMeasured) {
         const sampleRow = container.querySelector(".track-row") as HTMLElement | null;
         if (sampleRow && sampleRow.offsetHeight >= 36) {
-          strideRef.current = sampleRow.offsetHeight + 4; // row height + 4px flex gap
+          strideRef.current = sampleRow.offsetHeight + 4;
           strideMeasured = true;
         }
       }
@@ -157,7 +157,10 @@ const TrackRow = memo(function TrackRow({
       </div>
 
       <div className="track-art">
-        <ArtworkImg rawUrl={track.artworkUrl} size="thumb" fallback={<Music size={18} />} />
+        <ArtworkImg rawUrl={track.artworkUrl} size="thumb" fallback={<Music size={17} />} />
+        <span className="track-art__play" aria-hidden="true">
+          <Play size={14} fill="currentColor" />
+        </span>
       </div>
 
       <div className="track-primary">
@@ -169,7 +172,7 @@ const TrackRow = memo(function TrackRow({
 
       <div className="track-row-right">
         <span className="provider-pill">{providerLabel(track.provider)}</span>
-        <span className="mono-num" style={{ fontSize: 12, color: "var(--ink-muted)", minWidth: 40, textAlign: "right" }}>
+        <span className="mono-num track-duration">
           {track.durationMs > 0 ? formatClock(track.durationMs, true) : "—"}
         </span>
       </div>
@@ -180,42 +183,29 @@ const TrackRow = memo(function TrackRow({
       >
         <button
           type="button"
-          className="icon-circle"
-          onClick={() => onPlayTrack(track, idx, tracks)}
-          aria-label={`Play ${track.title}`}
-          title="Play now"
-          style={{ width: 32, height: 32 }}
-        >
-          <Play size={14} />
-        </button>
-        <button
-          type="button"
-          className={`icon-circle ${isFav ? "icon-circle--active" : ""}`}
+          className={`icon-circle icon-circle--sm track-action-fav ${isFav ? "icon-circle--active track-action-fav--pinned" : ""}`}
           onClick={() => onToggleFavorite(track)}
           aria-label={isFav ? `Remove ${track.title} from favorites` : `Favorite ${track.title}`}
           title={isFav ? "Remove favorite" : "Favorite"}
-          style={{ width: 32, height: 32 }}
         >
           <Heart size={14} fill={isFav ? "currentColor" : "none"} />
         </button>
         <button
           type="button"
-          className="icon-circle"
+          className="icon-circle icon-circle--sm track-action-reveal"
           onClick={() => onAddToQueue(track)}
           aria-label={`Queue ${track.title}`}
           title="Add to queue"
-          style={{ width: 32, height: 32 }}
         >
           <ListPlus size={15} />
         </button>
         {onAddToPlaylist && (
           <button
             type="button"
-            className="icon-circle"
+            className="icon-circle icon-circle--sm track-action-reveal"
             onClick={() => onAddToPlaylist(track)}
             aria-label={`Save ${track.title} to playlist`}
             title="Save to playlist"
-            style={{ width: 32, height: 32 }}
           >
             <Plus size={15} />
           </button>
@@ -223,11 +213,10 @@ const TrackRow = memo(function TrackRow({
         {onRemoveTrack && (
           <button
             type="button"
-            className="icon-circle"
+            className="icon-circle icon-circle--sm track-action-reveal"
             onClick={() => onRemoveTrack(track, idx)}
             aria-label={`Remove ${track.title} from playlist`}
             title="Remove from playlist"
-            style={{ width: 32, height: 32 }}
           >
             <Trash2 size={14} />
           </button>
@@ -264,7 +253,7 @@ export const TrackList = memo(function TrackList({
   onAddToPlaylist,
   onRemoveTrack,
   emptyTitle = "No tracks loaded yet",
-  emptyHint = "Search any artist, paste a YouTube playlist URL, or link your stats.fm handle.",
+  emptyHint = "Search any artist, paste a playlist link, or connect stats.fm.",
 }: TrackListProps) {
   const listRef = useRef<HTMLDivElement | null>(null);
   const { start, end, padTop, padBottom } = useVirtualWindow(listRef, tracks.length);
@@ -272,8 +261,8 @@ export const TrackList = memo(function TrackList({
   if (tracks.length === 0) {
     return (
       <div className="empty-capsule">
-        <div style={{ fontWeight: 700, fontSize: 16, marginBottom: 6 }}>{emptyTitle}</div>
-        <div style={{ color: "var(--ink-muted)", fontSize: 13 }}>{emptyHint}</div>
+        <div className="empty-capsule__title">{emptyTitle}</div>
+        <div className="empty-capsule__hint">{emptyHint}</div>
       </div>
     );
   }

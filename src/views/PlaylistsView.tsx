@@ -75,39 +75,37 @@ export const PlaylistsView = memo(function PlaylistsView({
   };
 
   return (
-    <div>
+    <div className="view-stack">
       <div className="view-header">
-        <div>
-          <h1 className="view-title">Playlists & Importer</h1>
+        <div className="view-header__copy">
+          <h1 className="view-title">Playlists</h1>
           <p className="view-subtitle">
-            Import Spotify, YouTube Music, YouTube, SoundCloud, or Deezer playlists — every song resolves automatically to a playable audio stream
+            Favorites, custom collections, and link imports
           </p>
         </div>
 
         {shownTracks.length > 0 && (
-          <button
-            type="button"
-            className="pill-btn pill-btn--accent"
-            onClick={() => onPlayTrack(shownTracks[0], 0, shownTracks)}
-          >
-            <Play size={15} fill="currentColor" />
-            <span>Play Collection</span>
-          </button>
+          <div className="view-header__actions">
+            <button
+              type="button"
+              className="pill-btn pill-btn--accent pill-btn--sm"
+              onClick={() => onPlayTrack(shownTracks[0], 0, shownTracks)}
+            >
+              <Play size={14} fill="currentColor" />
+              <span>Play Collection</span>
+            </button>
+          </div>
         )}
       </div>
 
-      <div
-        className="glass-raised"
-        style={{ padding: 16, marginBottom: 18, display: "flex", flexDirection: "column", gap: 12 }}
-      >
+      <div className="glass-raised panel-card panel-card--stack">
         <form onSubmit={handleImport} className="pill-input-row">
           <input
             type="text"
-            className="pill-input"
-            style={{ flex: 1, minWidth: 260 }}
+            className="cadence-input cadence-input--grow"
             value={importUrl}
             onChange={(e) => setImportUrl(e.target.value)}
-            placeholder="Paste Spotify, YouTube Music, SoundCloud set, or Deezer playlist/album URL..."
+            placeholder="Paste a Spotify, YouTube Music, SoundCloud, or Deezer playlist link..."
             aria-label="Universal playlist URL"
           />
           <button
@@ -116,33 +114,28 @@ export const PlaylistsView = memo(function PlaylistsView({
             disabled={importing || !importUrl.trim()}
           >
             <Download size={14} />
-            <span>{importing ? "Importing..." : "Import Playlist"}</span>
+            <span>{importing ? "Importing…" : "Import Playlist"}</span>
           </button>
         </form>
 
-        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-            <span className="provider-pill">Spotify Playlists & Albums</span>
-            <span className="provider-pill">YouTube Music Playlists</span>
-            <span className="provider-pill">SoundCloud Sets & Profiles</span>
-            <span className="provider-pill">Deezer Playlists</span>
-          </div>
+        <div className="playlists-create-bar">
+          <span className="field-hint">
+            Supports Spotify playlists &amp; albums, YouTube Music playlists, SoundCloud sets, and Deezer links.
+          </span>
 
-          <form onSubmit={handleCreate} className="pill-input-row" style={{ gap: 8 }}>
+          <form onSubmit={handleCreate} className="pill-input-row playlists-create-form">
             <input
               type="text"
-              className="pill-input"
-              style={{ height: 34, minWidth: 160, fontSize: 12.5 }}
+              className="cadence-input cadence-input--sm"
               value={newName}
               onChange={(e) => setNewName(e.target.value)}
-              placeholder="New blank playlist..."
+              placeholder="New playlist name..."
               aria-label="New playlist name"
             />
             <button
               type="submit"
-              className="pill-btn"
+              className="pill-btn pill-btn--sm"
               disabled={!newName.trim()}
-              style={{ minHeight: 34, padding: "6px 13px", fontSize: 12.5 }}
             >
               <Plus size={14} />
               <span>Create</span>
@@ -151,45 +144,33 @@ export const PlaylistsView = memo(function PlaylistsView({
         </div>
       </div>
 
-      <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 18 }}>
+      <div className="collection-pills-row">
         <button
           type="button"
-          className={`pill-btn ${effectiveSelectedId === "favorites" ? "pill-btn--accent" : ""}`}
+          className={`pill-btn pill-btn--sm ${effectiveSelectedId === "favorites" ? "pill-btn--accent" : ""}`}
           onClick={() => setSelectedId("favorites")}
         >
-          <Heart size={14} fill={effectiveSelectedId === "favorites" ? "currentColor" : "none"} />
+          <Heart size={13} fill={effectiveSelectedId === "favorites" ? "currentColor" : "none"} />
           <span>Favorites ({favorites.length})</span>
         </button>
 
         {playlists.map((pl) => (
-          <div key={pl.id} style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+          <div key={pl.id} className="collection-pill-group">
             <button
               type="button"
-              className={`pill-btn ${effectiveSelectedId === pl.id ? "pill-btn--accent" : ""}`}
+              className={`pill-btn pill-btn--sm ${effectiveSelectedId === pl.id ? "pill-btn--accent" : ""}`}
               onClick={() => setSelectedId(pl.id)}
             >
-              <ListMusic size={14} />
+              <ListMusic size={13} />
               <span>
                 {pl.name} ({pl.tracks.length})
               </span>
-              {pl.source && (
-                <span
-                  style={{
-                    fontSize: 10,
-                    opacity: 0.8,
-                    padding: "1px 6px",
-                    borderRadius: 9999,
-                    background: "var(--chip-overlay)",
-                  }}
-                >
-                  {pl.source}
-                </span>
-              )}
+              {pl.source && <span className="collection-source-tag">{pl.source}</span>}
             </button>
             {effectiveSelectedId === pl.id && (
               <button
                 type="button"
-                className="icon-circle"
+                className="icon-circle icon-circle--sm"
                 onClick={() => {
                   onDeletePlaylist(pl.id);
                   setSelectedId("favorites");
@@ -217,7 +198,7 @@ export const PlaylistsView = memo(function PlaylistsView({
         emptyTitle={
           effectiveSelectedId === "favorites" ? "No favorites saved yet" : "This playlist is empty"
         }
-        emptyHint="Paste any Spotify, YouTube Music, SoundCloud, or Deezer playlist link above — or click the heart/plus on any song."
+        emptyHint="Paste a playlist link above, or favorite any track from Discover."
       />
     </div>
   );

@@ -2,11 +2,15 @@ import { memo, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
+  Cloud,
+  CloudOff,
   Download,
   FolderOpen,
+  Gamepad2,
   Globe,
   HardDrive,
   Palette,
+  Play,
   Power,
   Puzzle,
   RefreshCw,
@@ -17,7 +21,9 @@ import {
   X,
 } from "lucide-react";
 import type { Track } from "../api/bridge";
-import { PluginHostSnapshot } from "../plugins/PluginHost";
+import { CadenceSwitch } from "../components/CadenceControls";
+import { renderPluginAppIcon } from "../plugins/icons";
+import { DEFAULT_MARKETPLACE_CATALOG_URL, PluginHostSnapshot } from "../plugins/PluginHost";
 import {
   InstalledPluginRecord,
   OfficialCatalogEntry,
@@ -37,6 +43,7 @@ interface PluginsViewProps {
   onRefreshCatalog: () => Promise<void>;
   onScanLocalLibrary: () => Promise<Track[]>;
   onPlayLocalTracks: (tracks: Track[], startIdx?: number) => void;
+  onLaunchApp: (pluginId: string, appId: string) => void;
 }
 
 type PendingConsent =
@@ -46,16 +53,26 @@ type PendingConsent =
 
 const CATEGORIES = [
   { id: "all", label: "All Official" },
+  { id: "apps", label: "Games & Apps" },
   { id: "providers", label: "Providers & Local" },
   { id: "audio", label: "Audio & EQ" },
   { id: "visuals", label: "Themes & Shaders" },
 ] as const;
 
-function categoryIcon(cat: string) {
+function categoryIcon(cat: string, appIcon?: string) {
+  if (appIcon) return renderPluginAppIcon(appIcon, 15);
+  if (cat === "apps") return <Gamepad2 size={15} />;
   if (cat === "audio") return <Sliders size={15} />;
   if (cat === "visuals") return <Palette size={15} />;
   if (cat === "providers") return <HardDrive size={15} />;
   return <Puzzle size={15} />;
+}
+
+function formatBytesShort(bytes?: number): string {
+  if (!bytes || bytes <= 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
 export const PluginsView = memo(function PluginsView({
@@ -70,6 +87,7 @@ export const PluginsView = memo(function PluginsView({
   onRefreshCatalog,
   onScanLocalLibrary,
   onPlayLocalTracks,
+  onLaunchApp,
 }: PluginsViewProps) {
   const [tab, setTab] = useState<"catalog" | "installed" | "import">("catalog");
   const [category, setCategory] = useState<string>("all");
@@ -199,95 +217,107 @@ export const PluginsView = memo(function PluginsView({
   );
 
   return (
-    <div>
+    <div className="view-stack">
       <div className="view-header">
-        <div>
-          <h1 className="view-title">Official Plugins & Extensions</h1>
+        <div className="view-header__copy">
+          <h1 className="view-title">Plugins</h1>
           <p className="view-subtitle">
-            Verified audio packs, shaders, themes, and sandboxed music providers with strict permission controls
+            Extensions, audio packs, visualizers, and in-app tools
           </p>
         </div>
 
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+        <div className="view-header__actions">
           <button
             type="button"
-            className="pill-btn"
+            className="pill-btn pill-btn--sm"
             disabled={busyId === "refresh"}
             onClick={() => void runAction("refresh", onRefreshCatalog, "Plugin catalog refreshed")}
           >
-            <RefreshCw size={14} className={busyId === "refresh" ? "spin-icon" : ""} />
+            <RefreshCw size={13} className={busyId === "refresh" ? "spin-icon" : ""} />
             <span>Refresh</span>
           </button>
           <button
             type="button"
-            className="pill-btn pill-btn--accent"
+            className="pill-btn pill-btn--accent pill-btn--sm"
             onClick={() => setTab("import")}
           >
-            <Upload size={14} />
+            <Upload size={13} />
             <span>Install Package</span>
           </button>
         </div>
       </div>
 
-      <div className="pill-tabs" role="tablist" aria-label="Plugins sections" style={{ marginBottom: 16 }}>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === "catalog"}
-          className={`pill-tab ${tab === "catalog" ? "pill-tab--active" : ""}`}
-          onClick={() => setTab("catalog")}
+      <div className="toolbar-row">
+        <div className="pill-tabs" role="tablist" aria-label="Plugins sections">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "catalog"}
+            className={`pill-tab ${tab === "catalog" ? "pill-tab--active" : ""}`}
+            onClick={() => setTab("catalog")}
+          >
+            Official Catalog ({snapshot.catalog.length})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "installed"}
+            className={`pill-tab ${tab === "installed" ? "pill-tab--active" : ""}`}
+            onClick={() => setTab("installed")}
+          >
+            Installed ({snapshot.installed.length})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "import"}
+            className={`pill-tab ${tab === "import" ? "pill-tab--active" : ""}`}
+            onClick={() => setTab("import")}
+          >
+            Import &amp; Developer
+          </button>
+        </div>
+
+        <span
+          className={`market-status-pill ${snapshot.catalogSource === "live" ? "market-status-pill--live" : "market-status-pill--offline"}`}
+          title={
+            snapshot.catalogSource === "live"
+              ? "SHA-256 verified packages loaded from Cadence Official Marketplace"
+              : snapshot.catalogError || "Offline cache active"
+          }
         >
-          Official Catalog ({snapshot.catalog.length})
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === "installed"}
-          className={`pill-tab ${tab === "installed" ? "pill-tab--active" : ""}`}
-          onClick={() => setTab("installed")}
-        >
-          Installed ({snapshot.installed.length})
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === "import"}
-          className={`pill-tab ${tab === "import" ? "pill-tab--active" : ""}`}
-          onClick={() => setTab("import")}
-        >
-          Import & Developer
-        </button>
+          {snapshot.catalogSource === "live" ? (
+            <Cloud size={12} aria-hidden="true" />
+          ) : (
+            <CloudOff size={12} aria-hidden="true" />
+          )}
+          <span>
+            {snapshot.catalogSource === "live"
+              ? `Live · ${snapshot.catalog.length} verified`
+              : snapshot.catalogSource === "cache"
+                ? "Offline Cache"
+                : "Offline"}
+          </span>
+        </span>
       </div>
 
       {(error || notice) && (
         <div
-          className="glass-raised"
+          className={`status-banner ${error ? "status-banner--err" : "status-banner--ok"}`}
           role="status"
-          style={{
-            marginBottom: 16,
-            padding: "12px 14px",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 10,
-            borderColor: error
-              ? "color-mix(in srgb, #ef4444 45%, var(--border-soft))"
-              : "color-mix(in srgb, var(--accent) 45%, var(--border-soft))",
-          }}
         >
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: 13 }}>
+          <span className="status-banner__row">
             {error ? (
-              <AlertTriangle size={15} style={{ color: "#ef4444", flexShrink: 0 }} />
+              <AlertTriangle size={15} className="status-banner__icon" aria-hidden="true" />
             ) : (
-              <CheckCircle2 size={15} style={{ color: "var(--accent)", flexShrink: 0 }} />
+              <CheckCircle2 size={15} className="status-banner__icon" aria-hidden="true" />
             )}
-            <span>{error || notice}</span>
+            <span className="status-banner__text">{error || notice}</span>
           </span>
           <button
             type="button"
-            className="icon-circle"
+            className="icon-circle icon-circle--xs"
             aria-label="Dismiss message"
-            style={{ width: 26, height: 26 }}
             onClick={() => {
               setError(null);
               setNotice(null);
@@ -299,13 +329,13 @@ export const PluginsView = memo(function PluginsView({
       )}
 
       {tab === "catalog" && (
-        <div>
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 16 }}>
+        <div className="view-stack">
+          <div className="preset-pills-row">
             {CATEGORIES.map((c) => (
               <button
                 key={c.id}
                 type="button"
-                className={`pill-btn ${category === c.id ? "pill-btn--accent" : ""}`}
+                className={`pill-btn pill-btn--sm ${category === c.id ? "pill-btn--accent" : ""}`}
                 onClick={() => setCategory(c.id)}
               >
                 {c.label}
@@ -313,120 +343,141 @@ export const PluginsView = memo(function PluginsView({
             ))}
           </div>
 
-          <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(auto-fill, minmax(300px, 1fr))",
-              gap: 14,
-            }}
-          >
-            {filteredCatalog.map((entry) => {
-              const m = entry.manifest;
-              const isBusy = busyId === m.id;
-              return (
-                <article
-                  key={m.id}
-                  className="glass-raised plugin-card"
-                  style={{
-                    padding: 16,
-                    display: "flex",
-                    flexDirection: "column",
-                    justifyContent: "space-between",
-                    gap: 12,
-                  }}
-                >
-                  <div>
-                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                      <span style={{ display: "inline-flex", alignItems: "center", gap: 8, fontWeight: 700, fontSize: 14.5 }}>
-                        <span style={{ color: "var(--accent)" }}>{categoryIcon(m.category)}</span>
-                        <span>{m.name}</span>
-                      </span>
-                      <span
-                        style={{
-                          display: "inline-flex",
-                          alignItems: "center",
-                          gap: 4,
-                          fontSize: 11,
-                          fontWeight: 700,
-                          padding: "2px 8px",
-                          borderRadius: 9999,
-                          background: "var(--accent-soft)",
-                          color: "var(--accent)",
-                        }}
-                      >
-                        <ShieldCheck size={11} />
-                        Official
-                      </span>
-                    </div>
-
-                    <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 3 }}>
-                      v{m.version} · {m.author} · {m.entry ? "Sandboxed Worker" : "Zero-JS Declarative"}
-                    </div>
-
-                    <p style={{ fontSize: 12.5, color: "var(--ink-muted)", lineHeight: 1.48, margin: "10px 0 10px" }}>
-                      {m.description}
-                    </p>
-
-                    <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
-                      {m.permissions.map((perm) => (
-                        <span
-                          key={perm}
-                          style={{
-                            fontSize: 10.5,
-                            padding: "2px 7px",
-                            borderRadius: 9999,
-                            background: "var(--surface-interactive)",
-                            color: "var(--ink-muted)",
-                          }}
-                        >
-                          {PERMISSION_DESCRIPTIONS[perm]?.label ?? perm}
+          {filteredCatalog.length === 0 ? (
+            <div className="empty-capsule">
+              <CloudOff size={24} className="empty-capsule__icon" aria-hidden="true" />
+              <div className="empty-capsule__title">
+                {snapshot.catalog.length === 0
+                  ? "No marketplace packages loaded"
+                  : "No plugins in this category"}
+              </div>
+              <div className="empty-capsule__hint">
+                {snapshot.catalogError || "Press Refresh to sync the official plugin catalog."}
+              </div>
+              <button
+                type="button"
+                className="pill-btn pill-btn--accent pill-btn--sm"
+                disabled={busyId === "refresh"}
+                onClick={() => void runAction("refresh", onRefreshCatalog, "Plugin catalog refreshed")}
+              >
+                <RefreshCw size={13} className={busyId === "refresh" ? "spin-icon" : ""} />
+                <span>Retry Sync</span>
+              </button>
+            </div>
+          ) : (
+            <div className="plugin-grid">
+              {filteredCatalog.map((entry) => {
+                const m = entry.manifest;
+                const isBusy = busyId === m.id;
+                const primaryApp = m.contributions.apps?.[0];
+                const runtimeTag = primaryApp
+                  ? "In-App Sandbox"
+                  : m.entry
+                    ? "Sandboxed Worker"
+                    : "Zero-JS Pack";
+                const sizeLabel = formatBytesShort(entry.packageSize);
+                const dlCount = entry.downloads ?? 0;
+                return (
+                  <article key={m.id} className="glass-raised plugin-card">
+                    <div className="plugin-card__body">
+                      <div className="plugin-card__head">
+                        <span className="plugin-card__title">
+                          <span className="accent-icon" aria-hidden="true">
+                            {categoryIcon(m.category, primaryApp?.icon)}
+                          </span>
+                          <span>{m.name}</span>
                         </span>
-                      ))}
-                    </div>
-                  </div>
+                        <span className="provider-pill provider-pill--accent">
+                          <ShieldCheck size={11} aria-hidden="true" />
+                          <span>Official</span>
+                        </span>
+                      </div>
 
-                  <div style={{ display: "flex", gap: 8, alignItems: "center", paddingTop: 6 }}>
-                    {entry.installed ? (
-                      <>
+                      <div className="plugin-card__meta mono-num">
+                        v{m.version} · {runtimeTag}
+                        {sizeLabel ? ` · ${sizeLabel}` : ""}
+                        {dlCount > 0 ? ` · ${dlCount.toLocaleString()} installs` : ""}
+                      </div>
+
+                      <p className="plugin-card__desc">{m.description}</p>
+
+                      <div className="plugin-perm-tags">
+                        {m.permissions.map((perm) => (
+                          <span key={perm} className="plugin-perm-tag">
+                            {PERMISSION_DESCRIPTIONS[perm]?.label ?? perm}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="plugin-card__actions">
+                      {entry.installed ? (
+                        <>
+                          {primaryApp && entry.enabled && (
+                            <button
+                              type="button"
+                              className="pill-btn pill-btn--accent pill-btn--sm"
+                              onClick={() => onLaunchApp(m.id, primaryApp.id)}
+                            >
+                              <Play size={12} fill="currentColor" />
+                              <span>Open {primaryApp.title}</span>
+                            </button>
+                          )}
+                          {entry.updateAvailable && (
+                            <button
+                              type="button"
+                              className="pill-btn pill-btn--accent pill-btn--sm"
+                              disabled={isBusy}
+                              onClick={() => requestOfficialInstall(entry)}
+                            >
+                              <Download size={12} />
+                              <span>{isBusy ? "Updating…" : `Update v${m.version}`}</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="pill-btn pill-btn--sm"
+                            onClick={() => setTab("installed")}
+                          >
+                            <CheckCircle2 size={12} />
+                            <span>{entry.enabled ? "Installed" : "Disabled"}</span>
+                          </button>
+                        </>
+                      ) : (
                         <button
                           type="button"
-                          className="pill-btn"
-                          onClick={() => setTab("installed")}
+                          className="pill-btn pill-btn--accent pill-btn--sm"
+                          disabled={isBusy}
+                          onClick={() => requestOfficialInstall(entry)}
                         >
-                          <CheckCircle2 size={13} />
-                          <span>{entry.enabled ? "Installed · Configure" : "Installed (Disabled)"}</span>
+                          <Download size={12} />
+                          <span>{isBusy ? "Installing…" : "Install"}</span>
                         </button>
-                      </>
-                    ) : (
-                      <button
-                        type="button"
-                        className="pill-btn pill-btn--accent"
-                        disabled={isBusy}
-                        onClick={() => requestOfficialInstall(entry)}
-                      >
-                        <Download size={13} />
-                        <span>{isBusy ? "Installing…" : "Install Official Plugin"}</span>
-                      </button>
-                    )}
-                  </div>
-                </article>
-              );
-            })}
-          </div>
+                      )}
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 
       {tab === "installed" && (
-        <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+        <div className="view-stack">
           {snapshot.installed.length === 0 ? (
-            <div className="glass-raised" style={{ padding: 24, textAlign: "center" }}>
-              <Puzzle size={26} style={{ color: "var(--ink-muted)", marginBottom: 8 }} />
-              <div style={{ fontWeight: 700, fontSize: 14 }}>No plugins installed yet</div>
-              <p style={{ fontSize: 12.5, color: "var(--ink-muted)", margin: "6px 0 14px" }}>
-                Install verified plugins from the Official Catalog or import a local .cadence-plugin package.
-              </p>
-              <button type="button" className="pill-btn pill-btn--accent" onClick={() => setTab("catalog")}>
-                Browse Official Catalog
+            <div className="empty-capsule">
+              <Puzzle size={24} className="empty-capsule__icon" aria-hidden="true" />
+              <div className="empty-capsule__title">No plugins installed yet</div>
+              <div className="empty-capsule__hint">
+                Install verified packages from Official Catalog or import a local .cadence-plugin file.
+              </div>
+              <button
+                type="button"
+                className="pill-btn pill-btn--accent pill-btn--sm"
+                onClick={() => setTab("catalog")}
+              >
+                Browse Catalog
               </button>
             </div>
           ) : (
@@ -435,54 +486,40 @@ export const PluginsView = memo(function PluginsView({
               const draft = getDraft(rec);
               const isBusy = busyId === m.id;
               return (
-                <div key={m.id} className="glass-raised plugin-card" style={{ padding: 16 }}>
-                  <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
-                    <div>
-                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                        <strong style={{ fontSize: 14.5 }}>{m.name}</strong>
-                        <span className="mono-num" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                          v{m.version}
-                        </span>
+                <div key={m.id} className="glass-raised plugin-card">
+                  <div className="plugin-installed-head">
+                    <div className="plugin-installed-copy">
+                      <div className="plugin-installed-title-row">
+                        <strong className="plugin-installed-name">{m.name}</strong>
+                        <span className="mono-num plugin-installed-ver">v{m.version}</span>
                         {m.official && (
-                          <span
-                            style={{
-                              fontSize: 10.5,
-                              fontWeight: 700,
-                              padding: "2px 7px",
-                              borderRadius: 9999,
-                              background: "var(--accent-soft)",
-                              color: "var(--accent)",
-                            }}
-                          >
-                            Official
-                          </span>
+                          <span className="provider-pill provider-pill--accent">Official</span>
                         )}
-                        <span
-                          style={{
-                            fontSize: 10.5,
-                            padding: "2px 7px",
-                            borderRadius: 9999,
-                            background: "var(--surface-interactive)",
-                            color: "var(--ink-muted)",
-                          }}
-                        >
-                          {rec.source}
-                        </span>
+                        <span className="provider-pill">{rec.source}</span>
                       </div>
-                      <p style={{ fontSize: 12.5, color: "var(--ink-muted)", margin: "4px 0 0" }}>
-                        {m.description}
-                      </p>
+                      <p className="plugin-card__desc plugin-card__desc--compact">{m.description}</p>
                       {rec.error && (
-                        <div style={{ fontSize: 12, color: "#ef4444", marginTop: 6 }}>
-                          Error: {rec.error}
-                        </div>
+                        <div className="inline-error-text">Error: {rec.error}</div>
                       )}
                     </div>
 
-                    <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                    <div className="plugin-card__actions">
+                      {rec.enabled &&
+                        (m.contributions.apps || []).map((app) => (
+                          <button
+                            key={app.id}
+                            type="button"
+                            className="pill-btn pill-btn--accent pill-btn--sm"
+                            onClick={() => onLaunchApp(m.id, app.id)}
+                          >
+                            <Play size={12} fill="currentColor" />
+                            <span>Open {app.title}</span>
+                          </button>
+                        ))}
+
                       <button
                         type="button"
-                        className={`pill-btn ${rec.enabled ? "pill-btn--accent" : ""}`}
+                        className={`pill-btn pill-btn--sm ${rec.enabled ? "pill-btn--accent" : ""}`}
                         disabled={isBusy}
                         onClick={() =>
                           void runAction(
@@ -492,75 +529,65 @@ export const PluginsView = memo(function PluginsView({
                           )
                         }
                       >
-                        <Power size={13} />
+                        <Power size={12} />
                         <span>{rec.enabled ? "Enabled" : "Disabled"}</span>
                       </button>
 
                       <button
                         type="button"
-                        className="pill-btn"
+                        className="pill-btn pill-btn--ghost pill-btn--sm"
                         disabled={isBusy}
                         aria-label={`Uninstall ${m.name}`}
                         onClick={() =>
                           void runAction(m.id, () => onUninstall(m.id), `Uninstalled ${m.name}`)
                         }
                       >
-                        <Trash2 size={13} />
+                        <Trash2 size={12} />
                         <span>Remove</span>
                       </button>
                     </div>
                   </div>
 
                   {m.settingsSchema.length > 0 && (
-                    <div
-                      style={{
-                        marginTop: 14,
-                        paddingTop: 14,
-                        borderTop: "1px solid var(--border-soft)",
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 10,
-                      }}
-                    >
+                    <div className="plugin-settings-box">
                       {m.settingsSchema.map((field) => {
                         const val = draft[field.key] ?? field.default;
-                        return (
-                          <label key={field.key} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                            <span style={{ fontSize: 12.5, fontWeight: 600 }}>{field.label}</span>
-                            {field.type === "boolean" ? (
-                              <span style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: 12, color: "var(--ink-muted)" }}>
-                                <input
-                                  type="checkbox"
-                                  checked={Boolean(val)}
-                                  onChange={(e) => setDraftField(rec, field.key, e.target.checked)}
-                                  style={{ accentColor: "var(--accent)" }}
-                                />
-                                {field.description || "Enable option"}
-                              </span>
-                            ) : (
-                              <>
-                                <input
-                                  type={field.type === "password" ? "password" : "text"}
-                                  className="account-input"
-                                  value={String(val ?? "")}
-                                  placeholder={field.placeholder || ""}
-                                  spellCheck={false}
-                                  onChange={(e) => setDraftField(rec, field.key, e.target.value)}
-                                />
-                                {field.description && (
-                                  <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                                    {field.description}
-                                  </span>
-                                )}
-                              </>
+                        return field.type === "boolean" ? (
+                          <div key={field.key} className="plugin-settings-toggle">
+                            <div>
+                              <div className="plugin-settings-label">{field.label}</div>
+                              {field.description && (
+                                <div className="field-hint">{field.description}</div>
+                              )}
+                            </div>
+                            <CadenceSwitch
+                              size="sm"
+                              checked={Boolean(val)}
+                              onChange={(next) => setDraftField(rec, field.key, next)}
+                              ariaLabel={field.label}
+                            />
+                          </div>
+                        ) : (
+                          <label key={field.key} className="field-stack">
+                            <span className="plugin-settings-label">{field.label}</span>
+                            <input
+                              type={field.type === "password" ? "password" : "text"}
+                              className="cadence-input"
+                              value={String(val ?? "")}
+                              placeholder={field.placeholder || ""}
+                              spellCheck={false}
+                              onChange={(e) => setDraftField(rec, field.key, e.target.value)}
+                            />
+                            {field.description && (
+                              <span className="field-hint">{field.description}</span>
                             )}
                           </label>
                         );
                       })}
-                      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 4 }}>
+                      <div className="plugin-card__actions">
                         <button
                           type="button"
-                          className="pill-btn pill-btn--accent"
+                          className="pill-btn pill-btn--accent pill-btn--sm"
                           disabled={isBusy}
                           onClick={() =>
                             void runAction(
@@ -570,17 +597,17 @@ export const PluginsView = memo(function PluginsView({
                             )
                           }
                         >
-                          Save Plugin Settings
+                          Save Settings
                         </button>
                         {m.id === "cadence.local-library" && rec.enabled && (
                           <button
                             type="button"
-                            className="pill-btn"
+                            className="pill-btn pill-btn--sm"
                             disabled={scanningLocal}
                             onClick={() => void handleScanLocal()}
                           >
-                            <RefreshCw size={13} className={scanningLocal ? "spin-icon" : ""} />
-                            <span>{scanningLocal ? "Scanning…" : "Scan & Load Folder"}</span>
+                            <RefreshCw size={12} className={scanningLocal ? "spin-icon" : ""} />
+                            <span>{scanningLocal ? "Scanning…" : "Scan Folder"}</span>
                           </button>
                         )}
                       </div>
@@ -592,32 +619,32 @@ export const PluginsView = memo(function PluginsView({
           )}
 
           {localLibInstalled && localTracks.length > 0 && (
-            <div className="glass-raised" style={{ padding: 16 }}>
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
-                <strong style={{ fontSize: 14 }}>
-                  Local Music Library ({localTracks.length} tracks · Direct Web Audio EQ)
+            <div className="glass-raised panel-card panel-card--stack">
+              <div className="panel-card__head">
+                <strong className="panel-card__title">
+                  Local Library ({localTracks.length} tracks)
                 </strong>
                 <button
                   type="button"
-                  className="pill-btn pill-btn--accent"
+                  className="pill-btn pill-btn--accent pill-btn--sm"
                   onClick={() => onPlayLocalTracks(localTracks, 0)}
                 >
-                  Play All
+                  <Play size={12} fill="currentColor" />
+                  <span>Play All</span>
                 </button>
               </div>
-              <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 280, overflowY: "auto" }}>
+              <div className="local-tracks-list">
                 {localTracks.slice(0, 100).map((t, idx) => (
                   <button
                     key={t.id}
                     type="button"
-                    className="pill-btn"
-                    style={{ justifyContent: "space-between", textAlign: "left", width: "100%" }}
+                    className="local-track-btn"
                     onClick={() => onPlayLocalTracks(localTracks, idx)}
                   >
-                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      <strong>{t.title}</strong> · <span style={{ color: "var(--ink-muted)" }}>{t.artist}</span>
+                    <span className="local-track-btn__meta">
+                      <strong>{t.title}</strong> · <span className="local-track-btn__artist">{t.artist}</span>
                     </span>
-                    <span className="mono-num" style={{ fontSize: 11, color: "var(--accent)", flexShrink: 0 }}>
+                    <span className="mono-num local-track-btn__tag">
                       {t.platform || "LOCAL"}
                     </span>
                   </button>
@@ -629,112 +656,135 @@ export const PluginsView = memo(function PluginsView({
       )}
 
       {tab === "import" && (
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(290px, 1fr))", gap: 16 }}>
-          <div className="glass-raised" style={{ padding: 18, display: "flex", flexDirection: "column", gap: 10 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 700, fontSize: 14 }}>
-              <Upload size={15} style={{ color: "var(--accent)" }} />
-              <span>Install .cadence-plugin or .json Manifest</span>
+        <div className="plugin-import-grid">
+          <div className="glass-raised panel-card panel-card--stack">
+            <div className="panel-card__title-line">
+              <Upload size={15} className="accent-icon" aria-hidden="true" />
+              <span className="panel-card__title">Install Package or Manifest</span>
             </div>
-            <p style={{ fontSize: 12.5, color: "var(--ink-muted)", margin: 0, lineHeight: 1.48 }}>
-              Import a zipped <code>.cadence-plugin</code> package (with <code>cadence-plugin.json</code>) or a single declarative <code>.json</code> theme/shader/EQ pack. All packages pass zip-slip, schema, and permission verification.
+            <p className="panel-card__hint">
+              Import a zipped <code>.cadence-plugin</code> archive or a standalone <code>.json</code> theme, shader, or EQ pack.
             </p>
             <input
               ref={fileInputRef}
               type="file"
               accept=".cadence-plugin,.zip,.json"
-              style={{ display: "none" }}
+              className="visually-hidden"
               onChange={(e) => {
                 const file = e.target.files?.[0];
                 e.target.value = "";
                 if (file) void handleFilePicked(file);
               }}
             />
-            <button
-              type="button"
-              className="pill-btn pill-btn--accent"
-              style={{ alignSelf: "flex-start" }}
-              disabled={busyId === "import-package"}
-              onClick={() => fileInputRef.current?.click()}
-            >
-              <Upload size={14} />
-              <span>Choose Package File…</span>
-            </button>
+            <div className="panel-card__footer">
+              <button
+                type="button"
+                className="pill-btn pill-btn--accent pill-btn--sm"
+                disabled={busyId === "import-package"}
+                onClick={() => fileInputRef.current?.click()}
+              >
+                <Upload size={13} />
+                <span>Choose Package…</span>
+              </button>
+            </div>
           </div>
 
-          <div className="glass-raised" style={{ padding: 18, display: "flex", flexDirection: "column", gap: 10 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 700, fontSize: 14 }}>
-              <FolderOpen size={15} style={{ color: "var(--accent)" }} />
-              <span>Developer Mode · Load Plugin Folder</span>
+          <div className="glass-raised panel-card panel-card--stack">
+            <div className="panel-card__title-line">
+              <FolderOpen size={15} className="accent-icon" aria-hidden="true" />
+              <span className="panel-card__title">Load Developer Folder</span>
             </div>
-            <p style={{ fontSize: 12.5, color: "var(--ink-muted)", margin: 0, lineHeight: 1.48 }}>
-              Point directly to a folder containing <code>cadence-plugin.json</code> to test and reload your own Cadence plugin locally.
+            <p className="panel-card__hint">
+              Point to a local directory containing <code>cadence-plugin.json</code> to test your plugin live.
             </p>
             <input
               type="text"
-              className="account-input"
+              className="cadence-input"
               value={devFolderInput}
               onChange={(e) => setDevFolderInput(e.target.value)}
               placeholder={String.raw`C:\Projects\my-cadence-plugin`}
               spellCheck={false}
+              aria-label="Developer plugin folder path"
             />
-            <button
-              type="button"
-              className="pill-btn"
-              style={{ alignSelf: "flex-start" }}
-              disabled={!devFolderInput.trim() || busyId === "import-folder"}
-              onClick={() => setConsent({ kind: "folder", folderPath: devFolderInput.trim() })}
-            >
-              <FolderOpen size={14} />
-              <span>Load Folder</span>
-            </button>
+            <div className="panel-card__footer">
+              <button
+                type="button"
+                className="pill-btn pill-btn--sm"
+                disabled={!devFolderInput.trim() || busyId === "import-folder"}
+                onClick={() => setConsent({ kind: "folder", folderPath: devFolderInput.trim() })}
+              >
+                <FolderOpen size={13} />
+                <span>Load Folder</span>
+              </button>
+            </div>
           </div>
 
-          <div className="glass-raised" style={{ padding: 18, display: "flex", flexDirection: "column", gap: 10 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 700, fontSize: 14 }}>
-              <Globe size={15} style={{ color: "var(--accent)" }} />
-              <span>Remote Official Catalog URL (Optional)</span>
+          <div className="glass-raised panel-card panel-card--stack">
+            <div className="panel-card__title-line">
+              <Globe size={15} className="accent-icon" aria-hidden="true" />
+              <span className="panel-card__title">Catalog Endpoint</span>
             </div>
-            <p style={{ fontSize: 12.5, color: "var(--ink-muted)", margin: 0, lineHeight: 1.48 }}>
-              Optionally sync additional official signed plugins from an HTTPS catalog JSON endpoint (SHA-256 verified on install).
+            <p className="panel-card__hint">
+              Leave empty to use the official marketplace, or enter a custom HTTPS catalog URL.
             </p>
             <input
               type="url"
-              className="account-input"
+              className="cadence-input"
               value={catalogUrlDraft}
               onChange={(e) => setCatalogUrlDraft(e.target.value)}
-              placeholder="https://plugins.cadence.app/catalog.json"
+              placeholder={DEFAULT_MARKETPLACE_CATALOG_URL}
               spellCheck={false}
+              aria-label="Marketplace catalog URL"
             />
-            <button
-              type="button"
-              className="pill-btn"
-              style={{ alignSelf: "flex-start" }}
-              disabled={busyId === "catalog-url"}
-              onClick={() =>
-                void runAction(
-                  "catalog-url",
-                  () => onSetCatalogUrl(catalogUrlDraft.trim()),
-                  catalogUrlDraft.trim() ? "Remote catalog URL saved" : "Using bundled catalog only",
-                )
-              }
-            >
-              Save Catalog URL
-            </button>
+            <div className="panel-card__footer">
+              <button
+                type="button"
+                className="pill-btn pill-btn--sm"
+                disabled={busyId === "catalog-url"}
+                onClick={() =>
+                  void runAction(
+                    "catalog-url",
+                    () => onSetCatalogUrl(catalogUrlDraft.trim()),
+                    catalogUrlDraft.trim()
+                      ? "Custom marketplace catalog URL saved"
+                      : "Using Cadence Official Marketplace",
+                  )
+                }
+              >
+                Save Endpoint
+              </button>
+              {catalogUrlDraft.trim() && (
+                <button
+                  type="button"
+                  className="pill-btn pill-btn--ghost pill-btn--sm"
+                  disabled={busyId === "catalog-url"}
+                  onClick={() => {
+                    setCatalogUrlDraft("");
+                    void runAction(
+                      "catalog-url",
+                      () => onSetCatalogUrl(""),
+                      "Reset to Cadence Official Marketplace",
+                    );
+                  }}
+                >
+                  Reset
+                </button>
+              )}
+            </div>
           </div>
         </div>
       )}
 
       {consent && (
         <div
-          className="account-backdrop"
+          className="modal-backdrop"
           role="dialog"
           aria-modal="true"
           aria-labelledby="plugin-consent-title"
           onClick={() => setConsent(null)}
         >
           <div
-            className="glass-panel glass-panel--solid account-modal"
-            style={{ maxWidth: 460 }}
+            className="glass-panel glass-panel--solid modal-dialog account-modal"
             onClick={(e) => e.stopPropagation()}
           >
             <header className="account-modal__header">
@@ -744,7 +794,7 @@ export const PluginsView = memo(function PluginsView({
                 </span>
                 <div>
                   <h2 id="plugin-consent-title" className="account-modal__title">
-                    Approve Plugin Permissions
+                    Approve Permissions
                   </h2>
                   <p className="account-modal__subtitle">
                     {consent.kind === "official"
@@ -757,21 +807,20 @@ export const PluginsView = memo(function PluginsView({
               </div>
               <button
                 type="button"
-                className="icon-circle"
+                className="icon-circle icon-circle--sm"
                 aria-label="Cancel plugin install"
-                style={{ width: 32, height: 32 }}
                 onClick={() => setConsent(null)}
               >
                 <X size={15} />
               </button>
             </header>
 
-            <div className="account-modal__body" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-              <p style={{ fontSize: 12.5, color: "var(--ink-muted)", margin: 0, lineHeight: 1.48 }}>
-                Plugins run in an isolated sandbox without access to your Cadence account password, vault keys, or arbitrary system files. Review the capabilities requested below:
+            <div className="account-modal__body">
+              <p className="panel-card__hint">
+                Plugins run in an isolated sandbox without access to your account keys or arbitrary files.
               </p>
 
-              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <div className="plugin-perm-list">
                 {(consent.kind === "official"
                   ? consent.manifest.permissions
                   : consent.kind === "package" && consent.manifest
@@ -782,18 +831,10 @@ export const PluginsView = memo(function PluginsView({
                   return (
                     <div
                       key={perm}
-                      className="glass-raised"
-                      style={{
-                        padding: "9px 12px",
-                        borderColor: info?.sensitive
-                          ? "color-mix(in srgb, #f59e0b 45%, var(--border-soft))"
-                          : undefined,
-                      }}
+                      className={`plugin-perm-card ${info?.sensitive ? "plugin-perm-card--sensitive" : ""}`}
                     >
-                      <div style={{ fontSize: 12.5, fontWeight: 700 }}>
-                        {info?.label ?? perm}
-                      </div>
-                      <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                      <div className="plugin-perm-card__label">{info?.label ?? perm}</div>
+                      <div className="plugin-perm-card__detail">
                         {info?.detail ?? "Capability requested by plugin manifest."}
                       </div>
                     </div>
@@ -801,7 +842,7 @@ export const PluginsView = memo(function PluginsView({
                 })}
               </div>
 
-              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 6 }}>
+              <div className="modal-footer-actions">
                 <button type="button" className="pill-btn" onClick={() => setConsent(null)}>
                   Cancel
                 </button>
@@ -810,7 +851,7 @@ export const PluginsView = memo(function PluginsView({
                   className="pill-btn pill-btn--accent"
                   onClick={() => void confirmConsent()}
                 >
-                  Approve & Install
+                  Approve &amp; Install
                 </button>
               </div>
             </div>

@@ -1023,14 +1023,14 @@ export function applyThemeCssVars(
           : "1.08"
         : "1.0";
 
-  // Specular optical glass rims & catchlight scaled by sheen slider
-  const rimTopA = (isLight ? 0.92 : 0.28) * (0.25 + sheen * 0.85);
-  const rimBotA = (isLight ? 0.34 : 0.09) * (0.25 + sheen * 0.85);
-  const rimSideA = (isLight ? 0.52 : 0.12) * (0.25 + sheen * 0.85);
-  const edgeA = (isLight ? 0.14 : 0.16) * (0.35 + sheen * 0.75);
-  const sheenA = (isLight ? 0.44 : 0.13) * sheen;
-  const sheenB = (isLight ? 0.18 : 0.05) * sheen;
-  const catchA = (isLight ? 0.38 : 0.12) * sheen;
+  // Specular optical glass rims & catchlight scaled by sheen slider (refined Apple glass optics)
+  const rimTopA = (isLight ? 0.78 : 0.15) * (0.35 + sheen * 0.65);
+  const rimBotA = (isLight ? 0.18 : 0.045) * (0.35 + sheen * 0.65);
+  const rimSideA = (isLight ? 0.24 : 0.05) * (0.35 + sheen * 0.65);
+  const edgeA = (isLight ? 0.095 : 0.085) * (0.4 + sheen * 0.6);
+  const sheenA = (isLight ? 0.26 : 0.048) * sheen;
+  const sheenB = (isLight ? 0.10 : 0.018) * sheen;
+  const catchA = (isLight ? 0.24 : 0.065) * sheen;
 
   const radii =
     appearance.cornerScale === "soft"
@@ -1045,7 +1045,9 @@ export function applyThemeCssVars(
       : { rowPy: "8px", panelPad: "22px", artSize: "44px" };
 
   setRootVar(root, "--bg", t.bg);
+  setRootVar(root, "--bg-0", t.bg);
   setRootVar(root, "--bg-elevated", t.bgElevated);
+  setRootVar(root, "--bg-1", t.bgElevated);
   setRootVar(root, "--surface", adjustAlpha(t.surface, isLight ? 0.52 : 0.44, 0.94));
   setRootVar(root, "--surface-raised", adjustAlpha(t.surfaceRaised, isLight ? 0.64 : 0.56, 0.96));
   setRootVar(
@@ -1066,32 +1068,43 @@ export function applyThemeCssVars(
   setRootVar(root, "--selection-bg", t.selectionBg);
   setRootVar(root, "--selection-ink", t.selectionInk);
 
+  // Polarity-calibrated semantic status tokens (>= 4.5:1 contrast across dark & light worlds)
+  setRootVar(root, "--ok", isLight ? "#1b8048" : "#4ec982");
+  setRootVar(root, "--ok-soft", isLight ? "rgba(27, 128, 72, 0.13)" : "rgba(78, 201, 130, 0.15)");
+  setRootVar(root, "--ok-ink", isLight ? "#146337" : "#72e0a0");
+  setRootVar(root, "--warn", isLight ? "#a6620a" : "#e8a43e");
+  setRootVar(root, "--warn-soft", isLight ? "rgba(166, 98, 10, 0.14)" : "rgba(232, 164, 62, 0.16)");
+  setRootVar(root, "--warn-ink", isLight ? "#844c06" : "#f6c46d");
+  setRootVar(root, "--danger", isLight ? "#b82c2c" : "#e25555");
+  setRootVar(root, "--danger-soft", isLight ? "rgba(184, 44, 44, 0.13)" : "rgba(226, 85, 85, 0.16)");
+  setRootVar(root, "--danger-ink", isLight ? "#991f1f" : "#ff7b74");
+
   setRootVar(root, "--frost", `${safeFrost}px`);
   setRootVar(root, "--glass-sat", sat);
   setRootVar(root, "--glass-bright", bright);
   setRootVar(
     root,
     "--glass-rim-top",
-    `rgba(255, 255, 255, ${Math.min(0.96, rimTopA).toFixed(3)})`,
+    `rgba(255, 255, 255, ${Math.min(0.88, rimTopA).toFixed(3)})`,
   );
   setRootVar(
     root,
     "--glass-rim-bottom",
     isLight
-      ? `rgba(18, 28, 42, ${Math.min(0.18, rimBotA * 0.4).toFixed(3)})`
-      : `rgba(255, 255, 255, ${Math.min(0.16, rimBotA).toFixed(3)})`,
+      ? `rgba(18, 28, 42, ${Math.min(0.14, rimBotA * 0.4).toFixed(3)})`
+      : `rgba(255, 255, 255, ${Math.min(0.10, rimBotA).toFixed(3)})`,
   );
   setRootVar(
     root,
     "--glass-rim-side",
-    `rgba(255, 255, 255, ${Math.min(0.65, rimSideA).toFixed(3)})`,
+    `rgba(255, 255, 255, ${Math.min(0.35, rimSideA).toFixed(3)})`,
   );
   setRootVar(
     root,
     "--glass-edge",
     isLight
-      ? `rgba(20, 32, 48, ${Math.min(0.18, edgeA).toFixed(3)})`
-      : `rgba(255, 255, 255, ${Math.min(0.22, edgeA).toFixed(3)})`,
+      ? `rgba(20, 32, 48, ${Math.min(0.12, edgeA).toFixed(3)})`
+      : `rgba(255, 255, 255, ${Math.min(0.12, edgeA).toFixed(3)})`,
   );
   setRootVar(root, "--glass-sheen-a", `rgba(255, 255, 255, ${sheenA.toFixed(3)})`);
   setRootVar(root, "--glass-sheen-b", `rgba(255, 255, 255, ${sheenB.toFixed(3)})`);

@@ -75,6 +75,7 @@ main > .hero > .wrap > .hero-text {
   flex: 1 0 auto;
   height: clamp(280px, 40svh, 390px);
   min-height: 270px;
+  padding: 24px;
 }
 
 /* Two-row features grid: natural auto-flow rows so Row 1 panels never collide with Row 2 headings */
@@ -172,10 +173,7 @@ button.loop-pause:focus-visible {
 
 /* Hero frame fallback & Cadence live search window */
 .cad-hero-ground {
-  background:
-    radial-gradient(90% 80% at 22% 18%, rgba(232, 122, 62, 0.32), transparent 62%),
-    radial-gradient(85% 75% at 84% 78%, rgba(132, 156, 134, 0.28), transparent 60%),
-    linear-gradient(160deg, #27211b, #141210 68%, #1e1915);
+  background: linear-gradient(160deg, #27211b, #141210 68%, #1e1915);
 }
 .cad-win {
   background: #141210; color: #f6efe7; border-radius: 18px; overflow: hidden;
@@ -258,7 +256,8 @@ button.loop-pause:focus-visible {
   --cad-accent-soft: rgba(232, 122, 62, 0.16);
 }
 .app > .app__pane--list { max-height: 500px; }
-.cad-app .ui-win__cols { padding-block: 8px; }
+.cad-app .ui-win__cols { height: auto; min-height: 36px; padding: 10px 16px; }
+.cad-app .ui-avatar { background: rgba(246, 239, 231, 0.14); color: #f6efe7; box-shadow: inset 0 0 0 1px rgba(246, 239, 231, 0.14); }
 .cad-app .ui-win__who, .cad-app .ui-win__crumb b { color: #f6efe7; }
 .cad-app .ui-win__sub, .cad-app .ui-win__age, .cad-app .ui-win__nav, .cad-app .ui-win__cols { color: #bcaea0; }
 .cad-app .ui-win__nav.is-on { color: #f6efe7; }
@@ -366,28 +365,16 @@ button.loop-pause:focus-visible {
 /* Feature cards panel height & warm painterly fallback (#features) */
 #features .panel {
   --p-h: 288px;
-  background:
-    radial-gradient(100% 70% at 24% 20%, rgba(232, 122, 62, 0.26), transparent 62%),
-    radial-gradient(90% 65% at 82% 84%, rgba(168, 134, 98, 0.28), transparent 60%),
-    linear-gradient(155deg, #2b231d, #191613 72%, #221c17);
+  background: linear-gradient(155deg, #2b231d, #191613 72%, #221c17);
 }
 #features .card:nth-child(2) .panel {
-  background:
-    radial-gradient(95% 75% at 75% 22%, rgba(145, 168, 146, 0.26), transparent 62%),
-    radial-gradient(90% 65% at 18% 82%, rgba(232, 122, 62, 0.2), transparent 60%),
-    linear-gradient(155deg, #212520, #161513 72%, #241d17);
+  background: linear-gradient(155deg, #212520, #161513 72%, #241d17);
 }
 #features .grid:last-child .card:nth-child(1) .panel {
-  background:
-    radial-gradient(95% 70% at 30% 80%, rgba(232, 122, 62, 0.24), transparent 60%),
-    radial-gradient(95% 70% at 80% 18%, rgba(196, 154, 114, 0.24), transparent 60%),
-    linear-gradient(155deg, #261f1a, #171512 72%, #231e19);
+  background: linear-gradient(155deg, #261f1a, #171512 72%, #231e19);
 }
 #features .grid:last-child .card:nth-child(2) .panel {
-  background:
-    radial-gradient(90% 75% at 20% 25%, rgba(188, 174, 160, 0.24), transparent 60%),
-    radial-gradient(90% 70% at 78% 78%, rgba(232, 122, 62, 0.26), transparent 60%),
-    linear-gradient(155deg, #24201c, #151311 72%, #271d16);
+  background: linear-gradient(155deg, #24201c, #151311 72%, #271d16);
 }
 .cad-shader-pane { width: 100%; }
 .cad-pulse-dot { width: 8px; height: 8px; border-radius: 50%; background: #e87a3e; flex: none; }

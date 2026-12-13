@@ -28,6 +28,7 @@ import {
   RuntimeMemoryStats,
 } from "../api/bridge";
 import type { NavSection } from "../components/SidebarRail";
+import { CadenceSwitch } from "../components/CadenceControls";
 import { previewChordAudio } from "../chords/theory";
 
 interface SettingsViewProps {
@@ -155,10 +156,10 @@ export const SettingsView = memo(function SettingsView({
   return (
     <div className="settings-page">
       <div className="view-header">
-        <div>
+        <div className="view-header__copy">
           <h1 className="view-title">Settings</h1>
           <p className="view-subtitle">
-            Lyrics chord learning mode, playback behavior, and quick shortcuts across Cadence
+            Account sync, chord overlays, and render performance
           </p>
         </div>
       </div>
@@ -168,9 +169,9 @@ export const SettingsView = memo(function SettingsView({
         <div className="settings-hero-row">
           <div className="settings-hero-copy">
             <div className="settings-title-line">
-              <ShieldCheck size={18} style={{ color: "var(--accent)", flexShrink: 0 }} />
+              <ShieldCheck size={17} className="accent-icon" aria-hidden="true" />
               <h2 id="settings-account-heading" className="settings-section-title">
-                {accountStatus.signedIn ? `@${accountStatus.username}` : "Cadence Account & Encrypted Sync"}
+                {accountStatus.signedIn ? `@${accountStatus.username}` : "Cadence Account"}
               </h2>
               <span className={`account-status-pill account-status-pill--${syncMeta.tone}`}>
                 <span
@@ -195,9 +196,8 @@ export const SettingsView = memo(function SettingsView({
                 </>
               ) : (
                 <>
-                  Guest Mode is active with full offline features. Sign in with just a username and password to
-                  encrypt and sync your favorites, playlists, themes, shaders, EQ, plugins, and linked handles across
-                  devices with {accountStatus.encryptionLabel}.
+                  Guest Mode is active offline. Sign in with a username and password to sync
+                  favorites, playlists, themes, EQ, and plugins with {accountStatus.encryptionLabel}.
                 </>
               )}
             </p>
@@ -263,27 +263,22 @@ export const SettingsView = memo(function SettingsView({
         <div className="settings-hero-row">
           <div className="settings-hero-copy">
             <div className="settings-title-line">
-              <Guitar size={18} style={{ color: "var(--accent)", flexShrink: 0 }} />
+              <Guitar size={17} className="accent-icon" aria-hidden="true" />
               <h2 id="settings-chords-heading" className="settings-section-title">
                 Chord Mode in Lyrics
               </h2>
             </div>
             <p className="settings-section-desc">
-              Overlay community-verified chords directly above song lyrics in Fullscreen Stage and Up Next &amp; Lyrics.
-              Click any chord pill to view fingerings and hear how it sounds.
+              Overlay chords above song lyrics in Fullscreen Stage and Up Next. Click any chord to inspect fingerings and hear it played.
             </p>
           </div>
 
-          <button
-            type="button"
-            role="switch"
-            aria-checked={lyricsChords.enabled}
-            aria-label="Enable Chord Mode in Lyrics"
-            className={`cadence-switch ${lyricsChords.enabled ? "cadence-switch--on" : ""}`}
-            onClick={() => update({ enabled: !lyricsChords.enabled })}
-          >
-            <span className="cadence-switch__thumb" />
-          </button>
+          <CadenceSwitch
+            size="md"
+            checked={lyricsChords.enabled}
+            onChange={(next) => update({ enabled: next })}
+            ariaLabel="Enable Chord Mode in Lyrics"
+          />
         </div>
 
         {/* Interactive live preview of exact chord-over-lyric layout */}
@@ -413,52 +408,44 @@ export const SettingsView = memo(function SettingsView({
           <div className="settings-row">
             <div className="settings-row-copy">
               <div className="settings-row-label">
-                <Music size={14} style={{ color: "var(--accent)" }} />
+                <Music size={14} className="accent-icon" aria-hidden="true" />
                 <span>Show Song Chords Bar</span>
               </div>
               <div className="settings-row-hint">
-                Pin a compact strip of every chord used in the track at the top of lyrics for quick review
+                Pin a compact strip of every chord used in the track above lyrics
               </div>
             </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={lyricsChords.showChordBar}
-              aria-label="Show Song Chords Bar"
-              className={`cadence-switch cadence-switch--sm ${lyricsChords.showChordBar ? "cadence-switch--on" : ""}`}
-              onClick={() => update({ showChordBar: !lyricsChords.showChordBar })}
-            >
-              <span className="cadence-switch__thumb" />
-            </button>
+            <CadenceSwitch
+              size="sm"
+              checked={lyricsChords.showChordBar}
+              onChange={(next) => update({ showChordBar: next })}
+              ariaLabel="Show Song Chords Bar"
+            />
           </div>
 
           <div className="settings-row">
             <div className="settings-row-copy">
               <div className="settings-row-label">
-                <Eye size={14} style={{ color: "var(--accent)" }} />
+                <Eye size={14} className="accent-icon" aria-hidden="true" />
                 <span>Look-Ahead Sharpness in Fullscreen</span>
               </div>
               <div className="settings-row-hint">
-                Keep the next two lyric lines unblurred during Chord Mode so you can prepare your fingers early
+                Keep the next two lyric lines unblurred during Chord Mode
               </div>
             </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={lyricsChords.lookaheadClarity}
-              aria-label="Look-Ahead Sharpness in Fullscreen"
-              className={`cadence-switch cadence-switch--sm ${lyricsChords.lookaheadClarity ? "cadence-switch--on" : ""}`}
-              onClick={() => update({ lookaheadClarity: !lyricsChords.lookaheadClarity })}
-            >
-              <span className="cadence-switch__thumb" />
-            </button>
+            <CadenceSwitch
+              size="sm"
+              checked={lyricsChords.lookaheadClarity}
+              onChange={(next) => update({ lookaheadClarity: next })}
+              ariaLabel="Look-Ahead Sharpness in Fullscreen"
+            />
           </div>
         </div>
       </section>
 
       {/* Secondary Section: Playback & Quick Links */}
       <section className="glass-raised settings-section" aria-labelledby="settings-general-heading">
-        <h2 id="settings-general-heading" className="settings-section-title" style={{ marginBottom: 4 }}>
+        <h2 id="settings-general-heading" className="settings-section-title">
           Playback &amp; System
         </h2>
 
@@ -466,29 +453,25 @@ export const SettingsView = memo(function SettingsView({
           <div className="settings-row">
             <div className="settings-row-copy">
               <div className="settings-row-label">
-                <Radio size={14} style={{ color: "var(--accent)" }} />
+                <Radio size={14} className="accent-icon" aria-hidden="true" />
                 <span>Auto-Radio Up Next</span>
               </div>
               <div className="settings-row-hint">
-                Automatically queue related songs when your queue reaches the end
+                Automatically queue related tracks when your queue reaches the end
               </div>
             </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={autoRadio}
-              aria-label="Auto-Radio Up Next"
-              className={`cadence-switch cadence-switch--sm ${autoRadio ? "cadence-switch--on" : ""}`}
-              onClick={onToggleAutoRadio}
-            >
-              <span className="cadence-switch__thumb" />
-            </button>
+            <CadenceSwitch
+              size="sm"
+              checked={autoRadio}
+              onChange={onToggleAutoRadio}
+              ariaLabel="Auto-Radio Up Next"
+            />
           </div>
 
           <div className="settings-row">
             <div className="settings-row-copy">
               <div className="settings-row-label">
-                <Gauge size={14} style={{ color: "var(--accent)" }} />
+                <Gauge size={14} className="accent-icon" aria-hidden="true" />
                 <span>Render Efficiency</span>
               </div>
               <div className="settings-row-hint">
@@ -515,7 +498,7 @@ export const SettingsView = memo(function SettingsView({
             <div className="settings-mem-head">
               <div className="settings-row-copy">
                 <div className="settings-row-label">
-                  <Cpu size={14} style={{ color: "var(--accent)" }} />
+                  <Cpu size={14} className="accent-icon" aria-hidden="true" />
                   <span>Memory Footprint</span>
                 </div>
                 <div className="settings-row-hint">
@@ -535,13 +518,12 @@ export const SettingsView = memo(function SettingsView({
                 )}
                 <button
                   type="button"
-                  className="pill-btn"
-                  style={{ minHeight: 32, padding: "5px 12px", fontSize: 12 }}
+                  className="pill-btn pill-btn--sm"
                   disabled={trimming}
                   onClick={() => void handleTrimNow()}
                 >
-                  <RefreshCw size={13} />
-                  <span>{trimming ? "Trimming…" : "Trim RAM Now"}</span>
+                  <RefreshCw size={13} className={trimming ? "spin-icon" : ""} />
+                  <span>{trimming ? "Trimming…" : "Trim RAM"}</span>
                 </button>
               </div>
             </div>

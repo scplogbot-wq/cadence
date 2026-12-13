@@ -38,6 +38,15 @@ export interface PluginCommandContribution {
   hint?: string;
 }
 
+export interface PluginAppContribution {
+  id: string;
+  title: string;
+  subtitle?: string;
+  icon: string;
+  entryHtml: string;
+  badge?: string;
+}
+
 export interface PluginContributions {
   themes: PluginThemeContribution[];
   shaders: PluginShaderContribution[];
@@ -45,6 +54,7 @@ export interface PluginContributions {
   audioDsp: PluginDspFilterContribution[];
   providers: PluginProviderContribution[];
   commands: PluginCommandContribution[];
+  apps: PluginAppContribution[];
 }
 
 export interface PluginSettingField {
@@ -94,6 +104,19 @@ export interface OfficialCatalogEntry {
   bundled: boolean;
   installed: boolean;
   enabled: boolean;
+  installedVersion?: string | null;
+  updateAvailable?: boolean;
+  downloads?: number;
+  packageSize?: number;
+  updatedAt?: string | null;
+  featured?: boolean;
+}
+
+export interface OfficialCatalogResponse {
+  entries: OfficialCatalogEntry[];
+  source: "live" | "cache" | "offline" | string;
+  catalogUrl: string;
+  error?: string | null;
 }
 
 export interface PluginHttpRequest {
@@ -125,6 +148,21 @@ export const PERMISSION_DESCRIPTIONS: Record<
   "provider:stream": { label: "Audio Streaming", detail: "Resolve direct audio streams through Cadence's proxy" },
   "provider:lyrics": { label: "Lyrics", detail: "Provide synced or plain lyrics" },
   commands: { label: "Command Palette", detail: "Add actions to Ctrl+K Command Palette" },
+  "ui:app": { label: "In-App Stage", detail: "Run an isolated interactive app or game inside Cadence" },
+  "ui:embed-video": {
+    label: "Video Embed",
+    detail: "Embed YouTube video playback inside the plugin stage",
+    sensitive: true,
+  },
+  "audio:control": {
+    label: "Playback Control",
+    detail: "Pause Cadence music or send a track into Cadence's audio queue",
+    sensitive: true,
+  },
+  "audio:reactive": {
+    label: "Audio Reactivity",
+    detail: "Receive live beat/frequency energy and active track title while playing",
+  },
   network: {
     label: "Outbound Network",
     detail: "Fetch data from approved hosts via Cadence's SSRF-protected proxy",
@@ -140,5 +178,5 @@ export const PERMISSION_DESCRIPTIONS: Record<
     detail: "Read audio files strictly inside the folder you configure",
     sensitive: true,
   },
-  storage: { label: "Plugin Storage", detail: "Save isolated plugin settings" },
+  storage: { label: "Plugin Storage", detail: "Save isolated plugin settings, high scores, and game progress" },
 };

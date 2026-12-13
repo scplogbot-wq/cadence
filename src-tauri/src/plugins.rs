@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::RwLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use url::Url;
@@ -15,11 +16,22 @@ use crate::models::{PluginStateEntry, ProviderKind, ResolvedStream, Track};
 use crate::store::atomic_replace_file;
 use crate::stream_proxy::{is_private_or_local_host, validate_public_http_url};
 
+pub const BUILTIN_MARKETPLACE_URL: &str =
+    "https://cadence-self-omega.vercel.app/api/marketplace/v1/catalog";
+
+pub fn default_marketplace_url() -> &'static str {
+    match option_env!("CADENCE_MARKETPLACE_URL") {
+        Some(url) if !url.trim().is_empty() => url.trim(),
+        _ => BUILTIN_MARKETPLACE_URL,
+    }
+}
+
 const PLUGIN_SCHEMA_VERSION: u32 = 1;
 const MAX_ZIP_ENTRIES: usize = 128;
 const MAX_ZIP_FILE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_ZIP_TOTAL_BYTES: usize = 25 * 1024 * 1024;
 const MAX_PLUGIN_HTTP_BODY_BYTES: usize = 5 * 1024 * 1024;
+const MAX_PLUGIN_STORAGE_BYTES: usize = 512 * 1024;
 const MAX_LOCAL_SCAN_TRACKS: usize = 4_000;
 
 const VALID_PERMISSIONS: &[&str] = &[
@@ -35,6 +47,10 @@ const VALID_PERMISSIONS: &[&str] = &[
     "network:local",
     "local-folders",
     "storage",
+    "ui:app",
+    "ui:embed-video",
+    "audio:control",
+    "audio:reactive",
 ];
 
 const AUDIO_EXTENSIONS: &[(&str, &str)] = &[
@@ -107,6 +123,17 @@ pub struct PluginCommandContribution {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
+pub struct PluginAppContribution {
+    pub id: String,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub icon: String,
+    pub entry_html: String,
+    pub badge: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
 pub struct PluginContributions {
     pub themes: Vec<PluginThemeContribution>,
     pub shaders: Vec<PluginShaderContribution>,
@@ -114,6 +141,7 @@ pub struct PluginContributions {
     pub audio_dsp: Vec<PluginDspFilterContribution>,
     pub providers: Vec<PluginProviderContribution>,
     pub commands: Vec<PluginCommandContribution>,
+    pub apps: Vec<PluginAppContribution>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -172,6 +200,22 @@ pub struct OfficialCatalogEntry {
     pub bundled: bool,
     pub installed: bool,
     pub enabled: bool,
+    pub installed_version: Option<String>,
+    pub update_available: bool,
+    pub downloads: u64,
+    pub package_size: u64,
+    pub updated_at: Option<String>,
+    pub featured: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OfficialCatalogResponse {
+    pub entries: Vec<OfficialCatalogEntry>,
+    /// "live" | "cache" | "offline"
+    pub source: String,
+    pub catalog_url: String,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -208,12 +252,6 @@ struct InstalledMeta {
     settings: HashMap<String, Value>,
 }
 
-#[derive(Clone)]
-struct BundledPluginDef {
-    manifest: PluginManifest,
-    entry_js: Option<&'static str>,
-}
-
 fn epoch_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -242,7 +280,7 @@ pub fn validate_plugin_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_relative_subpath(rel: &str) -> Result<PathBuf, String> {
+pub fn validate_relative_subpath(rel: &str) -> Result<PathBuf, String> {
     let cleaned = rel.trim().replace('\\', "/");
     if cleaned.is_empty() || cleaned.starts_with('/') || cleaned.contains(':') {
         return Err(format!("Unsafe relative plugin path: {rel}"));
@@ -315,6 +353,29 @@ pub fn validate_manifest(m: &PluginManifest) -> Result<(), String> {
             ));
         }
     }
+    for app in &m.contributions.apps {
+        if app.id.trim().is_empty() || app.title.trim().is_empty() {
+            return Err("Plugin app contribution must define non-empty id and title.".into());
+        }
+        let rel = validate_relative_subpath(&app.entry_html)?;
+        let ext = rel
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ext != "html" && ext != "htm" {
+            return Err(format!(
+                "Plugin app '{}' entryHtml must be an .html file.",
+                app.id
+            ));
+        }
+        if !m.permissions.iter().any(|p| p == "ui:app") {
+            return Err(format!(
+                "Plugin app '{}' requires 'ui:app' permission in manifest.",
+                app.id
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -336,7 +397,6 @@ pub fn extract_zip_package(zip_bytes: &[u8], dest_dir: &Path) -> Result<(), Stri
     if zip_bytes.len() < 22 {
         return Err("Archive is too small to be a valid .cadence-plugin zip package.".into());
     }
-    // Locate End of Central Directory (EOCD) signature 0x06054b50 scanning backward up to 65 KiB
     let min_eocd = zip_bytes.len().saturating_sub(65_557);
     let mut eocd_pos = None;
     for i in (min_eocd..=zip_bytes.len() - 22).rev() {
@@ -345,7 +405,8 @@ pub fn extract_zip_package(zip_bytes: &[u8], dest_dir: &Path) -> Result<(), Stri
             break;
         }
     }
-    let eocd = eocd_pos.ok_or_else(|| "Invalid .cadence-plugin zip archive (missing EOCD).".to_string())?;
+    let eocd =
+        eocd_pos.ok_or_else(|| "Invalid .cadence-plugin zip archive (missing EOCD).".to_string())?;
     let total_entries = u16::from_le_bytes([zip_bytes[eocd + 10], zip_bytes[eocd + 11]]) as usize;
     let cd_size = u32::from_le_bytes([
         zip_bytes[eocd + 12],
@@ -361,9 +422,15 @@ pub fn extract_zip_package(zip_bytes: &[u8], dest_dir: &Path) -> Result<(), Stri
     ]) as usize;
 
     if total_entries == 0 || total_entries > MAX_ZIP_ENTRIES {
-        return Err(format!("Plugin archive entry count out of bounds ({total_entries})."));
+        return Err(format!(
+            "Plugin archive entry count out of bounds ({total_entries})."
+        ));
     }
-    if cd_offset.checked_add(cd_size).map(|e| e > zip_bytes.len()).unwrap_or(true) {
+    if cd_offset
+        .checked_add(cd_size)
+        .map(|e| e > zip_bytes.len())
+        .unwrap_or(true)
+    {
         return Err("Corrupted plugin zip central directory bounds.".into());
     }
 
@@ -372,7 +439,9 @@ pub fn extract_zip_package(zip_bytes: &[u8], dest_dir: &Path) -> Result<(), Stri
     let mut total_written = 0usize;
 
     for _ in 0..total_entries {
-        if cursor + 46 > cd_offset + cd_size || zip_bytes[cursor..cursor + 4] != [0x50, 0x4b, 0x01, 0x02] {
+        if cursor + 46 > cd_offset + cd_size
+            || zip_bytes[cursor..cursor + 4] != [0x50, 0x4b, 0x01, 0x02]
+        {
             return Err("Corrupted plugin zip central directory header.".into());
         }
         let method = u16::from_le_bytes([zip_bytes[cursor + 10], zip_bytes[cursor + 11]]);
@@ -388,9 +457,12 @@ pub fn extract_zip_package(zip_bytes: &[u8], dest_dir: &Path) -> Result<(), Stri
             zip_bytes[cursor + 26],
             zip_bytes[cursor + 27],
         ]) as usize;
-        let name_len = u16::from_le_bytes([zip_bytes[cursor + 28], zip_bytes[cursor + 29]]) as usize;
-        let extra_len = u16::from_le_bytes([zip_bytes[cursor + 30], zip_bytes[cursor + 31]]) as usize;
-        let comment_len = u16::from_le_bytes([zip_bytes[cursor + 32], zip_bytes[cursor + 33]]) as usize;
+        let name_len =
+            u16::from_le_bytes([zip_bytes[cursor + 28], zip_bytes[cursor + 29]]) as usize;
+        let extra_len =
+            u16::from_le_bytes([zip_bytes[cursor + 30], zip_bytes[cursor + 31]]) as usize;
+        let comment_len =
+            u16::from_le_bytes([zip_bytes[cursor + 32], zip_bytes[cursor + 33]]) as usize;
         let ext_attr = u32::from_le_bytes([
             zip_bytes[cursor + 38],
             zip_bytes[cursor + 39],
@@ -412,9 +484,10 @@ pub fn extract_zip_package(zip_bytes: &[u8], dest_dir: &Path) -> Result<(), Stri
             .map_err(|_| "Non-UTF-8 filename in plugin archive.".to_string())?;
         cursor = name_end + extra_len + comment_len;
 
-        // Reject Unix symlinks (mode 0120000)
         if ((ext_attr >> 16) & 0o170000) == 0o120000 {
-            return Err(format!("Symlinks are not permitted in plugin packages: {raw_name}"));
+            return Err(format!(
+                "Symlinks are not permitted in plugin packages: {raw_name}"
+            ));
         }
         if raw_name.ends_with('/') {
             continue;
@@ -423,11 +496,15 @@ pub fn extract_zip_package(zip_bytes: &[u8], dest_dir: &Path) -> Result<(), Stri
         if uncomp_size > MAX_ZIP_FILE_BYTES {
             return Err(format!("Plugin file exceeds 10 MiB cap: {raw_name}"));
         }
-        if lfh_offset + 30 > zip_bytes.len() || zip_bytes[lfh_offset..lfh_offset + 4] != [0x50, 0x4b, 0x03, 0x04] {
+        if lfh_offset + 30 > zip_bytes.len()
+            || zip_bytes[lfh_offset..lfh_offset + 4] != [0x50, 0x4b, 0x03, 0x04]
+        {
             return Err("Corrupted zip local file header.".into());
         }
-        let lfh_name_len = u16::from_le_bytes([zip_bytes[lfh_offset + 26], zip_bytes[lfh_offset + 27]]) as usize;
-        let lfh_extra_len = u16::from_le_bytes([zip_bytes[lfh_offset + 28], zip_bytes[lfh_offset + 29]]) as usize;
+        let lfh_name_len =
+            u16::from_le_bytes([zip_bytes[lfh_offset + 26], zip_bytes[lfh_offset + 27]]) as usize;
+        let lfh_extra_len =
+            u16::from_le_bytes([zip_bytes[lfh_offset + 28], zip_bytes[lfh_offset + 29]]) as usize;
         let data_start = lfh_offset + 30 + lfh_name_len + lfh_extra_len;
         let data_end = data_start
             .checked_add(comp_size)
@@ -450,7 +527,11 @@ pub fn extract_zip_package(zip_bytes: &[u8], dest_dir: &Path) -> Result<(), Stri
                 }
                 buf
             }
-            other => return Err(format!("Unsupported zip compression method {other} in {raw_name}.")),
+            other => {
+                return Err(format!(
+                    "Unsupported zip compression method {other} in {raw_name}."
+                ))
+            }
         };
         total_written = total_written.saturating_add(out_bytes.len());
         if total_written > MAX_ZIP_TOTAL_BYTES {
@@ -465,413 +546,11 @@ pub fn extract_zip_package(zip_bytes: &[u8], dest_dir: &Path) -> Result<(), Stri
     Ok(())
 }
 
-const PRISM_CAUSTICS_FRAG: &str = r#"#version 300 es
-precision highp float;
-in vec2 vUv;
-out vec4 fragColor;
-uniform float uTime;
-uniform vec2 uResolution;
-uniform float uBass;
-uniform float uMid;
-uniform float uTreble;
-uniform float uBeatPulse;
-uniform float uReactivity;
-uniform float uCalm;
-uniform float uPolarity;
-uniform vec3 uColor0;
-uniform vec3 uColor1;
-uniform vec3 uColor2;
-uniform vec3 uColor3;
-
-void main() {
-  vec2 uv = (vUv - 0.5) * vec2(uResolution.x / max(uResolution.y, 1.0), 1.0);
-  float t = uTime * 0.24;
-  float energy = (uBass * 0.55 + uMid * 0.3 + uTreble * 0.15) * uReactivity;
-  vec2 p = uv * (2.6 + energy * 0.45);
-  float c = 0.0;
-  for (int i = 0; i < 4; i++) {
-    float fi = float(i) + 1.0;
-    p += vec2(
-      sin(p.y * (1.2 + fi * 0.35) + t * (0.7 + fi * 0.18)),
-      cos(p.x * (1.1 + fi * 0.28) - t * (0.6 + fi * 0.15))
-    ) * (0.36 / fi);
-    c += abs(sin(p.x + p.y + t * 0.4)) / fi;
-  }
-  float ridge = pow(clamp(1.0 - abs(c - 1.15) * 0.9, 0.0, 1.0), 2.4);
-  vec3 base = mix(uColor0, uColor1, smoothstep(-0.6, 0.7, uv.y + sin(t + uv.x) * 0.2));
-  vec3 accent = mix(uColor2, uColor3, clamp(ridge + uBeatPulse * 0.35, 0.0, 1.0));
-  vec3 col = mix(base, accent, ridge * (0.38 + energy * 0.32) * (1.0 - uCalm * 0.45));
-  col = mix(col, 1.0 - (1.0 - col) * 0.85, uPolarity * 0.25);
-  fragColor = vec4(col, 1.0);
-}
-"#;
-
-const VELVET_RIBBON_FRAG: &str = r#"#version 300 es
-precision highp float;
-in vec2 vUv;
-out vec4 fragColor;
-uniform float uTime;
-uniform vec2 uResolution;
-uniform float uBass;
-uniform float uMid;
-uniform float uBeatPulse;
-uniform float uReactivity;
-uniform float uCalm;
-uniform vec3 uColor0;
-uniform vec3 uColor1;
-uniform vec3 uColor2;
-uniform vec3 uColor3;
-
-void main() {
-  vec2 uv = vUv;
-  float t = uTime * 0.28;
-  float react = (uBass * 0.65 + uMid * 0.35 + uBeatPulse * 0.4) * uReactivity;
-  float wave1 = sin(uv.x * 4.5 + t) * 0.16 + sin(uv.x * 9.0 - t * 1.4) * (0.04 + react * 0.05);
-  float wave2 = cos(uv.x * 3.8 - t * 0.85) * 0.18 + sin(uv.x * 7.2 + t * 1.1) * 0.04;
-  float d1 = exp(-abs(uv.y - (0.46 + wave1)) * 7.5);
-  float d2 = exp(-abs(uv.y - (0.56 + wave2)) * 6.5);
-  vec3 bg = mix(uColor0, uColor1, smoothstep(0.0, 1.0, uv.y * 0.8 + uv.x * 0.2));
-  vec3 ribbon = uColor2 * d1 * (0.65 + react * 0.4) + uColor3 * d2 * (0.5 + uMid * 0.35);
-  vec3 col = bg + ribbon * (1.0 - uCalm * 0.45);
-  fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
-}
-"#;
-
-const SUBSONIC_PLUGIN_JS: &str = r#"
-// Official Cadence Subsonic / Navidrome / OpenSubsonic Sandboxed Provider Plugin
-function buildUrl(baseUrl, endpoint, params) {
-  const clean = String(baseUrl || "").trim().replace(/\/+$/, "");
-  const q = new URLSearchParams(params);
-  return `${clean}/rest/${endpoint}?${q.toString()}`;
-}
-
-function authParams(settings) {
-  return {
-    u: String(settings.username || "").trim(),
-    p: String(settings.password || ""),
-    v: "1.16.1",
-    c: "Cadence",
-    f: "json",
-  };
-}
-
-cadence.registerProvider({
-  async search(query, settings) {
-    const baseUrl = String(settings.serverUrl || "").trim();
-    if (!baseUrl || !settings.username) {
-      return [];
-    }
-    const url = buildUrl(baseUrl, "search3.view", {
-      ...authParams(settings),
-      query: String(query || "").trim(),
-      songCount: "20",
-      albumCount: "0",
-      artistCount: "0",
-    });
-    const res = await cadence.http.fetch({ url, method: "GET" });
-    if (res.status < 200 || res.status >= 300) {
-      throw new Error(`Subsonic server HTTP ${res.status}`);
-    }
-    const parsed = JSON.parse(res.body);
-    const root = parsed["subsonic-response"] || {};
-    if (root.status !== "ok") {
-      throw new Error(root.error?.message || "Subsonic API error");
-    }
-    const songs = root.searchResult3?.song || [];
-    return songs.map((s) => ({
-      id: `plugin:cadence.subsonic-navidrome:${s.id}`,
-      title: String(s.title || "Untitled"),
-      artist: String(s.artist || "Unknown Artist"),
-      album: String(s.album || ""),
-      durationMs: Math.max(0, Math.round(Number(s.duration || 0) * 1000)),
-      artworkUrl: s.coverArt
-        ? buildUrl(baseUrl, "getCoverArt.view", { ...authParams(settings), id: String(s.coverArt), size: "300" })
-        : "",
-      provider: "plugin",
-      sourceId: `cadence.subsonic-navidrome:${s.id}`,
-      externalUrl: baseUrl,
-    }));
-  },
-
-  async resolveStream(track, settings) {
-    const baseUrl = String(settings.serverUrl || "").trim();
-    const rawId = String(track.sourceId || "").replace(/^cadence\.subsonic-navidrome:/, "");
-    if (!baseUrl || !rawId) {
-      throw new Error("Configure your Subsonic/Navidrome Server URL in Plugins settings.");
-    }
-    const url = buildUrl(baseUrl, "stream.view", {
-      ...authParams(settings),
-      id: rawId,
-    });
-    return {
-      url,
-      mimeType: "audio/mpeg",
-      bitrate: 320000,
-      qualityLabel: "Navidrome · Direct",
-    };
-  },
-});
-"#;
-
-fn bundled_official_plugins() -> Vec<BundledPluginDef> {
-    vec![
-        BundledPluginDef {
-            manifest: PluginManifest {
-                schema_version: 1,
-                id: "cadence.local-library".into(),
-                name: "Local Music Library".into(),
-                version: "1.0.0".into(),
-                author: "Cadence Official".into(),
-                description: "Index and play local MP3, FLAC, WAV, OGG, M4A, and Opus music folders directly through Cadence's 10-band Web Audio EQ.".into(),
-                min_app_version: "1.3.0".into(),
-                official: true,
-                category: "providers".into(),
-                license: "MIT".into(),
-                homepage: "https://cadence.app/plugins/local-library".into(),
-                entry: None,
-                sha256: None,
-                permissions: vec![
-                    "provider:search".into(),
-                    "provider:stream".into(),
-                    "local-folders".into(),
-                    "commands".into(),
-                ],
-                allowed_hosts: Vec::new(),
-                contributions: PluginContributions {
-                    providers: vec![PluginProviderContribution {
-                        id: "local".into(),
-                        label: "Local Files".into(),
-                        badge: "LOCAL".into(),
-                        kind: "local-folder".into(),
-                    }],
-                    commands: vec![PluginCommandContribution {
-                        id: "rescan".into(),
-                        title: "Rescan Local Music Folder".into(),
-                        hint: Some("Refresh tracks from your configured folder".into()),
-                    }],
-                    ..Default::default()
-                },
-                settings_schema: vec![
-                    PluginSettingField {
-                        key: "folderPath".into(),
-                        field_type: "folder".into(),
-                        label: "Music Folder Path".into(),
-                        description: Some("Full path to a local folder containing audio files (MP3, FLAC, WAV, OGG, M4A, Opus).".into()),
-                        default: json!(""),
-                        placeholder: Some(r"C:\Users\You\Music".into()),
-                        secret: false,
-                    },
-                    PluginSettingField {
-                        key: "recursive".into(),
-                        field_type: "boolean".into(),
-                        label: "Scan Subfolders".into(),
-                        description: Some("Include nested album and artist folders.".into()),
-                        default: json!(true),
-                        placeholder: None,
-                        secret: false,
-                    },
-                ],
-            },
-            entry_js: None,
-        },
-        BundledPluginDef {
-            manifest: PluginManifest {
-                schema_version: 1,
-                id: "cadence.audiophile-eq-pack".into(),
-                name: "Studio & Headphone EQ Pack".into(),
-                version: "1.0.0".into(),
-                author: "Cadence Official".into(),
-                description: "8 calibrated reference curves (Harman Over-Ear, Harman IEM, Studio Reference, Vinyl Warmth, Acoustic Intimate, Vocal Presence, Club Sub-Bass, Broadcast Clarity). Zero JavaScript.".into(),
-                min_app_version: "1.3.0".into(),
-                official: true,
-                category: "audio".into(),
-                license: "MIT".into(),
-                homepage: "https://cadence.app/plugins/audiophile-eq-pack".into(),
-                entry: None,
-                sha256: None,
-                permissions: vec!["eq-presets".into()],
-                allowed_hosts: Vec::new(),
-                contributions: PluginContributions {
-                    eq_presets: vec![
-                        PluginEqPresetContribution {
-                            name: "Harman Over-Ear".into(),
-                            bands: vec![3.5, 2.5, 1.0, -0.5, 0.0, 0.5, 1.5, 2.5, 1.5, 0.5],
-                            preamp_db: Some(-1.0),
-                        },
-                        PluginEqPresetContribution {
-                            name: "Harman IEM".into(),
-                            bands: vec![4.5, 3.0, 0.5, -1.0, 0.0, 1.0, 2.5, 3.0, 1.0, 0.0],
-                            preamp_db: Some(-1.5),
-                        },
-                        PluginEqPresetContribution {
-                            name: "Studio Reference".into(),
-                            bands: vec![0.5, 0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 0.5],
-                            preamp_db: Some(0.0),
-                        },
-                        PluginEqPresetContribution {
-                            name: "Vinyl Warmth".into(),
-                            bands: vec![2.5, 3.0, 2.0, 1.0, 0.0, -0.5, -1.0, -1.5, -2.5, -3.5],
-                            preamp_db: Some(-0.5),
-                        },
-                        PluginEqPresetContribution {
-                            name: "Acoustic Intimate".into(),
-                            bands: vec![1.0, 1.5, 1.0, 0.5, 1.0, 1.5, 2.0, 2.5, 2.0, 1.5],
-                            preamp_db: Some(-0.5),
-                        },
-                        PluginEqPresetContribution {
-                            name: "Vocal Presence".into(),
-                            bands: vec![-1.5, -1.0, -0.5, 0.5, 2.0, 3.5, 4.0, 2.5, 1.0, 0.5],
-                            preamp_db: Some(-1.0),
-                        },
-                        PluginEqPresetContribution {
-                            name: "Club Sub-Bass".into(),
-                            bands: vec![6.5, 5.5, 3.5, 1.0, -0.5, -0.5, 1.0, 2.0, 2.5, 2.0],
-                            preamp_db: Some(-2.0),
-                        },
-                        PluginEqPresetContribution {
-                            name: "Broadcast Clarity".into(),
-                            bands: vec![-3.0, -1.5, 0.0, 1.0, 2.5, 3.0, 2.5, 1.5, 0.5, -1.0],
-                            preamp_db: Some(0.0),
-                        },
-                    ],
-                    ..Default::default()
-                },
-                settings_schema: Vec::new(),
-            },
-            entry_js: None,
-        },
-        BundledPluginDef {
-            manifest: PluginManifest {
-                schema_version: 1,
-                id: "cadence.shader-atelier".into(),
-                name: "Shader & Theme Atelier".into(),
-                version: "1.0.0".into(),
-                author: "Cadence Official".into(),
-                description: "Adds two curated WebGL2 shaders (Prism Caustics & Velvet Ribbon) paired with Obsidian Gold and Kyoto Cedar theme worlds. Pure declarative pack.".into(),
-                min_app_version: "1.3.0".into(),
-                official: true,
-                category: "visuals".into(),
-                license: "MIT".into(),
-                homepage: "https://cadence.app/plugins/shader-atelier".into(),
-                entry: None,
-                sha256: None,
-                permissions: vec!["themes".into(), "shaders".into()],
-                allowed_hosts: Vec::new(),
-                contributions: PluginContributions {
-                    themes: vec![
-                        PluginThemeContribution {
-                            id: "plugin-obsidian-gold".into(),
-                            name: "Obsidian Gold".into(),
-                            polarity: "dark".into(),
-                            accent: "#e2b857".into(),
-                            base: "#0b0a09".into(),
-                            secondary: "#f4d793".into(),
-                            default_shader: "plugin-prism-caustics".into(),
-                        },
-                        PluginThemeContribution {
-                            id: "plugin-kyoto-cedar".into(),
-                            name: "Kyoto Cedar".into(),
-                            polarity: "dark".into(),
-                            accent: "#d97757".into(),
-                            base: "#100d0b".into(),
-                            secondary: "#8ab89c".into(),
-                            default_shader: "plugin-velvet-ribbon".into(),
-                        },
-                    ],
-                    shaders: vec![
-                        PluginShaderContribution {
-                            id: "plugin-prism-caustics".into(),
-                            name: "Prism Caustics".into(),
-                            description: "Iterative harmonic caustic ridges reacting softly to bass and beats".into(),
-                            category: "optical".into(),
-                            fill_scale: Some(0.75),
-                            fragment_source: PRISM_CAUSTICS_FRAG.into(),
-                        },
-                        PluginShaderContribution {
-                            id: "plugin-velvet-ribbon".into(),
-                            name: "Velvet Ribbon".into(),
-                            description: "Dual luminous satin ribbons flowing smoothly across the stage".into(),
-                            category: "organic".into(),
-                            fill_scale: Some(0.68),
-                            fragment_source: VELVET_RIBBON_FRAG.into(),
-                        },
-                    ],
-                    ..Default::default()
-                },
-                settings_schema: Vec::new(),
-            },
-            entry_js: None,
-        },
-        BundledPluginDef {
-            manifest: PluginManifest {
-                schema_version: 1,
-                id: "cadence.subsonic-navidrome".into(),
-                name: "Subsonic / Navidrome".into(),
-                version: "1.0.0".into(),
-                author: "Cadence Official".into(),
-                description: "Stream your self-hosted Navidrome, Subsonic, or OpenSubsonic music library directly through Cadence's 10-band Web Audio EQ.".into(),
-                min_app_version: "1.3.0".into(),
-                official: true,
-                category: "providers".into(),
-                license: "MIT".into(),
-                homepage: "https://cadence.app/plugins/subsonic-navidrome".into(),
-                entry: Some("index.js".into()),
-                sha256: None,
-                permissions: vec![
-                    "provider:search".into(),
-                    "provider:stream".into(),
-                    "network".into(),
-                    "network:local".into(),
-                ],
-                allowed_hosts: Vec::new(),
-                contributions: PluginContributions {
-                    providers: vec![PluginProviderContribution {
-                        id: "cadence.subsonic-navidrome".into(),
-                        label: "Navidrome".into(),
-                        badge: "SUBSONIC".into(),
-                        kind: "worker".into(),
-                    }],
-                    ..Default::default()
-                },
-                settings_schema: vec![
-                    PluginSettingField {
-                        key: "serverUrl".into(),
-                        field_type: "url".into(),
-                        label: "Server URL".into(),
-                        description: Some("Base URL of your Navidrome / Subsonic server (e.g. http://192.168.1.10:4533 or https://music.yourdomain.com).".into()),
-                        default: json!(""),
-                        placeholder: Some("http://127.0.0.1:4533".into()),
-                        secret: false,
-                    },
-                    PluginSettingField {
-                        key: "username".into(),
-                        field_type: "text".into(),
-                        label: "Username".into(),
-                        description: None,
-                        default: json!(""),
-                        placeholder: Some("listener".into()),
-                        secret: false,
-                    },
-                    PluginSettingField {
-                        key: "password".into(),
-                        field_type: "password".into(),
-                        label: "Password / Token".into(),
-                        description: Some("Stored locally inside your plugin settings.".into()),
-                        default: json!(""),
-                        placeholder: Some("••••••••".into()),
-                        secret: true,
-                    },
-                ],
-            },
-            entry_js: Some(SUBSONIC_PLUGIN_JS),
-        },
-    ]
-}
-
 pub struct PluginManager {
     plugins_dir: PathBuf,
     registry: RwLock<PluginRegistryFile>,
     local_track_index: RwLock<HashMap<String, (PathBuf, String)>>,
+    allow_loopback_catalog: AtomicBool,
 }
 
 impl PluginManager {
@@ -887,11 +566,25 @@ impl PluginManager {
             plugins_dir,
             registry: RwLock::new(reg),
             local_track_index: RwLock::new(HashMap::new()),
+            allow_loopback_catalog: AtomicBool::new(false),
         }
+    }
+
+    #[cfg(test)]
+    pub fn set_allow_loopback_catalog(&self, allow: bool) {
+        self.allow_loopback_catalog.store(allow, Ordering::SeqCst);
     }
 
     fn registry_path(&self) -> PathBuf {
         self.plugins_dir.join("registry.json")
+    }
+
+    fn catalog_cache_path(&self) -> PathBuf {
+        self.plugins_dir.join("catalog-cache.json")
+    }
+
+    fn storage_dir(&self) -> PathBuf {
+        self.plugins_dir.join(".storage")
     }
 
     fn save_registry(&self, reg: &PluginRegistryFile) -> Result<(), String> {
@@ -904,6 +597,22 @@ impl PluginManager {
         atomic_replace_file(&tmp, &self.registry_path())
     }
 
+    fn validate_catalog_endpoint(&self, raw: &str) -> Result<Url, String> {
+        if self.allow_loopback_catalog.load(Ordering::SeqCst) {
+            let parsed = Url::parse(raw.trim()).map_err(|_| "Invalid catalog URL.".to_string())?;
+            if parsed.scheme() != "http" && parsed.scheme() != "https" {
+                return Err("Catalog URL must use http:// or https://.".into());
+            }
+            return Ok(parsed);
+        }
+        let parsed = validate_public_http_url(raw)?;
+        if parsed.scheme() != "https" {
+            return Err("Remote plugin catalog URL must use https://.".into());
+        }
+        Ok(parsed)
+    }
+
+    /// Returns the user's custom catalog override URL (empty string when using built-in Cadence Marketplace DB).
     pub fn get_catalog_url(&self) -> String {
         self.registry
             .read()
@@ -911,13 +620,20 @@ impl PluginManager {
             .unwrap_or_default()
     }
 
+    /// Returns the effective marketplace catalog URL (custom override if configured, otherwise Cadence's live database).
+    pub fn effective_catalog_url(&self) -> String {
+        let custom = self.get_catalog_url();
+        if custom.trim().is_empty() {
+            default_marketplace_url().to_string()
+        } else {
+            custom
+        }
+    }
+
     pub fn set_catalog_url(&self, raw: &str) -> Result<String, String> {
         let trimmed = raw.trim().to_string();
         if !trimmed.is_empty() {
-            let parsed = validate_public_http_url(&trimmed)?;
-            if parsed.scheme() != "https" {
-                return Err("Remote plugin catalog URL must use https://.".into());
-            }
+            self.validate_catalog_endpoint(&trimmed)?;
         }
         let mut guard = self
             .registry
@@ -949,7 +665,6 @@ impl PluginManager {
             for h in &manifest.allowed_hosts {
                 hosts.insert(h.trim().to_ascii_lowercase());
             }
-            // Also permit host from explicitly configured serverUrl setting (e.g. Navidrome)
             if let Some(url_str) = meta.settings.get("serverUrl").and_then(|v| v.as_str()) {
                 if let Ok(parsed) = Url::parse(url_str.trim()) {
                     if let Some(host) = parsed.host_str() {
@@ -985,11 +700,10 @@ impl PluginManager {
                     let mut err = None;
                     if let Some(ref entry) = manifest.entry {
                         if !entry.trim().is_empty() {
-                            match validate_relative_subpath(entry)
-                                .and_then(|rel| {
-                                    fs::read_to_string(dir.join(rel))
-                                        .map_err(|e| format!("Failed reading entry script: {e}"))
-                                }) {
+                            match validate_relative_subpath(entry).and_then(|rel| {
+                                fs::read_to_string(dir.join(rel))
+                                    .map_err(|e| format!("Failed reading entry script: {e}"))
+                            }) {
                                 Ok(src) => entry_source = Some(src),
                                 Err(e) => err = Some(e),
                             }
@@ -1032,82 +746,174 @@ impl PluginManager {
         out
     }
 
-    pub async fn get_official_catalog(&self, client: &Client) -> Vec<OfficialCatalogEntry> {
-        let installed_map: HashMap<String, bool> = self
-            .registry
-            .read()
-            .map(|g| {
-                g.installed
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.enabled))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let mut entries: Vec<OfficialCatalogEntry> = bundled_official_plugins()
+    fn parse_catalog_value(&self, val: &Value) -> Vec<OfficialCatalogEntry> {
+        let installed_records = self.list_installed();
+        let installed_map: HashMap<String, (bool, String)> = installed_records
             .into_iter()
-            .map(|b| {
-                let installed = installed_map.contains_key(&b.manifest.id);
-                let enabled = installed_map.get(&b.manifest.id).copied().unwrap_or(false);
-                OfficialCatalogEntry {
-                    manifest: b.manifest,
-                    download_url: None,
-                    bundled: true,
-                    installed,
-                    enabled,
-                }
-            })
+            .map(|r| (r.manifest.id, (r.enabled, r.manifest.version)))
             .collect();
 
-        let remote_url = self.get_catalog_url();
-        if !remote_url.is_empty() && validate_public_http_url(&remote_url).is_ok() {
-            if let Ok(resp) = client
-                .get(&remote_url)
-                .timeout(Duration::from_secs(10))
-                .header("User-Agent", "Cadence/1.3")
-                .send()
-                .await
-            {
-                if resp.status().is_success() {
-                    if let Ok(val) = resp.json::<Value>().await {
-                        if let Some(arr) = val.get("plugins").and_then(|v| v.as_array()) {
-                            let existing_ids: HashSet<String> =
-                                entries.iter().map(|e| e.manifest.id.clone()).collect();
-                            for item in arr.iter().take(64) {
-                                let Ok(mut manifest) = serde_json::from_value::<PluginManifest>(
-                                    item.get("manifest").cloned().unwrap_or_else(|| item.clone()),
-                                ) else {
-                                    continue;
-                                };
-                                if existing_ids.contains(&manifest.id) || validate_manifest(&manifest).is_err() {
-                                    continue;
-                                }
-                                let download_url = item
-                                    .get("downloadUrl")
-                                    .and_then(|v| v.as_str())
-                                    .map(str::to_string);
-                                if let Some(ref du) = download_url {
-                                    if validate_public_http_url(du).is_err() {
-                                        continue;
-                                    }
-                                }
-                                manifest.official = true;
-                                let installed = installed_map.contains_key(&manifest.id);
-                                let enabled = installed_map.get(&manifest.id).copied().unwrap_or(false);
-                                entries.push(OfficialCatalogEntry {
-                                    manifest,
-                                    download_url,
-                                    bundled: false,
-                                    installed,
-                                    enabled,
-                                });
-                            }
-                        }
-                    }
-                }
+        let Some(arr) = val.get("plugins").and_then(|v| v.as_array()) else {
+            return Vec::new();
+        };
+
+        let mut seen_ids = HashSet::new();
+        let mut entries = Vec::with_capacity(arr.len().min(128));
+        for item in arr.iter().take(128) {
+            let Ok(mut manifest) = serde_json::from_value::<PluginManifest>(
+                item.get("manifest").cloned().unwrap_or_else(|| item.clone()),
+            ) else {
+                continue;
+            };
+            if !seen_ids.insert(manifest.id.clone()) || validate_manifest(&manifest).is_err() {
+                continue;
             }
+            let download_url = item
+                .get("downloadUrl")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            if let Some(ref du) = download_url {
+                if self.validate_catalog_endpoint(du).is_err() {
+                    continue;
+                }
+            } else {
+                continue;
+            }
+            if manifest.sha256.is_none() {
+                manifest.sha256 = item
+                    .get("sha256")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+            }
+            manifest.official = true;
+            let (installed, enabled, installed_version, update_available) =
+                match installed_map.get(&manifest.id) {
+                    Some((en, ver)) => (
+                        true,
+                        *en,
+                        Some(ver.clone()),
+                        ver.trim() != manifest.version.trim(),
+                    ),
+                    None => (false, false, None, false),
+                };
+            let downloads = item
+                .get("downloads")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let package_size = item
+                .get("packageSize")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let updated_at = item
+                .get("updatedAt")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let featured = item
+                .get("featured")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
+            entries.push(OfficialCatalogEntry {
+                manifest,
+                download_url,
+                bundled: false,
+                installed,
+                enabled,
+                installed_version,
+                update_available,
+                downloads,
+                package_size,
+                updated_at,
+                featured,
+            });
         }
         entries
+    }
+
+    fn save_catalog_cache(&self, raw_bytes: &[u8]) {
+        let _ = fs::create_dir_all(&self.plugins_dir);
+        let tmp = self.plugins_dir.join("catalog-cache.json.tmp");
+        if fs::write(&tmp, raw_bytes).is_ok() {
+            let _ = atomic_replace_file(&tmp, &self.catalog_cache_path());
+        }
+    }
+
+    fn load_catalog_cache(&self) -> Option<Value> {
+        let raw = fs::read_to_string(self.catalog_cache_path()).ok()?;
+        serde_json::from_str::<Value>(&raw).ok()
+    }
+
+    pub async fn get_official_catalog(&self, client: &Client) -> OfficialCatalogResponse {
+        let catalog_url = self.effective_catalog_url();
+        let parsed_url = match self.validate_catalog_endpoint(&catalog_url) {
+            Ok(u) => u,
+            Err(err) => {
+                if let Some(cached) = self.load_catalog_cache() {
+                    return OfficialCatalogResponse {
+                        entries: self.parse_catalog_value(&cached),
+                        source: "cache".into(),
+                        catalog_url,
+                        error: Some(err),
+                    };
+                }
+                return OfficialCatalogResponse {
+                    entries: Vec::new(),
+                    source: "offline".into(),
+                    catalog_url,
+                    error: Some(err),
+                };
+            }
+        };
+
+        let fetch_res = client
+            .get(parsed_url.as_str())
+            .timeout(Duration::from_secs(12))
+            .header("User-Agent", "Cadence/1.3")
+            .send()
+            .await;
+
+        let err_msg = match fetch_res {
+            Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+                Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+                    Ok(val) => {
+                        let entries = self.parse_catalog_value(&val);
+                        self.save_catalog_cache(&bytes);
+                        return OfficialCatalogResponse {
+                            entries,
+                            source: "live".into(),
+                            catalog_url,
+                            error: None,
+                        };
+                    }
+                    Err(e) => format!("Marketplace catalog returned invalid JSON: {e}"),
+                },
+                Err(e) => format!("Failed reading marketplace catalog body: {e}"),
+            },
+            Ok(resp) => format!(
+                "Official marketplace returned HTTP {}.",
+                resp.status().as_u16()
+            ),
+            Err(e) => format!("Could not reach official marketplace database: {e}"),
+        };
+
+        if let Some(cached) = self.load_catalog_cache() {
+            let entries = self.parse_catalog_value(&cached);
+            if !entries.is_empty() {
+                return OfficialCatalogResponse {
+                    entries,
+                    source: "cache".into(),
+                    catalog_url,
+                    error: Some(err_msg),
+                };
+            }
+        }
+
+        OfficialCatalogResponse {
+            entries: Vec::new(),
+            source: "offline".into(),
+            catalog_url,
+            error: Some(err_msg),
+        }
     }
 
     pub async fn install_official(
@@ -1117,53 +923,48 @@ impl PluginManager {
         approved_permissions: Vec<String>,
     ) -> Result<InstalledPluginRecord, String> {
         validate_plugin_id(plugin_id)?;
-        if let Some(bundled) = bundled_official_plugins()
-            .into_iter()
-            .find(|b| b.manifest.id == plugin_id)
-        {
-            let target_dir = self.plugins_dir.join(&bundled.manifest.id);
-            fs::create_dir_all(&target_dir)
-                .map_err(|e| format!("Failed creating plugin folder: {e}"))?;
-            let manifest_json = serde_json::to_vec_pretty(&bundled.manifest)
-                .map_err(|e| format!("Failed serializing manifest: {e}"))?;
-            fs::write(target_dir.join("cadence-plugin.json"), &manifest_json)
-                .map_err(|e| format!("Failed writing plugin manifest: {e}"))?;
-            if let (Some(entry_name), Some(entry_code)) =
-                (&bundled.manifest.entry, bundled.entry_js)
-            {
-                let rel = validate_relative_subpath(entry_name)?;
-                fs::write(target_dir.join(rel), entry_code.as_bytes())
-                    .map_err(|e| format!("Failed writing plugin script: {e}"))?;
-            }
-            return self.register_installed_dir(
-                bundled.manifest,
-                "official".into(),
-                target_dir,
-                approved_permissions,
-            );
-        }
-
-        // Check remote official catalog if configured
         let catalog = self.get_official_catalog(client).await;
         let entry = catalog
+            .entries
             .into_iter()
             .find(|e| e.manifest.id == plugin_id)
-            .ok_or_else(|| format!("Official plugin '{plugin_id}' not found in catalog."))?;
+            .ok_or_else(|| {
+                if let Some(err) = catalog.error {
+                    format!("Official plugin '{plugin_id}' unavailable ({err}).")
+                } else {
+                    format!("Official plugin '{plugin_id}' not found in official marketplace.")
+                }
+            })?;
+
         let dl_url = entry
             .download_url
-            .ok_or_else(|| "Catalog entry missing downloadUrl.".to_string())?;
-        let parsed = validate_public_http_url(&dl_url)?;
-        if parsed.scheme() != "https" {
-            return Err("Official plugin downloads must use https://.".into());
-        }
+            .ok_or_else(|| "Marketplace entry missing downloadUrl.".to_string())?;
+        let parsed = self.validate_catalog_endpoint(&dl_url)?;
+
+        let expected_sha = entry
+            .manifest
+            .sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| s.len() == 64)
+            .ok_or_else(|| {
+                format!(
+                    "Marketplace entry '{plugin_id}' is missing a valid SHA-256 checksum."
+                )
+            })?;
+
         let resp = client
             .get(parsed.as_str())
-            .timeout(Duration::from_secs(20))
+            .timeout(Duration::from_secs(25))
+            .header("User-Agent", "Cadence/1.3")
             .send()
             .await
-            .map_err(|e| format!("Failed downloading plugin package: {e}"))?;
+            .map_err(|e| format!("Failed downloading official plugin package: {e}"))?;
         if !resp.status().is_success() {
-            return Err(format!("Plugin download returned HTTP {}", resp.status().as_u16()));
+            return Err(format!(
+                "Plugin download returned HTTP {}",
+                resp.status().as_u16()
+            ));
         }
         let bytes = resp
             .bytes()
@@ -1172,11 +973,9 @@ impl PluginManager {
         if bytes.len() > MAX_ZIP_TOTAL_BYTES {
             return Err("Downloaded plugin package exceeds 25 MiB limit.".into());
         }
-        if let Some(ref expected_sha) = entry.manifest.sha256 {
-            let actual = sha256_hex(&bytes);
-            if !actual.eq_ignore_ascii_case(expected_sha.trim()) {
-                return Err("SHA-256 integrity mismatch for downloaded plugin package.".into());
-            }
+        let actual = sha256_hex(&bytes);
+        if !actual.eq_ignore_ascii_case(expected_sha) {
+            return Err("SHA-256 integrity mismatch for downloaded official plugin package.".into());
         }
         self.install_package_bytes(&bytes, "official", approved_permissions)
     }
@@ -1190,15 +989,23 @@ impl PluginManager {
         if bytes.is_empty() || bytes.len() > MAX_ZIP_TOTAL_BYTES {
             return Err("Plugin package must be between 1 byte and 25 MiB.".into());
         }
-        // Single-file JSON declarative manifest (.json)
-        let trimmed_start = bytes.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(0);
+        let trimmed_start = bytes
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .unwrap_or(0);
         if bytes.get(trimmed_start) == Some(&b'{') {
             let manifest: PluginManifest = serde_json::from_slice(bytes)
                 .map_err(|e| format!("Invalid plugin JSON manifest: {e}"))?;
             validate_manifest(&manifest)?;
-            if manifest.entry.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+            if manifest
+                .entry
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+                || !manifest.contributions.apps.is_empty()
+            {
                 return Err(
-                    "Scripted plugins with an 'entry' file must be installed as a .cadence-plugin (.zip) package or folder."
+                    "Scripted or interactive app plugins must be installed as a .cadence-plugin (.zip) package or folder."
                         .into(),
                 );
             }
@@ -1215,11 +1022,9 @@ impl PluginManager {
             );
         }
 
-        // ZIP (.cadence-plugin) package — extract into staging temp folder, validate, then swap into place
         let stage_dir = self.plugins_dir.join(format!(".stage-{}", epoch_now()));
         let _ = fs::remove_dir_all(&stage_dir);
-        let extract_res = extract_zip_package(bytes, &stage_dir);
-        if let Err(e) = extract_res {
+        if let Err(e) = extract_zip_package(bytes, &stage_dir) {
             let _ = fs::remove_dir_all(&stage_dir);
             return Err(e);
         }
@@ -1230,6 +1035,22 @@ impl PluginManager {
                 return Err(e);
             }
         };
+        for app in &manifest.contributions.apps {
+            let rel = match validate_relative_subpath(&app.entry_html) {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&stage_dir);
+                    return Err(e);
+                }
+            };
+            if !stage_dir.join(&rel).is_file() {
+                let _ = fs::remove_dir_all(&stage_dir);
+                return Err(format!(
+                    "Plugin app '{}' entryHtml '{}' missing in archive.",
+                    app.id, app.entry_html
+                ));
+            }
+        }
         let target_dir = self.plugins_dir.join(&manifest.id);
         let _ = fs::remove_dir_all(&target_dir);
         if let Err(e) = fs::rename(&stage_dir, &target_dir) {
@@ -1251,6 +1072,15 @@ impl PluginManager {
         let canonical = fs::canonicalize(&dir)
             .map_err(|e| format!("Could not resolve plugin folder: {e}"))?;
         let manifest = self.read_manifest_at(&canonical)?;
+        for app in &manifest.contributions.apps {
+            let rel = validate_relative_subpath(&app.entry_html)?;
+            if !canonical.join(&rel).is_file() {
+                return Err(format!(
+                    "Plugin app '{}' entryHtml '{}' missing in folder.",
+                    app.id, app.entry_html
+                ));
+            }
+        }
         self.register_installed_dir(
             manifest,
             "local-folder".into(),
@@ -1327,7 +1157,6 @@ impl PluginManager {
             meta
         };
         if let Some(meta) = removed_meta {
-            // Only remove files inside Cadence's managed plugins_dir (never delete a user's Developer Mode folder!)
             if meta.source != "local-folder" {
                 let managed = self.plugins_dir.join(plugin_id);
                 if managed.starts_with(&self.plugins_dir) && managed.exists() {
@@ -1373,6 +1202,108 @@ impl PluginManager {
         self.save_registry(&guard)
     }
 
+    /// Isolated per-plugin JSON storage read (requires enabled plugin with approved "storage" permission).
+    pub fn get_plugin_storage(&self, plugin_id: &str) -> Result<Value, String> {
+        validate_plugin_id(plugin_id)?;
+        {
+            let guard = self
+                .registry
+                .read()
+                .map_err(|_| "Plugin lock poisoned".to_string())?;
+            let meta = guard
+                .installed
+                .get(plugin_id)
+                .ok_or_else(|| format!("Plugin '{plugin_id}' is not installed."))?;
+            if !meta.enabled {
+                return Err(format!("Plugin '{plugin_id}' is disabled."));
+            }
+            if !meta.approved_permissions.iter().any(|p| p == "storage") {
+                return Err(format!("Plugin '{plugin_id}' lacks 'storage' permission."));
+            }
+        }
+        let path = self.storage_dir().join(format!("{plugin_id}.json"));
+        match fs::read_to_string(&path) {
+            Ok(raw) => serde_json::from_str::<Value>(&raw).or_else(|_| Ok(json!({}))),
+            Err(_) => Ok(json!({})),
+        }
+    }
+
+    /// Isolated per-plugin JSON storage write (512 KiB atomic cap).
+    pub fn set_plugin_storage(&self, plugin_id: &str, data: Value) -> Result<(), String> {
+        validate_plugin_id(plugin_id)?;
+        {
+            let guard = self
+                .registry
+                .read()
+                .map_err(|_| "Plugin lock poisoned".to_string())?;
+            let meta = guard
+                .installed
+                .get(plugin_id)
+                .ok_or_else(|| format!("Plugin '{plugin_id}' is not installed."))?;
+            if !meta.enabled {
+                return Err(format!("Plugin '{plugin_id}' is disabled."));
+            }
+            if !meta.approved_permissions.iter().any(|p| p == "storage") {
+                return Err(format!("Plugin '{plugin_id}' lacks 'storage' permission."));
+            }
+        }
+        let bytes = serde_json::to_vec(&data)
+            .map_err(|e| format!("Failed serializing plugin storage: {e}"))?;
+        if bytes.len() > MAX_PLUGIN_STORAGE_BYTES {
+            return Err("Plugin storage exceeds 512 KiB limit.".into());
+        }
+        let dir = self.storage_dir();
+        fs::create_dir_all(&dir).map_err(|e| format!("Failed creating plugin storage dir: {e}"))?;
+        let tmp = dir.join(format!("{plugin_id}.json.tmp"));
+        let target = dir.join(format!("{plugin_id}.json"));
+        fs::write(&tmp, &bytes).map_err(|e| format!("Failed writing plugin storage: {e}"))?;
+        atomic_replace_file(&tmp, &target)
+    }
+
+    /// Resolves a static asset file inside an installed & enabled `ui:app` plugin directory.
+    /// Returns `(canonical_path, allow_embed_video)`.
+    pub fn resolve_plugin_app_file(
+        &self,
+        plugin_id: &str,
+        rel_path: &str,
+    ) -> Result<(PathBuf, bool), String> {
+        validate_plugin_id(plugin_id)?;
+        let rel = validate_relative_subpath(rel_path)?;
+        let (install_dir, allow_embed_video) = {
+            let guard = self
+                .registry
+                .read()
+                .map_err(|_| "Plugin lock poisoned".to_string())?;
+            let meta = guard
+                .installed
+                .get(plugin_id)
+                .ok_or_else(|| format!("Plugin '{plugin_id}' is not installed."))?;
+            if !meta.enabled {
+                return Err(format!("Plugin '{plugin_id}' is disabled."));
+            }
+            if !meta.approved_permissions.iter().any(|p| p == "ui:app") {
+                return Err(format!("Plugin '{plugin_id}' lacks 'ui:app' permission."));
+            }
+            let dir = PathBuf::from(&meta.install_path);
+            let manifest = self.read_manifest_at(&dir)?;
+            let embed_ok = manifest.permissions.iter().any(|p| p == "ui:embed-video")
+                && meta
+                    .approved_permissions
+                    .iter()
+                    .any(|p| p == "ui:embed-video");
+            (dir, embed_ok)
+        };
+        let canon_root = fs::canonicalize(&install_dir)
+            .map_err(|_| "Plugin install directory unavailable.".to_string())?;
+        let candidate = canon_root.join(&rel);
+        let canon_file = fs::canonicalize(&candidate)
+            .map_err(|_| "Requested plugin asset not found.".to_string())?;
+        if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
+            return Err("Plugin asset path traversal rejected.".into());
+        }
+        Ok((canon_file, allow_embed_video))
+    }
+
     /// Exports non-secret official plugin state for optional encrypted cross-device sync.
     pub fn export_sync_entries(&self) -> Vec<PluginStateEntry> {
         let installed = self.list_installed();
@@ -1402,7 +1333,7 @@ impl PluginManager {
             .collect()
     }
 
-    /// SSRF-protected, per-plugin host-allowlisted HTTP proxy for sandboxed JS plugins.
+    /// SSRF-protected, per-plugin host-allowlisted HTTP proxy for sandboxed JS/app plugins.
     pub async fn http_fetch(
         &self,
         client: &Client,
@@ -1433,7 +1364,8 @@ impl PluginManager {
             return Err(format!("Plugin '{plugin_id}' lacks 'network' permission."));
         }
 
-        let parsed = Url::parse(req.url.trim()).map_err(|_| "Invalid plugin request URL.".to_string())?;
+        let parsed =
+            Url::parse(req.url.trim()).map_err(|_| "Invalid plugin request URL.".to_string())?;
         if parsed.scheme() != "http" && parsed.scheme() != "https" {
             return Err("Plugin HTTP requests must use http:// or https://.".into());
         }
@@ -1451,7 +1383,6 @@ impl PluginManager {
             ));
         }
 
-        // Enforce host allowlist: manifest.allowed_hosts OR user-configured serverUrl host
         let mut allowed_hosts: Vec<String> = manifest.allowed_hosts.clone();
         if let Some(cfg_url) = meta.settings.get("serverUrl").and_then(|v| v.as_str()) {
             if let Ok(u) = Url::parse(cfg_url.trim()) {
@@ -1460,13 +1391,22 @@ impl PluginManager {
                 }
             }
         }
-        if !allowed_hosts.iter().any(|pat| host_matches_pattern(&host, pat)) {
+        if !allowed_hosts
+            .iter()
+            .any(|pat| host_matches_pattern(&host, pat))
+        {
             return Err(format!(
                 "Host '{host}' is not in plugin '{plugin_id}' allowedHosts."
             ));
         }
 
-        let method = match req.method.as_deref().unwrap_or("GET").to_ascii_uppercase().as_str() {
+        let method = match req
+            .method
+            .as_deref()
+            .unwrap_or("GET")
+            .to_ascii_uppercase()
+            .as_str()
+        {
             "GET" => reqwest::Method::GET,
             "POST" => reqwest::Method::POST,
             "HEAD" => reqwest::Method::HEAD,
@@ -1475,7 +1415,10 @@ impl PluginManager {
         let mut builder = client
             .request(method, parsed.as_str())
             .timeout(Duration::from_secs(15))
-            .header("User-Agent", format!("Cadence-Plugin/{}", manifest.version));
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+            );
         if let Some(headers) = req.headers {
             for (k, v) in headers {
                 let kl = k.to_ascii_lowercase();
@@ -1618,7 +1561,11 @@ impl PluginManager {
         if let Ok(mut idx) = self.local_track_index.write() {
             *idx = new_index;
         }
-        tracks.sort_by(|a, b| a.title.to_ascii_lowercase().cmp(&b.title.to_ascii_lowercase()));
+        tracks.sort_by(|a, b| {
+            a.title
+                .to_ascii_lowercase()
+                .cmp(&b.title.to_ascii_lowercase())
+        });
         Ok(tracks)
     }
 
@@ -1631,7 +1578,6 @@ impl PluginManager {
         let (path, mime) = match lookup {
             Some(pair) => pair,
             None => {
-                // Lazy re-index once if app restarted with a favorited local track
                 let _ = self.scan_local_library(None)?;
                 self.local_track_index
                     .read()
@@ -1693,7 +1639,6 @@ fn collect_audio_files(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>, max_
 }
 
 fn parse_local_filename(stem: &str, parent: Option<&Path>) -> (String, String) {
-    // Strip leading track numbers like "01 - " or "02. "
     let cleaned = stem
         .trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ' ')
         .trim_start_matches('-')

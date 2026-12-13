@@ -29,6 +29,7 @@ import {
   Track,
 } from "../api/bridge";
 import { ArtworkImg } from "../components/ArtworkImg";
+import { CadenceSwitch } from "../components/CadenceControls";
 import { TrackList } from "../components/TrackList";
 import { providerLabel } from "../utils/format";
 
@@ -50,12 +51,12 @@ interface AccountsViewProps {
 }
 
 const ALL_CASCADE_PROVIDERS = [
-  { id: "youtube", label: "YouTube Music", hint: "Direct AAC streams + Auto-Radio" },
-  { id: "soundcloud", label: "SoundCloud", hint: "Full HLS streaming + linked Likes & Sets" },
+  { id: "youtube", label: "YouTube Music", hint: "Direct AAC streams and Auto-Radio" },
+  { id: "soundcloud", label: "SoundCloud", hint: "HLS streaming with linked likes and sets" },
   { id: "jiosaavn", label: "JioSaavn", hint: "320 / 160 / 96 kbps AAC catalog" },
   { id: "audius", label: "Audius", hint: "320 kbps MP3 decentralized catalog" },
   { id: "jamendo", label: "Jamendo", hint: "Creative Commons MP3 (requires free Client ID)" },
-  { id: "archive", label: "Archive.org", hint: "Open-access live concerts & recordings" },
+  { id: "archive", label: "Archive.org", hint: "Open-access live concerts and recordings" },
 ];
 
 export const AccountsView = memo(function AccountsView({
@@ -79,23 +80,19 @@ export const AccountsView = memo(function AccountsView({
     "soundcloud",
   );
 
-  // SoundCloud live library
   const [scLib, setScLib] = useState<SoundCloudLibrary | null>(null);
   const [scLoading, setScLoading] = useState(false);
   const [scError, setScError] = useState<string | null>(null);
   const [scSubTab, setScSubTab] = useState<"likes" | "tracks" | "sets">("likes");
 
-  // Audius live library
   const [auLib, setAuLib] = useState<AudiusLibrary | null>(null);
   const [auLoading, setAuLoading] = useState(false);
   const [auError, setAuError] = useState<string | null>(null);
 
-  // Spotify quick link & user playlists
   const [spotifyUrl, setSpotifyUrl] = useState("");
   const [spotifyBusy, setSpotifyBusy] = useState(false);
   const [spotifyPlaylists, setSpotifyPlaylists] = useState<ImportedPlaylist[]>([]);
 
-  // Provider Health Diagnostics
   const [health, setHealth] = useState<ProviderHealth[]>([]);
   const [healthLoading, setHealthLoading] = useState(false);
 
@@ -192,7 +189,7 @@ export const AccountsView = memo(function AccountsView({
 
   const handleLoadMySpotify = async () => {
     if (!draft.spotifyToken.trim()) {
-      onToast("Paste a Spotify access token first, or paste any public Spotify playlist URL above.");
+      onToast("Paste a Spotify access token first, or import any public Spotify URL above.");
       return;
     }
     setSpotifyBusy(true);
@@ -241,61 +238,53 @@ export const AccountsView = memo(function AccountsView({
   };
 
   return (
-    <div>
+    <div className="view-stack">
       <div className="view-header">
-        <div>
-          <h1 className="view-title">Sources & Linked Accounts</h1>
+        <div className="view-header__copy">
+          <h1 className="view-title">Sources &amp; Links</h1>
           <p className="view-subtitle">
-            Link SoundCloud, Spotify, YouTube Music, Audius, Jamendo & ListenBrainz and control playback source fallback priority
+            Connected music libraries and stream fallback order
           </p>
         </div>
 
-        <button
-          type="button"
-          className="pill-btn pill-btn--accent"
-          onClick={() => void runHealthCheck()}
-          disabled={healthLoading}
-        >
-          <Activity size={15} />
-          <span>{healthLoading ? "Checking Sources..." : "Test All Sources"}</span>
-        </button>
+        <div className="view-header__actions">
+          <button
+            type="button"
+            className="pill-btn pill-btn--accent pill-btn--sm"
+            onClick={() => void runHealthCheck()}
+            disabled={healthLoading}
+          >
+            <Activity size={14} className={healthLoading ? "spin-icon" : ""} />
+            <span>{healthLoading ? "Checking…" : "Test Sources"}</span>
+          </button>
+        </div>
       </div>
 
       {/* Live Health Grid */}
       {health.length > 0 && (
-        <div
-          className="swatch-grid"
-          style={{ marginBottom: 20, gridTemplateColumns: "repeat(auto-fill, minmax(220px, 1fr))" }}
-        >
+        <div className="health-grid">
           {health.map((item) => (
-            <div key={item.id} className="glass-raised" style={{ padding: "12px 14px" }}>
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                <span style={{ fontWeight: 700, fontSize: 13.5 }}>{item.name}</span>
-                <span
-                  style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: 4,
-                    fontSize: 11.5,
-                    fontWeight: 700,
-                    color: item.ok ? "var(--accent)" : "var(--danger)",
-                  }}
-                >
-                  {item.ok ? <CheckCircle2 size={14} /> : <XCircle size={14} />}
-                  <span className="mono-num">{item.latencyMs}ms</span>
+            <div key={item.id} className="glass-raised health-card">
+              <div className="health-card__head">
+                <span className="health-card__name">{item.name}</span>
+                <span className={`health-badge mono-num ${item.ok ? "health-badge--ok" : "health-badge--err"}`}>
+                  {item.ok ? <CheckCircle2 size={13} /> : <XCircle size={13} />}
+                  <span>{item.latencyMs}ms</span>
                 </span>
               </div>
-              <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 4 }}>{item.detail}</div>
+              <div className="health-card__detail">{item.detail}</div>
             </div>
           ))}
         </div>
       )}
 
       {/* Service Tabs */}
-      <div style={{ marginBottom: 18 }}>
-        <div className="pill-tabs" role="tablist">
+      <div className="toolbar-row">
+        <div className="pill-tabs" role="tablist" aria-label="Music sources">
           <button
             type="button"
+            role="tab"
+            aria-selected={activeTab === "soundcloud"}
             className={`pill-tab ${activeTab === "soundcloud" ? "pill-tab--active" : ""}`}
             onClick={() => setActiveTab("soundcloud")}
           >
@@ -303,6 +292,8 @@ export const AccountsView = memo(function AccountsView({
           </button>
           <button
             type="button"
+            role="tab"
+            aria-selected={activeTab === "spotify"}
             className={`pill-tab ${activeTab === "spotify" ? "pill-tab--active" : ""}`}
             onClick={() => setActiveTab("spotify")}
           >
@@ -310,6 +301,8 @@ export const AccountsView = memo(function AccountsView({
           </button>
           <button
             type="button"
+            role="tab"
+            aria-selected={activeTab === "youtube"}
             className={`pill-tab ${activeTab === "youtube" ? "pill-tab--active" : ""}`}
             onClick={() => setActiveTab("youtube")}
           >
@@ -317,55 +310,53 @@ export const AccountsView = memo(function AccountsView({
           </button>
           <button
             type="button"
+            role="tab"
+            aria-selected={activeTab === "more"}
             className={`pill-tab ${activeTab === "more" ? "pill-tab--active" : ""}`}
             onClick={() => setActiveTab("more")}
           >
-            Audius · Jamendo · Priority
+            Priority &amp; More
           </button>
         </div>
       </div>
 
       {/* SOUNDCLOUD PANEL */}
       {activeTab === "soundcloud" && (
-        <div>
-          <form
-            onSubmit={(e) => void handleLinkSoundCloud(e)}
-            className="glass-raised"
-            style={{ padding: 18, marginBottom: 18, display: "flex", flexDirection: "column", gap: 12 }}
-          >
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+        <div className="view-stack">
+          <form onSubmit={(e) => void handleLinkSoundCloud(e)} className="glass-raised panel-card panel-card--stack">
+            <div className="panel-card__head">
               <div>
-                <div style={{ fontWeight: 700, fontSize: 15 }}>Link SoundCloud Account</div>
-                <div style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>
-                  Connect your SoundCloud username or profile URL to stream your Likes, Playlists & Uploads via full HLS playback
+                <div className="panel-card__title">SoundCloud Library</div>
+                <div className="panel-card__hint">
+                  Connect your handle to browse likes, uploads, and playlists via HLS playback
                 </div>
               </div>
               <button
                 type="button"
-                className="pill-btn pill-btn--ghost"
+                className="pill-btn pill-btn--ghost pill-btn--sm"
                 onClick={() => handleOpenAuth("soundcloud")}
               >
-                <ExternalLink size={14} />
-                <span>Sign in to SoundCloud</span>
+                <ExternalLink size={13} />
+                <span>Sign In</span>
               </button>
             </div>
 
             <div className="pill-input-row">
               <input
                 type="text"
-                className="pill-input"
-                style={{ flex: 1 }}
+                className="cadence-input cadence-input--grow"
                 value={draft.soundcloudHandle}
                 onChange={(e) => setDraft({ ...draft, soundcloudHandle: e.target.value })}
                 placeholder="SoundCloud username or https://soundcloud.com/..."
+                aria-label="SoundCloud handle"
               />
               <button
                 type="submit"
                 className="pill-btn pill-btn--accent"
                 disabled={scLoading || !draft.soundcloudHandle.trim()}
               >
-                <Link2 size={15} />
-                <span>{scLoading ? "Loading..." : "Link & Sync"}</span>
+                <Link2 size={14} />
+                <span>{scLoading ? "Loading…" : "Link & Sync"}</span>
               </button>
               <button
                 type="button"
@@ -385,26 +376,26 @@ export const AccountsView = memo(function AccountsView({
                     .finally(() => setScLoading(false));
                 }}
               >
-                Try Monstercat
+                Preview Monstercat
               </button>
             </div>
 
             <div className="pill-input-row">
               <input
                 type="password"
-                className="pill-input"
-                style={{ flex: 1 }}
+                className="cadence-input cadence-input--grow"
                 value={draft.soundcloudToken}
                 onChange={(e) => setDraft({ ...draft, soundcloudToken: e.target.value })}
-                placeholder="Optional OAuth token (for private playlists / Go+ streams)"
+                placeholder="Optional OAuth token (private playlists & Go+)"
+                aria-label="SoundCloud OAuth token"
               />
               <input
                 type="text"
-                className="pill-input"
-                style={{ flex: 1 }}
+                className="cadence-input cadence-input--grow"
                 value={draft.soundcloudClientId}
                 onChange={(e) => setDraft({ ...draft, soundcloudClientId: e.target.value })}
-                placeholder="Optional custom SoundCloud client_id (auto-scraped by default)"
+                placeholder="Optional custom client_id (auto-detected by default)"
+                aria-label="SoundCloud client ID"
               />
               <button
                 type="button"
@@ -418,46 +409,37 @@ export const AccountsView = memo(function AccountsView({
           </form>
 
           {scError && (
-            <div className="empty-capsule" style={{ marginTop: 0 }}>
-              <div style={{ fontWeight: 700, marginBottom: 4 }}>SoundCloud Sync Error</div>
-              <div style={{ fontSize: 13, color: "var(--ink-muted)" }}>{scError}</div>
+            <div className="empty-capsule empty-capsule--flush">
+              <div className="empty-capsule__title">SoundCloud sync error</div>
+              <div className="empty-capsule__hint">{scError}</div>
             </div>
           )}
 
           {scLib && (
-            <div>
-              <div
-                className="glass-raised"
-                style={{
-                  padding: 16,
-                  marginBottom: 16,
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  flexWrap: "wrap",
-                  gap: 14,
-                }}
-              >
-                <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-                  <div className="avatar-squircle" style={{ width: 52, height: 52, borderRadius: 16 }}>
+            <div className="view-stack">
+              <div className="glass-raised profile-hero">
+                <div className="profile-hero__identity">
+                  <div className="avatar-squircle avatar-squircle--md">
                     <ArtworkImg
                       rawUrl={scLib.avatarUrl}
                       size="thumb"
                       alt={scLib.username}
-                      fallback={<User size={24} />}
+                      fallback={<User size={22} />}
                     />
                   </div>
-                  <div>
-                    <div style={{ fontWeight: 800, fontSize: 18 }}>{scLib.username}</div>
-                    <div style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>
+                  <div className="profile-hero__copy">
+                    <div className="profile-hero__name">{scLib.username}</div>
+                    <div className="profile-hero__sub">
                       {scLib.followers.toLocaleString()} followers · {scLib.likes.length} likes · {scLib.playlists.length} sets
                     </div>
                   </div>
                 </div>
 
-                <div className="pill-tabs">
+                <div className="pill-tabs" role="tablist" aria-label="SoundCloud library sections">
                   <button
                     type="button"
+                    role="tab"
+                    aria-selected={scSubTab === "likes"}
                     className={`pill-tab ${scSubTab === "likes" ? "pill-tab--active" : ""}`}
                     onClick={() => setScSubTab("likes")}
                   >
@@ -465,6 +447,8 @@ export const AccountsView = memo(function AccountsView({
                   </button>
                   <button
                     type="button"
+                    role="tab"
+                    aria-selected={scSubTab === "tracks"}
                     className={`pill-tab ${scSubTab === "tracks" ? "pill-tab--active" : ""}`}
                     onClick={() => setScSubTab("tracks")}
                   >
@@ -472,6 +456,8 @@ export const AccountsView = memo(function AccountsView({
                   </button>
                   <button
                     type="button"
+                    role="tab"
+                    aria-selected={scSubTab === "sets"}
                     className={`pill-tab ${scSubTab === "sets" ? "pill-tab--active" : ""}`}
                     onClick={() => setScSubTab("sets")}
                   >
@@ -513,10 +499,8 @@ export const AccountsView = memo(function AccountsView({
               {scSubTab === "sets" &&
                 (scLib.playlists.length === 0 ? (
                   <div className="empty-capsule">
-                    <div style={{ fontWeight: 700, fontSize: 16, marginBottom: 6 }}>
-                      No public SoundCloud playlists found
-                    </div>
-                    <div style={{ color: "var(--ink-muted)", fontSize: 13 }}>
+                    <div className="empty-capsule__title">No public SoundCloud playlists found</div>
+                    <div className="empty-capsule__hint">
                       Add a SoundCloud OAuth token above to access private sets.
                     </div>
                   </div>
@@ -529,17 +513,19 @@ export const AccountsView = memo(function AccountsView({
                           onClick={() => pl.tracks.length && onPlayTrack(pl.tracks[0], 0, pl.tracks)}
                         >
                           <ArtworkImg rawUrl={pl.artworkUrl} size="card" alt={pl.name} fallback={<Radio size={32} />} />
+                          <span className="media-card__play" aria-hidden="true">
+                            <Play size={16} fill="currentColor" />
+                          </span>
                         </div>
                         <div className="media-card__title">{pl.name}</div>
-                        <div className="media-card__sub" style={{ marginBottom: 10 }}>
+                        <div className="media-card__sub">
                           {pl.tracks.length} tracks · SoundCloud
                         </div>
-                        <div style={{ display: "flex", gap: 6 }}>
+                        <div className="media-card__actions">
                           <button
                             type="button"
-                            className="pill-btn pill-btn--accent"
+                            className="pill-btn pill-btn--accent pill-btn--sm media-card__primary-btn"
                             disabled={pl.tracks.length === 0}
-                            style={{ flex: 1, minHeight: 30, padding: "5px 10px", fontSize: 12 }}
                             onClick={() => pl.tracks.length && onPlayTrack(pl.tracks[0], 0, pl.tracks)}
                           >
                             <Play size={12} fill="currentColor" />
@@ -547,10 +533,10 @@ export const AccountsView = memo(function AccountsView({
                           </button>
                           <button
                             type="button"
-                            className="pill-btn"
-                            style={{ minHeight: 30, padding: "5px 10px", fontSize: 12 }}
+                            className="pill-btn pill-btn--sm"
                             onClick={() => onImportPlaylistObject(pl)}
                             title="Save to Cadence Playlists"
+                            aria-label={`Save ${pl.name} to Playlists`}
                           >
                             <Download size={12} />
                           </button>
@@ -566,25 +552,21 @@ export const AccountsView = memo(function AccountsView({
 
       {/* SPOTIFY PANEL */}
       {activeTab === "spotify" && (
-        <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-          <form
-            onSubmit={(e) => void handleImportSpotify(e)}
-            className="glass-raised"
-            style={{ padding: 18, display: "flex", flexDirection: "column", gap: 12 }}
-          >
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+        <div className="view-stack">
+          <form onSubmit={(e) => void handleImportSpotify(e)} className="glass-raised panel-card panel-card--stack">
+            <div className="panel-card__head">
               <div>
-                <div style={{ fontWeight: 700, fontSize: 15 }}>Import Spotify Playlist, Album, or Track (No Login Needed)</div>
-                <div style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>
-                  Paste any public Spotify URL — Cadence extracts every track and streams full audio automatically via YouTube Music, SoundCloud, JioSaavn & Audius
+                <div className="panel-card__title">Import from Spotify</div>
+                <div className="panel-card__hint">
+                  Paste any public playlist, album, or track URL — no Spotify login required
                 </div>
               </div>
               <button
                 type="button"
-                className="pill-btn pill-btn--ghost"
+                className="pill-btn pill-btn--ghost pill-btn--sm"
                 onClick={() => handleOpenAuth("spotify")}
               >
-                <ExternalLink size={14} />
+                <ExternalLink size={13} />
                 <span>Open Spotify</span>
               </button>
             </div>
@@ -592,36 +574,34 @@ export const AccountsView = memo(function AccountsView({
             <div className="pill-input-row">
               <input
                 type="text"
-                className="pill-input"
-                style={{ flex: 1 }}
+                className="cadence-input cadence-input--grow"
                 value={spotifyUrl}
                 onChange={(e) => setSpotifyUrl(e.target.value)}
-                placeholder="https://open.spotify.com/playlist/... or /album/... or spotify:playlist:..."
+                placeholder="https://open.spotify.com/playlist/... or /album/..."
+                aria-label="Spotify playlist or album URL"
               />
               <button
                 type="submit"
                 className="pill-btn pill-btn--accent"
                 disabled={spotifyBusy || !spotifyUrl.trim()}
               >
-                <Download size={15} />
-                <span>{spotifyBusy ? "Importing..." : "Import to Playlists"}</span>
+                <Download size={14} />
+                <span>{spotifyBusy ? "Importing…" : "Import"}</span>
               </button>
             </div>
 
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+            <div className="preset-pills-row">
               <button
                 type="button"
-                className="pill-btn"
-                style={{ minHeight: 30, padding: "5px 12px", fontSize: 12 }}
+                className="pill-btn pill-btn--sm"
                 disabled={spotifyBusy}
                 onClick={() => void handleQuickImportSpotify("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M")}
               >
-                Import Today's Top Hits
+                Import Today&apos;s Top Hits
               </button>
               <button
                 type="button"
-                className="pill-btn"
-                style={{ minHeight: 30, padding: "5px 12px", fontSize: 12 }}
+                className="pill-btn pill-btn--sm"
                 disabled={spotifyBusy}
                 onClick={() => void handleQuickImportSpotify("https://open.spotify.com/album/4m2880jivSbbyEGAKfITCa")}
               >
@@ -630,21 +610,21 @@ export const AccountsView = memo(function AccountsView({
             </div>
           </form>
 
-          <div className="glass-raised" style={{ padding: 18, display: "flex", flexDirection: "column", gap: 12 }}>
+          <div className="glass-raised panel-card panel-card--stack">
             <div>
-              <div style={{ fontWeight: 700, fontSize: 15 }}>Optional Spotify Bearer Token (Private & 100+ Track Playlists)</div>
-              <div style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>
-                Unlock playlists longer than 100 tracks and import all your personal Spotify playlists in one click
+              <div className="panel-card__title">Optional Spotify Bearer Token</div>
+              <div className="panel-card__hint">
+                Unlock private playlists and collections longer than 100 tracks
               </div>
             </div>
             <div className="pill-input-row">
               <input
                 type="password"
-                className="pill-input"
-                style={{ flex: 1 }}
+                className="cadence-input cadence-input--grow"
                 value={draft.spotifyToken}
                 onChange={(e) => setDraft({ ...draft, spotifyToken: e.target.value })}
-                placeholder="Paste Spotify OAuth access token (stored locally on this PC)"
+                placeholder="Paste Spotify OAuth access token (stored locally)"
+                aria-label="Spotify OAuth token"
               />
               <button
                 type="button"
@@ -660,30 +640,29 @@ export const AccountsView = memo(function AccountsView({
                 onClick={() => void handleLoadMySpotify()}
                 disabled={spotifyBusy}
               >
-                <RefreshCw size={14} />
-                <span>Load My Playlists</span>
+                <RefreshCw size={14} className={spotifyBusy ? "spin-icon" : ""} />
+                <span>Load Playlists</span>
               </button>
             </div>
 
             {spotifyPlaylists.length > 0 && (
-              <div className="card-grid" style={{ marginTop: 8 }}>
+              <div className="card-grid">
                 {spotifyPlaylists.map((pl, idx) => (
                   <div key={`${pl.name}-${idx}`} className="media-card">
                     <div className="media-card__art">
                       <ArtworkImg rawUrl={pl.artworkUrl} size="card" alt={pl.name} fallback={<Radio size={30} />} />
                     </div>
                     <div className="media-card__title">{pl.name}</div>
-                    <div className="media-card__sub" style={{ marginBottom: 8 }}>
-                      {pl.tracks.length} tracks
+                    <div className="media-card__sub">{pl.tracks.length} tracks</div>
+                    <div className="media-card__actions">
+                      <button
+                        type="button"
+                        className="pill-btn pill-btn--accent pill-btn--sm media-card__primary-btn"
+                        onClick={() => onImportPlaylistObject(pl)}
+                      >
+                        Save to Playlists
+                      </button>
                     </div>
-                    <button
-                      type="button"
-                      className="pill-btn pill-btn--accent"
-                      style={{ width: "100%", minHeight: 30, padding: "5px 10px", fontSize: 12 }}
-                      onClick={() => onImportPlaylistObject(pl)}
-                    >
-                      Save to Cadence
-                    </button>
                   </div>
                 ))}
               </div>
@@ -694,88 +673,95 @@ export const AccountsView = memo(function AccountsView({
 
       {/* YOUTUBE MUSIC PANEL */}
       {activeTab === "youtube" && (
-        <div className="glass-raised" style={{ padding: 18, display: "flex", flexDirection: "column", gap: 14 }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+        <div className="glass-raised panel-card panel-card--stack">
+          <div className="panel-card__head">
             <div>
-              <div style={{ fontWeight: 700, fontSize: 15 }}>YouTube Music Engine & Optional Session Boost</div>
-              <div style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>
-                Works out of the box with verified open-range AAC streams & Auto-Radio. Optionally add a Cookie, PO Token, or self-hosted Invidious instance for high-bitrate Opus & age-gated tracks.
+              <div className="panel-card__title">YouTube Music Session</div>
+              <div className="panel-card__hint">
+                Optional Cookie, PO Token, or Invidious endpoint for high-bitrate Opus and age-gated tracks
               </div>
             </div>
             <button
               type="button"
-              className="pill-btn pill-btn--ghost"
+              className="pill-btn pill-btn--ghost pill-btn--sm"
               onClick={() => handleOpenAuth("youtube")}
             >
-              <ExternalLink size={14} />
+              <ExternalLink size={13} />
               <span>Open YouTube Music</span>
             </button>
           </div>
 
-          <label style={{ display: "flex", alignItems: "center", gap: 10, cursor: "pointer", fontSize: 13.5, fontWeight: 600 }}>
-            <input
-              type="checkbox"
+          <div className="settings-row">
+            <div className="settings-row-copy">
+              <div className="settings-row-label">Auto-Radio</div>
+              <div className="settings-row-hint">
+                Automatically queue related tracks when the queue finishes
+              </div>
+            </div>
+            <CadenceSwitch
+              size="sm"
               checked={draft.autoRadio}
-              onChange={(e) => {
-                const next = { ...draft, autoRadio: e.target.checked };
+              ariaLabel="Enable Auto-Radio"
+              onChange={(checked) => {
+                const next = { ...draft, autoRadio: checked };
                 setDraft(next);
                 void onUpdateAccounts(next).catch((err) =>
                   onToast(err instanceof Error ? err.message : "Failed to save source settings"),
                 );
               }}
-              style={{ accentColor: "var(--accent)", width: 16, height: 16 }}
             />
-            <span>Auto-Radio (automatically queue related YouTube Music Up Next songs when queue finishes)</span>
-          </label>
+          </div>
 
           <input
             type="password"
-            className="pill-input"
+            className="cadence-input"
             value={draft.youtubeCookie}
             onChange={(e) => setDraft({ ...draft, youtubeCookie: e.target.value })}
-            placeholder="Optional YouTube Cookie header (unlocks age-gated & personal sessions)"
+            placeholder="Optional YouTube Cookie header"
+            aria-label="YouTube Cookie header"
           />
           <input
             type="password"
-            className="pill-input"
+            className="cadence-input"
             value={draft.youtubePoToken}
             onChange={(e) => setDraft({ ...draft, youtubePoToken: e.target.value })}
             placeholder="Optional YouTube PO Token (unlocks 160k adaptive Opus)"
+            aria-label="YouTube PO Token"
           />
           <input
             type="text"
-            className="pill-input"
+            className="cadence-input"
             value={draft.invidiousInstance}
             onChange={(e) => setDraft({ ...draft, invidiousInstance: e.target.value })}
-            placeholder="Optional custom Invidious URL (e.g. https://invidious.yourdomain.com)"
+            placeholder="Optional custom Invidious URL (e.g., https://invidious.example.com)"
+            aria-label="Custom Invidious instance URL"
           />
 
-          <div style={{ display: "flex", gap: 10 }}>
+          <div className="panel-card__footer">
             <button
               type="button"
               className="pill-btn pill-btn--accent"
               onClick={() => saveDraft(undefined, "Saved YouTube Music settings")}
             >
               <Save size={14} />
-              <span>Save YouTube Settings</span>
+              <span>Save Settings</span>
             </button>
           </div>
         </div>
       )}
 
-      {/* AUDIUS / JAMENDO / LISTENBRAINZ / PRIORITY PANEL */}
+      {/* PRIORITY / AUDIUS / JAMENDO / LISTENBRAINZ PANEL */}
       {activeTab === "more" && (
-        <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-          {/* Provider Priority & Enable/Disable */}
-          <div className="glass-raised" style={{ padding: 18 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 10 }}>
-              <ShieldCheck size={17} style={{ color: "var(--accent)" }} />
-              <div style={{ fontWeight: 700, fontSize: 15 }}>Playback Fallback Cascade Order</div>
+        <div className="view-stack">
+          <div className="glass-raised panel-card panel-card--stack">
+            <div className="panel-card__title-line">
+              <ShieldCheck size={16} className="accent-icon" aria-hidden="true" />
+              <span className="panel-card__title">Playback Fallback Priority</span>
             </div>
-            <div style={{ fontSize: 12.5, color: "var(--ink-muted)", marginBottom: 14 }}>
-              When you play a song from Spotify, stats.fm, Deezer, or Search, Cadence probes each enabled provider in this order until a verified full-length audio stream responds.
+            <div className="panel-card__hint">
+              Cadence probes enabled providers top-to-bottom until a verified full-length stream responds.
             </div>
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <div className="cascade-list">
               {order.map((id, idx) => {
                 const meta = ALL_CASCADE_PROVIDERS.find((p) => p.id === id);
                 const enabled = !draft.disabledProviders.some(
@@ -784,56 +770,43 @@ export const AccountsView = memo(function AccountsView({
                 return (
                   <div
                     key={id}
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 12,
-                      padding: "10px 14px",
-                      borderRadius: "var(--r-row)",
-                      background: "var(--surface-interactive)",
-                      opacity: enabled ? 1 : 0.55,
-                    }}
+                    className={`cascade-row ${enabled ? "" : "cascade-row--disabled"}`}
                   >
-                    <label style={{ display: "flex", alignItems: "center", gap: 10, cursor: "pointer", flex: 1 }}>
-                      <input
-                        type="checkbox"
+                    <div className="cascade-row__main">
+                      <CadenceSwitch
+                        size="sm"
                         checked={enabled}
                         onChange={() => toggleProvider(id)}
-                        style={{ accentColor: "var(--accent)", width: 16, height: 16 }}
+                        ariaLabel={`Enable ${meta?.label ?? providerLabel(id)}`}
                       />
-                      <span className="mono-num" style={{ fontSize: 12, color: "var(--ink-muted)", width: 20 }}>
-                        #{idx + 1}
-                      </span>
-                      <div>
-                        <div style={{ fontWeight: 700, fontSize: 13.5 }}>
+                      <span className="mono-num cascade-row__rank">#{idx + 1}</span>
+                      <div className="cascade-row__copy">
+                        <div className="cascade-row__name">
                           {meta?.label ?? providerLabel(id)}
                         </div>
-                        {meta?.hint && (
-                          <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>{meta.hint}</div>
-                        )}
+                        {meta?.hint && <div className="cascade-row__hint">{meta.hint}</div>}
                       </div>
-                    </label>
-                    <div style={{ display: "flex", gap: 4 }}>
+                    </div>
+                    <div className="cascade-row__actions">
                       <button
                         type="button"
-                        className="icon-circle"
+                        className="icon-circle icon-circle--sm"
                         disabled={idx === 0}
                         onClick={() => moveProvider(idx, -1)}
                         aria-label={`Move ${id} up`}
-                        style={{ width: 30, height: 30 }}
+                        title="Move up"
                       >
-                        <ArrowUp size={14} />
+                        <ArrowUp size={13} />
                       </button>
                       <button
                         type="button"
-                        className="icon-circle"
+                        className="icon-circle icon-circle--sm"
                         disabled={idx === order.length - 1}
                         onClick={() => moveProvider(idx, 1)}
                         aria-label={`Move ${id} down`}
-                        style={{ width: 30, height: 30 }}
+                        title="Move down"
                       >
-                        <ArrowDown size={14} />
+                        <ArrowDown size={13} />
                       </button>
                     </div>
                   </div>
@@ -842,21 +815,16 @@ export const AccountsView = memo(function AccountsView({
             </div>
           </div>
 
-          {/* Audius Link */}
-          <form
-            onSubmit={(e) => void handleLinkAudius(e)}
-            className="glass-raised"
-            style={{ padding: 18, display: "flex", flexDirection: "column", gap: 12 }}
-          >
-            <div style={{ fontWeight: 700, fontSize: 15 }}>Link Audius Handle (320 kbps Decentralized Audio)</div>
+          <form onSubmit={(e) => void handleLinkAudius(e)} className="glass-raised panel-card panel-card--stack">
+            <div className="panel-card__title">Audius Profile</div>
             <div className="pill-input-row">
               <input
                 type="text"
-                className="pill-input"
-                style={{ flex: 1 }}
+                className="cadence-input cadence-input--grow"
                 value={draft.audiusHandle}
                 onChange={(e) => setDraft({ ...draft, audiusHandle: e.target.value })}
-                placeholder="Audius @handle (e.g. deadmau5, skrillex, or audius.co/handle)"
+                placeholder="Audius @handle (e.g., deadmau5 or audius.co/handle)"
+                aria-label="Audius handle"
               />
               <button
                 type="submit"
@@ -864,13 +832,13 @@ export const AccountsView = memo(function AccountsView({
                 disabled={auLoading || !draft.audiusHandle.trim()}
               >
                 <Link2 size={14} />
-                <span>{auLoading ? "Loading..." : "Load Audius Profile"}</span>
+                <span>{auLoading ? "Loading…" : "Load Profile"}</span>
               </button>
             </div>
-            {auError && <div style={{ fontSize: 12.5, color: "var(--danger)" }}>{auError}</div>}
+            {auError && <div className="inline-error-text">{auError}</div>}
             {auLib && (
-              <div style={{ marginTop: 8 }}>
-                <div style={{ fontWeight: 700, marginBottom: 8 }}>
+              <div className="view-stack">
+                <div className="panel-card__title">
                   {auLib.name} (@{auLib.handle}) · {auLib.tracks.length} tracks · {auLib.favorites.length} favorites
                 </div>
                 <TrackList
@@ -888,17 +856,16 @@ export const AccountsView = memo(function AccountsView({
             )}
           </form>
 
-          {/* Jamendo + ListenBrainz */}
-          <div className="glass-raised" style={{ padding: 18, display: "flex", flexDirection: "column", gap: 12 }}>
-            <div style={{ fontWeight: 700, fontSize: 15 }}>Jamendo & ListenBrainz</div>
+          <div className="glass-raised panel-card panel-card--stack">
+            <div className="panel-card__title">Jamendo &amp; ListenBrainz</div>
             <div className="pill-input-row">
               <input
                 type="text"
-                className="pill-input"
-                style={{ flex: 1 }}
+                className="cadence-input cadence-input--grow"
                 value={draft.jamendoClientId}
                 onChange={(e) => setDraft({ ...draft, jamendoClientId: e.target.value })}
-                placeholder="Free Jamendo API client_id (600,000+ Creative Commons MP3s)"
+                placeholder="Free Jamendo API client_id"
+                aria-label="Jamendo client ID"
               />
               <button
                 type="button"
@@ -912,11 +879,11 @@ export const AccountsView = memo(function AccountsView({
             <div className="pill-input-row">
               <input
                 type="text"
-                className="pill-input"
-                style={{ flex: 1 }}
+                className="cadence-input cadence-input--grow"
                 value={draft.listenbrainzUser}
                 onChange={(e) => setDraft({ ...draft, listenbrainzUser: e.target.value })}
-                placeholder="ListenBrainz username (e.g. rob)"
+                placeholder="ListenBrainz username (e.g., rob)"
+                aria-label="ListenBrainz username"
               />
               <button
                 type="button"
@@ -929,7 +896,7 @@ export const AccountsView = memo(function AccountsView({
                 }}
               >
                 <Play size={14} />
-                <span>Load ListenBrainz</span>
+                <span>Load Feed</span>
               </button>
             </div>
           </div>

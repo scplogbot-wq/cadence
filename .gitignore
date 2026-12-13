@@ -20,5 +20,6 @@ release/
 npm-debug.log*
 .ag_buf.txt
 .taste-skill/
+.gemini/
 .DS_Store
 Thumbs.db

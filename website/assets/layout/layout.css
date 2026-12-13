@@ -111,7 +111,7 @@ main > .section .section-head { margin-bottom: var(--ly-head-gap); }
 .ly-float__row { display: flex; align-items: center; justify-content: space-between; gap: var(--s-3); font-size: var(--t-small); color: var(--muted); }
 .ly-float__title { font-weight: 500; font-size: var(--t-body); }
 .ly-live { display: inline-flex; align-items: center; gap: 6px; font-size: var(--t-label); color: var(--ink); }
-.ly-live::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 0 color-mix(in oklab, var(--accent) 50%, transparent); animation: ly-pulse 2.4s ease-out infinite; }
+.ly-live::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
 @keyframes ly-pulse { 70% { box-shadow: 0 0 0 7px transparent; } 100% { box-shadow: 0 0 0 0 transparent; } }
 /* kind other (a cafe, a shop, a studio) and a place: nothing moves by itself (MO-07) */
 :root:is([data-type="place"], :has(meta[name="site-kind"][content="other"])) .ly-live::before { animation: none; }

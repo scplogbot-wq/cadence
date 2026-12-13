@@ -13,7 +13,9 @@ import {
   User,
 } from "lucide-react";
 import { AccountStatus, describeAccountSyncState, StatsFmProfile, Track } from "../api/bridge";
+import type { RegisteredPluginApp } from "../plugins/PluginHost";
 import { ArtworkImg } from "./ArtworkImg";
+import { renderPluginAppIcon } from "../plugins/icons";
 
 export type NavSection =
   | "discover"
@@ -24,6 +26,7 @@ export type NavSection =
   | "equalizer"
   | "themes"
   | "plugins"
+  | "plugin-app"
   | "settings";
 
 interface SidebarRailProps {
@@ -33,6 +36,9 @@ interface SidebarRailProps {
   favoritesCount: number;
   linkedAccountsCount: number;
   pluginsCount?: number;
+  pluginApps?: RegisteredPluginApp[];
+  activePluginAppKey?: string | null;
+  onLaunchPluginApp?: (pluginId: string, appId: string) => void;
   statsfmProfile: StatsFmProfile | null;
   statsfmCurrent: Track | null;
   linkedHandle: string;
@@ -42,6 +48,13 @@ interface SidebarRailProps {
   onOpenAccount: () => void;
 }
 
+interface NavGroupItem {
+  id: NavSection;
+  label: string;
+  icon: typeof Compass;
+  badge?: number;
+}
+
 export const SidebarRail = memo(function SidebarRail({
   active,
   onSelect,
@@ -49,6 +62,9 @@ export const SidebarRail = memo(function SidebarRail({
   favoritesCount,
   linkedAccountsCount,
   pluginsCount = 0,
+  pluginApps = [],
+  activePluginAppKey = null,
+  onLaunchPluginApp,
   statsfmProfile,
   statsfmCurrent,
   linkedHandle,
@@ -59,40 +75,87 @@ export const SidebarRail = memo(function SidebarRail({
 }: SidebarRailProps) {
   const syncMeta = describeAccountSyncState(accountStatus);
   const accountInitials = (accountStatus.username || "G").slice(0, 2).toUpperCase();
-  const items: Array<{ id: NavSection; label: string; icon: typeof Compass; badge?: number }> = [
-    { id: "discover", label: "Discover", icon: Compass },
-    { id: "statsfm", label: "stats.fm", icon: Activity },
-    { id: "accounts", label: "Sources & Links", icon: Link2, badge: linkedAccountsCount || undefined },
-    { id: "playlists", label: "Playlists", icon: ListMusic, badge: favoritesCount || undefined },
-    { id: "queue", label: "Up Next & Lyrics", icon: ListOrdered, badge: queueCount || undefined },
-    { id: "equalizer", label: "Equalizer", icon: Sliders },
-    { id: "themes", label: "Themes & Shaders", icon: Palette },
-    { id: "plugins", label: "Plugins", icon: Puzzle, badge: pluginsCount || undefined },
-    { id: "settings", label: "Settings", icon: Settings },
+
+  const navGroups: Array<{ label: string; items: NavGroupItem[] }> = [
+    {
+      label: "Browse",
+      items: [
+        { id: "discover", label: "Discover", icon: Compass },
+        { id: "playlists", label: "Playlists", icon: ListMusic, badge: favoritesCount || undefined },
+        { id: "queue", label: "Up Next & Lyrics", icon: ListOrdered, badge: queueCount || undefined },
+      ],
+    },
+    {
+      label: "Library",
+      items: [
+        { id: "statsfm", label: "stats.fm", icon: Activity },
+        { id: "accounts", label: "Sources & Links", icon: Link2, badge: linkedAccountsCount || undefined },
+      ],
+    },
+    {
+      label: "Studio",
+      items: [
+        { id: "equalizer", label: "Equalizer", icon: Sliders },
+        { id: "themes", label: "Themes & Shaders", icon: Palette },
+        { id: "plugins", label: "Plugins", icon: Puzzle, badge: pluginsCount || undefined },
+        { id: "settings", label: "Settings", icon: Settings },
+      ],
+    },
   ];
 
   return (
     <aside className="glass-panel sidebar-rail" aria-label="Primary navigation">
       <nav className="nav-stack">
-        {items.map((item) => {
-          const Icon = item.icon;
-          const isActive = active === item.id;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => onSelect(item.id)}
-              className={`nav-item ${isActive ? "nav-item--active" : ""}`}
-              aria-current={isActive ? "page" : undefined}
-            >
-              <Icon size={18} strokeWidth={2.1} />
-              <span className="nav-label">{item.label}</span>
-              {typeof item.badge === "number" && item.badge > 0 && (
-                <span className="nav-badge">{item.badge}</span>
-              )}
-            </button>
-          );
-        })}
+        {navGroups.map((group) => (
+          <div key={group.label} className="nav-group">
+            <div className="nav-group__label">{group.label}</div>
+            {group.items.map((item) => {
+              const Icon = item.icon;
+              const isActive = active === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => onSelect(item.id)}
+                  className={`nav-item ${isActive ? "nav-item--active" : ""}`}
+                  aria-current={isActive ? "page" : undefined}
+                  aria-label={item.label}
+                  title={item.label}
+                >
+                  <Icon size={17} strokeWidth={2.05} />
+                  <span className="nav-label">{item.label}</span>
+                  {typeof item.badge === "number" && item.badge > 0 && (
+                    <span className="nav-badge">{item.badge}</span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        ))}
+
+        {pluginApps.length > 0 && onLaunchPluginApp && (
+          <div className="nav-group sidebar-plugin-apps" aria-label="Installed Plugin Apps">
+            <div className="nav-group__label">Apps</div>
+            {pluginApps.map((app) => {
+              const key = `${app.pluginId}:${app.id}`;
+              const isActive = active === "plugin-app" && activePluginAppKey === key;
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => onLaunchPluginApp(app.pluginId, app.id)}
+                  className={`nav-item ${isActive ? "nav-item--active" : ""}`}
+                  aria-current={isActive ? "page" : undefined}
+                  aria-label={app.title}
+                  title={app.title}
+                >
+                  {renderPluginAppIcon(app.icon, 17)}
+                  <span className="nav-label">{app.title}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
       </nav>
 
       <div className="sidebar-footer">
@@ -138,7 +201,7 @@ export const SidebarRail = memo(function SidebarRail({
               rawUrl={statsfmProfile?.image}
               size="thumb"
               alt={statsfmProfile?.displayName || ""}
-              fallback={<User size={18} />}
+              fallback={<User size={16} />}
             />
           </div>
           <div className="profile-meta">
@@ -150,7 +213,7 @@ export const SidebarRail = memo(function SidebarRail({
                 ? `Playing: ${statsfmCurrent.title}`
                 : statsfmProfile
                   ? `@${statsfmProfile.customId}`
-                  : "Tap to connect handle"}
+                  : "Connect handle"}
             </div>
           </div>
         </button>

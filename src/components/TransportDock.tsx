@@ -20,6 +20,7 @@ import {
 import { Track } from "../api/bridge";
 import { AudioEngine } from "../audio/AudioEngine";
 import { ArtworkImg } from "./ArtworkImg";
+import type { NavSection } from "./SidebarRail";
 import { formatClock, providerLabel } from "../utils/format";
 
 interface TransportDockProps {
@@ -50,6 +51,7 @@ interface TransportDockProps {
   onOpenQueue: () => void;
   sleepRemainingSec: number | null;
   onCycleSleepTimer: () => void;
+  activeNav?: NavSection;
   /** Pause 4Hz timeupdate DOM paints while hidden behind FullscreenStage. */
   suspended?: boolean;
 }
@@ -82,6 +84,7 @@ export const TransportDock = memo(function TransportDock({
   onOpenQueue,
   sleepRemainingSec,
   onCycleSleepTimer,
+  activeNav,
   suspended = false,
 }: TransportDockProps) {
   const scrubRef = useRef<HTMLDivElement | null>(null);
@@ -260,44 +263,20 @@ export const TransportDock = memo(function TransportDock({
           <ArtworkImg rawUrl={currentTrack?.artworkUrl} size="thumb" eager fallback={<Music size={22} />} />
         </button>
 
-        <div style={{ minWidth: 0, flex: 1 }}>
-          <div
-            style={{
-              fontWeight: 700,
-              fontSize: 14,
-              whiteSpace: "nowrap",
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-            }}
-          >
+        <div className="dock-now__meta">
+          <div className="dock-now__title">
             {currentTrack ? currentTrack.title : "Ready to play"}
           </div>
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: 6,
-              fontSize: 12,
-              color: "var(--ink-muted)",
-              marginTop: 2,
-            }}
-          >
-            <span style={{ whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-              {currentTrack ? currentTrack.artist : "Pick any chart or search a song"}
+          <div className="dock-now__sub">
+            <span className="dock-now__artist">
+              {currentTrack ? currentTrack.artist : "Select any track to listen"}
             </span>
             {currentTrack && (
               <button
                 type="button"
-                className="provider-pill"
+                className="provider-pill dock-source-pill"
                 onClick={onOpenSources}
-                title="Switch audio source (YouTube / SoundCloud / JioSaavn / Audius)"
-                style={{
-                  border: 0,
-                  cursor: "pointer",
-                  padding: "2px 8px",
-                  fontSize: 10.5,
-                  flexShrink: 0,
-                }}
+                title="Switch audio source"
               >
                 <Radio size={10} />
                 <span>{activeQualityLabel || providerLabel(currentTrack.provider)}</span>
@@ -312,6 +291,7 @@ export const TransportDock = memo(function TransportDock({
             className={`icon-circle ${isFavorite ? "icon-circle--active" : ""}`}
             onClick={onToggleFavorite}
             aria-label={isFavorite ? "Remove from favorites" : "Add to favorites"}
+            title={isFavorite ? "Remove favorite" : "Favorite"}
           >
             <Heart size={16} fill={isFavorite ? "currentColor" : "none"} />
           </button>
@@ -322,11 +302,10 @@ export const TransportDock = memo(function TransportDock({
         <div className="dock-buttons">
           <button
             type="button"
-            className={`icon-circle ${shuffle ? "icon-circle--active" : ""}`}
+            className={`icon-circle icon-circle--sm ${shuffle ? "icon-circle--active" : ""}`}
             onClick={onToggleShuffle}
             aria-label="Toggle shuffle"
             title="Shuffle"
-            style={{ width: 32, height: 32 }}
           >
             <Shuffle size={15} />
           </button>
@@ -349,20 +328,11 @@ export const TransportDock = memo(function TransportDock({
             title={playing ? "Pause (Space)" : "Play (Space)"}
           >
             {buffering ? (
-              <span
-                style={{
-                  width: 16,
-                  height: 16,
-                  borderRadius: "9999px",
-                  border: "2px solid currentColor",
-                  borderTopColor: "transparent",
-                  animation: "spin 0.8s linear infinite",
-                }}
-              />
+              <span className="dock-play-spinner" />
             ) : playing ? (
               <Pause size={18} fill="currentColor" />
             ) : (
-              <Play size={18} fill="currentColor" style={{ marginLeft: 2 }} />
+              <Play size={18} fill="currentColor" className="dock-play-icon" />
             )}
           </button>
 
@@ -378,11 +348,10 @@ export const TransportDock = memo(function TransportDock({
 
           <button
             type="button"
-            className={`icon-circle ${repeat !== "off" ? "icon-circle--active" : ""}`}
+            className={`icon-circle icon-circle--sm ${repeat !== "off" ? "icon-circle--active" : ""}`}
             onClick={onCycleRepeat}
             aria-label={`Repeat mode: ${repeat}`}
             title={`Repeat: ${repeat}`}
-            style={{ width: 32, height: 32 }}
           >
             {repeat === "one" ? <Repeat1 size={15} /> : <Repeat size={15} />}
           </button>
@@ -445,11 +414,10 @@ export const TransportDock = memo(function TransportDock({
         <div className="volume-capsule">
           <button
             type="button"
-            className="icon-circle"
+            className="icon-circle icon-circle--xs"
             onClick={onToggleMute}
             aria-label={muted ? "Unmute" : "Mute"}
             title="Mute (M)"
-            style={{ width: 28, height: 28 }}
           >
             {muted || volume === 0 ? <VolumeX size={15} /> : <Volume2 size={15} />}
           </button>
@@ -499,18 +467,13 @@ export const TransportDock = memo(function TransportDock({
 
         <button
           type="button"
-          className={sleepRemainingSec !== null ? "pill-btn pill-btn--accent" : "icon-circle"}
+          className={sleepRemainingSec !== null ? "pill-btn pill-btn--accent pill-btn--sm dock-sleep-pill" : "icon-circle"}
           onClick={onCycleSleepTimer}
           aria-label="Cycle sleep timer"
           title={
             sleepRemainingSec !== null
-              ? `Sleep timer: ${formatClock(sleepRemainingSec, false)} remaining (click to adjust)`
+              ? `Sleep timer: ${formatClock(sleepRemainingSec, false)} remaining`
               : "Sleep Timer (Off / 15m / 30m / 45m / 60m)"
-          }
-          style={
-            sleepRemainingSec !== null
-              ? { minHeight: 30, padding: "4px 10px", fontSize: 11.5 }
-              : undefined
           }
         >
           <Moon size={15} />
@@ -521,7 +484,7 @@ export const TransportDock = memo(function TransportDock({
 
         <button
           type="button"
-          className="icon-circle"
+          className={`icon-circle ${activeNav === "equalizer" ? "icon-circle--active" : ""}`}
           onClick={onOpenEq}
           aria-label="Open Equalizer"
           title="10-Band Equalizer"
@@ -531,7 +494,7 @@ export const TransportDock = memo(function TransportDock({
 
         <button
           type="button"
-          className="icon-circle"
+          className={`icon-circle ${activeNav === "queue" ? "icon-circle--active" : ""}`}
           onClick={onOpenQueue}
           aria-label="Open Up Next & Lyrics"
           title="Up Next & Lyrics"

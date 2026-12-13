@@ -39,7 +39,7 @@ use crate::models::{
     SyncServerHealth, Track, YouTubeHomeFeed,
 };
 use crate::plugins::{
-    InstalledPluginRecord, OfficialCatalogEntry, PluginHttpRequest, PluginHttpResponse,
+    InstalledPluginRecord, OfficialCatalogResponse, PluginHttpRequest, PluginHttpResponse,
     PluginManager,
 };
 use crate::providers::{new_stream_cache, StreamCache};
@@ -60,7 +60,7 @@ pub struct AppRuntime {
     pub stream_client: Client,
     pub store: Store,
     pub accounts: AccountManager,
-    pub plugins: PluginManager,
+    pub plugins: Arc<PluginManager>,
     pub loopback_fft: WinLoopbackFftController,
     pub cache: StreamCache,
     pub proxy: OnceCell<StreamProxyHandle>,
@@ -101,7 +101,7 @@ impl AppRuntime {
         let stream_client = stream_builder.build().expect("Stream HTTP client init");
         let store = Store::open();
         let accounts = AccountManager::open(store.dir().to_path_buf());
-        let plugins = PluginManager::open(store.dir().to_path_buf());
+        let plugins = Arc::new(PluginManager::open(store.dir().to_path_buf()));
         if accounts.is_signed_in() {
             let guest_snapshot = store.get();
             store.set_active_in_memory(accounts.hydrate_initial_state(&guest_snapshot));
@@ -124,6 +124,7 @@ impl AppRuntime {
             .proxy
             .get_or_try_init(|| StreamProxyHandle::start(self.stream_client.clone()))
             .await?;
+        proxy.set_plugin_manager(Arc::clone(&self.plugins)).await;
         proxy
             .set_allowed_plugin_hosts(self.plugins.collect_allowed_stream_hosts())
             .await;
@@ -1247,7 +1248,7 @@ fn list_installed_plugins(runtime: State<'_, Arc<AppRuntime>>) -> Vec<InstalledP
 #[tauri::command]
 async fn get_official_plugin_catalog(
     runtime: State<'_, Arc<AppRuntime>>,
-) -> Result<Vec<OfficialCatalogEntry>, String> {
+) -> Result<OfficialCatalogResponse, String> {
     Ok(runtime.plugins.get_official_catalog(&runtime.client).await)
 }
 
@@ -1379,6 +1380,23 @@ async fn plugin_http_fetch(
         .plugins
         .http_fetch(&runtime.client, &plugin_id, request)
         .await
+}
+
+#[tauri::command]
+fn plugin_storage_get(
+    runtime: State<'_, Arc<AppRuntime>>,
+    plugin_id: String,
+) -> Result<serde_json::Value, String> {
+    runtime.plugins.get_plugin_storage(&plugin_id)
+}
+
+#[tauri::command]
+fn plugin_storage_set(
+    runtime: State<'_, Arc<AppRuntime>>,
+    plugin_id: String,
+    data: serde_json::Value,
+) -> Result<(), String> {
+    runtime.plugins.set_plugin_storage(&plugin_id, data)
 }
 
 #[tauri::command]
@@ -1798,6 +1816,8 @@ pub fn run() {
             set_plugin_enabled,
             update_plugin_settings,
             plugin_http_fetch,
+            plugin_storage_get,
+            plugin_storage_set,
             scan_local_library_tracks,
             register_plugin_stream,
             set_embed_fft_active,
@@ -4451,30 +4471,245 @@ mod tests {
         ));
         let _ = std::fs::create_dir_all(&tmp_root);
 
-        // 1. Official plugin catalog, manifest validation, and zip-slip protection
-        let pm = plugins::PluginManager::open(tmp_root.clone());
+        // 1. Remote database-backed marketplace catalog, SHA-256 verification, and zip-slip protection
+        let pm = Arc::new(plugins::PluginManager::open(tmp_root.clone()));
+        pm.set_allow_loopback_catalog(true);
         let client = Client::new();
-        let catalog = pm.get_official_catalog(&client).await;
-        assert_eq!(catalog.len(), 4, "All 4 bundled official plugins must appear");
 
-        // Install official EQ pack & Shader Atelier
+        // Build deterministic stored ZIP helper before spinning up loopback mock marketplace DB
+        let make_zip = |entries: &[(&str, &[u8])]| -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut cd = Vec::new();
+            for (name, data) in entries {
+                let lfh_off = out.len() as u32;
+                let nb = name.as_bytes();
+                out.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
+                out.extend_from_slice(&20u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(nb);
+                out.extend_from_slice(data);
+
+                cd.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+                cd.extend_from_slice(&20u16.to_le_bytes());
+                cd.extend_from_slice(&20u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u32.to_le_bytes());
+                cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                cd.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u32.to_le_bytes());
+                cd.extend_from_slice(&lfh_off.to_le_bytes());
+                cd.extend_from_slice(nb);
+            }
+            let cd_off = out.len() as u32;
+            let cd_size = cd.len() as u32;
+            out.extend_from_slice(&cd);
+            out.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            out.extend_from_slice(&cd_size.to_le_bytes());
+            out.extend_from_slice(&cd_off.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out
+        };
+
+        let eq_manifest = serde_json::json!({
+            "schemaVersion": 1,
+            "id": "cadence.audiophile-eq-pack",
+            "name": "Studio & Headphone EQ Pack",
+            "version": "1.0.0",
+            "author": "Cadence Official",
+            "description": "Calibrated curves",
+            "official": true,
+            "category": "audio",
+            "permissions": ["eq-presets"],
+            "contributions": {
+                "eqPresets": [
+                    { "name": "Harman", "bands": [3,2,1,0,0,0,1,2,1,0] },
+                    { "name": "Studio", "bands": [0,0,0,0,0,0,0,0,0,0] }
+                ]
+            }
+        });
+        let local_manifest = serde_json::json!({
+            "schemaVersion": 1,
+            "id": "cadence.local-library",
+            "name": "Local Music Library",
+            "version": "1.0.0",
+            "author": "Cadence Official",
+            "description": "Local folder scanner",
+            "official": true,
+            "category": "providers",
+            "permissions": ["provider:search", "provider:stream", "local-folders", "commands"],
+            "contributions": {
+                "providers": [{ "id": "local", "label": "Local Files", "badge": "LOCAL", "kind": "local-folder" }]
+            }
+        });
+        let chess_manifest = serde_json::json!({
+            "schemaVersion": 1,
+            "id": "cadence.chess",
+            "name": "Cadence Chess",
+            "version": "1.0.0",
+            "author": "Cadence Official",
+            "description": "In-app chess",
+            "official": true,
+            "category": "apps",
+            "permissions": ["ui:app", "storage", "commands"],
+            "contributions": {
+                "apps": [{ "id": "chess", "title": "Chess", "icon": "crown", "entryHtml": "app.html" }]
+            }
+        });
+
+        let eq_zip = make_zip(&[("cadence-plugin.json", eq_manifest.to_string().as_bytes())]);
+        let local_zip = make_zip(&[("cadence-plugin.json", local_manifest.to_string().as_bytes())]);
+        let chess_html = b"<!doctype html><html><body><h1>Chess</h1></body></html>";
+        let chess_zip = make_zip(&[
+            ("cadence-plugin.json", chess_manifest.to_string().as_bytes()),
+            ("app.html", chess_html),
+        ]);
+        let eq_sha = account_crypto::sha256_hex(&eq_zip);
+        let local_sha = account_crypto::sha256_hex(&local_zip);
+        let chess_sha = account_crypto::sha256_hex(&chess_zip);
+
+        // Spin up loopback mock marketplace database server
+        let mkt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mkt_port = mkt_listener.local_addr().unwrap().port();
+        let mkt_origin = format!("http://127.0.0.1:{mkt_port}");
+        let catalog_payload = serde_json::json!({
+            "schemaVersion": 1,
+            "plugins": [
+                {
+                    "manifest": eq_manifest,
+                    "downloadUrl": format!("{mkt_origin}/pkg/eq"),
+                    "sha256": eq_sha,
+                    "packageSize": eq_zip.len(),
+                    "downloads": 42
+                },
+                {
+                    "manifest": local_manifest,
+                    "downloadUrl": format!("{mkt_origin}/pkg/local"),
+                    "sha256": local_sha,
+                    "packageSize": local_zip.len(),
+                    "downloads": 19
+                },
+                {
+                    "manifest": chess_manifest,
+                    "downloadUrl": format!("{mkt_origin}/pkg/chess"),
+                    "sha256": chess_sha,
+                    "packageSize": chess_zip.len(),
+                    "downloads": 88,
+                    "featured": true
+                },
+                {
+                    "manifest": {
+                        "schemaVersion": 1,
+                        "id": "cadence.tampered",
+                        "name": "Tampered",
+                        "version": "1.0.0",
+                        "official": true,
+                        "category": "apps",
+                        "permissions": ["eq-presets"],
+                        "contributions": {}
+                    },
+                    "downloadUrl": format!("{mkt_origin}/pkg/eq"),
+                    "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                    "packageSize": eq_zip.len()
+                }
+            ]
+        })
+        .to_string();
+
+        let eq_zip_c = eq_zip.clone();
+        let local_zip_c = local_zip.clone();
+        let chess_zip_c = chess_zip.clone();
+        let mkt_router = Router::new()
+            .route(
+                "/catalog",
+                get(move || {
+                    let body = catalog_payload.clone();
+                    async move {
+                        ([(header::CONTENT_TYPE, "application/json")], body)
+                    }
+                }),
+            )
+            .route(
+                "/pkg/eq",
+                get(move || {
+                    let b = eq_zip_c.clone();
+                    async move { b }
+                }),
+            )
+            .route(
+                "/pkg/local",
+                get(move || {
+                    let b = local_zip_c.clone();
+                    async move { b }
+                }),
+            )
+            .route(
+                "/pkg/chess",
+                get(move || {
+                    let b = chess_zip_c.clone();
+                    async move { b }
+                }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(mkt_listener, mkt_router).await;
+        });
+
+        pm.set_catalog_url(&format!("{mkt_origin}/catalog")).unwrap();
+        let catalog_res = pm.get_official_catalog(&client).await;
+        assert_eq!(catalog_res.source, "live");
+        assert_eq!(catalog_res.entries.len(), 4);
+        assert!(catalog_res.entries.iter().all(|e| !e.bundled), "No hardcoded bundled plugins");
+
+        // Tampered SHA-256 package MUST be rejected
+        let tampered_err = pm
+            .install_official(&client, "cadence.tampered", vec!["eq-presets".into()])
+            .await;
+        assert!(tampered_err.is_err(), "SHA-256 mismatch must fail install");
+
+        // Install official EQ pack & interactive Chess app from remote marketplace DB
         let eq_rec = pm
             .install_official(&client, "cadence.audiophile-eq-pack", vec!["eq-presets".into()])
             .await
-            .expect("install official EQ pack");
-        assert_eq!(eq_rec.manifest.contributions.eq_presets.len(), 8);
+            .expect("install official EQ pack from remote DB");
+        assert_eq!(eq_rec.manifest.contributions.eq_presets.len(), 2);
         assert!(eq_rec.enabled);
 
-        let shader_rec = pm
-            .install_official(
-                &client,
-                "cadence.shader-atelier",
-                vec!["themes".into(), "shaders".into()],
-            )
+        let chess_rec = pm
+            .install_official(&client, "cadence.chess", vec!["ui:app".into(), "storage".into(), "commands".into()])
             .await
-            .expect("install official Shader Atelier");
-        assert_eq!(shader_rec.manifest.contributions.shaders.len(), 2);
-        assert_eq!(shader_rec.manifest.contributions.themes.len(), 2);
+            .expect("install official Chess app from remote DB");
+        assert_eq!(chess_rec.manifest.contributions.apps.len(), 1);
+
+        // Isolated per-plugin storage round-trip + permission enforcement
+        pm.set_plugin_storage("cadence.chess", serde_json::json!({ "wins": 7 }))
+            .expect("write chess storage");
+        assert_eq!(
+            pm.get_plugin_storage("cadence.chess").unwrap()["wins"],
+            serde_json::json!(7)
+        );
+        assert!(
+            pm.get_plugin_storage("cadence.audiophile-eq-pack").is_err(),
+            "Plugin without storage permission must be denied"
+        );
 
         // Manifest validation rejects bad IDs, path traversal entries, and unknown permissions
         let bad_id = plugins::PluginManifest {
@@ -4627,6 +4862,7 @@ mod tests {
 
         let local_stream = pm.resolve_local_track(&local_tracks[0].source_id).unwrap();
         let proxy = StreamProxyHandle::start(client.clone()).await.unwrap();
+        proxy.set_plugin_manager(Arc::clone(&pm)).await;
         let proxy_url = proxy.register_stream(local_stream).await;
         let range_resp = client
             .get(&proxy_url)
@@ -4640,6 +4876,46 @@ mod tests {
             Some("bytes 100-199/2048")
         );
         assert_eq!(range_resp.bytes().await.unwrap().as_ref(), &sample_audio[100..200]);
+
+        // 3b. Loopback /plugin-app/{id}/{file}, /plugin-app/_bridge.js, CSP lock, and /yt-video/{id}
+        let app_resp = client
+            .get(format!("{}/plugin-app/cadence.chess/app.html", proxy.base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(app_resp.status().as_u16(), 200);
+        let csp = app_resp
+            .headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(csp.contains("connect-src 'none'"), "Plugin app CSP must lock direct connect-src: {csp}");
+        assert!(csp.contains("frame-src 'none'"), "Non-video plugin CSP must block frames: {csp}");
+        assert!(app_resp.text().await.unwrap().contains("<h1>Chess</h1>"));
+
+        let bridge_resp = client
+            .get(format!("{}/plugin-app/_bridge.js", proxy.base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bridge_resp.status().as_u16(), 200);
+        assert!(bridge_resp.text().await.unwrap().contains("window.cadenceApp"));
+
+        let trav_resp = client
+            .get(format!("{}/plugin-app/cadence.chess/../registry.json", proxy.base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(trav_resp.status().as_u16(), 404);
+
+        let ytv_resp = client
+            .get(format!("{}/yt-video/dQw4w9WgXcQ", proxy.base_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ytv_resp.status().as_u16(), 200);
+        let ytv_html = ytv_resp.text().await.unwrap();
+        assert!(ytv_html.contains("controls: 1") && ytv_html.contains("cadence-yt-video"));
 
         // 4. EqConfig preamp/auto_headroom + plugins CRDT sync merge
         let mut s_local = PersistedState::default();
@@ -4666,6 +4942,73 @@ mod tests {
             bins[2],
             bins[30]
         );
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_live_official_marketplace_db_e2e() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "cadence-live-mkt-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_root);
+        let pm = Arc::new(plugins::PluginManager::open(tmp_root.clone()));
+        let client = Client::new();
+
+        assert_eq!(pm.effective_catalog_url(), plugins::BUILTIN_MARKETPLACE_URL);
+        let res = pm.get_official_catalog(&client).await;
+        assert_eq!(res.source, "live", "Live Vercel Upstash marketplace must be reachable: {:?}", res.error);
+        assert!(res.entries.len() >= 8, "Expected all 8 published plugins, got {}", res.entries.len());
+        assert!(res.entries.iter().all(|e| !e.bundled), "No marketplace plugin should be bundled locally");
+
+        // Download, SHA-256 verify, and install all 4 new interactive plugins straight from the live database
+        let targets = [
+            ("cadence.chess", vec!["ui:app", "storage", "commands"]),
+            ("cadence.youtube-player", vec!["ui:app", "ui:embed-video", "network", "audio:control", "storage", "commands"]),
+            ("cadence.flappy-bird", vec!["ui:app", "audio:reactive", "storage", "commands"]),
+            ("cadence.vinyl-clicker", vec!["ui:app", "audio:reactive", "storage", "commands"]),
+        ];
+        let proxy = StreamProxyHandle::start(client.clone()).await.unwrap();
+        proxy.set_plugin_manager(Arc::clone(&pm)).await;
+
+        for (id, perms) in targets {
+            let rec = pm
+                .install_official(&client, id, perms.into_iter().map(String::from).collect())
+                .await
+                .unwrap_or_else(|e| panic!("Failed installing live plugin {id}: {e}"));
+            assert_eq!(rec.manifest.id, id);
+            assert_eq!(rec.manifest.contributions.apps.len(), 1);
+            let entry = &rec.manifest.contributions.apps[0].entry_html;
+            let resp = client
+                .get(format!("{}/plugin-app/{id}/{entry}", proxy.base_url))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), 200, "{id} app.html must serve 200");
+            let csp = resp
+                .headers()
+                .get("content-security-policy")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            if id == "cadence.youtube-player" {
+                assert!(csp.contains("https://www.youtube.com"), "YouTube plugin CSP must allow YouTube frames: {csp}");
+            } else {
+                assert!(csp.contains("frame-src 'none'"), "{id} CSP must block frames: {csp}");
+            }
+            let html = resp.text().await.unwrap();
+            assert!(html.contains("/plugin-app/_bridge.js"), "{id} must load bridge script");
+        }
+
+        // Offline cache fallback when pointing to an unreachable HTTPS endpoint
+        pm.set_catalog_url("https://nonexistent.invalid/catalog.json").unwrap();
+        let cached = pm.get_official_catalog(&client).await;
+        assert_eq!(cached.source, "cache");
+        assert!(cached.entries.len() >= 8);
 
         let _ = std::fs::remove_dir_all(&tmp_root);
     }

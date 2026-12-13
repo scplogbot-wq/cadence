@@ -1597,9 +1597,7 @@ export const FullscreenStage = memo(function FullscreenStage({
                     </div>
                   ) : lyrics?.instrumental ? (
                     <div className="stage-pane-empty">
-                      <div style={{ fontSize: 24, fontWeight: 800, color: "var(--stage-ink)", marginBottom: 8 }}>
-                        Instrumental
-                      </div>
+                      <div className="stage-pane-empty__title">Instrumental</div>
                       <div>Enjoy the live stage backdrop.</div>
                     </div>
                   ) : syncedLines.length > 0 ? (
@@ -1685,10 +1683,10 @@ export const FullscreenStage = memo(function FullscreenStage({
                     <pre className="stage-plain-lyrics">{lyrics.plainLyrics}</pre>
                   ) : lyricsError ? (
                     <div className="stage-pane-empty">
-                      <div style={{ fontSize: 22, fontWeight: 800, color: "var(--stage-ink)", marginBottom: 8 }}>
+                      <div className="stage-pane-empty__title">
                         Couldn&rsquo;t load lyrics
                       </div>
-                      <div style={{ marginBottom: 18 }}>
+                      <div className="stage-pane-empty__sub">
                         {lyricsError}
                       </div>
                       <div style={{ display: "flex", gap: 10, flexWrap: "wrap", justifyContent: "center" }}>
@@ -1714,10 +1712,10 @@ export const FullscreenStage = memo(function FullscreenStage({
                     </div>
                   ) : (
                     <div className="stage-pane-empty">
-                      <div style={{ fontSize: 22, fontWeight: 800, color: "var(--stage-ink)", marginBottom: 8 }}>
+                      <div className="stage-pane-empty__title">
                         No lyrics indexed yet
                       </div>
-                      <div style={{ marginBottom: 18 }}>
+                      <div className="stage-pane-empty__sub">
                         Switch to Cinema focus or enjoy the live album backdrop.
                       </div>
                       <button
@@ -1747,8 +1745,8 @@ export const FullscreenStage = memo(function FullscreenStage({
               <div className="stage-queue-wrap stage-interactive">
                 <div className="stage-queue-header">
                   <div>
-                    <div style={{ fontWeight: 800, fontSize: 18, letterSpacing: "-0.02em" }}>Up Next</div>
-                    <div style={{ fontSize: 12.5, color: "var(--stage-ink-muted)" }}>
+                    <div className="stage-queue-header__title">Up Next</div>
+                    <div className="stage-queue-header__sub">
                       {queue.length} {queue.length === 1 ? "track" : "tracks"} in queue
                     </div>
                   </div>
@@ -1792,11 +1790,11 @@ export const FullscreenStage = memo(function FullscreenStage({
                                 fallback={<Music size={15} />}
                               />
                             </div>
-                            <div style={{ minWidth: 0, flex: 1, textAlign: "left" }}>
-                              <div className="track-title" style={{ fontSize: 13.5, color: "var(--stage-ink)" }}>
+                            <div className="stage-queue-row__copy">
+                              <div className="stage-queue-row__title">
                                 {track.title}
                               </div>
-                              <div className="track-artist" style={{ fontSize: 12, color: "var(--stage-ink-muted)" }}>
+                              <div className="stage-queue-row__artist">
                                 {track.artist}
                               </div>
                             </div>
@@ -1807,7 +1805,7 @@ export const FullscreenStage = memo(function FullscreenStage({
                                 <span />
                               </span>
                             ) : (
-                              <span className="mono-num" style={{ fontSize: 11.5, color: "var(--stage-ink-muted)" }}>
+                              <span className="mono-num stage-queue-row__dur">
                                 {track.durationMs > 0 ? formatClock(track.durationMs, true) : "—"}
                               </span>
                             )}

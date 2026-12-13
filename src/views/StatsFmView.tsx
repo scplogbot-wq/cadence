@@ -105,47 +105,42 @@ export const StatsFmView = memo(function StatsFmView({
   );
 
   return (
-    <div>
+    <div className="view-stack">
       <div className="view-header">
-        <div>
-          <h1 className="view-title">stats.fm Account</h1>
+        <div className="view-header__copy">
+          <h1 className="view-title">stats.fm</h1>
           <p className="view-subtitle">
-            Link your stats.fm username or profile URL to stream your Top Tracks, Recently Played & Artists
+            Listening history, top charts, and live scrobble
           </p>
         </div>
 
         {linkedHandle && (
-          <div style={{ display: "flex", gap: 8 }}>
-            <button type="button" className="pill-btn" onClick={onRefresh} disabled={loading}>
-              <RefreshCw size={14} />
+          <div className="view-header__actions">
+            <button type="button" className="pill-btn pill-btn--sm" onClick={onRefresh} disabled={loading}>
+              <RefreshCw size={13} className={loading ? "spin-icon" : ""} />
               <span>Sync Now</span>
             </button>
-            <button type="button" className="pill-btn pill-btn--ghost" onClick={onUnlinkAccount}>
+            <button type="button" className="pill-btn pill-btn--ghost pill-btn--sm" onClick={onUnlinkAccount}>
               Unlink
             </button>
           </div>
         )}
       </div>
 
-      <form
-        onSubmit={handleSubmit}
-        className="glass-raised"
-        style={{ padding: 16, marginBottom: 20 }}
-      >
+      <form onSubmit={handleSubmit} className="glass-raised panel-card panel-card--stack">
         <div className="pill-input-row">
           <input
             type="text"
-            className="pill-input"
-            style={{ flex: 1 }}
+            className="cadence-input cadence-input--grow"
             value={handleInput}
             onChange={(e) => setHandleInput(e.target.value)}
-            placeholder="stats.fm username, @handle, or https://stats.fm/user/..."
+            placeholder="stats.fm username, @handle, or profile URL"
             aria-label="stats.fm username or profile link"
           />
 
           <button type="submit" className="pill-btn pill-btn--accent" disabled={loading || !handleInput.trim()}>
-            <Link2 size={15} />
-            <span>{linkedHandle ? "Update Link" : "Link stats.fm"}</span>
+            <Link2 size={14} />
+            <span>{linkedHandle ? "Update Link" : "Link Handle"}</span>
           </button>
 
           <button
@@ -165,34 +160,34 @@ export const StatsFmView = memo(function StatsFmView({
                 onToast?.(err instanceof Error ? err.message : String(err));
               });
             }}
-            title="Open stats.fm login window"
+            title="Open stats.fm sign-in window"
           >
             <ExternalLink size={14} />
-            <span>stats.fm Sign-In</span>
+            <span>Sign In</span>
           </button>
         </div>
 
         {showTokenBox && (
-          <div style={{ marginTop: 12, display: "flex", flexDirection: "column", gap: 6 }}>
+          <div className="field-stack">
             <input
               type="password"
-              className="pill-input"
+              className="cadence-input"
               value={tokenInput}
               onChange={(e) => setTokenInput(e.target.value)}
               placeholder="Optional Bearer token for private stats.fm profiles"
               aria-label="Optional private stats.fm bearer token"
             />
-            <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-              Public profiles only need your handle. For private profiles, sign in to stats.fm or paste your session token here (encrypted on this device, and end-to-end encrypted if you sign in).
+            <span className="field-hint">
+              Public profiles need only a handle. Session tokens stay encrypted on this device.
             </span>
           </div>
         )}
       </form>
 
       {error && (
-        <div className="empty-capsule" style={{ marginTop: 0, marginBottom: 18 }}>
-          <div style={{ fontWeight: 700, marginBottom: 6 }}>Could not load stats.fm profile</div>
-          <div style={{ color: "var(--ink-muted)", fontSize: 13 }}>{error}</div>
+        <div className="empty-capsule empty-capsule--flush">
+          <div className="empty-capsule__title">Could not load stats.fm profile</div>
+          <div className="empty-capsule__hint">{error}</div>
         </div>
       )}
 
@@ -206,11 +201,9 @@ export const StatsFmView = memo(function StatsFmView({
 
       {!loading && !dashboard && !error && (
         <div className="empty-capsule">
-          <div style={{ fontWeight: 700, fontSize: 16, marginBottom: 6 }}>
-            Connect your stats.fm profile above
-          </div>
-          <div style={{ color: "var(--ink-muted)", fontSize: 13, marginBottom: 14 }}>
-            Enter your username (or try a public handle like <span className="mono-num">sjoerd</span>) to sync your listening history and stream any track instantly.
+          <div className="empty-capsule__title">Connect your stats.fm profile</div>
+          <div className="empty-capsule__hint">
+            Enter your handle above — or preview a public profile like <span className="mono-num">sjoerd</span>.
           </div>
           <button
             type="button"
@@ -220,51 +213,32 @@ export const StatsFmView = memo(function StatsFmView({
               onLinkAccount("sjoerd", "");
             }}
           >
-            Try Public Profile (sjoerd)
+            Preview Public Profile (sjoerd)
           </button>
         </div>
       )}
 
       {dashboard && (
-        <div>
-          {/* Profile Hero Pill */}
-          <div
-            className="glass-raised"
-            style={{
-              padding: 18,
-              marginBottom: 16,
-              display: "flex",
-              flexWrap: "wrap",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 16,
-            }}
-          >
-            <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
-              <div className="avatar-squircle" style={{ width: 64, height: 64, borderRadius: 18 }}>
+        <div className="view-stack">
+          <div className="glass-raised profile-hero">
+            <div className="profile-hero__identity">
+              <div className="avatar-squircle avatar-squircle--lg">
                 <ArtworkImg
                   rawUrl={dashboard.profile.image}
                   size="thumb"
                   alt={dashboard.profile.displayName}
-                  fallback={<User size={28} />}
+                  fallback={<User size={26} />}
                 />
               </div>
 
-              <div>
-                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <span style={{ fontSize: 20, fontWeight: 800, letterSpacing: "-0.02em" }}>
-                    {dashboard.profile.displayName}
-                  </span>
+              <div className="profile-hero__copy">
+                <div className="profile-hero__name-row">
+                  <span className="profile-hero__name">{dashboard.profile.displayName}</span>
                   {dashboard.profile.isPlus && (
-                    <span
-                      className="provider-pill"
-                      style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-                    >
-                      Plus
-                    </span>
+                    <span className="provider-pill provider-pill--accent">Plus</span>
                   )}
                 </div>
-                <div style={{ fontSize: 13, color: "var(--ink-muted)", marginTop: 2 }}>
+                <div className="profile-hero__sub">
                   @{dashboard.profile.customId}
                   {dashboard.profile.bio ? ` · ${dashboard.profile.bio}` : ""}
                 </div>
@@ -288,52 +262,30 @@ export const StatsFmView = memo(function StatsFmView({
           </div>
 
           {dashboard.warnings.length > 0 && (
-            <div
-              className="glass-raised"
-              style={{
-                padding: "12px 16px",
-                marginBottom: 16,
-                display: "flex",
-                alignItems: "center",
-                gap: 10,
-                background: "var(--accent-soft)",
-              }}
-            >
-              <ShieldAlert size={18} style={{ color: "var(--accent)", flexShrink: 0 }} />
-              <div style={{ fontSize: 13 }}>
+            <div className="status-banner status-banner--warn" role="status">
+              <ShieldAlert size={16} className="status-banner__icon" aria-hidden="true" />
+              <div className="status-banner__text">
                 {dashboard.warnings.join(" · ")} — add a Private Token above if your profile restricts these feeds.
               </div>
             </div>
           )}
 
           {dashboard.currentlyPlaying && (
-            <div
-              className="glass-raised"
-              style={{
-                padding: "12px 16px",
-                marginBottom: 16,
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 12,
-              }}
-            >
-              <div style={{ minWidth: 0 }}>
-                <div style={{ fontSize: 11, fontWeight: 700, color: "var(--accent)" }}>
-                  Live on stats.fm right now
-                </div>
-                <div style={{ fontWeight: 700, fontSize: 15 }}>
+            <div className="glass-raised live-scrobble-card">
+              <div className="live-scrobble-card__copy">
+                <div className="live-scrobble-card__label">Live on stats.fm</div>
+                <div className="live-scrobble-card__track">
                   {dashboard.currentlyPlaying.title} — {dashboard.currentlyPlaying.artist}
                 </div>
               </div>
               <button
                 type="button"
-                className="pill-btn pill-btn--accent"
+                className="pill-btn pill-btn--accent pill-btn--sm"
                 onClick={() =>
                   onPlayTrack(dashboard.currentlyPlaying!, 0, [dashboard.currentlyPlaying!])
                 }
               >
-                <Play size={14} fill="currentColor" />
+                <Play size={13} fill="currentColor" />
                 <span>Play Now</span>
               </button>
             </div>
@@ -368,19 +320,12 @@ export const StatsFmView = memo(function StatsFmView({
             </div>
           </div>
 
-          <div
-            style={{
-              display: "flex",
-              flexWrap: "wrap",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 12,
-              marginBottom: 14,
-            }}
-          >
-            <div className="pill-tabs">
+          <div className="toolbar-row">
+            <div className="pill-tabs" role="tablist" aria-label="stats.fm feeds">
               <button
                 type="button"
+                role="tab"
+                aria-selected={activeTab === "topTracks"}
                 className={`pill-tab ${activeTab === "topTracks" ? "pill-tab--active" : ""}`}
                 onClick={() => setActiveTab("topTracks")}
               >
@@ -388,6 +333,8 @@ export const StatsFmView = memo(function StatsFmView({
               </button>
               <button
                 type="button"
+                role="tab"
+                aria-selected={activeTab === "recent"}
                 className={`pill-tab ${activeTab === "recent" ? "pill-tab--active" : ""}`}
                 onClick={() => setActiveTab("recent")}
               >
@@ -395,6 +342,8 @@ export const StatsFmView = memo(function StatsFmView({
               </button>
               <button
                 type="button"
+                role="tab"
+                aria-selected={activeTab === "artists"}
                 className={`pill-tab ${activeTab === "artists" ? "pill-tab--active" : ""}`}
                 onClick={() => setActiveTab("artists")}
               >
@@ -402,6 +351,8 @@ export const StatsFmView = memo(function StatsFmView({
               </button>
               <button
                 type="button"
+                role="tab"
+                aria-selected={activeTab === "albums"}
                 className={`pill-tab ${activeTab === "albums" ? "pill-tab--active" : ""}`}
                 onClick={() => setActiveTab("albums")}
               >
@@ -412,20 +363,20 @@ export const StatsFmView = memo(function StatsFmView({
             {activeTab === "topTracks" && topTrackList.length > 0 && (
               <button
                 type="button"
-                className="pill-btn pill-btn--accent"
+                className="pill-btn pill-btn--accent pill-btn--sm"
                 onClick={() => onPlayTrack(topTrackList[0], 0, topTrackList)}
               >
-                <Play size={14} fill="currentColor" />
-                <span>Play All Top Tracks</span>
+                <Play size={13} fill="currentColor" />
+                <span>Play Top Tracks</span>
               </button>
             )}
             {activeTab === "recent" && recentTrackList.length > 0 && (
               <button
                 type="button"
-                className="pill-btn pill-btn--accent"
+                className="pill-btn pill-btn--accent pill-btn--sm"
                 onClick={() => onPlayTrack(recentTrackList[0], 0, recentTrackList)}
               >
-                <Play size={14} fill="currentColor" />
+                <Play size={13} fill="currentColor" />
                 <span>Play Recent</span>
               </button>
             )}
@@ -466,10 +417,8 @@ export const StatsFmView = memo(function StatsFmView({
           {activeTab === "artists" &&
             (dashboard.topArtists.length === 0 ? (
               <div className="empty-capsule">
-                <div style={{ fontWeight: 700, fontSize: 16, marginBottom: 6 }}>
-                  No top artists visible for this window
-                </div>
-                <div style={{ color: "var(--ink-muted)", fontSize: 13 }}>
+                <div className="empty-capsule__title">No top artists visible for this window</div>
+                <div className="empty-capsule__hint">
                   Try switching to Lifetime or adding a private stats.fm token.
                 </div>
               </div>
@@ -507,10 +456,8 @@ export const StatsFmView = memo(function StatsFmView({
           {activeTab === "albums" &&
             (dashboard.topAlbums.length === 0 ? (
               <div className="empty-capsule">
-                <div style={{ fontWeight: 700, fontSize: 16, marginBottom: 6 }}>
-                  No top albums visible for this window
-                </div>
-                <div style={{ color: "var(--ink-muted)", fontSize: 13 }}>
+                <div className="empty-capsule__title">No top albums visible for this window</div>
+                <div className="empty-capsule__hint">
                   Try switching to Lifetime or adding a private stats.fm token.
                 </div>
               </div>
@@ -533,10 +480,9 @@ export const StatsFmView = memo(function StatsFmView({
                   >
                     <div className="media-card__art">
                       <ArtworkImg rawUrl={alb.image} size="card" alt={alb.name} fallback={<Disc3 size={34} />} />
+                      <span className="media-card__rank mono-num">#{alb.position}</span>
                     </div>
-                    <div className="media-card__title">
-                      #{alb.position} · {alb.name}
-                    </div>
+                    <div className="media-card__title">{alb.name}</div>
                     <div className="media-card__sub">
                       {alb.artist} · {alb.streams} streams
                     </div>

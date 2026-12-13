@@ -7,6 +7,8 @@ import { setPluginThemes } from "../themes/themes";
 import type {
   InstalledPluginRecord,
   OfficialCatalogEntry,
+  OfficialCatalogResponse,
+  PluginAppContribution,
   PluginCommandContribution,
   PluginHttpRequest,
   PluginHttpResponse,
@@ -16,57 +18,52 @@ import type {
 type WorkerModule = typeof import("./PluginWorkerSandbox");
 type SandboxInstance = InstanceType<WorkerModule["PluginWorkerSandbox"]>;
 
+export const DEFAULT_MARKETPLACE_CATALOG_URL =
+  "https://cadence-self-omega.vercel.app/api/marketplace/v1/catalog";
+
+export interface RegisteredPluginApp extends PluginAppContribution {
+  pluginId: string;
+  pluginName: string;
+  approvedPermissions: string[];
+}
+
 export interface PluginHostSnapshot {
   installed: InstalledPluginRecord[];
   catalog: OfficialCatalogEntry[];
   catalogUrl: string;
+  effectiveCatalogUrl: string;
+  catalogSource: "live" | "cache" | "offline" | string;
+  catalogError: string | null;
   eqPresets: PluginEqPreset[];
   dspFilters: PluginDspFilterSpec[];
   providers: Array<PluginProviderContribution & { pluginId: string; pluginName: string }>;
   commands: Array<PluginCommandContribution & { pluginId: string; pluginName: string }>;
+  apps: RegisteredPluginApp[];
   shaderSources: Map<string, string>;
   enabledCount: number;
 }
-
-const PREVIEW_CATALOG: OfficialCatalogEntry[] = [
-  {
-    manifest: {
-      schemaVersion: 1,
-      id: "cadence.local-library",
-      name: "Local Music Library",
-      version: "1.0.0",
-      author: "Cadence Official",
-      description: "Play local MP3, FLAC, WAV, OGG, M4A, and Opus folders through Cadence's 10-band EQ.",
-      minAppVersion: "1.3.0",
-      official: true,
-      category: "providers",
-      license: "MIT",
-      homepage: "",
-      permissions: ["provider:search", "provider:stream", "local-folders", "commands"],
-      allowedHosts: [],
-      contributions: { themes: [], shaders: [], eqPresets: [], audioDsp: [], providers: [], commands: [] },
-      settingsSchema: [],
-    },
-    bundled: true,
-    installed: false,
-    enabled: false,
-  },
-];
 
 export class PluginHost {
   private installed: InstalledPluginRecord[] = [];
   private catalog: OfficialCatalogEntry[] = [];
   private catalogUrl = "";
+  private effectiveCatalogUrl = DEFAULT_MARKETPLACE_CATALOG_URL;
+  private catalogSource: string = "offline";
+  private catalogError: string | null = null;
   private sandboxes = new Map<string, SandboxInstance>();
   private listeners = new Set<() => void>();
   private snapshot: PluginHostSnapshot = {
     installed: [],
     catalog: [],
     catalogUrl: "",
+    effectiveCatalogUrl: DEFAULT_MARKETPLACE_CATALOG_URL,
+    catalogSource: "offline",
+    catalogError: null,
     eqPresets: [],
     dspFilters: [],
     providers: [],
     commands: [],
+    apps: [],
     shaderSources: new Map(),
     enabledCount: 0,
   };
@@ -86,17 +83,33 @@ export class PluginHost {
 
   async refresh(): Promise<PluginHostSnapshot> {
     if (!isTauriRuntime()) {
-      this.catalog = PREVIEW_CATALOG;
+      // Browser dev preview: fetch live public marketplace catalog directly (read-only)
+      try {
+        const res = await fetch(DEFAULT_MARKETPLACE_CATALOG_URL);
+        if (res.ok) {
+          const json = (await res.json()) as { plugins?: OfficialCatalogEntry[] };
+          this.catalog = Array.isArray(json.plugins) ? json.plugins : [];
+          this.catalogSource = "live";
+          this.catalogError = null;
+        }
+      } catch (err) {
+        this.catalogSource = "offline";
+        this.catalogError = err instanceof Error ? err.message : String(err);
+      }
       this.rebuildSnapshot();
       return this.snapshot;
     }
-    const [installed, catalog, catalogUrl] = await Promise.all([
+
+    const [installed, catalogRes, catalogUrl] = await Promise.all([
       invoke<InstalledPluginRecord[]>("list_installed_plugins"),
-      invoke<OfficialCatalogEntry[]>("get_official_plugin_catalog"),
+      invoke<OfficialCatalogResponse>("get_official_plugin_catalog"),
       invoke<string>("get_plugin_catalog_url"),
     ]);
     this.installed = installed;
-    this.catalog = catalog;
+    this.catalog = catalogRes.entries || [];
+    this.catalogSource = catalogRes.source || "offline";
+    this.effectiveCatalogUrl = catalogRes.catalogUrl || DEFAULT_MARKETPLACE_CATALOG_URL;
+    this.catalogError = catalogRes.error ?? null;
     this.catalogUrl = catalogUrl;
     await this.syncWorkers();
     this.rebuildSnapshot();
@@ -116,7 +129,6 @@ export class PluginHost {
     }
     if (activeJsPlugins.length === 0) return;
 
-    // Lazy-load Web Worker sandbox runtime ONLY when at least one scripted plugin is enabled
     const { PluginWorkerSandbox } = await import("./PluginWorkerSandbox");
     for (const p of activeJsPlugins) {
       if (this.sandboxes.has(p.manifest.id)) continue;
@@ -170,6 +182,7 @@ export class PluginHost {
     const dspFilters: PluginDspFilterSpec[] = [];
     const providers: PluginHostSnapshot["providers"] = [];
     const commands: PluginHostSnapshot["commands"] = [];
+    const apps: RegisteredPluginApp[] = [];
 
     for (const p of enabled) {
       for (const eq of p.manifest.contributions.eqPresets || []) {
@@ -196,16 +209,32 @@ export class PluginHost {
       for (const cmd of p.manifest.contributions.commands || []) {
         commands.push({ ...cmd, pluginId: p.manifest.id, pluginName: p.manifest.name });
       }
+      if (p.approvedPermissions.includes("ui:app")) {
+        for (const app of p.manifest.contributions.apps || []) {
+          if (app.id && app.entryHtml) {
+            apps.push({
+              ...app,
+              pluginId: p.manifest.id,
+              pluginName: p.manifest.name,
+              approvedPermissions: p.approvedPermissions,
+            });
+          }
+        }
+      }
     }
 
     this.snapshot = {
       installed: this.installed,
       catalog: this.catalog,
       catalogUrl: this.catalogUrl,
+      effectiveCatalogUrl: this.effectiveCatalogUrl,
+      catalogSource: this.catalogSource,
+      catalogError: this.catalogError,
       eqPresets,
       dspFilters,
       providers,
       commands,
+      apps,
       shaderSources,
       enabledCount: enabled.length,
     };
@@ -264,6 +293,29 @@ export class PluginHost {
     if (!isTauriRuntime()) return;
     await invoke("set_plugin_catalog_url", { url });
     await this.refresh();
+  }
+
+  async storageGet(pluginId: string): Promise<Record<string, unknown>> {
+    if (!isTauriRuntime()) return {};
+    const val = await invoke<unknown>("plugin_storage_get", { pluginId });
+    return val && typeof val === "object" ? (val as Record<string, unknown>) : {};
+  }
+
+  async storageSet(pluginId: string, data: unknown): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke("plugin_storage_set", { pluginId, data });
+  }
+
+  async httpFetch(pluginId: string, request: PluginHttpRequest): Promise<PluginHttpResponse> {
+    if (!isTauriRuntime()) {
+      throw new Error("Plugin network proxy requires the Cadence desktop app.");
+    }
+    return invoke<PluginHttpResponse>("plugin_http_fetch", { pluginId, request });
+  }
+
+  async ensureProxyBase(): Promise<string> {
+    if (!isTauriRuntime()) return "";
+    return invoke<string>("get_proxy_base_url");
   }
 
   async scanLocalLibrary(query?: string): Promise<Track[]> {

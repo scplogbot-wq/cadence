@@ -46,16 +46,26 @@
   --frost: 18px;
   --glass-sat: 195%;
   --glass-bright: 1.04;
-  --glass-rim-top: rgba(255, 255, 255, 0.24);
-  --glass-rim-bottom: rgba(255, 255, 255, 0.08);
-  --glass-rim-side: rgba(255, 255, 255, 0.10);
-  --glass-edge: rgba(255, 255, 255, 0.14);
-  --glass-sheen-a: rgba(255, 255, 255, 0.11);
-  --glass-sheen-b: rgba(255, 255, 255, 0.04);
-  --glass-catchlight: rgba(255, 255, 255, 0.10);
+  --glass-rim-top: rgba(255, 255, 255, 0.14);
+  --glass-rim-bottom: rgba(255, 255, 255, 0.045);
+  --glass-rim-side: rgba(255, 255, 255, 0.05);
+  --glass-edge: rgba(255, 255, 255, 0.08);
+  --glass-sheen-a: rgba(255, 255, 255, 0.045);
+  --glass-sheen-b: rgba(255, 255, 255, 0.016);
+  --glass-catchlight: rgba(255, 255, 255, 0.06);
   --row-py: 8px;
   --panel-pad: 22px;
   --art-size: 44px;
+
+  /* Unified control sizing & optical tracking */
+  --btn-h-sm: 30px;
+  --btn-h-md: 36px;
+  --btn-h-lg: 42px;
+  --input-h: 38px;
+  --input-h-sm: 32px;
+  --track-display: -0.028em;
+  --track-heading: -0.02em;
+  --track-label: 0.015em;
 
   /* Typography */
   --font-ui: "Figtree", system-ui, -apple-system, sans-serif;
@@ -63,7 +73,9 @@
 
   /* Theme tokens (overridden dynamically by themes.ts) */
   --bg: #0c0b0a;
+  --bg-0: #0c0b0a;
   --bg-elevated: #151311;
+  --bg-1: #151311;
   --surface: rgba(24, 20, 17, 0.72);
   --surface-raised: rgba(35, 29, 24, 0.84);
   --surface-interactive: rgba(48, 39, 32, 0.9);
@@ -79,8 +91,16 @@
   --shadow-lg: 0 20px 54px rgba(0, 0, 0, 0.55);
   --selection-bg: rgba(232, 122, 62, 0.32);
   --selection-ink: #fff8f0;
-  --scrim: rgba(0, 0, 0, 0.45);
-  --danger: #e14b4b;
+  --scrim: rgba(0, 0, 0, 0.48);
+  --ok: #4ec982;
+  --ok-soft: rgba(78, 201, 130, 0.15);
+  --ok-ink: #72e0a0;
+  --warn: #e8a43e;
+  --warn-soft: rgba(232, 164, 62, 0.16);
+  --warn-ink: #f6c46d;
+  --danger: #e25555;
+  --danger-soft: rgba(226, 85, 85, 0.16);
+  --danger-ink: #ff7b74;
   --chip-overlay: rgba(0, 0, 0, 0.18);
 }
 

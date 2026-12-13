@@ -103,6 +103,9 @@ const ThemesShadersView = lazy(() =>
 const PluginsView = lazy(() =>
   import("./views/PluginsView").then((m) => ({ default: m.PluginsView })),
 );
+const PluginAppHost = lazy(() =>
+  import("./components/PluginAppHost").then((m) => ({ default: m.PluginAppHost })),
+);
 const SettingsView = lazy(() =>
   import("./views/SettingsView").then((m) => ({ default: m.SettingsView })),
 );
@@ -392,6 +395,7 @@ export default function App() {
   // Audio discrete playback snapshot (does NOT fire on 4Hz timeupdate ticks!)
   const [audioSnap, setAudioSnap] = useState(() => audio.getSnapshot());
   const [pluginSnap, setPluginSnap] = useState(() => pluginHost.getSnapshot());
+  const [activePluginApp, setActivePluginApp] = useState<{ pluginId: string; appId: string } | null>(null);
   const [queue, setQueue] = useState<Track[]>([]);
   const [queueIndex, setQueueIndex] = useState(-1);
   const [history, setHistory] = useState<Track[]>([]);
@@ -1289,6 +1293,38 @@ export default function App() {
       pluginHost.dispose();
     };
   }, []);
+
+  const resolvedPluginApp = useMemo(() => {
+    if (!activePluginApp) return null;
+    return (
+      pluginSnap.apps.find(
+        (a) => a.pluginId === activePluginApp.pluginId && a.id === activePluginApp.appId,
+      ) ?? null
+    );
+  }, [activePluginApp, pluginSnap.apps]);
+
+  useEffect(() => {
+    if (activeNav === "plugin-app" && !resolvedPluginApp) {
+      setActiveNav("plugins");
+      setActivePluginApp(null);
+    }
+  }, [activeNav, resolvedPluginApp]);
+
+  const handleLaunchPluginApp = useCallback(
+    (pluginId: string, appId: string) => {
+      setActivePluginApp({ pluginId, appId });
+      setActiveNav("plugin-app");
+      if (!proxyBase && isTauriRuntime()) {
+        void pluginHost
+          .ensureProxyBase()
+          .then((base) => {
+            if (base) setProxyBase(base);
+          })
+          .catch(() => {});
+      }
+    },
+    [proxyBase],
+  );
 
   useEffect(() => {
     audio.setPluginDspChain(pluginSnap.dspFilters);
@@ -3025,8 +3061,14 @@ export default function App() {
 
       const targetEl = e.target as HTMLElement | null;
       const tag = targetEl?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || targetEl?.isContentEditable) {
-        if (e.key === "Escape") targetEl?.blur();
+      if (
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        tag === "IFRAME" ||
+        targetEl?.isContentEditable
+      ) {
+        if (e.key === "Escape" && tag !== "IFRAME") targetEl?.blur();
         return;
       }
 
@@ -3038,8 +3080,8 @@ export default function App() {
         return;
       }
 
-      // Don't fire background transport/navigation shortcuts while a modal dialog is open
-      if (accountModalOpen || paletteOpen || sourcePickerOpen) return;
+      // Don't fire background transport/navigation shortcuts while a modal or interactive plugin app is open
+      if (accountModalOpen || paletteOpen || sourcePickerOpen || activeNav === "plugin-app") return;
       if (e.ctrlKey || e.metaKey || e.altKey) return;
 
       const lower = e.key.toLowerCase();
@@ -3108,6 +3150,7 @@ export default function App() {
     sourcePickerOpen,
     paletteOpen,
     accountModalOpen,
+    activeNav,
   ]);
 
   const paletteActions = useMemo<PaletteAction[]>(() => {
@@ -3263,13 +3306,23 @@ export default function App() {
         hint: `${pluginSnap.enabledCount} enabled · Browse official catalog or import`,
         run: () => setActiveNav("plugins"),
       },
+      ...pluginSnap.apps.map((app) => ({
+        id: `plugin-app-${app.pluginId}-${app.id}`,
+        label: `Launch ${app.title}`,
+        category: "Plugins",
+        hint: app.subtitle || app.pluginName,
+        run: () => handleLaunchPluginApp(app.pluginId, app.id),
+      })),
       ...pluginSnap.commands.map((cmd) => ({
         id: `plugin-cmd-${cmd.pluginId}-${cmd.id}`,
         label: `${cmd.title}`,
         category: "Plugins",
         hint: cmd.hint || cmd.pluginName,
         run: () => {
-          if (cmd.pluginId === "cadence.local-library" && cmd.id === "rescan") {
+          const matchingApp = pluginSnap.apps.find((a) => a.pluginId === cmd.pluginId);
+          if (matchingApp) {
+            handleLaunchPluginApp(matchingApp.pluginId, matchingApp.id);
+          } else if (cmd.pluginId === "cadence.local-library" && cmd.id === "rescan") {
             void pluginHost
               .scanLocalLibrary()
               .then((tracks) => showToast(`Local Library: indexed ${tracks.length} tracks`))
@@ -3294,7 +3347,9 @@ export default function App() {
     state.appearance.customThemes,
     pluginSnap.enabledCount,
     pluginSnap.commands,
+    pluginSnap.apps,
     pluginSnap.shaderSources,
+    handleLaunchPluginApp,
     audio,
     handleOpenAccount,
     handleSignOutFromSettings,
@@ -3307,6 +3362,7 @@ export default function App() {
   ]);
 
   const handleOpenPalette = useCallback(() => setPaletteOpen(true), []);
+  const handleOpenThemes = useCallback(() => setActiveNav("themes"), []);
 
   const viewFallback = (
     <div className="track-list">
@@ -3340,6 +3396,7 @@ export default function App() {
         onCycleShader={cycleShader}
         onToggleShaderPause={handleToggleShaderPause}
         onOpenPalette={handleOpenPalette}
+        onOpenThemes={handleOpenThemes}
       />
 
       <div className="workspace-body">
@@ -3350,6 +3407,11 @@ export default function App() {
           favoritesCount={state.favorites.length}
           linkedAccountsCount={linkedAccountsCount}
           pluginsCount={pluginSnap.enabledCount}
+          pluginApps={pluginSnap.apps}
+          activePluginAppKey={
+            activePluginApp ? `${activePluginApp.pluginId}:${activePluginApp.appId}` : null
+          }
+          onLaunchPluginApp={handleLaunchPluginApp}
           statsfmProfile={
             statsDashboard?.profile ??
             (cachedStatsProfile && cachedStatsProfile.handle === state.statsfmHandle
@@ -3365,7 +3427,7 @@ export default function App() {
         />
 
         <main className="glass-panel main-stage">
-          <div className="scroll-region">
+          <div className={`scroll-region ${activeNav === "plugin-app" ? "scroll-region--plugin-app" : ""}`}>
             {activeNav === "discover" && (
               <DiscoverView
                 searchQuery={submittedQuery}
@@ -3525,6 +3587,36 @@ export default function App() {
                   onPlayLocalTracks={(tracks, idx = 0) => {
                     if (tracks[idx]) void handlePlayTrack(tracks[idx], idx, tracks);
                   }}
+                  onLaunchApp={handleLaunchPluginApp}
+                />
+              )}
+
+              {activeNav === "plugin-app" && resolvedPluginApp && (
+                <PluginAppHost
+                  app={resolvedPluginApp}
+                  proxyBase={proxyBase}
+                  themeKey={`${activeTheme.id}:${state.appearance.customAccent}`}
+                  audio={audio}
+                  isPlaying={audioSnap.playing}
+                  currentTrack={currentTrack}
+                  onPauseMusic={() => audio.pause()}
+                  onPlayYouTubeVideoAudio={(video) => {
+                    const track: Track = {
+                      id: `yt-${video.videoId}`,
+                      title: video.title,
+                      artist: video.artist,
+                      album: "YouTube",
+                      durationMs: video.durationMs,
+                      artworkUrl: video.artworkUrl,
+                      provider: "youtube",
+                      sourceId: video.videoId,
+                      externalUrl: `https://www.youtube.com/watch?v=${video.videoId}`,
+                    };
+                    void handlePlayTrack(track, 0, [track]);
+                    showToast(`Playing "${video.title}" in Cadence Audio EQ`);
+                  }}
+                  onToast={showToast}
+                  onBackToPlugins={() => setActiveNav("plugins")}
                 />
               )}
 
@@ -3591,6 +3683,7 @@ export default function App() {
         onOpenQueue={handleOpenQueue}
         sleepRemainingSec={sleepRemainingSec}
         onCycleSleepTimer={handleCycleSleepTimer}
+        activeNav={activeNav}
         suspended={stageOpen}
       />
 
@@ -3686,49 +3779,33 @@ export default function App() {
       {sourcePickerOpen && currentTrack && (
         <div
           role="dialog"
+          aria-modal="true"
           aria-label="Switch Audio Source"
+          className="modal-backdrop"
           onClick={() => setSourcePickerOpen(false)}
-          style={{
-            position: "fixed",
-            inset: 0,
-            zIndex: 25,
-            background: "var(--scrim)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            padding: 20,
-          }}
         >
           <div
-            className="glass-panel glass-panel--solid"
+            className="glass-panel glass-panel--solid modal-dialog source-picker-dialog"
             onClick={(e) => e.stopPropagation()}
-            style={{
-              width: "min(560px, 94vw)",
-              maxHeight: "76vh",
-              display: "flex",
-              flexDirection: "column",
-              padding: 20,
-              gap: 14,
-            }}
           >
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
-              <div>
-                <div style={{ fontWeight: 800, fontSize: 17 }}>Switch Audio Source</div>
-                <div style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>
+            <div className="source-picker-dialog__head">
+              <div className="source-picker-dialog__copy">
+                <div className="source-picker-dialog__title">Switch Audio Source</div>
+                <div className="source-picker-dialog__sub">
                   {currentTrack.title} — {currentTrack.artist}
                 </div>
               </div>
               <button
                 type="button"
-                className="icon-circle"
+                className="icon-circle icon-circle--sm"
                 onClick={() => setSourcePickerOpen(false)}
                 aria-label="Close source picker"
               >
-                <X size={16} />
+                <X size={15} />
               </button>
             </div>
 
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+            <div className="preset-pills-row">
               {(() => {
                 const disabled = new Set(
                   state.accounts.disabledProviders.map((d) => d.toLowerCase()),
@@ -3748,8 +3825,7 @@ export default function App() {
                 <button
                   key={prov}
                   type="button"
-                  className="pill-btn"
-                  style={{ minHeight: 32, padding: "5px 12px", fontSize: 12 }}
+                  className="pill-btn pill-btn--sm"
                   onClick={() => {
                     setSourcePickerOpen(false);
                     const resumeSec = currentTrack.provider === "radio" ? 0 : audio.getCurrentTime();
@@ -3762,22 +3838,21 @@ export default function App() {
               ))}
             </div>
 
-            <div style={{ overflowY: "auto", display: "flex", flexDirection: "column", gap: 6 }}>
+            <div className="source-picker-list">
               {altSourcesLoading ? (
-                <div style={{ color: "var(--ink-muted)", padding: 18, textAlign: "center" }}>
-                  Searching YouTube, SoundCloud, JioSaavn & Audius...
+                <div className="track-list" aria-label="Searching alternate sources">
+                  {Array.from({ length: 4 }).map((_, i) => (
+                    <div key={i} className="skeleton-row" />
+                  ))}
                 </div>
               ) : altSources.length === 0 ? (
-                <div style={{ color: "var(--ink-muted)", padding: 18, textAlign: "center" }}>
-                  No alternate matches found.
-                </div>
+                <div className="palette-empty">No alternate matches found.</div>
               ) : (
                 altSources.map((cand) => (
                   <button
                     key={cand.id}
                     type="button"
-                    className="track-row"
-                    style={{ border: 0, textAlign: "left", width: "100%", gridTemplateColumns: "1fr auto auto" }}
+                    className="track-row source-picker-row"
                     onClick={() => {
                       setSourcePickerOpen(false);
                       const curIdx = queueIndexRef.current;
@@ -3793,7 +3868,7 @@ export default function App() {
                       <div className="track-artist">{cand.artist}</div>
                     </div>
                     <span className="provider-pill">{providerLabel(cand.provider)}</span>
-                    <span className="mono-num" style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+                    <span className="mono-num track-duration">
                       {cand.durationMs > 0 ? formatClock(cand.durationMs, true) : "—"}
                     </span>
                   </button>

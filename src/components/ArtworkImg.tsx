@@ -11,7 +11,7 @@ interface ArtworkImgProps {
 
 /**
  * Direct-CDN sized artwork loader with automatic low-res fallback retry and
- * guaranteed icon fallback so broken image icons never render.
+ * refined warm gradient fallback surface so broken image icons never render.
  */
 export const ArtworkImg = memo(function ArtworkImg({
   rawUrl,
@@ -44,7 +44,11 @@ export const ArtworkImg = memo(function ArtworkImg({
   }, [stage, src, rawUrl]);
 
   if (!src || stage === 2) {
-    return <>{fallback}</>;
+    return (
+      <span className="artwork-fallback" aria-hidden="true">
+        {fallback}
+      </span>
+    );
   }
 
   return (

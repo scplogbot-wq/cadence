@@ -62,44 +62,21 @@ export function CommandPalette({ open, onClose, actions }: CommandPaletteProps) 
   return (
     <div
       role="dialog"
+      aria-modal="true"
       aria-label="Command Palette"
+      className="modal-backdrop modal-backdrop--top"
       onClick={onClose}
-      style={{
-        position: "fixed",
-        inset: 0,
-        zIndex: 35,
-        background: "var(--scrim)",
-        display: "flex",
-        alignItems: "flex-start",
-        justifyContent: "center",
-        paddingTop: "11vh",
-        paddingInline: 16,
-      }}
     >
       <div
-        className="glass-panel glass-panel--solid"
+        className="glass-panel glass-panel--solid modal-dialog palette-dialog"
         onClick={(e) => e.stopPropagation()}
-        style={{
-          width: "min(600px, 94vw)",
-          maxHeight: "72vh",
-          display: "flex",
-          flexDirection: "column",
-          overflow: "hidden",
-        }}
       >
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 10,
-            padding: "14px 16px",
-            borderBottom: "1px solid var(--border-soft)",
-          }}
-        >
-          <Search size={16} style={{ color: "var(--accent)", flexShrink: 0 }} />
+        <div className="palette-header">
+          <Search size={16} className="palette-header__icon" aria-hidden="true" />
           <input
             ref={inputRef}
             type="text"
+            className="palette-input"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
@@ -121,42 +98,23 @@ export function CommandPalette({ open, onClose, actions }: CommandPaletteProps) 
             }}
             placeholder="Jump to theme, shader, sleep timer, tempo, or view..."
             aria-label="Command palette search"
-            style={{
-              flex: 1,
-              background: "transparent",
-              border: 0,
-              outline: "none",
-              color: "var(--ink)",
-              fontSize: 14,
-              fontWeight: 600,
-            }}
           />
-          <span
-            className="mono-num"
-            style={{
-              fontSize: 11,
-              color: "var(--ink-muted)",
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 4,
-            }}
-          >
-            <Command size={11} /> Ctrl+P
+          <span className="mono-num palette-shortcut">
+            <Command size={11} aria-hidden="true" /> Ctrl+P
           </span>
           <button
             type="button"
-            className="icon-circle"
+            className="icon-circle icon-circle--xs"
             onClick={onClose}
             aria-label="Close command palette"
-            style={{ width: 28, height: 28 }}
           >
             <X size={14} />
           </button>
         </div>
 
-        <div ref={listRef} style={{ overflowY: "auto", padding: 8, display: "flex", flexDirection: "column", gap: 3 }}>
+        <div ref={listRef} className="palette-list">
           {filtered.length === 0 ? (
-            <div style={{ padding: 22, textAlign: "center", color: "var(--ink-muted)", fontSize: 13 }}>
+            <div className="palette-empty">
               No matching commands for &ldquo;{query}&rdquo;
             </div>
           ) : (
@@ -166,32 +124,17 @@ export function CommandPalette({ open, onClose, actions }: CommandPaletteProps) 
                 <button
                   key={item.id}
                   type="button"
+                  className={`palette-item ${active ? "palette-item--active" : ""}`}
                   onMouseEnter={() => setSelected(idx)}
                   onClick={() => execute(item)}
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 12,
-                    width: "100%",
-                    border: 0,
-                    borderRadius: "var(--r-row)",
-                    padding: "9px 12px",
-                    textAlign: "left",
-                    cursor: "pointer",
-                    background: active ? "var(--surface-active)" : "transparent",
-                    color: "var(--ink)",
-                  }}
                 >
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ fontSize: 13.5, fontWeight: 600 }}>{item.label}</div>
-                    {item.hint && (
-                      <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>{item.hint}</div>
-                    )}
+                  <div className="palette-item__copy">
+                    <div className="palette-item__label">{item.label}</div>
+                    {item.hint && <div className="palette-item__hint">{item.hint}</div>}
                   </div>
-                  <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+                  <div className="palette-item__meta">
                     <span className="provider-pill">{item.category}</span>
-                    {active && <CornerDownLeft size={13} style={{ color: "var(--accent)" }} />}
+                    {active && <CornerDownLeft size={13} className="palette-item__enter" aria-hidden="true" />}
                   </div>
                 </button>
               );

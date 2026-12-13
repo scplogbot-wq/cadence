@@ -1,19 +1,21 @@
-import { FormEvent, memo, RefObject, useEffect, useRef, useState } from "react";
+import { FormEvent, memo, RefObject, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
+  ArrowRight,
   AudioLines,
+  ChevronRight,
   Command,
+  Layers,
   Maximize2,
   Minimize2,
   Minus,
   Palette,
-  Pause,
-  Play,
   Search,
-  Sparkles,
   X,
 } from "lucide-react";
 import { isTauriRuntime, ProviderKind } from "../api/bridge";
+import { CadenceSelect, CadenceSwitch } from "./CadenceControls";
 
 interface TitleBarProps {
   query: string;
@@ -30,19 +32,20 @@ interface TitleBarProps {
   onCycleShader: () => void;
   onToggleShaderPause: () => void;
   onOpenPalette: () => void;
+  onOpenThemes?: () => void;
 }
 
-const PROVIDERS: Array<{ id: ProviderKind | "all"; label: string }> = [
-  { id: "all", label: "All Sources" },
-  { id: "youtube", label: "YouTube Music" },
-  { id: "soundcloud", label: "SoundCloud" },
-  { id: "jiosaavn", label: "JioSaavn" },
-  { id: "audius", label: "Audius" },
-  { id: "deezer", label: "Deezer" },
-  { id: "radio", label: "Live Radio" },
-  { id: "jamendo", label: "Jamendo" },
-  { id: "archive", label: "Archive.org" },
-  { id: "local", label: "Local Files" },
+const PROVIDERS: ReadonlyArray<{ value: ProviderKind | "all"; label: string }> = [
+  { value: "all", label: "All Sources" },
+  { value: "youtube", label: "YouTube Music" },
+  { value: "soundcloud", label: "SoundCloud" },
+  { value: "jiosaavn", label: "JioSaavn" },
+  { value: "audius", label: "Audius" },
+  { value: "deezer", label: "Deezer" },
+  { value: "radio", label: "Live Radio" },
+  { value: "jamendo", label: "Jamendo" },
+  { value: "archive", label: "Archive.org" },
+  { value: "local", label: "Local Files" },
 ];
 
 export const TitleBar = memo(function TitleBar({
@@ -60,9 +63,14 @@ export const TitleBar = memo(function TitleBar({
   onCycleShader,
   onToggleShaderPause,
   onOpenPalette,
+  onOpenThemes,
 }: TitleBarProps) {
   const [maximized, setMaximized] = useState(false);
+  const [appearanceOpen, setAppearanceOpen] = useState(false);
+  const [popoverPos, setPopoverPos] = useState<{ right: number; top: number } | null>(null);
   const mountedRef = useRef(true);
+  const appearanceBtnRef = useRef<HTMLButtonElement | null>(null);
+  const appearanceMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -88,6 +96,52 @@ export const TitleBar = memo(function TitleBar({
       unlisten?.();
     };
   }, []);
+
+  const syncPopoverPosition = useCallback(() => {
+    const btn = appearanceBtnRef.current;
+    if (!btn) return;
+    const rect = btn.getBoundingClientRect();
+    setPopoverPos({
+      right: Math.max(12, window.innerWidth - rect.right),
+      top: rect.bottom + 8,
+    });
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!appearanceOpen) return;
+    syncPopoverPosition();
+  }, [appearanceOpen, syncPopoverPosition]);
+
+  useEffect(() => {
+    if (!appearanceOpen) return;
+    const onDown = (e: PointerEvent) => {
+      const target = e.target as Node;
+      if (
+        appearanceBtnRef.current?.contains(target) ||
+        appearanceMenuRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setAppearanceOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setAppearanceOpen(false);
+        appearanceBtnRef.current?.focus();
+      }
+    };
+    const onResize = () => syncPopoverPosition();
+    window.addEventListener("pointerdown", onDown, true);
+    window.addEventListener("keydown", onKey, true);
+    window.addEventListener("resize", onResize);
+    return () => {
+      window.removeEventListener("pointerdown", onDown, true);
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("resize", onResize);
+    };
+  }, [appearanceOpen, syncPopoverPosition]);
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -126,107 +180,84 @@ export const TitleBar = memo(function TitleBar({
     >
       <div className="brand-mark" data-tauri-drag-region>
         <span className="brand-mark__badge" aria-hidden="true" data-tauri-drag-region>
-          <AudioLines size={16} strokeWidth={2.2} style={{ pointerEvents: "none" }} />
+          <AudioLines size={15} strokeWidth={2.25} className="brand-mark__icon" />
         </span>
-        <span data-tauri-drag-region>Cadence</span>
+        <span className="brand-mark__wordmark" data-tauri-drag-region>
+          Cadence
+        </span>
       </div>
 
       <form className="search-capsule" onSubmit={handleSubmit}>
-        <Search size={15} strokeWidth={2} style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
+        <Search size={14} strokeWidth={2} className="search-capsule__icon" aria-hidden="true" />
         <input
           ref={searchInputRef}
           type="text"
           value={query}
           onChange={(e) => onQueryChange(e.target.value)}
-          placeholder="Search songs or paste Spotify, YouTube, SoundCloud, Deezer link"
+          placeholder="Search tracks, artists, or paste a link"
           aria-label="Search music or paste playlist URL"
         />
         {query.trim().length > 0 && (
           <button
             type="button"
-            className="icon-circle"
+            className="icon-circle icon-circle--xs"
             onClick={() => {
               onClearSearch();
               searchInputRef.current?.focus();
             }}
             aria-label="Clear search"
             title="Clear search"
-            style={{ width: 22, height: 22, flexShrink: 0 }}
           >
             <X size={12} />
           </button>
         )}
-        <select
-          aria-label="Filter provider"
+        <span className="search-capsule__divider" aria-hidden="true" />
+        <CadenceSelect
+          ariaLabel="Filter audio source"
+          variant="inline"
+          align="right"
           value={providerFilter}
-          onChange={(e) => onProviderChange(e.target.value as ProviderKind | "all")}
-          style={{
-            background: "transparent",
-            border: 0,
-            outline: "none",
-            fontSize: "12px",
-            fontWeight: 600,
-            color: "var(--ink-muted)",
-            cursor: "pointer",
-            paddingRight: "2px",
-            maxWidth: "115px",
-            flexShrink: 0,
-          }}
-        >
-          {PROVIDERS.map((p) => (
-            <option key={p.id} value={p.id} style={{ background: "var(--bg-elevated)", color: "var(--ink)" }}>
-              {p.label}
-            </option>
-          ))}
-        </select>
-        <span className="search-capsule__shortcut">Ctrl+K</span>
+          options={PROVIDERS}
+          onChange={onProviderChange}
+        />
+        <span className="search-capsule__shortcut" aria-hidden="true">
+          Ctrl+K
+        </span>
       </form>
 
       <div className="titlebar-actions">
         <button
+          ref={appearanceBtnRef}
           type="button"
-          className="pill-btn pill-btn--ghost titlebar-cycle-btn"
-          onClick={onCycleTheme}
-          title={`Theme: ${activeThemeName} (T)`}
+          className={`pill-btn pill-btn--ghost titlebar-appearance-btn ${appearanceOpen ? "titlebar-appearance-btn--open" : ""}`}
+          onClick={() => setAppearanceOpen((v) => !v)}
+          aria-expanded={appearanceOpen}
+          aria-haspopup="dialog"
+          aria-label={`Quick appearance controls (${activeThemeName}, ${activeShaderName})`}
+          title={`${activeThemeName} · ${activeShaderName} (T / V)`}
         >
-          <Palette size={14} style={{ flexShrink: 0 }} />
+          <span className="titlebar-theme-dot" aria-hidden="true" />
           <span className="titlebar-cycle-label">{activeThemeName}</span>
         </button>
 
         <button
           type="button"
-          className="pill-btn pill-btn--ghost titlebar-cycle-btn"
-          onClick={onCycleShader}
-          title={`Shader: ${activeShaderName} (V)`}
-        >
-          <Sparkles size={14} style={{ flexShrink: 0 }} />
-          <span className="titlebar-cycle-label">{activeShaderName}</span>
-        </button>
-
-        <button
-          type="button"
-          className="icon-circle"
+          className="icon-circle icon-circle--sm"
           onClick={onOpenPalette}
           aria-label="Open Command Palette"
           title="Command Palette (Ctrl+P)"
-          style={{ width: "30px", height: "30px" }}
         >
-          <Command size={13} />
-        </button>
-
-        <button
-          type="button"
-          className="icon-circle"
-          onClick={onToggleShaderPause}
-          aria-label={shaderPaused ? "Resume shader motion" : "Pause shader motion"}
-          title={shaderPaused ? "Resume shader motion" : "Pause shader motion"}
-          style={{ width: "30px", height: "30px" }}
-        >
-          {shaderPaused ? <Play size={13} /> : <Pause size={13} />}
+          <Command size={14} />
         </button>
 
         <div className="window-controls">
-          <button type="button" className="win-btn" onClick={handleMinimize} aria-label="Minimize window">
+          <button
+            type="button"
+            className="win-btn"
+            onClick={handleMinimize}
+            aria-label="Minimize window"
+            title="Minimize"
+          >
             <Minus size={14} />
           </button>
           <button
@@ -234,6 +265,7 @@ export const TitleBar = memo(function TitleBar({
             className="win-btn"
             onClick={handleMaximize}
             aria-label={maximized ? "Restore window" : "Maximize window"}
+            title={maximized ? "Restore" : "Maximize"}
           >
             {maximized ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
           </button>
@@ -248,6 +280,83 @@ export const TitleBar = memo(function TitleBar({
           </button>
         </div>
       </div>
+
+      {appearanceOpen &&
+        popoverPos &&
+        createPortal(
+          <div
+            ref={appearanceMenuRef}
+            role="dialog"
+            aria-label="Quick appearance"
+            className="quick-appearance-popover"
+            style={{ top: popoverPos.top, right: popoverPos.right }}
+          >
+            <div className="quick-appearance-popover__header">
+              <span className="quick-appearance-popover__title">Atmosphere</span>
+              <span className="quick-appearance-popover__keys mono-num">T · V</span>
+            </div>
+
+            <button
+              type="button"
+              className="quick-appearance-row"
+              onClick={onCycleTheme}
+            >
+              <span className="quick-appearance-row__icon" aria-hidden="true">
+                <Palette size={14} />
+              </span>
+              <span className="quick-appearance-row__copy">
+                <span className="quick-appearance-row__label">Theme World</span>
+                <span className="quick-appearance-row__value">{activeThemeName}</span>
+              </span>
+              <ChevronRight size={14} className="quick-appearance-row__trail" aria-hidden="true" />
+            </button>
+
+            <button
+              type="button"
+              className="quick-appearance-row"
+              onClick={onCycleShader}
+            >
+              <span className="quick-appearance-row__icon" aria-hidden="true">
+                <Layers size={14} />
+              </span>
+              <span className="quick-appearance-row__copy">
+                <span className="quick-appearance-row__label">Backdrop Shader</span>
+                <span className="quick-appearance-row__value">{activeShaderName}</span>
+              </span>
+              <ChevronRight size={14} className="quick-appearance-row__trail" aria-hidden="true" />
+            </button>
+
+            <div className="quick-appearance-toggle">
+              <span className="quick-appearance-row__copy">
+                <span className="quick-appearance-row__label">Live Backdrop Motion</span>
+                <span className="quick-appearance-row__value">
+                  {shaderPaused ? "Paused" : "Audio-reactive"}
+                </span>
+              </span>
+              <CadenceSwitch
+                size="sm"
+                checked={!shaderPaused}
+                onChange={onToggleShaderPause}
+                ariaLabel={shaderPaused ? "Resume backdrop motion" : "Pause backdrop motion"}
+              />
+            </div>
+
+            {onOpenThemes && (
+              <button
+                type="button"
+                className="quick-appearance-studio-btn"
+                onClick={() => {
+                  setAppearanceOpen(false);
+                  onOpenThemes();
+                }}
+              >
+                <span>Open Themes &amp; Shaders</span>
+                <ArrowRight size={13} aria-hidden="true" />
+              </button>
+            )}
+          </div>,
+          document.body,
+        )}
     </header>
   );
 });

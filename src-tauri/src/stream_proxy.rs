@@ -20,6 +20,7 @@ use tokio::sync::{mpsc, RwLock};
 use url::Url;
 
 use crate::models::ResolvedStream;
+use crate::plugins::PluginManager;
 
 const MAX_PROXY_STREAMS: usize = 12;
 const MAX_HLS_HOSTS: usize = 32;
@@ -224,6 +225,7 @@ pub struct ProxyState {
     pub registry: Arc<RwLock<StreamRegistry>>,
     pub hls_hosts: Arc<RwLock<HlsHostCache>>,
     pub allowed_plugin_hosts: Arc<RwLock<HashSet<String>>>,
+    pub plugins: Arc<RwLock<Option<Arc<PluginManager>>>>,
     pub warmed_head: Arc<RwLock<Option<WarmedHead>>>,
     pub artwork_cache: Arc<RwLock<ArtworkCache>>,
     pub base_url: Arc<str>,
@@ -314,6 +316,7 @@ impl StreamProxyHandle {
             })),
             hls_hosts: Arc::new(RwLock::new(HlsHostCache::new())),
             allowed_plugin_hosts: Arc::new(RwLock::new(HashSet::new())),
+            plugins: Arc::new(RwLock::new(None)),
             warmed_head: Arc::new(RwLock::new(None)),
             artwork_cache: Arc::new(RwLock::new(ArtworkCache::new())),
             base_url: Arc::from(base_url.as_str()),
@@ -344,6 +347,9 @@ impl StreamProxyHandle {
                     .options(cors_preflight),
             )
             .route("/yt-embed/{video_id}", get(serve_yt_embed))
+            .route("/yt-video/{video_id}", get(serve_yt_video))
+            .route("/plugin-app/_bridge.js", get(serve_plugin_bridge_js))
+            .route("/plugin-app/{plugin_id}/{*file_path}", get(serve_plugin_app_file))
             .with_state(state.clone());
 
         tokio::spawn(async move {
@@ -356,6 +362,11 @@ impl StreamProxyHandle {
     pub async fn set_allowed_plugin_hosts(&self, hosts: HashSet<String>) {
         let mut guard = self.state.allowed_plugin_hosts.write().await;
         *guard = hosts;
+    }
+
+    pub async fn set_plugin_manager(&self, plugins: Arc<PluginManager>) {
+        let mut guard = self.state.plugins.write().await;
+        *guard = Some(plugins);
     }
 
     pub async fn register_stream(&self, mut stream: ResolvedStream) -> String {
@@ -1543,6 +1554,278 @@ async fn serve_yt_embed(Path(video_id): Path<String>) -> impl IntoResponse {
         HeaderValue::from_static("strict-origin-when-cross-origin"),
     );
     (StatusCode::OK, headers, html).into_response()
+}
+
+/// Interactive loopback YouTube video embed for plugins (controls enabled, fullscreen allowed,
+/// valid http://127.0.0.1 origin to prevent WebView2 Error 153).
+async fn serve_yt_video(Path(video_id): Path<String>) -> impl IntoResponse {
+    if !YT_EMBED_ID_RE.is_match(&video_id) {
+        return (StatusCode::BAD_REQUEST, "Invalid video ID").into_response();
+    }
+    let html = format!(
+        r#"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<style>html,body,#p{{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#000}}</style>
+</head>
+<body>
+<div id="p"></div>
+<script>
+(function(){{
+  var VIDEO_ID = "{video_id}";
+  var player = null;
+  function emit(kind, data) {{
+    try {{
+      window.parent.postMessage(Object.assign({{ source: "cadence-yt-video", videoId: VIDEO_ID, kind: kind }}, data || {{}}), "*");
+    }} catch (_) {{}}
+  }}
+  window.onYouTubeIframeAPIReady = function() {{
+    player = new YT.Player("p", {{
+      width: "100%",
+      height: "100%",
+      videoId: VIDEO_ID,
+      playerVars: {{
+        autoplay: 1,
+        controls: 1,
+        disablekb: 0,
+        fs: 1,
+        modestbranding: 1,
+        playsinline: 1,
+        rel: 0,
+        enablejsapi: 1,
+        origin: window.location.origin
+      }},
+      events: {{
+        onReady: function() {{ emit("ready"); }},
+        onStateChange: function(ev) {{
+          if (ev.data === 1) emit("playing");
+          else if (ev.data === 2) emit("paused");
+          else if (ev.data === 0) emit("ended");
+        }},
+        onError: function(ev) {{ emit("error", {{ code: ev.data }}); }}
+      }}
+    }});
+  }};
+  var s = document.createElement("script");
+  s.src = "https://www.youtube.com/iframe_api";
+  s.onerror = function() {{ emit("error", {{ code: -1 }}); }};
+  document.head.appendChild(s);
+}})();
+</script>
+</body>
+</html>"#
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("strict-origin-when-cross-origin"),
+    );
+    (StatusCode::OK, headers, html).into_response()
+}
+
+const PLUGIN_APP_BRIDGE_JS: &str = r#"(function(){
+  "use strict";
+  var params = new URLSearchParams(window.location.search);
+  var TOKEN = params.get("token") || "";
+  var PROXY_BASE = (params.get("proxy") || window.location.origin || "").replace(/\/+$/, "");
+  var seq = 1;
+  var pending = new Map();
+  var themeListeners = new Set();
+  var energyListeners = new Set();
+  var currentTheme = {};
+  var currentAudio = { playing: false, title: "", artist: "", album: "", bass: 0, mid: 0, treble: 0, beatPulse: 0 };
+  var readyResolve = null;
+  var readyDone = false;
+  var readyPromise = new Promise(function(resolve){ readyResolve = resolve; });
+
+  function applyThemeVars(tokens) {
+    if (!tokens || typeof tokens !== "object") return;
+    currentTheme = tokens;
+    var root = document.documentElement.style;
+    for (var k in tokens) {
+      if (Object.prototype.hasOwnProperty.call(tokens, k) && k.indexOf("--") === 0) {
+        root.setProperty(k, String(tokens[k]));
+      }
+    }
+    themeListeners.forEach(function(fn){ try { fn(tokens); } catch (_) {} });
+  }
+
+  function rpc(method, payload, timeoutMs) {
+    return new Promise(function(resolve, reject){
+      var id = seq++;
+      var timer = setTimeout(function(){
+        pending.delete(id);
+        reject(new Error("Cadence bridge timeout: " + method));
+      }, timeoutMs || 18000);
+      pending.set(id, { resolve: resolve, reject: reject, timer: timer });
+      window.parent.postMessage({
+        source: "cadence-plugin-app",
+        token: TOKEN,
+        kind: "rpc",
+        id: id,
+        method: method,
+        params: payload || {}
+      }, "*");
+    });
+  }
+
+  window.addEventListener("message", function(ev){
+    var msg = ev && ev.data;
+    if (!msg || msg.source !== "cadence-host" || msg.token !== TOKEN) return;
+    if (msg.kind === "rpc-reply") {
+      var entry = pending.get(msg.id);
+      if (!entry) return;
+      pending.delete(msg.id);
+      clearTimeout(entry.timer);
+      if (msg.error) entry.reject(new Error(String(msg.error)));
+      else entry.resolve(msg.result);
+    } else if (msg.kind === "ready-ack") {
+      if (msg.theme) applyThemeVars(msg.theme);
+      if (msg.audio) currentAudio = msg.audio;
+      if (msg.proxyBase) PROXY_BASE = String(msg.proxyBase).replace(/\/+$/, "");
+      if (!readyDone) {
+        readyDone = true;
+        readyResolve({ theme: currentTheme, audio: currentAudio, proxyBase: PROXY_BASE });
+      }
+    } else if (msg.kind === "theme") {
+      applyThemeVars(msg.theme);
+    } else if (msg.kind === "audio-energy") {
+      currentAudio = msg.frame || currentAudio;
+      energyListeners.forEach(function(fn){ try { fn(currentAudio); } catch (_) {} });
+    }
+  });
+
+  window.parent.postMessage({ source: "cadence-plugin-app", token: TOKEN, kind: "ready" }, "*");
+  setTimeout(function(){
+    if (!readyDone) {
+      readyDone = true;
+      readyResolve({ theme: currentTheme, audio: currentAudio, proxyBase: PROXY_BASE });
+    }
+  }, 1500);
+
+  window.cadenceApp = Object.freeze({
+    ready: function() { return readyPromise; },
+    storage: Object.freeze({
+      get: function() { return rpc("storage.get", {}); },
+      set: function(data) { return rpc("storage.set", { data: data }); }
+    }),
+    http: Object.freeze({
+      fetch: function(req) { return rpc("http.fetch", req, 22000); }
+    }),
+    audio: Object.freeze({
+      getState: function() { return rpc("audio.getState", {}); },
+      pause: function() { return rpc("audio.pause", {}); },
+      playYouTubeTrack: function(video) { return rpc("audio.playYouTubeTrack", video); },
+      onEnergy: function(fn) {
+        energyListeners.add(fn);
+        return function() { energyListeners.delete(fn); };
+      }
+    }),
+    theme: Object.freeze({
+      get: function() { return currentTheme; },
+      onChange: function(fn) {
+        themeListeners.add(fn);
+        return function() { themeListeners.delete(fn); };
+      }
+    }),
+    youtube: Object.freeze({
+      embedUrl: function(videoId) {
+        return PROXY_BASE + "/yt-video/" + encodeURIComponent(String(videoId || "").trim());
+      }
+    }),
+    toast: function(message) {
+      window.parent.postMessage({
+        source: "cadence-plugin-app",
+        token: TOKEN,
+        kind: "toast",
+        message: String(message || "")
+      }, "*");
+    }
+  });
+})();
+"#;
+
+async fn serve_plugin_bridge_js() -> impl IntoResponse {
+    let mut headers = cors_headers();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/javascript; charset=utf-8"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    (StatusCode::OK, headers, PLUGIN_APP_BRIDGE_JS).into_response()
+}
+
+fn plugin_asset_mime(path: &std::path::Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "json" => "application/json; charset=utf-8",
+        "woff2" => "font/woff2",
+        _ => "application/octet-stream",
+    }
+}
+
+async fn serve_plugin_app_file(
+    State(state): State<ProxyState>,
+    Path((plugin_id, file_path)): Path<(String, String)>,
+) -> impl IntoResponse {
+    let plugins_opt = state.plugins.read().await.clone();
+    let Some(plugins) = plugins_opt else {
+        return cors_error(StatusCode::SERVICE_UNAVAILABLE, "Plugin host unavailable");
+    };
+    let resolved = tokio::task::spawn_blocking(move || {
+        plugins.resolve_plugin_app_file(&plugin_id, &file_path)
+    })
+    .await;
+    let (canon_path, allow_embed_video) = match resolved {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(_)) => return cors_error(StatusCode::NOT_FOUND, "Plugin asset not found"),
+        Err(_) => return cors_error(StatusCode::INTERNAL_SERVER_ERROR, "Plugin asset error"),
+    };
+    let mime = plugin_asset_mime(&canon_path);
+    let bytes = match tokio::fs::read(&canon_path).await {
+        Ok(b) => b,
+        Err(_) => return cors_error(StatusCode::NOT_FOUND, "Plugin asset unreadable"),
+    };
+    let base = state.base_url.as_ref();
+    let csp = if allow_embed_video {
+        format!(
+            "default-src {base} 'unsafe-inline' data: blob:; img-src {base} data: blob: https://i.ytimg.com https://yt3.ggpht.com; frame-src {base} https://www.youtube.com https://www.youtube-nocookie.com; connect-src 'none'; object-src 'none'; base-uri 'none'"
+        )
+    } else {
+        format!(
+            "default-src {base} 'unsafe-inline' data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'"
+        )
+    };
+    let mut headers = cors_headers();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(hv) = HeaderValue::from_str(&csp) {
+        headers.insert(header::CONTENT_SECURITY_POLICY, hv);
+    }
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("strict-origin-when-cross-origin"),
+    );
+    (StatusCode::OK, headers, bytes).into_response()
 }
 
 fn is_allowed_artwork_host(host: &str) -> bool {

@@ -1,6 +1,7 @@
 import { memo, useEffect, useRef } from "react";
 import {
   AlertTriangle,
+  AudioLines,
   Gauge,
   KeyRound,
   Puzzle,
@@ -9,7 +10,6 @@ import {
   RotateCcw,
   ShieldCheck,
   Sliders,
-  Sparkles,
   Volume2,
 } from "lucide-react";
 import { EqConfig } from "../api/bridge";
@@ -19,6 +19,7 @@ import {
   EQ_FREQUENCIES,
   EQ_PRESETS,
 } from "../audio/AudioEngine";
+import { CadenceSlider, CadenceSwitch } from "../components/CadenceControls";
 
 export interface PluginEqPreset {
   name: string;
@@ -102,7 +103,7 @@ export const EqualizerView = memo(function EqualizerView({
     const drawCurve = () => {
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const w = canvas.clientWidth || 720;
-      const h = canvas.clientHeight || 130;
+      const h = canvas.clientHeight || 132;
       canvas.width = w * dpr;
       canvas.height = h * dpr;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -118,15 +119,18 @@ export const EqualizerView = memo(function EqualizerView({
       }
       const { accent, muted } = themeColorsRef.current;
 
-      // Subtle 0 dB center reference line
+      // Subtle ±6 dB and 0 dB reference gridlines
       ctx.strokeStyle = muted;
-      ctx.globalAlpha = 0.28;
       ctx.lineWidth = 1;
-      ctx.setLineDash([4, 6]);
-      ctx.beginPath();
-      ctx.moveTo(20, h / 2);
-      ctx.lineTo(w - 20, h / 2);
-      ctx.stroke();
+      for (const dbRef of [-6, 0, 6]) {
+        const yRef = h / 2 - (dbRef / 12) * (h * 0.38);
+        ctx.globalAlpha = dbRef === 0 ? 0.28 : 0.11;
+        ctx.setLineDash(dbRef === 0 ? [4, 6] : [2, 6]);
+        ctx.beginPath();
+        ctx.moveTo(20, yRef);
+        ctx.lineTo(w - 20, yRef);
+        ctx.stroke();
+      }
       ctx.setLineDash([]);
       ctx.globalAlpha = 1;
 
@@ -148,22 +152,25 @@ export const EqualizerView = memo(function EqualizerView({
       }
       ctx.lineTo(pts[pts.length - 1].x, pts[pts.length - 1].y);
       ctx.strokeStyle = accent;
-      ctx.lineWidth = 3;
+      ctx.lineWidth = 2.75;
       ctx.lineCap = "round";
       ctx.stroke();
 
-      // Soft glow under curve
+      // Soft vertical gradient fill under curve
+      const grad = ctx.createLinearGradient(0, 0, 0, h);
+      grad.addColorStop(0, accent);
+      grad.addColorStop(1, "transparent");
       ctx.lineTo(pts[pts.length - 1].x, h);
       ctx.lineTo(pts[0].x, h);
       ctx.closePath();
-      ctx.fillStyle = accent;
-      ctx.globalAlpha = eq.enabled ? 0.14 : 0.05;
+      ctx.fillStyle = grad;
+      ctx.globalAlpha = eq.enabled ? 0.16 : 0.05;
       ctx.fill();
       ctx.globalAlpha = 1;
 
       for (const pt of pts) {
         ctx.beginPath();
-        ctx.arc(pt.x, pt.y, 4, 0, Math.PI * 2);
+        ctx.arc(pt.x, pt.y, 3.75, 0, Math.PI * 2);
         ctx.fillStyle = accent;
         ctx.fill();
       }
@@ -231,22 +238,22 @@ export const EqualizerView = memo(function EqualizerView({
   };
 
   return (
-    <div>
+    <div className="view-stack">
       <div className="view-header">
-        <div>
-          <h1 className="view-title">10-Band Parametric Equalizer</h1>
+        <div className="view-header__copy">
+          <h1 className="view-title">Equalizer</h1>
           <p className="view-subtitle">
-            Real-time Web Audio biquad shaping with studio presets and zero-click gain transitions
+            10-band parametric EQ, headroom, and stereo stage
           </p>
         </div>
 
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+        <div className="view-header__actions">
           <button
             type="button"
-            className={`pill-btn ${eq.enabled && !isEmbedMode && !isDspError ? "pill-btn--accent" : ""}`}
+            className={`pill-btn pill-btn--sm ${eq.enabled && !isEmbedMode && !isDspError ? "pill-btn--accent" : ""}`}
             onClick={() => onChangeEq({ ...eq, enabled: !eq.enabled })}
           >
-            <Sliders size={14} />
+            <Sliders size={13} />
             <span>
               {isEmbedMode
                 ? "Embed Mode · No Web EQ"
@@ -260,7 +267,7 @@ export const EqualizerView = memo(function EqualizerView({
 
           <button
             type="button"
-            className="pill-btn"
+            className="pill-btn pill-btn--sm"
             onClick={() =>
               onChangeEq({
                 ...eq,
@@ -271,57 +278,46 @@ export const EqualizerView = memo(function EqualizerView({
               })
             }
           >
-            <RotateCcw size={14} />
+            <RotateCcw size={13} />
             <span>Reset Flat</span>
           </button>
         </div>
       </div>
 
       {(isEmbedMode || isDspError) && (
-        <div
-          className="glass-raised"
-          role="status"
-          style={{
-            marginBottom: 16,
-            padding: "14px 16px",
-            borderColor: "color-mix(in srgb, #f59e0b 45%, var(--border-soft))",
-            display: "flex",
-            flexDirection: "column",
-            gap: 10,
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
-            <AlertTriangle size={17} style={{ color: "#f59e0b", flexShrink: 0, marginTop: 2 }} />
-            <div style={{ fontSize: 12.5, lineHeight: 1.45 }}>
-              <div style={{ fontWeight: 700, color: "var(--ink)" }}>
+        <div className="status-banner status-banner--warn status-banner--stack" role="status">
+          <div className="status-banner__row">
+            <AlertTriangle size={16} className="status-banner__icon" aria-hidden="true" />
+            <div className="status-banner__copy">
+              <div className="status-banner__title">
                 {isEmbedMode
-                  ? `YouTube Embed active${activeTrackTitle ? ` for "${activeTrackTitle}"` : ""} — Web Audio EQ cannot modify cross-origin YouTube iframes`
+                  ? `YouTube Embed active${activeTrackTitle ? ` for "${activeTrackTitle}"` : ""} — Web Audio EQ cannot modify cross-origin embeds`
                   : "Web Audio DSP could not attach to this stream"}
               </div>
-              <div style={{ color: "var(--ink-muted)", marginTop: 2 }}>
+              <div className="status-banner__detail">
                 {dspNote ||
-                  "Switch to a direct audio source, configure a YouTube/Invidious direct stream in Accounts, or play a local file via the Official Local Music Library plugin to engage full 10-band EQ."}
+                  "Switch to a direct audio source, configure a YouTube/Invidious session in Sources, or play local audio via the Local Library plugin."}
               </div>
             </div>
           </div>
           {isEmbedMode && (
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+            <div className="status-banner__actions">
               {onFindAlternateSource && (
-                <button type="button" className="pill-btn pill-btn--accent" onClick={onFindAlternateSource}>
-                  <RefreshCw size={13} />
-                  <span>Try Alternate Direct Source</span>
+                <button type="button" className="pill-btn pill-btn--accent pill-btn--sm" onClick={onFindAlternateSource}>
+                  <RefreshCw size={12} />
+                  <span>Try Direct Source</span>
                 </button>
               )}
               {onOpenAccounts && (
-                <button type="button" className="pill-btn" onClick={onOpenAccounts}>
-                  <KeyRound size={13} />
+                <button type="button" className="pill-btn pill-btn--sm" onClick={onOpenAccounts}>
+                  <KeyRound size={12} />
                   <span>Link YouTube / Invidious</span>
                 </button>
               )}
               {onOpenPlugins && (
-                <button type="button" className="pill-btn" onClick={onOpenPlugins}>
-                  <Puzzle size={13} />
-                  <span>Local Library Plugin</span>
+                <button type="button" className="pill-btn pill-btn--sm" onClick={onOpenPlugins}>
+                  <Puzzle size={12} />
+                  <span>Local Library</span>
                 </button>
               )}
             </div>
@@ -329,12 +325,12 @@ export const EqualizerView = memo(function EqualizerView({
         </div>
       )}
 
-      <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 18 }}>
+      <div className="preset-pills-row">
         {Object.keys(EQ_PRESETS).map((name) => (
           <button
             key={name}
             type="button"
-            className={`pill-btn ${eq.preset === name ? "pill-btn--accent" : ""}`}
+            className={`pill-btn pill-btn--sm ${eq.preset === name ? "pill-btn--accent" : ""}`}
             onClick={() => applyPreset(name)}
           >
             {name}
@@ -344,7 +340,7 @@ export const EqualizerView = memo(function EqualizerView({
           <button
             key={`plugin:${p.pluginName ?? ""}:${p.name}`}
             type="button"
-            className={`pill-btn ${eq.preset === p.name ? "pill-btn--accent" : ""}`}
+            className={`pill-btn pill-btn--sm ${eq.preset === p.name ? "pill-btn--accent" : ""}`}
             title={p.pluginName ? `Provided by ${p.pluginName}` : undefined}
             onClick={() => applyPreset(p.name, p.bands, p.preampDb)}
           >
@@ -363,7 +359,7 @@ export const EqualizerView = memo(function EqualizerView({
             const pct = ((val + 12) / 24) * 100;
             return (
               <div key={hz} className="eq-band-col">
-                <span className="mono-num" style={{ fontSize: 11.5, color: "var(--ink)" }}>
+                <span className="mono-num eq-band-val">
                   {val > 0 ? `+${val.toFixed(1)}` : val.toFixed(1)}
                 </span>
 
@@ -422,6 +418,7 @@ export const EqualizerView = memo(function EqualizerView({
                     }
                   }}
                 >
+                  <span className="eq-fader-zero" aria-hidden="true" />
                   <div
                     className="eq-fader-fill"
                     style={{
@@ -432,9 +429,7 @@ export const EqualizerView = memo(function EqualizerView({
                   <div className="eq-fader-thumb" style={{ bottom: `${pct}%` }} />
                 </div>
 
-                <span className="mono-num" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
-                  {formatFreq(hz)}
-                </span>
+                <span className="mono-num eq-band-hz">{formatFreq(hz)}</span>
               </div>
             );
           })}
@@ -442,138 +437,137 @@ export const EqualizerView = memo(function EqualizerView({
       </div>
 
       {/* Audiophile DSP Rack */}
-      <div
-        className="glass-raised"
-        style={{
-          marginTop: 18,
-          padding: 18,
-          display: "grid",
-          gridTemplateColumns: "repeat(auto-fit, minmax(230px, 1fr))",
-          gap: 16,
-        }}
-      >
-        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 13, fontWeight: 700 }}>
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-              <Volume2 size={14} /> Preamp & Headroom
+      <div className="glass-raised dsp-rack">
+        <div className="dsp-module">
+          <div className="dsp-module__head">
+            <span className="dsp-module__title">
+              <Volume2 size={14} aria-hidden="true" />
+              <span>Preamp &amp; Headroom</span>
             </span>
-            <span className="mono-num" style={{ color: "var(--accent)", fontSize: 12 }}>
+            <span className="mono-num dsp-module__val">
               {preampDb > 0 ? `+${preampDb.toFixed(1)}` : preampDb.toFixed(1)} dB
               {autoHeadroom && Math.abs(effectivePreamp - preampDb) > 0.05
                 ? ` (${effectivePreamp.toFixed(1)} eff)`
                 : ""}
             </span>
           </div>
-          <input
-            type="range"
+          <CadenceSlider
+            ariaLabel="Preamp gain in decibels"
             min={-12}
             max={6}
             step={0.5}
-            aria-label="Preamp gain in decibels"
+            defaultValue={0}
             value={preampDb}
-            onDoubleClick={() => onChangeEq({ ...eq, preampDb: 0 })}
-            onChange={(e) => onChangeEq({ ...eq, preampDb: Number(e.target.value) })}
-            style={{ width: "100%", accentColor: "var(--accent)" }}
+            formatValue={(v) => `${v > 0 ? "+" : ""}${v.toFixed(1)} dB`}
+            onChange={(next) => onChangeEq({ ...eq, preampDb: next })}
           />
-          <label style={{ display: "inline-flex", alignItems: "center", gap: 7, fontSize: 12, color: "var(--ink-muted)", cursor: "pointer" }}>
-            <input
-              type="checkbox"
+          <div className="dsp-toggle-row">
+            <span className="dsp-module__hint">
+              Auto headroom compensation before peak limiter
+            </span>
+            <CadenceSwitch
+              size="sm"
               checked={autoHeadroom}
-              onChange={(e) => onChangeEq({ ...eq, autoHeadroom: e.target.checked })}
-              style={{ accentColor: "var(--accent)" }}
+              onChange={(next) => onChangeEq({ ...eq, autoHeadroom: next })}
+              ariaLabel="Auto headroom compensation"
             />
-            Auto headroom compensation (keeps EQ boosts punchy before limiter)
-          </label>
+          </div>
         </div>
 
-        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 13, fontWeight: 700 }}>
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-              <Sparkles size={14} /> Spatial Stereo Width
+        <div className="dsp-module">
+          <div className="dsp-module__head">
+            <span className="dsp-module__title">
+              <AudioLines size={14} aria-hidden="true" />
+              <span>Spatial Stereo Width</span>
             </span>
-            <span className="mono-num" style={{ color: "var(--accent)", fontSize: 12 }}>
+            <span className="mono-num dsp-module__val">
               {Math.round((eq.spatialWidth ?? 0) * 100)}%
             </span>
           </div>
-          <input
-            type="range"
+          <CadenceSlider
+            ariaLabel="Spatial stereo width"
             min={0}
             max={100}
             step={5}
-            aria-label="Spatial stereo width"
+            defaultValue={0}
             value={Math.round((eq.spatialWidth ?? 0) * 100)}
-            onChange={(e) => onChangeEq({ ...eq, spatialWidth: Number(e.target.value) / 100 })}
-            style={{ width: "100%", accentColor: "var(--accent)" }}
+            formatValue={(v) => `${v}%`}
+            onChange={(next) => onChangeEq({ ...eq, spatialWidth: next / 100 })}
           />
-          <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-            Zero-phase Mid/Side stereo stage widener (100% mono-sum safe)
+          <span className="dsp-module__hint">
+            Zero-phase Mid/Side stage widener (mono-sum safe)
           </span>
         </div>
 
-        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 13, fontWeight: 700 }}>
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-              <Gauge size={14} /> Tempo & Tape Pitch
+        <div className="dsp-module">
+          <div className="dsp-module__head">
+            <span className="dsp-module__title">
+              <Gauge size={14} aria-hidden="true" />
+              <span>Tempo &amp; Tape Pitch</span>
             </span>
-            <span className="mono-num" style={{ color: "var(--accent)", fontSize: 12 }}>
+            <span className="mono-num dsp-module__val">
               {(eq.playbackRate ?? 1).toFixed(2)}×
             </span>
           </div>
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+          <div className="dsp-pills-row">
             {[0.8, 0.9, 1.0, 1.15, 1.25].map((rate) => (
               <button
                 key={rate}
                 type="button"
-                className={`pill-btn ${Math.abs((eq.playbackRate ?? 1) - rate) < 0.01 ? "pill-btn--accent" : ""}`}
-                style={{ minHeight: 28, padding: "4px 10px", fontSize: 11.5 }}
+                className={`pill-btn pill-btn--sm ${Math.abs((eq.playbackRate ?? 1) - rate) < 0.01 ? "pill-btn--accent" : ""}`}
                 onClick={() => onChangeEq({ ...eq, playbackRate: rate })}
               >
                 {rate === 0.8 ? "0.8× Slowed" : rate === 1 ? "1.0× Studio" : `${rate}×`}
               </button>
             ))}
           </div>
-          <label style={{ display: "inline-flex", alignItems: "center", gap: 7, fontSize: 12, color: "var(--ink-muted)", cursor: "pointer" }}>
-            <input
-              type="checkbox"
+          <div className="dsp-toggle-row">
+            <span className="dsp-module__hint">
+              Preserve vocal pitch (off for analog tape feel)
+            </span>
+            <CadenceSwitch
+              size="sm"
               checked={eq.preservesPitch ?? true}
-              onChange={(e) => onChangeEq({ ...eq, preservesPitch: e.target.checked })}
-              style={{ accentColor: "var(--accent)" }}
+              onChange={(next) => onChangeEq({ ...eq, preservesPitch: next })}
+              ariaLabel="Preserve vocal pitch"
             />
-            Preserve vocal pitch (uncheck for analog tape / vinyl vibe)
-          </label>
+          </div>
         </div>
 
-        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 13, fontWeight: 700 }}>
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-              <Radio size={14} /> Track Crossfade
+        <div className="dsp-module">
+          <div className="dsp-module__head">
+            <span className="dsp-module__title">
+              <Radio size={14} aria-hidden="true" />
+              <span>Track Crossfade</span>
             </span>
-            <span className="mono-num" style={{ color: "var(--accent)", fontSize: 12 }}>
+            <span className="mono-num dsp-module__val">
               {(eq.crossfadeSec ?? 0) === 0 ? "Off" : `${eq.crossfadeSec}s`}
             </span>
           </div>
-          <div style={{ display: "flex", gap: 6 }}>
+          <div className="dsp-pills-row">
             {[0, 2, 4, 6].map((sec) => (
               <button
                 key={sec}
                 type="button"
-                className={`pill-btn ${(eq.crossfadeSec ?? 0) === sec ? "pill-btn--accent" : ""}`}
-                style={{ minHeight: 28, padding: "4px 11px", fontSize: 11.5 }}
+                className={`pill-btn pill-btn--sm ${(eq.crossfadeSec ?? 0) === sec ? "pill-btn--accent" : ""}`}
                 onClick={() => onChangeEq({ ...eq, crossfadeSec: sec })}
               >
                 {sec === 0 ? "Off" : `${sec}s`}
               </button>
             ))}
           </div>
-          <button
-            type="button"
-            className={`pill-btn ${eq.limiter !== false ? "pill-btn--accent" : ""}`}
-            style={{ minHeight: 30, padding: "5px 12px", fontSize: 12, alignSelf: "flex-start" }}
-            onClick={() => onChangeEq({ ...eq, limiter: !(eq.limiter !== false) })}
-          >
-            <ShieldCheck size={13} />
-            <span>{eq.limiter !== false ? "Mastering Peak Limiter: On" : "Mastering Peak Limiter: Off"}</span>
-          </button>
+          <div className="dsp-toggle-row">
+            <span className="dsp-module__hint dsp-module__hint--icon">
+              <ShieldCheck size={13} aria-hidden="true" />
+              <span>Mastering peak limiter</span>
+            </span>
+            <CadenceSwitch
+              size="sm"
+              checked={eq.limiter !== false}
+              onChange={(next) => onChangeEq({ ...eq, limiter: next })}
+              ariaLabel="Mastering peak limiter"
+            />
+          </div>
         </div>
       </div>
     </div>

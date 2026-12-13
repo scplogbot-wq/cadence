@@ -1,5 +1,5 @@
 import { memo, RefObject, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, ArrowUp, Guitar, Music, Play, Radio, RotateCcw, Sparkles, Trash2 } from "lucide-react";
+import { ArrowDown, ArrowUp, Guitar, ListPlus, Music, Play, Radio, RotateCcw, Trash2 } from "lucide-react";
 import { ChordChartData, LyricsChordConfig, LyricsData, Track } from "../api/bridge";
 import { AudioEngine } from "../audio/AudioEngine";
 import { ArtworkImg } from "../components/ArtworkImg";
@@ -129,48 +129,50 @@ export const QueueView = memo(function QueueView({
   }, [tab, activeLyricIdx]);
 
   return (
-    <div>
+    <div className="view-stack">
       <div className="view-header">
-        <div>
-          <h1 className="view-title">Up Next & Live Lyrics</h1>
+        <div className="view-header__copy">
+          <h1 className="view-title">Up Next &amp; Lyrics</h1>
           <p className="view-subtitle">
-            YouTube Music-style Auto-Radio queue, live synced lyrics (click any line to seek), and session history
+            Playback queue, time-synced lyrics, and recent plays
           </p>
         </div>
 
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+        <div className="view-header__actions">
           <button
             type="button"
-            className={`pill-btn ${autoRadio ? "pill-btn--accent" : ""}`}
+            className={`pill-btn pill-btn--sm ${autoRadio ? "pill-btn--accent" : ""}`}
             onClick={onToggleAutoRadio}
           >
-            <Radio size={14} />
+            <Radio size={13} />
             <span>Auto-Radio {autoRadio ? "On" : "Off"}</span>
           </button>
           {currentIndex >= 0 && (
             <button
               type="button"
-              className="pill-btn"
+              className="pill-btn pill-btn--sm"
               onClick={onLoadUpNextNow}
               disabled={autoRadioLoading}
             >
-              <Sparkles size={14} />
-              <span>{autoRadioLoading ? "Finding Similar..." : "Add Similar Songs"}</span>
+              <ListPlus size={13} />
+              <span>{autoRadioLoading ? "Finding Similar…" : "Queue Similar"}</span>
             </button>
           )}
           {queue.length > 0 && (
-            <button type="button" className="pill-btn pill-btn--ghost" onClick={onClearQueue}>
-              <Trash2 size={14} />
+            <button type="button" className="pill-btn pill-btn--ghost pill-btn--sm" onClick={onClearQueue}>
+              <Trash2 size={13} />
               <span>Clear</span>
             </button>
           )}
         </div>
       </div>
 
-      <div style={{ marginBottom: 16 }}>
-        <div className="pill-tabs" role="tablist">
+      <div className="toolbar-row">
+        <div className="pill-tabs" role="tablist" aria-label="Queue sections">
           <button
             type="button"
+            role="tab"
+            aria-selected={tab === "upnext"}
             className={`pill-tab ${tab === "upnext" ? "pill-tab--active" : ""}`}
             onClick={() => setTab("upnext")}
           >
@@ -178,6 +180,8 @@ export const QueueView = memo(function QueueView({
           </button>
           <button
             type="button"
+            role="tab"
+            aria-selected={tab === "lyrics"}
             className={`pill-tab ${tab === "lyrics" ? "pill-tab--active" : ""}`}
             onClick={() => setTab("lyrics")}
           >
@@ -185,6 +189,8 @@ export const QueueView = memo(function QueueView({
           </button>
           <button
             type="button"
+            role="tab"
+            aria-selected={tab === "history"}
             className={`pill-tab ${tab === "history" ? "pill-tab--active" : ""}`}
             onClick={() => setTab("history")}
           >
@@ -197,9 +203,9 @@ export const QueueView = memo(function QueueView({
         <>
           {queue.length === 0 ? (
             <div className="empty-capsule">
-              <div style={{ fontWeight: 700, fontSize: 16, marginBottom: 6 }}>Queue is empty</div>
-              <div style={{ color: "var(--ink-muted)", fontSize: 13 }}>
-                Play any track and Auto-Radio will automatically keep similar songs queued up next.
+              <div className="empty-capsule__title">Queue is empty</div>
+              <div className="empty-capsule__hint">
+                Play any track and Auto-Radio will keep related songs lined up next.
               </div>
             </div>
           ) : (
@@ -207,12 +213,11 @@ export const QueueView = memo(function QueueView({
               ref={queueListRef}
               className="track-list"
               role="list"
-              style={{
-                marginBottom: 26,
-                ...(queueWindow.padTop > 0 || queueWindow.padBottom > 0
+              style={
+                queueWindow.padTop > 0 || queueWindow.padBottom > 0
                   ? { paddingTop: queueWindow.padTop, paddingBottom: queueWindow.padBottom }
-                  : {}),
-              }}
+                  : undefined
+              }
             >
               {(queueWindow.start === 0 && queueWindow.end === queue.length
                 ? queue
@@ -239,6 +244,9 @@ export const QueueView = memo(function QueueView({
                     <div className="track-index">{String(idx + 1).padStart(2, "0")}</div>
                     <div className="track-art">
                       <ArtworkImg rawUrl={track.artworkUrl} size="thumb" fallback={<Music size={16} />} />
+                      <span className="track-art__play" aria-hidden="true">
+                        <Play size={14} fill="currentColor" />
+                      </span>
                     </div>
                     <div className="track-primary">
                       <div className="track-title">{track.title}</div>
@@ -247,37 +255,37 @@ export const QueueView = memo(function QueueView({
                     <div className="track-album">{isCurrent ? "Now playing" : track.album}</div>
                     <div className="track-row-right">
                       <span className="provider-pill">{providerLabel(track.provider)}</span>
-                      <span className="mono-num" style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+                      <span className="mono-num track-duration">
                         {track.durationMs > 0 ? formatClock(track.durationMs, true) : "—"}
                       </span>
                     </div>
                     <div className="track-actions" onClick={(e) => e.stopPropagation()}>
                       <button
                         type="button"
-                        className="icon-circle"
+                        className="icon-circle icon-circle--sm track-action-reveal"
                         disabled={idx === 0}
                         onClick={() => onMoveQueueItem(idx, idx - 1)}
                         aria-label="Move up"
-                        style={{ width: 30, height: 30 }}
+                        title="Move up"
                       >
                         <ArrowUp size={13} />
                       </button>
                       <button
                         type="button"
-                        className="icon-circle"
+                        className="icon-circle icon-circle--sm track-action-reveal"
                         disabled={idx === queue.length - 1}
                         onClick={() => onMoveQueueItem(idx, idx + 1)}
                         aria-label="Move down"
-                        style={{ width: 30, height: 30 }}
+                        title="Move down"
                       >
                         <ArrowDown size={13} />
                       </button>
                       <button
                         type="button"
-                        className="icon-circle"
+                        className="icon-circle icon-circle--sm track-action-reveal"
                         onClick={() => onRemoveQueueItem(idx)}
                         aria-label="Remove from queue"
-                        style={{ width: 30, height: 30 }}
+                        title="Remove from queue"
                       >
                         <Trash2 size={13} />
                       </button>
@@ -291,17 +299,16 @@ export const QueueView = memo(function QueueView({
       )}
 
       {tab === "lyrics" && (
-        <div ref={lyricsPanelRef} className="glass-raised" style={{ padding: 24 }}>
+        <div ref={lyricsPanelRef} className="glass-raised lyrics-panel">
           <div className="queue-lyrics-bar">
-            <div style={{ fontSize: 12.5, color: "var(--ink-muted)", fontWeight: 600 }}>
+            <div className="queue-lyrics-bar__track">
               {currentTrack
                 ? `${currentTrack.title} — ${currentTrack.artist}`
                 : "Play any song to load lyrics and chords"}
             </div>
             <button
               type="button"
-              className={`pill-btn ${lyricsChords.enabled ? "pill-btn--accent" : ""}`}
-              style={{ minHeight: 32, padding: "5px 12px", fontSize: 12 }}
+              className={`pill-btn pill-btn--sm ${lyricsChords.enabled ? "pill-btn--accent" : ""}`}
               onClick={() =>
                 onChangeLyricsChords({ ...lyricsChords, enabled: !lyricsChords.enabled })
               }
@@ -332,15 +339,17 @@ export const QueueView = memo(function QueueView({
               onSearchCustomChart={onSearchCustomChordChart}
             />
           ) : lyricsLoading ? (
-            <div style={{ color: "var(--ink-muted)", textAlign: "center", padding: 24 }}>
-              Fetching lyrics from LRCLIB...
+            <div className="chord-skeleton" aria-label="Loading lyrics">
+              <div className="chord-skeleton__row chord-skeleton__row--med" />
+              <div className="chord-skeleton__row" />
+              <div className="chord-skeleton__row chord-skeleton__row--short" />
+              <div className="chord-skeleton__row chord-skeleton__row--med" />
+              <div className="chord-skeleton__row" />
             </div>
           ) : lyrics?.instrumental ? (
-            <div style={{ textAlign: "center", padding: 24, color: "var(--ink-muted)" }}>
-              Instrumental track
-            </div>
+            <div className="lyrics-empty-state">Instrumental track</div>
           ) : syncedLines.length > 0 ? (
-            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <div className="queue-lyrics-lines">
               {syncedLines.map((line, i) => {
                 const isActive = i === activeLyricIdx;
                 return (
@@ -348,19 +357,8 @@ export const QueueView = memo(function QueueView({
                     key={`${line.timeSec}-${i}`}
                     ref={isActive ? (activeLyricRef as RefObject<HTMLButtonElement | null>) : undefined}
                     type="button"
+                    className={`queue-lyric-line ${isActive ? "queue-lyric-line--active" : ""}`}
                     onClick={() => onSeek(line.timeSec)}
-                    style={{
-                      border: 0,
-                      background: isActive ? "var(--accent-soft)" : "transparent",
-                      color: isActive ? "var(--ink)" : "var(--ink-muted)",
-                      fontSize: isActive ? 20 : 16,
-                      fontWeight: isActive ? 800 : 500,
-                      textAlign: "left",
-                      padding: "8px 14px",
-                      borderRadius: "var(--r-row)",
-                      cursor: "pointer",
-                      transition: "all 180ms ease",
-                    }}
                   >
                     {line.text}
                   </button>
@@ -368,25 +366,14 @@ export const QueueView = memo(function QueueView({
               })}
             </div>
           ) : lyrics?.plainLyrics ? (
-            <pre
-              style={{
-                margin: 0,
-                fontFamily: "var(--font-ui)",
-                fontSize: 15,
-                lineHeight: 1.75,
-                whiteSpace: "pre-wrap",
-                color: "var(--ink)",
-              }}
-            >
-              {lyrics.plainLyrics}
-            </pre>
+            <pre className="queue-plain-lyrics">{lyrics.plainLyrics}</pre>
           ) : lyricsError ? (
-            <div style={{ textAlign: "center", padding: 24, color: "var(--ink-muted)" }}>
-              <div style={{ marginBottom: 12 }}>Could not load lyrics: {lyricsError}</div>
+            <div className="lyrics-empty-state">
+              <div className="lyrics-empty-state__msg">Could not load lyrics: {lyricsError}</div>
               {onRetryLyrics && (
                 <button
                   type="button"
-                  className="pill-btn pill-btn--accent"
+                  className="pill-btn pill-btn--accent pill-btn--sm"
                   onClick={onRetryLyrics}
                 >
                   <RotateCcw size={13} />
@@ -395,10 +382,10 @@ export const QueueView = memo(function QueueView({
               )}
             </div>
           ) : (
-            <div style={{ textAlign: "center", padding: 24, color: "var(--ink-muted)" }}>
+            <div className="lyrics-empty-state">
               {currentIndex >= 0
                 ? "No lyrics found for this track on LRCLIB."
-                : "Play a track to load synced lyrics automatically."}
+                : "Play a track to load time-synced lyrics."}
             </div>
           )}
         </div>
@@ -408,52 +395,56 @@ export const QueueView = memo(function QueueView({
         <>
           {history.length === 0 ? (
             <div className="empty-capsule">
-              <div style={{ fontWeight: 700, fontSize: 16, marginBottom: 6 }}>No playback history yet</div>
-              <div style={{ color: "var(--ink-muted)", fontSize: 13 }}>
-                Tracks you play during this session appear here.
+              <div className="empty-capsule__title">No playback history yet</div>
+              <div className="empty-capsule__hint">
+                Tracks played during this session appear here.
               </div>
             </div>
           ) : (
             <div className="track-list" role="list">
               {history.map((track, idx) => (
-                  <div
-                    key={`${track.id}-hist-${idx}`}
-                    role="listitem"
-                    tabIndex={0}
-                    className="track-row"
-                    onClick={() => onPlayHistoryTrack(track)}
-                    onKeyDown={(e) => {
-                      if (e.target !== e.currentTarget) return;
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        onPlayHistoryTrack(track);
-                      }
-                    }}
-                  >
-                    <div className="track-index">{String(idx + 1).padStart(2, "0")}</div>
-                    <div className="track-art">
-                      <ArtworkImg rawUrl={track.artworkUrl} size="thumb" fallback={<Music size={16} />} />
-                    </div>
-                    <div className="track-primary">
-                      <div className="track-title">{track.title}</div>
-                      <div className="track-artist">{track.artist}</div>
-                    </div>
-                    <div className="track-album">{track.album}</div>
-                    <div className="track-row-right">
-                      <span className="provider-pill">{providerLabel(track.provider)}</span>
-                    </div>
-                    <div className="track-actions" onClick={(e) => e.stopPropagation()}>
-                      <button
-                        type="button"
-                        className="icon-circle"
-                        aria-label={`Replay ${track.title}`}
-                        onClick={() => onPlayHistoryTrack(track)}
-                      >
-                        <Play size={14} />
-                      </button>
-                    </div>
+                <div
+                  key={`${track.id}-hist-${idx}`}
+                  role="listitem"
+                  tabIndex={0}
+                  className="track-row"
+                  onClick={() => onPlayHistoryTrack(track)}
+                  onKeyDown={(e) => {
+                    if (e.target !== e.currentTarget) return;
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      onPlayHistoryTrack(track);
+                    }
+                  }}
+                >
+                  <div className="track-index">{String(idx + 1).padStart(2, "0")}</div>
+                  <div className="track-art">
+                    <ArtworkImg rawUrl={track.artworkUrl} size="thumb" fallback={<Music size={16} />} />
+                    <span className="track-art__play" aria-hidden="true">
+                      <Play size={14} fill="currentColor" />
+                    </span>
                   </div>
+                  <div className="track-primary">
+                    <div className="track-title">{track.title}</div>
+                    <div className="track-artist">{track.artist}</div>
+                  </div>
+                  <div className="track-album">{track.album}</div>
+                  <div className="track-row-right">
+                    <span className="provider-pill">{providerLabel(track.provider)}</span>
+                  </div>
+                  <div className="track-actions" onClick={(e) => e.stopPropagation()}>
+                    <button
+                      type="button"
+                      className="icon-circle icon-circle--sm track-action-reveal"
+                      aria-label={`Replay ${track.title}`}
+                      title="Replay track"
+                      onClick={() => onPlayHistoryTrack(track)}
+                    >
+                      <Play size={14} />
+                    </button>
+                  </div>
+                </div>
               ))}
             </div>
           )}

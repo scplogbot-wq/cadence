@@ -11,9 +11,14 @@ colors:
   porcelain-ground: "#f6f3ee"
   vermilion-accent: "#c84b28"
   espresso-ink: "#1b1815"
-  close-danger: "#e14b4b"
-  specular-bright: "rgba(255, 255, 255, 0.25)"
-  specular-badge: "rgba(255, 255, 255, 0.28)"
+  status-ok-dark: "#4ec982"
+  status-ok-light: "#1b8048"
+  status-warn-dark: "#e8a43e"
+  status-warn-light: "#a6620a"
+  close-danger: "#e25555"
+  status-danger-light: "#b82c2c"
+  specular-bright: "rgba(255, 255, 255, 0.14)"
+  specular-badge: "rgba(255, 255, 255, 0.22)"
 typography:
   display:
     fontFamily: "Figtree, system-ui, sans-serif"

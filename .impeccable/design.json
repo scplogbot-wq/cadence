@@ -21,6 +21,24 @@
         "displayName": "Warm Porcelain",
         "canonical": "#f6f3ee",
         "tonalRamp": ["#1b1815", "#3d352e", "#61574e", "#8f8377", "#bfb4a8", "#dfd7cd", "#eee9e1", "#f6f3ee"]
+      },
+      "status-ok": {
+        "role": "semantic",
+        "displayName": "Studio Emerald",
+        "canonical": "#4ec982",
+        "tonalRamp": ["#146337", "#1b8048", "#4ec982", "#72e0a0"]
+      },
+      "status-warn": {
+        "role": "semantic",
+        "displayName": "Amber Signal",
+        "canonical": "#e8a43e",
+        "tonalRamp": ["#844c06", "#a6620a", "#e8a43e", "#f6c46d"]
+      },
+      "status-danger": {
+        "role": "semantic",
+        "displayName": "Studio Crimson",
+        "canonical": "#e25555",
+        "tonalRamp": ["#991f1f", "#b82c2c", "#e25555", "#ff7b74"]
       }
     },
     "typographyMeta": {

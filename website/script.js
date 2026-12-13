@@ -183,13 +183,48 @@ initShaCopy();
 
 /* ------------------------------------------------------------------ Releases Hub */
 const RELEASES_API = "https://api.github.com/repos/scplogbot-wq/cadence/releases?per_page=30";
-const RELEASES_CACHE_KEY = "cadence_releases_cache_v1";
+const RELEASES_CACHE_KEY = "cadence_releases_cache_v2";
 const RELEASES_CACHE_TTL_MS = 5 * 60 * 1000;
 const LOCAL_ASSET_OVERRIDES = {
-  "v1.3.1::Cadence-1.3.1-Setup.exe": "downloads/Cadence-1.3.1-Setup.exe",
+  "v1.3.2::Cadence-1.3.2-Setup.exe": "downloads/Cadence-1.3.2-Setup.exe",
 };
 
 const FALLBACK_RELEASES = [
+  {
+    tag_name: "v1.3.2",
+    name: "Cadence v1.3.2",
+    published_at: "2026-12-13T05:46:21Z",
+    prerelease: false,
+    html_url: "https://github.com/scplogbot-wq/cadence/releases/tag/v1.3.2",
+    assets: [
+      {
+        name: "Cadence-1.3.2-Setup.exe",
+        size: 4659695,
+        browser_download_url: "https://github.com/scplogbot-wq/cadence/releases/download/v1.3.2/Cadence-1.3.2-Setup.exe",
+      },
+      {
+        name: "cadence.exe",
+        size: 8996352,
+        browser_download_url: "https://github.com/scplogbot-wq/cadence/releases/download/v1.3.2/cadence.exe",
+      },
+    ],
+    body: [
+      "## Cadence v1.3.2 (Windows)",
+      "",
+      "### Liquid Glass Studio UI Polish",
+      "- **Calibrated Optical Glass & Theme Polarity:** Replaced heavy 4-sided inset rings and hazy diagonal sheen with subtle top specular highlights and polarity-calibrated `--ok` / `--warn` / `--danger` semantic status tokens meeting `>= 4.5:1` contrast across all 20 dark, light, and adaptive Chameleon worlds.",
+      "- **Unified Custom Controls (`CadenceControls`):** Replaced raw browser selects, range bars, and checkboxes across every view with custom hairline `CadenceSlider`, portaled `CadenceSelect` menus, and crisp `CadenceSwitch` toggles.",
+      "- **Refined Navigation, Track Rows & Quick Appearance:** Added a TitleBar Quick Appearance Popover (theme world + ambient shader + glass opacity), semantic `Browse / Library / Studio` sidebar groups with collapsed tooltips, hover artwork play overlays with progressive action reveal on track rows, warm vinyl placeholder artwork, and a cleaner 4-column editorial Featured gallery.",
+      "",
+      "### Live Official Plugin Marketplace & Interactive Plugin Apps",
+      "- **Database-Backed Marketplace (`/api/marketplace`):** Upstash Redis catalog & SHA-256 verified `.cadence-plugin` package streaming with live download counts and 1-click installs directly inside Cadence.",
+      "- **Sandboxed Interactive Plugin Views (`ui:app`):** Dedicated loopback `/plugin-app/*` & `/yt-video/*` proxy routes with isolated per-plugin storage for interactive apps including **Chess**, **YouTube Player**, **Flappy Bird**, and **Vinyl Clicker**, alongside **Local Music Library**, **Audiophile EQ Pack**, **Shader Atelier**, and **Subsonic / Navidrome**.",
+      "",
+      "### Windows Checksums (SHA-256)",
+      "- `Cadence-1.3.2-Setup.exe` (`4,659,695` bytes · `4.44 MiB`): `162BB18FC5ADF9A3750251E5973105A8CF32E5784C506D6B4964EB8CE4B70CCC`",
+      "- `cadence.exe` (`8,996,352` bytes · `8.58 MiB`): `89BA857B566BAF0D8E115D889B83AA759001BFB45994DA4BD1CFF45494D8D40C`",
+    ].join("\n"),
+  },
   {
     tag_name: "v1.3.1",
     name: "Cadence v1.3.1",
@@ -745,6 +780,16 @@ function normalizeReleases(rawList) {
     }));
 }
 
+function mergeReleases(remote, fallback) {
+  const seen = new Set(remote.map((r) => r.tag_name.toLowerCase()));
+  const missingFromRemote = fallback.filter((r) => !seen.has(r.tag_name.toLowerCase()));
+  return [...missingFromRemote, ...remote].sort((a, b) => {
+    const ta = Date.parse(a.published_at || "") || 0;
+    const tb = Date.parse(b.published_at || "") || 0;
+    return tb - ta;
+  });
+}
+
 function readCachedReleases() {
   try {
     const raw = window.sessionStorage.getItem(RELEASES_CACHE_KEY);
@@ -781,7 +826,8 @@ function initReleases() {
 
   if (!root || !listEl || !detailEl || !filtersEl) return;
 
-  let releases = normalizeReleases(FALLBACK_RELEASES);
+  const fallbackList = normalizeReleases(FALLBACK_RELEASES);
+  let releases = fallbackList;
   let activeSeries = "all";
   let selectedTag = releases[0]?.tag_name || "";
   let isLive = false;
@@ -1146,7 +1192,7 @@ function initReleases() {
       const cached = readCachedReleases();
       if (cached && cached.length) {
         const prevFirst = releases[0]?.tag_name;
-        releases = cached;
+        releases = mergeReleases(cached, fallbackList);
         if (!releases.some((r) => r.tag_name === selectedTag) || (selectedTag === prevFirst && releases[0]?.tag_name !== prevFirst)) {
           selectedTag = releases[0]?.tag_name || "";
         }
@@ -1170,8 +1216,8 @@ function initReleases() {
       const parsed = normalizeReleases(json);
       if (parsed.length) {
         const prevFirst = releases[0]?.tag_name;
-        releases = parsed;
-        writeCachedReleases(parsed);
+        releases = mergeReleases(parsed, fallbackList);
+        writeCachedReleases(releases);
         if (!releases.some((r) => r.tag_name === selectedTag) || (selectedTag === prevFirst && releases[0]?.tag_name !== prevFirst)) {
           selectedTag = releases[0].tag_name;
         }
