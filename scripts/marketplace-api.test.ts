@@ -260,3 +260,46 @@ test("marketplace API security: short admin token 503, admin CORS disabled, admi
   assert.equal(locked.status, 429);
   assert.ok(locked.headers.get("retry-after"));
 });
+
+test("marketplace API accepts ui:customize, ui:widget, tagline, and previewImage", async () => {
+  const storage = new MemoryMarketplaceStorage();
+  const handler = createMarketplaceHandler({
+    storage,
+    adminToken: TEST_ADMIN_TOKEN,
+    publicOrigin: "https://cadence.test",
+    rateLimitDisabled: true,
+  });
+  const zipB64 = Buffer.from(makeFakeZipBytes()).toString("base64");
+  const pubRes = await handler(
+    new Request("https://cadence.test/api/marketplace/v1/admin/publish", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${TEST_ADMIN_TOKEN}`,
+      },
+      body: JSON.stringify({
+        manifest: {
+          schemaVersion: 1,
+          id: "cadence.hifi-console-skin",
+          name: "Hi-Fi Studio Console",
+          version: "1.0.0",
+          tagline: "Machined aluminum skin + VU meter widget",
+          previewImage: "assets/preview.webp",
+          category: "ui",
+          permissions: ["ui:customize", "ui:widget", "audio:reactive", "themes"],
+          contributions: {
+            uiSkins: [{ id: "hifi-console", name: "Hi-Fi Studio Console", cssFile: "skin.css" }],
+            widgets: [{ id: "analog-vu-meter", title: "Analog VU Meter", slot: "transport", entryHtml: "widget-vu.html", widthPx: 152, heightPx: 38 }],
+          },
+        },
+        packageBase64: zipB64,
+        featured: true,
+      }),
+    }),
+  );
+  assert.equal(pubRes.status, 200);
+  const cat = await (await handler(new Request("https://cadence.test/api/marketplace/v1/catalog"))).json();
+  assert.equal(cat.plugins.length, 1);
+  assert.equal(cat.plugins[0].manifest.previewImage, "assets/preview.webp");
+  assert.equal(cat.plugins[0].manifest.tagline, "Machined aluminum skin + VU meter widget");
+});

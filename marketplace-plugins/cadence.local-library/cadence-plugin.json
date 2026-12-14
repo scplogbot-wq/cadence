@@ -2,9 +2,11 @@
   "schemaVersion": 1,
   "id": "cadence.local-library",
   "name": "Local Music Library",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "author": "Cadence Official",
-  "description": "Index and play local MP3, FLAC, WAV, OGG, M4A, and Opus music folders directly through Cadence's 10-band Web Audio EQ.",
+  "tagline": "Browse and play local FLAC, MP3, WAV, OGG, M4A, and Opus folders through Cadence's 10-band EQ",
+  "description": "Index and play local MP3, FLAC, WAV, OGG, M4A, and Opus music folders directly through Cadence's 10-band Web Audio EQ with native Windows folder browsing and recursive subfolder scanning.",
+  "previewImage": "assets/preview.webp",
   "minAppVersion": "1.3.0",
   "official": true,
   "category": "providers",
@@ -31,6 +33,8 @@
         "kind": "local-folder"
       }
     ],
+    "uiSkins": [],
+    "widgets": [],
     "commands": [
       {
         "id": "rescan",

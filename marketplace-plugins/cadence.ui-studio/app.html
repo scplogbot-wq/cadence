@@ -1,0 +1,1005 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Cadence UI Studio</title>
+<style>
+  :root {
+    --accent: #f29a62;
+    --accent-ink: #160d07;
+    --accent-soft: rgba(242,154,98,0.18);
+    --bg-0: #0c0b0a;
+    --bg-1: #151311;
+    --surface: #181513;
+    --surface-raised: #221e1b;
+    --surface-interactive: #2f2a26;
+    --ink: #f6efe7;
+    --ink-muted: #d2c6ba;
+    --border-soft: rgba(255,255,255,0.12);
+    --polarity: dark;
+  }
+  [data-polarity="light"] {
+    --accent: #b84a14;
+    --accent-ink: #fffaf5;
+    --bg-0: #f4f1ec;
+    --bg-1: #ebe6de;
+    --surface: #f8f5f0;
+    --surface-raised: #fffdfa;
+    --surface-interactive: #ece7df;
+    --border-soft: rgba(24,20,16,0.12);
+    --ink: #1a1714;
+    --ink-muted: #5a524a;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: var(--bg-0); color: var(--ink);
+    font-family: var(--font-ui, Figtree, "Segoe UI", system-ui, sans-serif);
+    overflow: hidden;
+  }
+  .studio {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    padding: 12px 14px;
+    gap: 12px;
+  }
+  .studio-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 14px;
+    border-radius: 16px;
+    background: var(--surface-raised);
+    border: 1px solid var(--border-soft);
+    flex-wrap: wrap;
+    flex-shrink: 0;
+  }
+  .studio-title-group {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .studio-title {
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+  }
+  .studio-sub {
+    font-size: 12px;
+    color: var(--ink-muted);
+  }
+  .bar-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .btn {
+    border: 1px solid var(--border-soft);
+    background: var(--surface-interactive);
+    color: var(--ink);
+    border-radius: 9999px;
+    padding: 6px 13px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    font-family: inherit;
+    transition: transform 80ms ease, background 120ms ease, border-color 120ms ease;
+    white-space: nowrap;
+  }
+  .btn:hover { background: color-mix(in srgb, var(--ink) 12%, transparent); }
+  .btn:active { transform: scale(0.97); }
+  .btn.accent {
+    background: var(--accent);
+    color: var(--accent-ink);
+    border-color: transparent;
+  }
+  .btn.danger {
+    background: rgba(239, 68, 68, 0.16);
+    border-color: rgba(239, 68, 68, 0.42);
+    color: #f87171;
+  }
+  [data-polarity="light"] .btn.danger { color: #b91c1c; }
+
+  .studio-body {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: 184px minmax(0, 1fr);
+    gap: 12px;
+  }
+  @media (max-width: 720px) {
+    .studio-body { grid-template-columns: 1fr; }
+    .nav-col { flex-direction: row !important; overflow-x: auto; }
+  }
+  .nav-col {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 8px;
+    border-radius: 16px;
+    background: var(--surface-raised);
+    border: 1px solid var(--border-soft);
+    flex-shrink: 0;
+  }
+  .nav-btn {
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--ink-muted);
+    border-radius: 10px;
+    padding: 9px 11px;
+    text-align: left;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    font-family: inherit;
+    transition: background 110ms ease, color 110ms ease;
+  }
+  .nav-btn:hover { color: var(--ink); background: var(--surface-interactive); }
+  .nav-btn.active {
+    color: var(--ink);
+    background: var(--accent-soft);
+    border-color: color-mix(in srgb, var(--accent) 36%, transparent);
+  }
+  .pane-col {
+    min-height: 0;
+    overflow-y: auto;
+    padding: 16px 18px;
+    border-radius: 16px;
+    background: var(--surface-raised);
+    border: 1px solid var(--border-soft);
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+  .panel { display: none; flex-direction: column; gap: 18px; }
+  .panel.active { display: flex; }
+
+  .group {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .group + .group {
+    padding-top: 16px;
+    border-top: 1px solid var(--border-soft);
+  }
+  .group-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .group-title { font-size: 13.5px; font-weight: 700; letter-spacing: -0.01em; }
+  .group-desc { font-size: 12px; color: var(--ink-muted); }
+
+  .seg-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .seg-btn {
+    border: 1px solid var(--border-soft);
+    background: var(--surface-interactive);
+    color: var(--ink);
+    border-radius: 10px;
+    padding: 7px 12px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    font-family: inherit;
+    transition: background 110ms ease, border-color 110ms ease;
+  }
+  .seg-btn:hover { background: color-mix(in srgb, var(--ink) 11%, transparent); }
+  .seg-btn.active {
+    background: var(--accent);
+    color: var(--accent-ink);
+    border-color: transparent;
+  }
+
+  .slider-row {
+    display: grid;
+    grid-template-columns: 150px minmax(0, 1fr) 56px;
+    align-items: center;
+    gap: 12px;
+  }
+  .slider-lbl { font-size: 12.5px; font-weight: 600; color: var(--ink); }
+  .slider-val {
+    font-family: "JetBrains Mono", ui-monospace, monospace;
+    font-size: 11.5px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+    color: var(--ink-muted);
+  }
+  input[type="range"] {
+    width: 100%;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+  .field-input, .css-editor {
+    width: 100%;
+    border-radius: 10px;
+    border: 1px solid var(--border-soft);
+    background: color-mix(in srgb, var(--bg-0) 48%, transparent);
+    color: var(--ink);
+    padding: 9px 12px;
+    font-size: 12.5px;
+    font-family: inherit;
+    outline: none;
+  }
+  [data-polarity="light"] .field-input,
+  [data-polarity="light"] .css-editor {
+    background: rgba(24, 20, 16, 0.045);
+  }
+  .field-input:focus, .css-editor:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px var(--accent-soft);
+  }
+  .css-editor {
+    min-height: 220px;
+    resize: vertical;
+    font-family: "JetBrains Mono", ui-monospace, monospace;
+    font-size: 12px;
+    line-height: 1.5;
+    tab-size: 2;
+  }
+
+  .wall-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(144px, 1fr));
+    gap: 10px;
+  }
+  .wall-card {
+    position: relative;
+    border-radius: 12px;
+    overflow: hidden;
+    border: 2px solid var(--border-soft);
+    background: var(--surface-interactive);
+    cursor: pointer;
+    padding: 0;
+    text-align: left;
+    color: var(--ink);
+    font-family: inherit;
+    transition: border-color 120ms ease, transform 90ms ease;
+  }
+  .wall-card:hover { transform: translateY(-1px); }
+  .wall-card.active { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+  .wall-thumb {
+    width: 100%;
+    aspect-ratio: 16 / 10;
+    object-fit: cover;
+    display: block;
+    background: linear-gradient(135deg, rgba(255,255,255,0.06), rgba(0,0,0,0.3));
+  }
+  .wall-label {
+    padding: 7px 9px;
+    font-size: 11.5px;
+    font-weight: 600;
+  }
+
+  .skin-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .skin-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 12px;
+    border-radius: 12px;
+    background: var(--surface-interactive);
+    border: 1px solid var(--border-soft);
+  }
+  .skin-name { font-size: 13px; font-weight: 700; }
+  .skin-desc { font-size: 11.5px; color: var(--ink-muted); margin-top: 2px; }
+
+  .export-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+  }
+  @media (max-width: 640px) { .export-grid { grid-template-columns: 1fr; } }
+  .note-box {
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: var(--surface-interactive);
+    border: 1px solid var(--border-soft);
+    font-size: 12px;
+    color: var(--ink-muted);
+    line-height: 1.45;
+  }
+</style>
+</head>
+<body>
+<div class="studio">
+  <header class="studio-bar">
+    <div class="studio-title-group">
+      <div class="studio-title">UI Studio</div>
+      <div class="studio-sub" id="status-summary">Live layout, typography, wallpaper, and CSS customization</div>
+    </div>
+    <div class="bar-actions">
+      <button type="button" class="btn" id="btn-safemode" title="Suspend all UI skins and custom CSS instantly (Ctrl+Shift+0)">Safe Mode: Off</button>
+      <button type="button" class="btn" id="btn-reset">Reset Overrides</button>
+      <button type="button" class="btn accent" id="btn-quick-export">Export Skin</button>
+    </div>
+  </header>
+
+  <div class="studio-body">
+    <nav class="nav-col" aria-label="Customization sections">
+      <button type="button" class="nav-btn active" data-tab="layout">Layout &amp; Chrome</button>
+      <button type="button" class="nav-btn" data-tab="typography">Typography</button>
+      <button type="button" class="nav-btn" data-tab="surface">Surface &amp; Wallpaper</button>
+      <button type="button" class="nav-btn" data-tab="css">Free CSS Editor</button>
+      <button type="button" class="nav-btn" data-tab="skins">Skins &amp; Export</button>
+    </nav>
+
+    <main class="pane-col">
+      <!-- LAYOUT -->
+      <section class="panel active" id="panel-layout">
+        <div class="group">
+          <div class="group-head">
+            <span class="group-title">Sidebar Placement &amp; Density</span>
+            <span class="group-desc">Reposition or collapse the navigation rail</span>
+          </div>
+          <div class="seg-row" data-layout-key="sidebarPosition">
+            <button type="button" class="seg-btn" data-val="">Default (Left)</button>
+            <button type="button" class="seg-btn" data-val="left">Left</button>
+            <button type="button" class="seg-btn" data-val="right">Right</button>
+            <button type="button" class="seg-btn" data-val="hidden">Hidden</button>
+          </div>
+          <div class="seg-row" data-layout-key="sidebarMode">
+            <button type="button" class="seg-btn" data-val="">Default</button>
+            <button type="button" class="seg-btn" data-val="expanded">Expanded</button>
+            <button type="button" class="seg-btn" data-val="compact">Compact</button>
+            <button type="button" class="seg-btn" data-val="rail">Icon Rail</button>
+          </div>
+          <div class="slider-row">
+            <label class="slider-lbl" for="sl-sidebar-w">Sidebar Width</label>
+            <input id="sl-sidebar-w" type="range" min="160" max="320" step="4" value="232" />
+            <span class="slider-val" id="val-sidebar-w">Auto</span>
+          </div>
+        </div>
+
+        <div class="group">
+          <div class="group-head">
+            <span class="group-title">Transport Dock &amp; Titlebar</span>
+            <span class="group-desc">Switch between floating glass and attached console chrome</span>
+          </div>
+          <div class="seg-row" data-layout-key="dockStyle">
+            <button type="button" class="seg-btn" data-val="">Default</button>
+            <button type="button" class="seg-btn" data-val="floating">Floating</button>
+            <button type="button" class="seg-btn" data-val="attached">Attached</button>
+            <button type="button" class="seg-btn" data-val="compact">Compact</button>
+            <button type="button" class="seg-btn" data-val="minimal">Minimal</button>
+          </div>
+          <div class="seg-row" data-layout-key="dockPosition">
+            <button type="button" class="seg-btn" data-val="">Default (Bottom)</button>
+            <button type="button" class="seg-btn" data-val="bottom">Bottom Dock</button>
+            <button type="button" class="seg-btn" data-val="top">Top Dock</button>
+          </div>
+          <div class="seg-row" data-layout-key="titlebarStyle">
+            <button type="button" class="seg-btn" data-val="">Default Titlebar</button>
+            <button type="button" class="seg-btn" data-val="pill">Floating Pill</button>
+            <button type="button" class="seg-btn" data-val="flush">Flush Bar</button>
+            <button type="button" class="seg-btn" data-val="minimal">Minimal</button>
+          </div>
+        </div>
+
+        <div class="group">
+          <div class="group-head">
+            <span class="group-title">Geometry &amp; Stage Width</span>
+            <span class="group-desc">Tune corner radius and maximum stage width</span>
+          </div>
+          <div class="slider-row">
+            <label class="slider-lbl" for="sl-radius">Corner Radius</label>
+            <input id="sl-radius" type="range" min="0" max="32" step="2" value="16" />
+            <span class="slider-val" id="val-radius">Auto</span>
+          </div>
+          <div class="slider-row">
+            <label class="slider-lbl" for="sl-maxw">Content Max Width</label>
+            <input id="sl-maxw" type="range" min="840" max="2200" step="40" value="1440" />
+            <span class="slider-val" id="val-maxw">Auto</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- TYPOGRAPHY -->
+      <section class="panel" id="panel-typography">
+        <div class="group">
+          <div class="group-head">
+            <span class="group-title">Interface Font Family</span>
+            <span class="group-desc">Apply a curated type stack or enter any locally installed Windows font</span>
+          </div>
+          <div class="seg-row" id="font-presets">
+            <button type="button" class="seg-btn" data-font="">Default (Figtree)</button>
+            <button type="button" class="seg-btn" data-font='"Segoe UI Variable", "Segoe UI", system-ui, sans-serif'>Segoe UI Variable</button>
+            <button type="button" class="seg-btn" data-font='Georgia, "Times New Roman", serif'>Editorial Serif</button>
+            <button type="button" class="seg-btn" data-font='"JetBrains Mono", Consolas, monospace'>Studio Mono</button>
+          </div>
+          <input id="inp-ui-font" class="field-input" type="text" placeholder='Custom font stack, e.g. "IBM Plex Sans", "Segoe UI", sans-serif' />
+        </div>
+
+        <div class="group">
+          <div class="group-head">
+            <span class="group-title">Type Scale &amp; Display Tracking</span>
+            <span class="group-desc">Adjust reading comfort and headline tightness</span>
+          </div>
+          <div class="slider-row">
+            <label class="slider-lbl" for="sl-fscale">Text Scale</label>
+            <input id="sl-fscale" type="range" min="88" max="118" step="2" value="100" />
+            <span class="slider-val" id="val-fscale">1.00×</span>
+          </div>
+          <div class="seg-row" id="tracking-presets">
+            <button type="button" class="seg-btn" data-track="">Default</button>
+            <button type="button" class="seg-btn" data-track="-0.035em">Tight (-0.035em)</button>
+            <button type="button" class="seg-btn" data-track="-0.02em">Optical (-0.02em)</button>
+            <button type="button" class="seg-btn" data-track="0.00em">Neutral</button>
+            <button type="button" class="seg-btn" data-track="0.02em">Open (+0.02em)</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- SURFACE & WALLPAPER -->
+      <section class="panel" id="panel-surface">
+        <div class="group">
+          <div class="group-head">
+            <span class="group-title">Architectural Surfaces &amp; Custom Wallpaper</span>
+            <span class="group-desc">Blend a real photographed texture or pick any image from disk</span>
+          </div>
+          <div class="wall-grid" id="wall-grid">
+            <button type="button" class="wall-card" data-wp="">
+              <div class="wall-thumb"></div>
+              <div class="wall-label">None (Theme Shader)</div>
+            </button>
+            <button type="button" class="wall-card" data-wp="cadence.ui-studio:assets/wall-travertine.webp">
+              <img class="wall-thumb" src="./assets/wall-travertine.webp" alt="" />
+              <div class="wall-label">Warm Travertine</div>
+            </button>
+            <button type="button" class="wall-card" data-wp="cadence.ui-studio:assets/wall-titanium.webp">
+              <img class="wall-thumb" src="./assets/wall-titanium.webp" alt="" />
+              <div class="wall-label">Machined Titanium</div>
+            </button>
+            <button type="button" class="wall-card" data-wp="cadence.ui-studio:assets/wall-walnut.webp">
+              <img class="wall-thumb" src="./assets/wall-walnut.webp" alt="" />
+              <div class="wall-label">Studio Walnut</div>
+            </button>
+          </div>
+          <div class="bar-actions">
+            <label class="btn" for="inp-wall-file" style="display:inline-flex;align-items:center">Choose Image From PC…</label>
+            <input id="inp-wall-file" type="file" accept="image/png,image/jpeg,image/webp,image/gif" style="display:none" />
+            <button type="button" class="btn" id="btn-clear-wall">Clear Wallpaper</button>
+          </div>
+        </div>
+
+        <div class="group">
+          <div class="group-head">
+            <span class="group-title">Wallpaper Blending</span>
+            <span class="group-desc">Balance texture visibility against your active theme</span>
+          </div>
+          <div class="slider-row">
+            <label class="slider-lbl" for="sl-wp-op">Opacity</label>
+            <input id="sl-wp-op" type="range" min="0" max="90" step="2" value="34" />
+            <span class="slider-val" id="val-wp-op">34%</span>
+          </div>
+          <div class="slider-row">
+            <label class="slider-lbl" for="sl-wp-blur">Backdrop Blur</label>
+            <input id="sl-wp-blur" type="range" min="0" max="32" step="2" value="0" />
+            <span class="slider-val" id="val-wp-blur">0px</span>
+          </div>
+          <div class="seg-row" id="blend-presets">
+            <button type="button" class="seg-btn" data-blend="normal">Normal</button>
+            <button type="button" class="seg-btn" data-blend="soft-light">Soft Light</button>
+            <button type="button" class="seg-btn" data-blend="overlay">Overlay</button>
+            <button type="button" class="seg-btn" data-blend="multiply">Multiply</button>
+            <button type="button" class="seg-btn" data-blend="luminosity">Luminosity</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- FREE CSS EDITOR -->
+      <section class="panel" id="panel-css">
+        <div class="group">
+          <div class="group-head">
+            <span class="group-title">Live Custom CSS</span>
+            <span class="group-desc">Press Ctrl+Enter to apply immediately</span>
+          </div>
+          <div class="seg-row" id="css-recipes">
+            <button type="button" class="seg-btn" data-recipe="zen">Recipe: Zen Minimal</button>
+            <button type="button" class="seg-btn" data-recipe="editorial">Recipe: Warm Editorial</button>
+            <button type="button" class="seg-btn" data-recipe="compact">Recipe: Dense Studio List</button>
+            <button type="button" class="seg-btn" data-recipe="clear">Clear CSS</button>
+          </div>
+          <textarea id="css-editor" class="css-editor" spellcheck="false" placeholder="/* Write any CSS targeting Cadence's shell, cards, typography, or tokens */&#10;.track-row { padding-block: 10px; }"></textarea>
+          <div class="bar-actions">
+            <button type="button" class="btn accent" id="btn-apply-css">Apply CSS</button>
+            <button type="button" class="btn" id="btn-revert-css">Revert Saved</button>
+          </div>
+          <div class="note-box">
+            Cadence automatically strips remote <code>@import</code> rules and external URLs for local privacy. Window controls, playback controls, and the <code>Ctrl+Shift+0</code> Safe Mode shortcut are protected so you can never lock yourself out.
+          </div>
+        </div>
+      </section>
+
+      <!-- SKINS & EXPORT -->
+      <section class="panel" id="panel-skins">
+        <div class="group">
+          <div class="group-head">
+            <span class="group-title">Installed UI Skins</span>
+            <span class="group-desc">Toggle plugin skins on or off underneath your personal overrides</span>
+          </div>
+          <div class="skin-list" id="skin-list"></div>
+        </div>
+
+        <div class="group">
+          <div class="group-head">
+            <span class="group-title">Export as Shareable .cadence-plugin</span>
+            <span class="group-desc">Bundle your layout, typography, and CSS into a standalone skin package</span>
+          </div>
+          <div class="export-grid">
+            <input id="exp-name" class="field-input" type="text" value="My Custom Cadence Skin" placeholder="Skin Name" />
+            <input id="exp-author" class="field-input" type="text" value="Community Creator" placeholder="Author Name" />
+          </div>
+          <input id="exp-desc" class="field-input" type="text" value="Custom Cadence layout, typography, and CSS skin exported from UI Studio." placeholder="Short description" />
+          <div class="bar-actions">
+            <button type="button" class="btn accent" id="btn-export-pkg">Save .cadence-plugin File…</button>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<script src="../_bridge.js"></script>
+<script>
+(() => {
+  const CSS_RECIPES = {
+    zen: `/* Zen Minimal — airy margins, whisper-quiet borders */\n.sidebar-rail { border-right-color: transparent !important; }\n.track-row { border-radius: 12px; transition: background 140ms ease; }\n.transport-dock { backdrop-filter: blur(28px) saturate(1.25); }`,
+    editorial: `/* Warm Editorial — refined serif headlines & subtle ink rule */\nh1, h2, .view-title { font-family: Georgia, "Times New Roman", serif; letter-spacing: -0.025em; }\n.plugin-card-v2 { border-color: color-mix(in srgb, var(--ink) 12%, transparent); }`,
+    compact: `/* Dense Studio List — tighter rows for large libraries */\n.track-row { padding-top: 5px !important; padding-bottom: 5px !important; font-size: 12.5px; }\n.sidebar-item { padding-top: 6px !important; padding-bottom: 6px !important; }`,
+    clear: "",
+  };
+
+  let state = {
+    safeMode: false,
+    userUiOverrides: { layout: {}, typography: {}, surface: {}, tokens: {}, customCss: "" },
+    uiSkins: [],
+    widgets: [],
+  };
+
+  let applyTimer = 0;
+
+  function switchTab(tab) {
+    document.querySelectorAll(".nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+    document.querySelectorAll(".panel").forEach((p) => p.classList.toggle("active", p.id === `panel-${tab}`));
+  }
+
+  function updateSummary() {
+    const activeSkinCount = (state.uiSkins || []).filter((s) => s.active).length;
+    const u = state.userUiOverrides || {};
+    const hasCustom = Boolean(
+      Object.keys(u.layout || {}).length ||
+      Object.keys(u.typography || {}).length ||
+      Object.keys(u.surface || {}).length ||
+      (u.customCss || "").trim()
+    );
+    const el = document.getElementById("status-summary");
+    if (state.safeMode) {
+      el.textContent = "Safe Mode active — all UI skins and custom CSS are suspended";
+    } else {
+      const parts = [];
+      if (activeSkinCount) parts.push(`${activeSkinCount} skin${activeSkinCount > 1 ? "s" : ""} active`);
+      if (hasCustom) parts.push("custom overrides applied");
+      el.textContent = parts.length ? parts.join(" · ") : "Live layout, typography, wallpaper, and CSS customization";
+    }
+    const smBtn = document.getElementById("btn-safemode");
+    smBtn.textContent = state.safeMode ? "Safe Mode: ON" : "Safe Mode: Off";
+    smBtn.classList.toggle("danger", state.safeMode);
+  }
+
+  function syncControlsFromState() {
+    const u = state.userUiOverrides || { layout: {}, typography: {}, surface: {}, tokens: {}, customCss: "" };
+    const lay = u.layout || {};
+    const typ = u.typography || {};
+    const sur = u.surface || {};
+
+    document.querySelectorAll(".seg-row[data-layout-key]").forEach((row) => {
+      const key = row.dataset.layoutKey;
+      const cur = lay[key] || "";
+      row.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", (b.dataset.val || "") === cur));
+    });
+
+    const sw = document.getElementById("sl-sidebar-w");
+    sw.value = String(lay.sidebarWidthPx || 232);
+    document.getElementById("val-sidebar-w").textContent = lay.sidebarWidthPx ? `${lay.sidebarWidthPx}px` : "Auto";
+
+    const sr = document.getElementById("sl-radius");
+    sr.value = String(typeof lay.cardRadiusPx === "number" ? lay.cardRadiusPx : 16);
+    document.getElementById("val-radius").textContent = typeof lay.cardRadiusPx === "number" ? `${lay.cardRadiusPx}px` : "Auto";
+
+    const mw = document.getElementById("sl-maxw");
+    mw.value = String(lay.contentMaxWidthPx || 1440);
+    document.getElementById("val-maxw").textContent = lay.contentMaxWidthPx ? `${lay.contentMaxWidthPx}px` : "Auto";
+
+    document.getElementById("inp-ui-font").value = typ.uiFont || "";
+    document.querySelectorAll("#font-presets .seg-btn").forEach((b) => {
+      b.classList.toggle("active", (b.dataset.font || "") === (typ.uiFont || ""));
+    });
+
+    const fs = Math.round((typ.fontScale || 1) * 100);
+    document.getElementById("sl-fscale").value = String(fs);
+    document.getElementById("val-fscale").textContent = `${(fs / 100).toFixed(2)}×`;
+
+    document.querySelectorAll("#tracking-presets .seg-btn").forEach((b) => {
+      b.classList.toggle("active", (b.dataset.track || "") === (typ.displayTracking || ""));
+    });
+
+    const curWp = sur.wallpaperDataUrl ? "__custom__" : (sur.wallpaper || "");
+    document.querySelectorAll("#wall-grid .wall-card").forEach((c) => {
+      c.classList.toggle("active", (c.dataset.wp || "") === curWp);
+    });
+
+    const op = Math.round((typeof sur.wallpaperOpacity === "number" ? sur.wallpaperOpacity : 0.34) * 100);
+    document.getElementById("sl-wp-op").value = String(op);
+    document.getElementById("val-wp-op").textContent = `${op}%`;
+
+    const bl = typeof sur.wallpaperBlurPx === "number" ? sur.wallpaperBlurPx : 0;
+    document.getElementById("sl-wp-blur").value = String(bl);
+    document.getElementById("val-wp-blur").textContent = `${bl}px`;
+
+    const curBlend = sur.wallpaperBlend || "normal";
+    document.querySelectorAll("#blend-presets .seg-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.blend === curBlend);
+    });
+
+    const editor = document.getElementById("css-editor");
+    if (document.activeElement !== editor) {
+      editor.value = u.customCss || "";
+    }
+
+    renderSkinsList();
+    updateSummary();
+  }
+
+  function renderSkinsList() {
+    const list = document.getElementById("skin-list");
+    list.replaceChildren();
+    const skins = state.uiSkins || [];
+    if (skins.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "note-box";
+      empty.textContent = "No skin plugins installed yet. Install Hi-Fi Studio Console or Shader & Theme Atelier from the Plugins Hub to layer curated skins.";
+      list.appendChild(empty);
+      return;
+    }
+    for (const skin of skins) {
+      const row = document.createElement("div");
+      row.className = "skin-row";
+      const info = document.createElement("div");
+      const title = document.createElement("div");
+      title.className = "skin-name";
+      title.textContent = `${skin.name} · ${skin.pluginName}`;
+      const desc = document.createElement("div");
+      desc.className = "skin-desc";
+      desc.textContent = skin.description || "";
+      info.append(title, desc);
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = skin.active ? "btn accent" : "btn";
+      btn.textContent = skin.active ? "Active" : "Enable";
+      btn.onclick = async () => {
+        try {
+          await window.cadenceApp.ui.setSkinActive(skin.key, !skin.active);
+          await refreshState();
+        } catch (e) {
+          window.cadenceApp?.toast?.(e instanceof Error ? e.message : "Could not toggle skin.");
+        }
+      };
+      row.append(info, btn);
+      list.appendChild(row);
+    }
+  }
+
+  async function pushPatch(patch) {
+    if (!window.cadenceApp?.ui?.applyOverrides) return;
+    try {
+      const res = await window.cadenceApp.ui.applyOverrides(patch);
+      if (res && res.userUiOverrides) {
+        state.userUiOverrides = res.userUiOverrides;
+        state.safeMode = false;
+        updateSummary();
+      }
+    } catch (e) {
+      window.cadenceApp?.toast?.(e instanceof Error ? e.message : "Could not apply UI change.");
+    }
+  }
+
+  function schedulePatch(patch) {
+    if (applyTimer) clearTimeout(applyTimer);
+    applyTimer = setTimeout(() => {
+      applyTimer = 0;
+      void pushPatch(patch);
+    }, 60);
+  }
+
+  async function refreshState() {
+    if (!window.cadenceApp?.ui?.getState) return;
+    try {
+      const next = await window.cadenceApp.ui.getState();
+      if (next && typeof next === "object") {
+        state = next;
+        syncControlsFromState();
+      }
+    } catch (e) {
+      window.cadenceApp?.toast?.(e instanceof Error ? e.message : "Could not read UI state.");
+    }
+  }
+
+  async function exportCurrentSkin() {
+    if (!window.cadenceApp?.ui?.exportSkin) return;
+    const rawName = (document.getElementById("exp-name").value || "Custom Cadence Skin").trim();
+    const author = (document.getElementById("exp-author").value || "Community Creator").trim();
+    const description = (document.getElementById("exp-desc").value || "Custom UI skin exported from Cadence UI Studio.").trim();
+    const slug = rawName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 32) || "custom-skin";
+    const pluginId = `community.${slug}`;
+    const u = state.userUiOverrides || { layout: {}, typography: {}, surface: {}, tokens: {}, customCss: "" };
+    const cleanSurface = { ...(u.surface || {}) };
+    // Avoid embedding oversized base64 images inside exported declarative JSON
+    delete cleanSurface.wallpaperDataUrl;
+
+    const manifest = {
+      schemaVersion: 1,
+      id: pluginId,
+      name: rawName,
+      version: "1.0.0",
+      author,
+      tagline: description.slice(0, 120),
+      description,
+      minAppVersion: "1.3.0",
+      official: false,
+      category: "ui",
+      license: "MIT",
+      homepage: "https://cadence-self-omega.vercel.app/#plugins",
+      entry: null,
+      permissions: ["ui:customize"],
+      allowedHosts: [],
+      contributions: {
+        themes: [],
+        shaders: [],
+        eqPresets: [],
+        audioDsp: [],
+        providers: [],
+        commands: [],
+        apps: [],
+        widgets: [],
+        uiSkins: [
+          {
+            id: slug,
+            name: rawName,
+            description,
+            layout: u.layout || {},
+            typography: u.typography || {},
+            surface: cleanSurface,
+            tokens: u.tokens || {},
+            cssFile: "skin.css",
+          },
+        ],
+      },
+      settingsSchema: [],
+    };
+    const cssText = String(u.customCss || "/* Exported from Cadence UI Studio */\n");
+    try {
+      const res = await window.cadenceApp.ui.exportSkin({
+        manifestJson: JSON.stringify(manifest, null, 2),
+        cssText,
+        suggestedName: `${slug}.cadence-plugin`,
+      });
+      if (res && res.savedPath) {
+        window.cadenceApp?.toast?.(`Exported ${slug}.cadence-plugin`);
+      }
+    } catch (e) {
+      window.cadenceApp?.toast?.(e instanceof Error ? e.message : "Export canceled or failed.");
+    }
+  }
+
+  // Wire navigation
+  document.querySelectorAll(".nav-btn").forEach((b) => {
+    b.onclick = () => switchTab(b.dataset.tab);
+  });
+
+  // Wire header buttons
+  document.getElementById("btn-safemode").onclick = async () => {
+    try {
+      await window.cadenceApp.ui.setSafeMode(!state.safeMode);
+      await refreshState();
+    } catch (_) {}
+  };
+  document.getElementById("btn-reset").onclick = async () => {
+    try {
+      await window.cadenceApp.ui.resetOverrides();
+      await refreshState();
+      window.cadenceApp?.toast?.("Reset personal UI overrides");
+    } catch (_) {}
+  };
+  document.getElementById("btn-quick-export").onclick = () => {
+    switchTab("skins");
+    document.getElementById("exp-name").focus();
+  };
+  document.getElementById("btn-export-pkg").onclick = () => void exportCurrentSkin();
+
+  // Wire layout segmented controls
+  document.querySelectorAll(".seg-row[data-layout-key]").forEach((row) => {
+    const key = row.dataset.layoutKey;
+    row.querySelectorAll(".seg-btn").forEach((btn) => {
+      btn.onclick = () => {
+        const val = btn.dataset.val || undefined;
+        const nextLayout = { ...(state.userUiOverrides.layout || {}) };
+        if (val) nextLayout[key] = val; else delete nextLayout[key];
+        state.userUiOverrides.layout = nextLayout;
+        syncControlsFromState();
+        void pushPatch({ layout: { [key]: val } });
+      };
+    });
+  });
+
+  // Wire layout sliders
+  document.getElementById("sl-sidebar-w").oninput = (e) => {
+    const v = Number(e.target.value);
+    document.getElementById("val-sidebar-w").textContent = `${v}px`;
+    state.userUiOverrides.layout = { ...(state.userUiOverrides.layout || {}), sidebarWidthPx: v };
+    schedulePatch({ layout: { sidebarWidthPx: v } });
+  };
+  document.getElementById("sl-radius").oninput = (e) => {
+    const v = Number(e.target.value);
+    document.getElementById("val-radius").textContent = `${v}px`;
+    state.userUiOverrides.layout = { ...(state.userUiOverrides.layout || {}), cardRadiusPx: v };
+    schedulePatch({ layout: { cardRadiusPx: v } });
+  };
+  document.getElementById("sl-maxw").oninput = (e) => {
+    const v = Number(e.target.value);
+    document.getElementById("val-maxw").textContent = `${v}px`;
+    state.userUiOverrides.layout = { ...(state.userUiOverrides.layout || {}), contentMaxWidthPx: v };
+    schedulePatch({ layout: { contentMaxWidthPx: v } });
+  };
+
+  // Wire typography
+  document.querySelectorAll("#font-presets .seg-btn").forEach((btn) => {
+    btn.onclick = () => {
+      const f = btn.dataset.font || undefined;
+      state.userUiOverrides.typography = { ...(state.userUiOverrides.typography || {}), uiFont: f };
+      syncControlsFromState();
+      void pushPatch({ typography: { uiFont: f } });
+    };
+  });
+  document.getElementById("inp-ui-font").onchange = (e) => {
+    const f = e.target.value.trim() || undefined;
+    state.userUiOverrides.typography = { ...(state.userUiOverrides.typography || {}), uiFont: f };
+    syncControlsFromState();
+    void pushPatch({ typography: { uiFont: f } });
+  };
+  document.getElementById("sl-fscale").oninput = (e) => {
+    const scale = Number(e.target.value) / 100;
+    document.getElementById("val-fscale").textContent = `${scale.toFixed(2)}×`;
+    state.userUiOverrides.typography = { ...(state.userUiOverrides.typography || {}), fontScale: scale };
+    schedulePatch({ typography: { fontScale: scale } });
+  };
+  document.querySelectorAll("#tracking-presets .seg-btn").forEach((btn) => {
+    btn.onclick = () => {
+      const tr = btn.dataset.track || undefined;
+      state.userUiOverrides.typography = { ...(state.userUiOverrides.typography || {}), displayTracking: tr };
+      syncControlsFromState();
+      void pushPatch({ typography: { displayTracking: tr } });
+    };
+  });
+
+  // Wire wallpaper tiles & local file picker
+  document.querySelectorAll("#wall-grid .wall-card").forEach((card) => {
+    card.onclick = () => {
+      const wp = card.dataset.wp || undefined;
+      state.userUiOverrides.surface = { ...(state.userUiOverrides.surface || {}), wallpaper: wp, wallpaperDataUrl: undefined };
+      syncControlsFromState();
+      void pushPatch({ surface: { wallpaper: wp, wallpaperDataUrl: undefined } });
+    };
+  });
+  document.getElementById("btn-clear-wall").onclick = () => {
+    state.userUiOverrides.surface = { ...(state.userUiOverrides.surface || {}), wallpaper: undefined, wallpaperDataUrl: undefined };
+    syncControlsFromState();
+    void pushPatch({ surface: { wallpaper: undefined, wallpaperDataUrl: undefined } });
+  };
+  document.getElementById("inp-wall-file").onchange = (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        const maxDim = 1600;
+        const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+        const c = document.createElement("canvas");
+        c.width = Math.max(1, Math.round(img.width * scale));
+        c.height = Math.max(1, Math.round(img.height * scale));
+        const g = c.getContext("2d");
+        g.drawImage(img, 0, 0, c.width, c.height);
+        const dataUrl = c.toDataURL("image/webp", 0.84);
+        if (dataUrl.length > 2_000_000) {
+          window.cadenceApp?.toast?.("Image is too large even after compression. Try a smaller photo.");
+          return;
+        }
+        state.userUiOverrides.surface = { ...(state.userUiOverrides.surface || {}), wallpaper: undefined, wallpaperDataUrl: dataUrl };
+        syncControlsFromState();
+        void pushPatch({ surface: { wallpaper: undefined, wallpaperDataUrl: dataUrl } });
+        window.cadenceApp?.toast?.("Applied custom wallpaper");
+      };
+      img.src = String(reader.result || "");
+    };
+    reader.readAsDataURL(file);
+    e.target.value = "";
+  };
+
+  document.getElementById("sl-wp-op").oninput = (e) => {
+    const op = Number(e.target.value) / 100;
+    document.getElementById("val-wp-op").textContent = `${Math.round(op * 100)}%`;
+    state.userUiOverrides.surface = { ...(state.userUiOverrides.surface || {}), wallpaperOpacity: op };
+    schedulePatch({ surface: { wallpaperOpacity: op } });
+  };
+  document.getElementById("sl-wp-blur").oninput = (e) => {
+    const bl = Number(e.target.value);
+    document.getElementById("val-wp-blur").textContent = `${bl}px`;
+    state.userUiOverrides.surface = { ...(state.userUiOverrides.surface || {}), wallpaperBlurPx: bl };
+    schedulePatch({ surface: { wallpaperBlurPx: bl } });
+  };
+  document.querySelectorAll("#blend-presets .seg-btn").forEach((btn) => {
+    btn.onclick = () => {
+      const blend = btn.dataset.blend;
+      state.userUiOverrides.surface = { ...(state.userUiOverrides.surface || {}), wallpaperBlend: blend };
+      syncControlsFromState();
+      void pushPatch({ surface: { wallpaperBlend: blend } });
+    };
+  });
+
+  // Wire CSS editor
+  document.querySelectorAll("#css-recipes .seg-btn").forEach((btn) => {
+    btn.onclick = () => {
+      const r = CSS_RECIPES[btn.dataset.recipe] ?? "";
+      document.getElementById("css-editor").value = r;
+      state.userUiOverrides.customCss = r;
+      void pushPatch({ customCss: r });
+    };
+  });
+  document.getElementById("btn-apply-css").onclick = () => {
+    const css = document.getElementById("css-editor").value;
+    state.userUiOverrides.customCss = css;
+    void pushPatch({ customCss: css }).then(() => window.cadenceApp?.toast?.("Applied custom CSS"));
+  };
+  document.getElementById("btn-revert-css").onclick = () => {
+    document.getElementById("css-editor").value = state.userUiOverrides.customCss || "";
+  };
+  document.getElementById("css-editor").addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+      e.preventDefault();
+      document.getElementById("btn-apply-css").click();
+    }
+  });
+
+  // Boot
+  async function boot() {
+    if (window.cadenceApp) {
+      try {
+        await window.cadenceApp.ready();
+        await refreshState();
+      } catch (_) {}
+    } else {
+      syncControlsFromState();
+    }
+  }
+  void boot();
+})();
+</script>
+</body>
+</html>

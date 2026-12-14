@@ -2,9 +2,11 @@
   "schemaVersion": 1,
   "id": "cadence.subsonic-navidrome",
   "name": "Subsonic / Navidrome",
-  "version": "1.0.1",
+  "version": "1.2.0",
   "author": "Cadence Official",
-  "description": "Stream your self-hosted Navidrome, Subsonic, or OpenSubsonic music library directly through Cadence's 10-band Web Audio EQ.",
+  "tagline": "Self-hosted Navidrome & OpenSubsonic streaming with DPAPI token auth and 1-click connection test",
+  "description": "Stream your self-hosted Navidrome, Subsonic, or OpenSubsonic music library directly through Cadence's 10-band Web Audio EQ with DPAPI-encrypted credentials and salted 1.16.1 token authentication.",
+  "previewImage": "assets/preview.webp",
   "minAppVersion": "1.3.0",
   "official": true,
   "category": "providers",
@@ -31,6 +33,8 @@
         "kind": "worker"
       }
     ],
+    "uiSkins": [],
+    "widgets": [],
     "commands": [],
     "apps": []
   },

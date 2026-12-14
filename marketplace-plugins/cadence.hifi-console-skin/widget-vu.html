@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Analog VU Meter</title>
+<style>
+  :root {
+    --accent: #e85d2a;
+    --polarity: dark;
+  }
+  * { box-sizing: border-box; user-select: none; -webkit-user-select: none; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: transparent; overflow: hidden;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .vu-housing {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    padding: 2px;
+    border-radius: 7px;
+    background: linear-gradient(180deg, #3c3f45, #181a1d);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,0.22), 0 2px 6px rgba(0,0,0,0.45);
+    display: flex;
+    gap: 2px;
+  }
+  [data-polarity="light"] .vu-housing {
+    background: linear-gradient(180deg, #d7dbe0, #aeb4bc);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,0.85), 0 1px 4px rgba(0,0,0,0.16);
+  }
+  .vu-window {
+    position: relative;
+    flex: 1;
+    height: 100%;
+    border-radius: 5px;
+    overflow: hidden;
+    background: radial-gradient(ellipse at 50% 85%, #fff0c8 0%, #f1cf86 58%, #c99749 100%);
+    box-shadow: inset 0 2px 5px rgba(24, 14, 4, 0.52), inset 0 -1px 2px rgba(255, 240, 198, 0.45);
+  }
+  .vu-window.idle {
+    background: radial-gradient(ellipse at 50% 85%, #dcd3be 0%, #b9ad94 64%, #8d816a 100%);
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+  }
+  .glass-sheen {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background: linear-gradient(162deg, rgba(255,255,255,0.34) 0%, rgba(255,255,255,0.06) 36%, transparent 48%);
+  }
+</style>
+</head>
+<body>
+<div class="vu-housing" id="housing" title="Live Ballistic Analog VU Meter">
+  <div class="vu-window idle" id="win-l"><canvas id="vu-l"></canvas><div class="glass-sheen"></div></div>
+  <div class="vu-window idle" id="win-r"><canvas id="vu-r"></canvas><div class="glass-sheen"></div></div>
+</div>
+<script src="../_bridge.js"></script>
+<script>
+(() => {
+  const cL = document.getElementById("vu-l");
+  const cR = document.getElementById("vu-r");
+  const winL = document.getElementById("win-l");
+  const winR = document.getElementById("win-r");
+  const ctxL = cL.getContext("2d");
+  const ctxR = cR.getContext("2d");
+
+  let targetL = 0;
+  let targetR = 0;
+  let needleL = 0;
+  let needleR = 0;
+  let velL = 0;
+  let velR = 0;
+  let playing = false;
+  let visible = true;
+  let lastFrame = performance.now();
+  let rafId = 0;
+
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    for (const c of [cL, cR]) {
+      const r = c.parentElement.getBoundingClientRect();
+      c.width = Math.max(40, Math.round(r.width * dpr));
+      c.height = Math.max(24, Math.round(r.height * dpr));
+    }
+  }
+
+  function drawMeter(ctx, val, label) {
+    const w = ctx.canvas.width;
+    const h = ctx.canvas.height;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    ctx.clearRect(0, 0, w, h);
+
+    const cx = w * 0.5;
+    const cy = h * 1.18;
+    const radius = Math.min(w * 0.54, h * 0.94);
+    const minAng = -Math.PI * 0.77;
+    const maxAng = -Math.PI * 0.23;
+    const zeroAng = minAng + (maxAng - minAng) * 0.72;
+
+    // Main black dB arc
+    ctx.beginPath();
+    ctx.arc(cx, cy, radius, minAng, zeroAng);
+    ctx.strokeStyle = "rgba(30, 22, 12, 0.85)";
+    ctx.lineWidth = 1.25 * dpr;
+    ctx.stroke();
+
+    // Red overload arc (0 to +3 dB)
+    ctx.beginPath();
+    ctx.arc(cx, cy, radius, zeroAng, maxAng);
+    ctx.strokeStyle = "#c92b1e";
+    ctx.lineWidth = 2.0 * dpr;
+    ctx.stroke();
+
+    // Ticks
+    const ticks = [0, 0.18, 0.36, 0.54, 0.72, 0.86, 1.0];
+    for (let i = 0; i < ticks.length; i++) {
+      const t = ticks[i];
+      const ang = minAng + (maxAng - minAng) * t;
+      const isMajor = i === 0 || i === 2 || i === 4 || i === 6;
+      const rIn = radius - (isMajor ? 4.5 : 2.8) * dpr;
+      const rOut = radius + 0.5 * dpr;
+      ctx.beginPath();
+      ctx.moveTo(cx + Math.cos(ang) * rIn, cy + Math.sin(ang) * rIn);
+      ctx.lineTo(cx + Math.cos(ang) * rOut, cy + Math.sin(ang) * rOut);
+      ctx.strokeStyle = t > 0.72 ? "#c92b1e" : "rgba(30, 22, 12, 0.82)";
+      ctx.lineWidth = (isMajor ? 1.2 : 0.85) * dpr;
+      ctx.stroke();
+    }
+
+    // Engraved channel label
+    ctx.fillStyle = "rgba(42, 28, 14, 0.78)";
+    ctx.font = `700 ${Math.round(6.5 * dpr)}px "JetBrains Mono", ui-monospace, monospace`;
+    ctx.textAlign = "center";
+    ctx.fillText(`VU ${label}`, cx, h * 0.78);
+
+    // Ballistic needle
+    const clamped = Math.max(0, Math.min(1.06, val));
+    const nAng = minAng + (maxAng - minAng) * clamped;
+    const tipR = radius + 1.5 * dpr;
+    const baseR = radius * 0.25;
+
+    // Soft needle shadow
+    ctx.beginPath();
+    ctx.moveTo(cx + Math.cos(nAng) * baseR + 1 * dpr, cy + Math.sin(nAng) * baseR + 1.2 * dpr);
+    ctx.lineTo(cx + Math.cos(nAng) * tipR + 1 * dpr, cy + Math.sin(nAng) * tipR + 1.2 * dpr);
+    ctx.strokeStyle = "rgba(40, 22, 6, 0.24)";
+    ctx.lineWidth = 1.6 * dpr;
+    ctx.stroke();
+
+    // Crisp needle
+    ctx.beginPath();
+    ctx.moveTo(cx + Math.cos(nAng) * baseR, cy + Math.sin(nAng) * baseR);
+    ctx.lineTo(cx + Math.cos(nAng) * tipR, cy + Math.sin(nAng) * tipR);
+    ctx.strokeStyle = clamped > 0.74 ? "#b91c1c" : "#1a1410";
+    ctx.lineWidth = 1.35 * dpr;
+    ctx.lineCap = "round";
+    ctx.stroke();
+
+    // Pivot cap
+    ctx.beginPath();
+    ctx.arc(cx, h + 2 * dpr, 4.5 * dpr, 0, Math.PI * 2);
+    ctx.fillStyle = "#1d1a17";
+    ctx.fill();
+  }
+
+  function step(now) {
+    rafId = 0;
+    const dt = Math.min(0.05, Math.max(0.004, (now - lastFrame) / 1000));
+    lastFrame = now;
+
+    // VU ballistic spring-damper physics (snappy attack, smooth analog decay)
+    const stiffness = playing ? 165 : 68;
+    const damping = playing ? 18 : 13;
+
+    velL += ((targetL - needleL) * stiffness - velL * damping) * dt;
+    needleL = Math.max(0, Math.min(1.08, needleL + velL * dt));
+
+    velR += ((targetR - needleR) * stiffness - velR * damping) * dt;
+    needleR = Math.max(0, Math.min(1.08, needleR + velR * dt));
+
+    drawMeter(ctxL, needleL, "L");
+    drawMeter(ctxR, needleR, "R");
+
+    const settled = !playing && needleL < 0.004 && needleR < 0.004 && Math.abs(velL) < 0.01 && Math.abs(velR) < 0.01;
+    if (visible && !settled) {
+      rafId = requestAnimationFrame(step);
+    }
+  }
+
+  function ensureRunning() {
+    if (!rafId && visible) {
+      lastFrame = performance.now();
+      rafId = requestAnimationFrame(step);
+    }
+  }
+
+  function setLit(isLit) {
+    winL.classList.toggle("idle", !isLit);
+    winR.classList.toggle("idle", !isLit);
+  }
+
+  window.addEventListener("resize", () => {
+    resize();
+    drawMeter(ctxL, needleL, "L");
+    drawMeter(ctxR, needleR, "R");
+  });
+
+  resize();
+  drawMeter(ctxL, 0, "L");
+  drawMeter(ctxR, 0, "R");
+
+  if (window.cadenceApp) {
+    window.cadenceApp.visibility?.onChange?.((vis) => {
+      visible = Boolean(vis);
+      if (visible) ensureRunning();
+    });
+    window.cadenceApp.audio?.onEnergy?.((frame) => {
+      playing = Boolean(frame && frame.playing);
+      setLit(playing);
+      if (playing) {
+        const bass = Number(frame.bass) || 0;
+        const mid = Number(frame.mid) || 0;
+        const treble = Number(frame.treble) || 0;
+        const pulse = Number(frame.beatPulse) || 0;
+        // Slight stereo character split (L weighted bass+mid, R weighted mid+treble)
+        targetL = Math.min(1.02, 0.14 + bass * 0.56 + mid * 0.28 + pulse * 0.26);
+        targetR = Math.min(1.02, 0.14 + mid * 0.44 + treble * 0.34 + bass * 0.18 + pulse * 0.22);
+      } else {
+        targetL = 0;
+        targetR = 0;
+      }
+      ensureRunning();
+    });
+    void window.cadenceApp.ready().catch(() => {});
+  }
+})();
+</script>
+</body>
+</html>

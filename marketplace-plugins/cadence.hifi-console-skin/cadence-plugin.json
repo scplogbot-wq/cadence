@@ -1,0 +1,80 @@
+{
+  "schemaVersion": 1,
+  "id": "cadence.hifi-console-skin",
+  "name": "Hi-Fi Studio Console",
+  "version": "1.0.0",
+  "author": "Cadence Official",
+  "tagline": "Machined aluminum & anodized graphite hardware skin with a live ballistic Analog VU Meter dock widget",
+  "description": "Transforms Cadence into a Dieter Rams-inspired machined hi-fi studio console with real brushed aluminum & anodized chassis textures, tight 8px precision geometry, flush titlebar, attached console dock, and a live dual-needle Analog VU Meter widget.",
+  "previewImage": "assets/preview.webp",
+  "minAppVersion": "1.3.0",
+  "official": true,
+  "category": "ui",
+  "license": "MIT",
+  "homepage": "https://cadence-self-omega.vercel.app/#plugins",
+  "entry": null,
+  "permissions": [
+    "ui:customize",
+    "ui:widget",
+    "audio:reactive",
+    "themes"
+  ],
+  "allowedHosts": [],
+  "contributions": {
+    "themes": [
+      {
+        "id": "plugin-hifi-console",
+        "name": "Anodized Studio",
+        "polarity": "dark",
+        "accent": "#e85d2a",
+        "base": "#121315",
+        "secondary": "#c7ccd1"
+      }
+    ],
+    "shaders": [],
+    "eqPresets": [],
+    "audioDsp": [],
+    "providers": [],
+    "uiSkins": [
+      {
+        "id": "hifi-console",
+        "name": "Hi-Fi Studio Console",
+        "description": "Machined aluminum hardware chassis, recessed instrument controls, 8px industrial corners, and flush attached transport deck.",
+        "previewImage": "assets/preview.webp",
+        "layout": {
+          "sidebarMode": "expanded",
+          "sidebarWidthPx": 236,
+          "dockStyle": "attached",
+          "dockPosition": "bottom",
+          "titlebarStyle": "flush",
+          "cardRadiusPx": 8
+        },
+        "typography": {
+          "monoFont": "\"JetBrains Mono\", ui-monospace, monospace",
+          "displayTracking": "-0.02em"
+        },
+        "surface": {
+          "wallpaper": "assets/anodized-chassis.webp",
+          "wallpaperOpacity": 0.24,
+          "wallpaperBlurPx": 0,
+          "wallpaperBlend": "normal"
+        },
+        "cssFile": "skin.css"
+      }
+    ],
+    "widgets": [
+      {
+        "id": "analog-vu-meter",
+        "title": "Analog VU Meter",
+        "slot": "transport",
+        "entryHtml": "widget-vu.html",
+        "widthPx": 152,
+        "heightPx": 38,
+        "defaultEnabled": true
+      }
+    ],
+    "commands": [],
+    "apps": []
+  },
+  "settingsSchema": []
+}

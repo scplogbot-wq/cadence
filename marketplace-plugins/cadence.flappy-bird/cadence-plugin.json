@@ -2,15 +2,17 @@
   "schemaVersion": 1,
   "id": "cadence.flappy-bird",
   "name": "Flappy Cadence",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "author": "Cadence Official",
-  "description": "60fps Flappy Bird arcade game built for Cadence with Space/Click flight physics, optional live music beat-reactive skyline, medal cabinet, Web Audio SFX, and persistent high scores.",
-  "minAppVersion": "1.3.0",
+  "tagline": "Photographic sky panoramas, studio-crafted bird cutouts, brushed titanium pipes, and beat-reactive horizons.",
+  "description": "Beat-reactive studio arcade built with real CC0 sky photography (Dawn, Golden Hour, Velvet Dusk, Starlit Night), brushed titanium & satin brass pipes, crisp 3-frame enameled bird sprites, real foley audio, fixed-timestep physics, and instant keep-alive pause/resume.",
+  "minAppVersion": "1.3.5",
   "official": true,
   "category": "apps",
   "license": "MIT",
   "homepage": "https://cadence-self-omega.vercel.app/#plugins",
   "entry": null,
+  "previewImage": "assets/preview.webp",
   "permissions": [
     "ui:app",
     "audio:reactive",
@@ -27,20 +29,22 @@
     "commands": [
       {
         "id": "launch-flappy-bird",
-        "title": "Launch Flappy Bird",
-        "hint": "Play Flappy Cadence inside the app"
+        "title": "Launch Flappy Cadence",
+        "hint": "Play beat-reactive Flappy Cadence inside the app"
       }
     ],
     "apps": [
       {
         "id": "flappy-bird",
-        "title": "Flappy Bird",
-        "subtitle": "Beat-Reactive Arcade · Space or Click",
+        "title": "Flappy Cadence",
+        "subtitle": "Photographic Sky Arcade · Space or Pointer Down",
         "icon": "bird",
         "entryHtml": "app.html",
         "badge": "ARCADE"
       }
-    ]
+    ],
+    "uiSkins": [],
+    "widgets": []
   },
   "settingsSchema": []
 }

@@ -22,21 +22,24 @@ const DEFAULT_API_BASE = "https://cadence-self-omega.vercel.app/api/marketplace"
 
 // Display order in the Official Marketplace catalog
 const OFFICIAL_ORDER = [
+  "cadence.ui-studio",
+  "cadence.hifi-console-skin",
+  "cadence.vinyl-clicker",
+  "cadence.flappy-bird",
   "cadence.chess",
   "cadence.youtube-player",
-  "cadence.flappy-bird",
-  "cadence.vinyl-clicker",
-  "cadence.local-library",
-  "cadence.audiophile-eq-pack",
   "cadence.shader-atelier",
+  "cadence.audiophile-eq-pack",
+  "cadence.local-library",
   "cadence.subsonic-navidrome",
 ];
 
 const FEATURED_IDS = new Set([
-  "cadence.chess",
-  "cadence.youtube-player",
-  "cadence.flappy-bird",
+  "cadence.ui-studio",
+  "cadence.hifi-console-skin",
   "cadence.vinyl-clicker",
+  "cadence.flappy-bird",
+  "cadence.chess",
 ]);
 
 // --- Pure-JS CRC32 + ZIP Builder (Store + Deflate, compatible with plugins.rs extract_zip_package) ---
@@ -157,17 +160,39 @@ function packPluginDir(dirPath) {
       throw new Error(`App entryHtml '${app.entryHtml}' missing in ${dirPath}`);
     }
   }
+  for (const widget of manifest.contributions?.widgets || []) {
+    if (!widget.entryHtml) throw new Error(`Widget '${widget.id}' missing entryHtml in ${manifestPath}`);
+    const htmlFull = path.join(dirPath, widget.entryHtml);
+    if (!fs.existsSync(htmlFull)) {
+      throw new Error(`Widget entryHtml '${widget.entryHtml}' missing in ${dirPath}`);
+    }
+  }
+  for (const skin of manifest.contributions?.uiSkins || []) {
+    if (skin.cssFile) {
+      const cssFull = path.join(dirPath, skin.cssFile);
+      if (!fs.existsSync(cssFull)) {
+        throw new Error(`Skin cssFile '${skin.cssFile}' missing in ${dirPath}`);
+      }
+    }
+  }
+  if (manifest.previewImage) {
+    const prevFull = path.join(dirPath, manifest.previewImage);
+    if (!fs.existsSync(prevFull)) {
+      throw new Error(`Manifest previewImage '${manifest.previewImage}' missing in ${dirPath}`);
+    }
+  }
 
   const files = collectFiles(dirPath);
   const zipBuf = buildZip(files);
   const sha256 = crypto.createHash("sha256").update(zipBuf).digest("hex");
-  return { manifest, zipBuf, sha256, fileCount: files.length };
+  return { manifest, dirPath, zipBuf, sha256, fileCount: files.length };
 }
 
 function parseArgs(argv) {
   const opts = {
     verifyOnly: false,
     publish: false,
+    bundleDesktop: false,
     outDir: null,
     only: null,
     apiBase: (process.env.CADENCE_MARKETPLACE_API || DEFAULT_API_BASE).replace(/\/+$/, ""),
@@ -176,6 +201,7 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a === "--verify-only") opts.verifyOnly = true;
     else if (a === "--publish") opts.publish = true;
+    else if (a === "--bundle-desktop") opts.bundleDesktop = true;
     else if (a === "--out") opts.outDir = argv[++i];
     else if (a === "--only") opts.only = argv[++i];
     else if (a === "--url") opts.apiBase = argv[++i].replace(/\/+$/, "");
@@ -212,6 +238,57 @@ async function main() {
     }
   }
   console.log(`[pack] verified ${packed.length} official plugins (${(totalZipBytes / 1024).toFixed(1)} KiB total zipped).`);
+
+  if (opts.bundleDesktop) {
+    const bundleDir = path.join(REPO_ROOT, "player", "src-tauri", "bundled-plugins");
+    const previewsRoot = path.join(bundleDir, "previews");
+    fs.mkdirSync(bundleDir, { recursive: true });
+    fs.rmSync(previewsRoot, { recursive: true, force: true });
+    for (const ent of fs.readdirSync(bundleDir)) {
+      if (ent.endsWith(".cadence-plugin")) fs.rmSync(path.join(bundleDir, ent), { force: true });
+    }
+    const nowIso = new Date().toISOString();
+    const catalogPlugins = [];
+    for (const p of packed) {
+      fs.writeFileSync(path.join(bundleDir, `${p.manifest.id}.cadence-plugin`), p.zipBuf);
+      const previewAssets = new Set();
+      if (p.manifest.previewImage) previewAssets.add(p.manifest.previewImage);
+      if (p.manifest.iconImage) previewAssets.add(p.manifest.iconImage);
+      for (const s of p.manifest.screenshots || []) previewAssets.add(s);
+      for (const skin of p.manifest.contributions?.uiSkins || []) {
+        if (skin.previewImage) previewAssets.add(skin.previewImage);
+      }
+      for (const rel of previewAssets) {
+        const src = path.join(p.dirPath, rel);
+        if (fs.existsSync(src) && fs.statSync(src).isFile()) {
+          const dst = path.join(previewsRoot, p.manifest.id, rel);
+          fs.mkdirSync(path.dirname(dst), { recursive: true });
+          fs.copyFileSync(src, dst);
+        }
+      }
+      catalogPlugins.push({
+        manifest: {
+          ...p.manifest,
+          official: true,
+          sha256: p.sha256,
+        },
+        downloadUrl: `${opts.apiBase}/v1/packages/${encodeURIComponent(p.manifest.id)}`,
+        sha256: p.sha256,
+        packageSize: p.zipBuf.length,
+        downloads: 0,
+        publishedAt: nowIso,
+        updatedAt: nowIso,
+        featured: FEATURED_IDS.has(p.manifest.id),
+        tags: [p.manifest.category, ...(p.manifest.contributions?.apps?.length ? ["interactive"] : [])],
+      });
+    }
+    fs.writeFileSync(
+      path.join(bundleDir, "catalog.json"),
+      JSON.stringify({ schemaVersion: 1, updatedAt: nowIso, plugins: catalogPlugins }, null, 2),
+      "utf8",
+    );
+    console.log(`[bundle] wrote ${packed.length} bundled packages + catalog.json + previews -> ${bundleDir}`);
+  }
 
   if (opts.verifyOnly || !opts.publish) return;
 

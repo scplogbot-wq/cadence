@@ -2,9 +2,11 @@
   "schemaVersion": 1,
   "id": "cadence.chess",
   "name": "Cadence Chess",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "author": "Cadence Official",
-  "description": "Full-rules Chess inside Cadence with 3-tier AI (Casual, Club, Master alpha-beta), 2-player pass & play, blitz clocks, SAN move history, Staunton SVG pieces, and auto-saved games.",
+  "tagline": "Tournament Staunton pieces, real walnut & marble boards, Lichess wooden foley, and 3-tier AI",
+  "description": "Full FIDE-rules Chess inside Cadence with real walnut, slate, emerald, and marble boards, tournament Staunton pieces, recorded wooden foley audio, 3-tier alpha-beta AI with opening book, 2-player pass & play, blitz clocks, live evaluation bar, and SAN/PGN export.",
+  "previewImage": "assets/preview.webp",
   "minAppVersion": "1.3.0",
   "official": true,
   "category": "apps",
@@ -23,6 +25,8 @@
     "eqPresets": [],
     "audioDsp": [],
     "providers": [],
+    "uiSkins": [],
+    "widgets": [],
     "commands": [
       {
         "id": "launch-chess",
@@ -34,7 +38,7 @@
       {
         "id": "chess",
         "title": "Chess",
-        "subtitle": "Tactical Chess · AI & 2-Player",
+        "subtitle": "Walnut & Marble · Tournament AI",
         "icon": "crown",
         "entryHtml": "app.html",
         "badge": "GAME"

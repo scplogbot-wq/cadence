@@ -6,22 +6,22 @@
 <title>Cadence YouTube Player</title>
 <style>
   :root {
-    --accent: #e87a3e;
+    --accent: #f29a62;
     --accent-ink: #160d07;
-    --accent-soft: rgba(232,122,62,0.18);
+    --accent-soft: rgba(242,154,98,0.18);
     --bg-0: #0c0b0a;
     --bg-1: #151311;
-    --surface: rgba(24,21,19,0.78);
-    --surface-raised: rgba(34,30,27,0.88);
-    --surface-interactive: rgba(255,255,255,0.07);
+    --surface: #181513;
+    --surface-raised: #221e1b;
+    --surface-interactive: #2f2a26;
     --ink: #f6efe7;
-    --ink-muted: #bcaea0;
-    --border-soft: rgba(255,255,255,0.1);
+    --ink-muted: #d2c6ba;
+    --border-soft: rgba(255,255,255,0.12);
   }
   * { box-sizing: border-box; }
   html, body {
     margin: 0; padding: 0; width: 100%; height: 100%;
-    background: transparent; color: var(--ink);
+    background: var(--bg-0); color: var(--ink);
     font-family: Figtree, "Segoe UI", system-ui, sans-serif;
     overflow: hidden;
   }
@@ -56,7 +56,7 @@
   .pill:hover { background: color-mix(in srgb, var(--ink) 12%, transparent); }
   .pill:active { transform: scale(0.965); }
   .pill.accent { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
-  .pill.active { background: var(--accent-soft); color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, var(--border-soft)); }
+  .pill.active { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
 
   .quick-chips { display: flex; gap: 6px; flex-wrap: wrap; }
   .chip {
@@ -96,6 +96,44 @@
   }
   .empty-stage h2 { margin: 0; font-size: 18px; font-weight: 800; }
   .empty-stage p { margin: 0; font-size: 13px; color: var(--ink-muted); max-width: 400px; line-height: 1.45; }
+  .empty-stage .stage-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; margin-top: 6px; }
+  .resume-pill {
+    margin-top: 6px; padding: 8px 14px; border-radius: 9999px;
+    border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border-soft));
+    background: var(--accent-soft); color: var(--ink);
+    font-size: 12.5px; font-weight: 700; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 8px; max-width: 90%;
+  }
+  .resume-pill:hover { background: var(--accent); color: var(--accent-ink); }
+  [data-polarity="light"] {
+    --accent: #b84a14;
+    --accent-ink: #fffaf5;
+    --bg-0: #f4f1ec;
+    --bg-1: #ebe6de;
+    --surface: #f8f5f0;
+    --surface-raised: #fffdfa;
+    --surface-interactive: #ece7df;
+    --ink: #1a1613;
+    --ink-muted: #5a5148;
+    --border-soft: rgba(24,20,16,0.12);
+  }
+  .kbd-hint {
+    font-family: "JetBrains Mono", ui-monospace, monospace;
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 6px;
+    background: var(--surface-interactive);
+    color: var(--ink-muted);
+    border: 1px solid var(--border-soft);
+    flex-shrink: 0;
+  }
+  .status-msg-wrap {
+    display: flex; flex-direction: column; align-items: center; gap: 10px;
+    padding: 24px 12px; text-align: center;
+  }
+  [data-polarity="light"] .empty-stage { background: radial-gradient(circle at 50% 35%, var(--accent-soft), transparent 65%), #f6f3ee; }
+  [data-polarity="light"] .v-thumb { background: #e6e0d6; }
+  [data-polarity="light"] .mini-btn { background: rgba(20,16,12,0.08); }
 
   .now-card {
     display: flex; align-items: center; justify-content: space-between; gap: 12px;
@@ -119,7 +157,7 @@
     font-size: 12px; font-weight: 700; cursor: pointer;
     background: transparent; color: var(--ink-muted);
   }
-  .tab.active { background: var(--accent-soft); color: var(--accent); }
+  .tab.active { background: var(--accent); color: var(--accent-ink); }
   .video-list {
     flex: 1; min-height: 0; overflow-y: auto;
     display: flex; flex-direction: column; gap: 8px;
@@ -139,9 +177,9 @@
   .v-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
   .v-dur {
     position: absolute; right: 4px; bottom: 4px;
-    background: rgba(0,0,0,0.82); color: #fff;
+    background: rgba(0,0,0,0.86); color: #fff;
     font-family: "JetBrains Mono", ui-monospace, monospace;
-    font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 5px;
+    font-size: 11px; font-weight: 700; padding: 1px 5px; border-radius: 5px;
   }
   .v-meta { min-width: 0; display: flex; flex-direction: column; justify-content: space-between; gap: 4px; }
   .v-title {
@@ -151,9 +189,9 @@
   .v-chan { font-size: 11px; color: var(--ink-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .v-btns { display: flex; gap: 5px; }
   .mini-btn {
-    border: 0; border-radius: 9999px; padding: 3px 8px;
-    font-size: 10.5px; font-weight: 700; cursor: pointer;
-    background: rgba(255,255,255,0.09); color: var(--ink);
+    border: 0; border-radius: 9999px; padding: 3px 9px;
+    font-size: 11px; font-weight: 700; cursor: pointer;
+    background: rgba(255,255,255,0.12); color: var(--ink);
   }
   .mini-btn:hover { background: var(--accent); color: var(--accent-ink); }
   .status-msg { font-size: 12px; color: var(--ink-muted); text-align: center; padding: 24px 12px; }
@@ -164,10 +202,11 @@
   <form class="search-bar" id="search-form">
     <div class="search-input-wrap">
       <input id="q-input" class="search-input" type="text" placeholder="Search YouTube or paste any YouTube URL / video ID…" autocomplete="off" />
+      <span class="kbd-hint" title="Press / to focus search">/</span>
     </div>
     <button type="submit" class="pill accent" id="btn-search">Search</button>
     <button type="button" class="pill active" id="btn-autopause" title="Pause Cadence background music when a YouTube video plays">Auto-Pause Music: On</button>
-    <button type="button" class="pill" id="btn-theater">Theater</button>
+    <button type="button" class="pill" id="btn-theater" title="Toggle theater layout (T)">Theater</button>
   </form>
 
   <div class="quick-chips" id="quick-chips">
@@ -214,13 +253,16 @@
   </div>
 </div>
 
-<script src="/plugin-app/_bridge.js"></script>
+<script src="../_bridge.js"></script>
 <script>
 (() => {
   const VIDEO_RE = /(?:(?:www\.|m\.|music\.)?youtube\.com\/(?:watch\?(?:[^&\s]*&)*v=|shorts\/|embed\/|live\/)|youtu\.be\/)([A-Za-z0-9_-]{11})/i;
   const BARE_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 
   let currentVideo = null;
+  let lastSavedVideo = null;
+  let lastQuery = "";
+  let activeFrame = null;
   let results = [];
   let queue = [];
   let saved = [];
@@ -230,6 +272,8 @@
   let theater = false;
   let loading = false;
   let errorMsg = "";
+  let searchSeq = 0;
+  let storageHydrated = false;
 
   function safeThumbUrl(raw, videoId) {
     const fallback = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
@@ -281,23 +325,107 @@
     return "";
   }
 
-  function collectRenderers(node, out) {
-    if (!node || typeof node !== "object") return;
+  function collectRenderers(node, out, depth = 0) {
+    if (!node || typeof node !== "object" || depth > 22 || out.length >= 60) return;
     if (Array.isArray(node)) {
-      for (const item of node) collectRenderers(item, out);
+      for (const item of node) collectRenderers(item, out, depth + 1);
       return;
     }
     if (node.videoRenderer && typeof node.videoRenderer === "object") {
-      out.push(node.videoRenderer);
+      out.push({ kind: "videoRenderer", data: node.videoRenderer });
+    } else if (node.lockupViewModel && typeof node.lockupViewModel === "object" && node.lockupViewModel.contentId) {
+      out.push({ kind: "lockupViewModel", data: node.lockupViewModel });
     }
     for (const k of Object.keys(node)) {
-      if (k !== "videoRenderer") collectRenderers(node[k], out);
+      if (k !== "videoRenderer" && k !== "lockupViewModel") {
+        collectRenderers(node[k], out, depth + 1);
+      }
     }
   }
 
+  function sendVideoToCadenceEq(v) {
+    if (!v || !window.cadenceApp?.audio?.playYouTubeTrack) {
+      window.cadenceApp?.toast?.("Cadence audio bridge is unavailable.");
+      return;
+    }
+    void window.cadenceApp.audio.playYouTubeTrack({
+      videoId: v.videoId,
+      title: v.title,
+      artist: v.channel,
+      durationMs: v.durationMs || 0,
+      artworkUrl: v.thumb,
+    }).catch((err) => {
+      window.cadenceApp?.toast?.(err instanceof Error ? err.message : "Could not play audio in Cadence EQ.");
+    });
+  }
+
+  function renderEmptyStage() {
+    const shell = document.getElementById("video-shell");
+    activeFrame = null;
+    const box = document.createElement("div");
+    box.className = "empty-stage";
+    box.id = "empty-stage";
+    const h2 = document.createElement("h2");
+    h2.textContent = "Watch YouTube Inside Cadence";
+    const p = document.createElement("p");
+    p.textContent = "Search any video, live stream, tutorial, or music set above — or paste any youtube.com / youtu.be link directly.";
+    box.append(h2, p);
+    if (lastSavedVideo && !currentVideo) {
+      const resumeBtn = document.createElement("button");
+      resumeBtn.type = "button";
+      resumeBtn.className = "resume-pill";
+      const label = lastSavedVideo.title.length > 48 ? lastSavedVideo.title.slice(0, 47) + "…" : lastSavedVideo.title;
+      resumeBtn.textContent = `Resume: ${label}`;
+      resumeBtn.onclick = () => playVideo(lastSavedVideo);
+      box.appendChild(resumeBtn);
+    }
+    shell.replaceChildren(box);
+  }
+
+  function renderEmbedErrorStage(video, code) {
+    const shell = document.getElementById("video-shell");
+    activeFrame = null;
+    const box = document.createElement("div");
+    box.className = "empty-stage";
+    const h2 = document.createElement("h2");
+    h2.textContent = "Video Embed Restricted";
+    const p = document.createElement("p");
+    p.textContent = code === 101 || code === 150
+      ? "The uploader disabled embedded video playback for this title. You can still stream its audio directly through Cadence's 10-band EQ."
+      : `YouTube player reported an embed error${code ? ` (code ${code})` : ""}. Try streaming the audio in Cadence EQ instead.`;
+    const actions = document.createElement("div");
+    actions.className = "stage-actions";
+    const eqBtn = document.createElement("button");
+    eqBtn.type = "button";
+    eqBtn.className = "pill accent";
+    eqBtn.textContent = "Play Audio in Cadence EQ";
+    eqBtn.onclick = () => sendVideoToCadenceEq(video);
+    actions.appendChild(eqBtn);
+    const retryBtn = document.createElement("button");
+    retryBtn.type = "button";
+    retryBtn.className = "pill";
+    retryBtn.textContent = "Retry Embed";
+    retryBtn.onclick = () => playVideo(video);
+    actions.appendChild(retryBtn);
+    if (queue.length > 0) {
+      const nextBtn = document.createElement("button");
+      nextBtn.type = "button";
+      nextBtn.className = "pill";
+      nextBtn.textContent = "Skip to Next";
+      nextBtn.onclick = () => playNextInQueue();
+      actions.appendChild(nextBtn);
+    }
+    box.append(h2, p, actions);
+    shell.replaceChildren(box);
+  }
+
   async function searchYouTube(query) {
-    const directId = extractVideoId(query);
+    const seq = ++searchSeq;
+    lastQuery = String(query || "").trim();
+    const directId = extractVideoId(lastQuery);
     if (directId) {
+      loading = false;
+      errorMsg = "";
       playVideo({
         videoId: directId,
         title: `YouTube Video (${directId})`,
@@ -307,6 +435,15 @@
         views: "",
         thumb: `https://i.ytimg.com/vi/${directId}/hqdefault.jpg`,
       });
+      return;
+    }
+
+    if (!window.cadenceApp?.http?.fetch) {
+      errorMsg = "Cadence network bridge is unavailable.";
+      loading = false;
+      activeTab = "results";
+      renderTabs();
+      renderList();
       return;
     }
 
@@ -329,6 +466,7 @@
           query: query.trim(),
         }),
       });
+      if (seq !== searchSeq) return;
       if (res.status < 200 || res.status >= 300) {
         throw new Error(`YouTube search returned HTTP ${res.status}`);
       }
@@ -337,35 +475,64 @@
       collectRenderers(parsed, rawList);
       const seen = new Set();
       const found = [];
-      for (const vr of rawList) {
-        const videoId = String(vr.videoId || "").trim();
-        if (!BARE_ID_RE.test(videoId) || seen.has(videoId)) continue;
-        seen.add(videoId);
-        const title = runsText(vr.title);
-        if (!title) continue;
-        const channel = runsText(vr.ownerText) || runsText(vr.longBylineText) || "YouTube";
-        const durationText = runsText(vr.lengthText) || "LIVE";
-        const views = runsText(vr.shortViewCountText) || runsText(vr.viewCountText) || "";
-        const thumbs = vr.thumbnail?.thumbnails || [];
-        const thumb = safeThumbUrl(thumbs.length ? thumbs[thumbs.length - 1].url : "", videoId);
-        found.push({
-          videoId,
-          title,
-          channel,
-          durationText,
-          durationMs: parseDurMs(durationText),
-          views,
-          thumb,
-        });
+      for (const item of rawList) {
+        if (item.kind === "videoRenderer") {
+          const vr = item.data;
+          const videoId = String(vr.videoId || "").trim();
+          if (!BARE_ID_RE.test(videoId) || seen.has(videoId)) continue;
+          seen.add(videoId);
+          const title = runsText(vr.title);
+          if (!title) continue;
+          const channel = runsText(vr.ownerText) || runsText(vr.longBylineText) || "YouTube";
+          const durationText = runsText(vr.lengthText) || "LIVE";
+          const views = runsText(vr.shortViewCountText) || runsText(vr.viewCountText) || "";
+          const thumbs = vr.thumbnail?.thumbnails || [];
+          const thumb = safeThumbUrl(thumbs.length ? thumbs[thumbs.length - 1].url : "", videoId);
+          found.push({
+            videoId,
+            title,
+            channel,
+            durationText,
+            durationMs: parseDurMs(durationText),
+            views,
+            thumb,
+          });
+        } else if (item.kind === "lockupViewModel") {
+          const lm = item.data;
+          const videoId = String(lm.contentId || "").trim();
+          if (!BARE_ID_RE.test(videoId) || seen.has(videoId)) continue;
+          seen.add(videoId);
+          const title = String(lm.metadata?.lockupMetadataViewModel?.title?.content || "").trim();
+          if (!title) continue;
+          const rows = lm.metadata?.lockupMetadataViewModel?.metadata?.contentMetadataViewModel?.metadataRows || [];
+          const parts = rows.flatMap((r) => (r.metadataParts || []).map((p) => p.text?.content || "")).filter(Boolean);
+          const channel = parts[0] || "YouTube";
+          const views = parts[1] || "";
+          const thumbSources = lm.contentImage?.thumbnailViewModel?.image?.sources || [];
+          const thumb = safeThumbUrl(thumbSources.length ? thumbSources[thumbSources.length - 1].url : "", videoId);
+          found.push({
+            videoId,
+            title,
+            channel,
+            durationText: "",
+            durationMs: 0,
+            views,
+            thumb,
+          });
+        }
         if (found.length >= 24) break;
       }
+      if (seq !== searchSeq) return;
       results = found;
       if (found.length === 0) errorMsg = "No YouTube videos matched your query.";
     } catch (err) {
+      if (seq !== searchSeq) return;
       errorMsg = err instanceof Error ? err.message : String(err);
     } finally {
-      loading = false;
-      renderList();
+      if (seq === searchSeq) {
+        loading = false;
+        renderList();
+      }
     }
   }
 
@@ -373,19 +540,25 @@
     const video = sanitizeVideoRecord(rawVideo);
     if (!video) return;
     currentVideo = video;
+    lastSavedVideo = video;
     history = [video, ...history.filter((v) => v.videoId !== video.videoId)].slice(0, 30);
-    if (autoPauseMusic && window.cadenceApp) {
+    if (autoPauseMusic && window.cadenceApp?.audio?.pause) {
       void window.cadenceApp.audio.pause().catch(() => {});
     }
     const shell = document.getElementById("video-shell");
-    const embedUrl = window.cadenceApp.youtube.embedUrl(video.videoId);
-    const frame = document.createElement("iframe");
-    frame.src = embedUrl;
-    frame.title = video.title;
-    frame.allow = "autoplay; encrypted-media; picture-in-picture; fullscreen";
-    frame.allowFullscreen = true;
-    frame.referrerPolicy = "strict-origin-when-cross-origin";
-    shell.replaceChildren(frame);
+    const embedUrl = window.cadenceApp?.youtube?.embedUrl?.(video.videoId);
+    if (!embedUrl) {
+      renderEmbedErrorStage(video, 0);
+    } else {
+      const frame = document.createElement("iframe");
+      frame.src = embedUrl;
+      frame.title = video.title;
+      frame.allow = "autoplay; encrypted-media; picture-in-picture; fullscreen";
+      frame.allowFullscreen = true;
+      frame.referrerPolicy = "strict-origin-when-cross-origin";
+      activeFrame = frame;
+      shell.replaceChildren(frame);
+    }
 
     document.getElementById("now-card").style.display = "flex";
     document.getElementById("now-title").textContent = video.title;
@@ -443,7 +616,22 @@
       return;
     }
     if (activeTab === "results" && errorMsg) {
-      setStatusMessage(list, errorMsg);
+      const wrap = document.createElement("div");
+      wrap.className = "status-msg-wrap";
+      const msg = document.createElement("div");
+      msg.className = "status-msg";
+      msg.style.padding = "0";
+      msg.textContent = errorMsg;
+      wrap.appendChild(msg);
+      if (lastQuery) {
+        const retry = document.createElement("button");
+        retry.type = "button";
+        retry.className = "pill";
+        retry.textContent = "Retry Search";
+        retry.onclick = () => void searchYouTube(lastQuery);
+        wrap.appendChild(retry);
+      }
+      list.replaceChildren(wrap);
       return;
     }
     const items = activeTab === "results" ? results
@@ -511,13 +699,7 @@
       eqBtn.className = "mini-btn"; eqBtn.textContent = "Audio EQ";
       eqBtn.onclick = (e) => {
         e.stopPropagation();
-        void window.cadenceApp.audio.playYouTubeTrack({
-          videoId: v.videoId,
-          title: v.title,
-          artist: v.channel,
-          durationMs: v.durationMs || 0,
-          artworkUrl: v.thumb,
-        });
+        sendVideoToCadenceEq(v);
       };
       btns.appendChild(eqBtn);
 
@@ -527,25 +709,28 @@
   }
 
   function persist() {
-    if (!window.cadenceApp) return;
+    if (!storageHydrated || !window.cadenceApp?.storage?.set) return;
     void window.cadenceApp.storage.set({
       autoPauseMusic,
       queue: queue.slice(0, 40),
       saved: saved.slice(0, 60),
       history: history.slice(0, 30),
-      lastVideo: currentVideo,
+      lastVideo: currentVideo || lastSavedVideo,
     }).catch(() => {});
   }
 
-  // Listen to playback events emitted by /yt-video/{id} (same loopback origin only)
+  // Listen to playback events emitted by /yt-video/{id} (same loopback origin & active iframe only)
   window.addEventListener("message", (ev) => {
     if (ev.origin !== window.location.origin) return;
+    if (!activeFrame || ev.source !== activeFrame.contentWindow) return;
     const d = ev.data;
     if (!d || d.source !== "cadence-yt-video") return;
-    if (d.kind === "playing" && autoPauseMusic && window.cadenceApp) {
+    if (d.kind === "playing" && autoPauseMusic && window.cadenceApp?.audio?.pause) {
       void window.cadenceApp.audio.pause().catch(() => {});
     } else if (d.kind === "ended" && queue.length > 0) {
       playNextInQueue();
+    } else if (d.kind === "error" && currentVideo) {
+      renderEmbedErrorStage(currentVideo, Number(d.code) || 0);
     }
   });
 
@@ -585,36 +770,68 @@
   };
   document.getElementById("btn-next-q").onclick = () => playNextInQueue();
   document.getElementById("btn-send-audio").onclick = () => {
-    if (!currentVideo || !window.cadenceApp) return;
-    void window.cadenceApp.audio.playYouTubeTrack({
-      videoId: currentVideo.videoId,
-      title: currentVideo.title,
-      artist: currentVideo.channel,
-      durationMs: currentVideo.durationMs || 0,
-      artworkUrl: currentVideo.thumb,
-    });
+    if (currentVideo) sendVideoToCadenceEq(currentVideo);
   };
 
-  async function boot() {
+  window.addEventListener("keydown", (e) => {
+    const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : "";
+    const inField = tag === "input" || tag === "textarea";
+    if (e.key === "/" && !inField && !e.ctrlKey && !e.metaKey) {
+      e.preventDefault();
+      const inp = document.getElementById("q-input");
+      inp.focus();
+      inp.select();
+    } else if ((e.key === "t" || e.key === "T") && !inField && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      theater = !theater;
+      document.getElementById("main-grid").classList.toggle("theater", theater);
+      document.getElementById("btn-theater").classList.toggle("active", theater);
+    }
+  });
+
+  function syncControlsUi() {
+    const apBtn = document.getElementById("btn-autopause");
+    apBtn.textContent = autoPauseMusic ? "Auto-Pause Music: On" : "Auto-Pause Music: Off";
+    apBtn.classList.toggle("active", autoPauseMusic);
+    renderTabs();
+    renderList();
+    if (!currentVideo) renderEmptyStage();
+  }
+
+  syncControlsUi();
+
+  async function hydrate() {
     if (window.cadenceApp) {
       try {
         await window.cadenceApp.ready();
         const st = await window.cadenceApp.storage.get();
         if (st && typeof st === "object") {
           if (typeof st.autoPauseMusic === "boolean") autoPauseMusic = st.autoPauseMusic;
-          if (Array.isArray(st.queue)) queue = st.queue.map(sanitizeVideoRecord).filter(Boolean);
-          if (Array.isArray(st.saved)) saved = st.saved.map(sanitizeVideoRecord).filter(Boolean);
-          if (Array.isArray(st.history)) history = st.history.map(sanitizeVideoRecord).filter(Boolean);
+          if (Array.isArray(st.queue)) {
+            const loadedQ = st.queue.map(sanitizeVideoRecord).filter(Boolean);
+            const seenQ = new Set(queue.map((v) => v.videoId));
+            queue = [...queue, ...loadedQ.filter((v) => !seenQ.has(v.videoId))].slice(0, 40);
+          }
+          if (Array.isArray(st.saved)) {
+            const loadedS = st.saved.map(sanitizeVideoRecord).filter(Boolean);
+            const seenS = new Set(saved.map((v) => v.videoId));
+            saved = [...saved, ...loadedS.filter((v) => !seenS.has(v.videoId))].slice(0, 60);
+          }
+          if (Array.isArray(st.history)) {
+            const loadedH = st.history.map(sanitizeVideoRecord).filter(Boolean);
+            const seenH = new Set(history.map((v) => v.videoId));
+            history = [...history, ...loadedH.filter((v) => !seenH.has(v.videoId))].slice(0, 30);
+          }
+          const lv = sanitizeVideoRecord(st.lastVideo);
+          if (lv && !lastSavedVideo) lastSavedVideo = lv;
         }
       } catch (_) {}
     }
-    const apBtn = document.getElementById("btn-autopause");
-    apBtn.textContent = autoPauseMusic ? "Auto-Pause Music: On" : "Auto-Pause Music: Off";
-    apBtn.classList.toggle("active", autoPauseMusic);
-    renderTabs();
-    renderList();
+    storageHydrated = true;
+    syncControlsUi();
+    if (currentVideo) persist();
   }
-  boot();
+  void hydrate();
 })();
 </script>
 </body>

@@ -98,7 +98,7 @@ check("marketplace API: no raw err.message leaked in 500 handler", !mktCore.incl
 
 // 4. Desktop Tauri configs, capabilities, CSP & release profiles
 for (const [label, dir, expectedVer] of [
-  ["windows", "player", "1.3.5"],
+  ["windows", "player", "1.3.6"],
   ["macos", "player-macos", "1.3.3"],
   ["android", "player-android", "1.3.3-beta.1"],
 ]) {
@@ -133,9 +133,26 @@ const winPlugins = readText("player/src-tauri/src/plugins.rs");
 check("windows plugins.rs: zero auto-grant on empty approved_permissions + CRC32 + DPAPI secret settings",
   !winPlugins.includes("if approved_permissions.is_empty()") && winPlugins.includes("crc.sum() != expected_crc") && winPlugins.includes("encrypt_settings_for_disk"));
 
-// 6. Frontend & Official Marketplace Plugins XSS/Auth checks
-const ytPluginHtml = readText("marketplace-plugins/cadence.youtube-player/app.html");
-check("youtube-player plugin: zero dynamic innerHTML assignments", !/\.innerHTML\s*=/.test(ytPluginHtml));
+// 6. Frontend & Official Marketplace Plugins XSS/Auth/Bridge checks
+const pluginDirs = fs.readdirSync(path.join(ROOT, "marketplace-plugins"), { withFileTypes: true }).filter((d) => d.isDirectory());
+const innerHtmlViolations = [];
+const brokenBridgeViolations = [];
+for (const d of pluginDirs) {
+  const pDir = path.join(ROOT, "marketplace-plugins", d.name);
+  for (const ent of fs.readdirSync(pDir)) {
+    if (!ent.endsWith(".html")) continue;
+    const html = fs.readFileSync(path.join(pDir, ent), "utf8");
+    if (/\.innerHTML\s*=/.test(html)) innerHtmlViolations.push(`${d.name}/${ent}`);
+    if (html.includes("/plugin-app/_bridge.js")) brokenBridgeViolations.push(`${d.name}/${ent}`);
+  }
+}
+check("official plugins: zero dynamic innerHTML assignments across all HTML files", innerHtmlViolations.length === 0, innerHtmlViolations.join(", "));
+check("official plugins: zero absolute /plugin-app/_bridge.js paths (uses relative ../_bridge.js)", brokenBridgeViolations.length === 0, brokenBridgeViolations.join(", "));
+
+const cssSanitizerSrc = readText("player/src/plugins/cssSanitizer.ts");
+check("cssSanitizer: strips @import, external URLs, </style>, and enforces PROTECTED_HOST_SAFETY_CSS",
+  cssSanitizerSrc.includes("import|charset|namespace") && cssSanitizerSrc.includes("PROTECTED_HOST_SAFETY_CSS") && cssSanitizerSrc.includes("style[^>]*>"));
+
 const subsonicJs = readText("marketplace-plugins/cadence.subsonic-navidrome/index.js");
 check("subsonic-navidrome plugin: salted MD5 token auth (no plaintext p= param)", subsonicJs.includes("md5Hex(password + salt)") && !/\bp:\s*String\(settings\.password/.test(subsonicJs));
 
