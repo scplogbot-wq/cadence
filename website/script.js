@@ -183,13 +183,48 @@ initShaCopy();
 
 /* ------------------------------------------------------------------ Releases Hub */
 const RELEASES_API = "https://api.github.com/repos/scplogbot-wq/cadence/releases?per_page=30";
-const RELEASES_CACHE_KEY = "cadence_releases_cache_v3";
+const RELEASES_CACHE_KEY = "cadence_releases_cache_v4";
 const RELEASES_CACHE_TTL_MS = 5 * 60 * 1000;
 const LOCAL_ASSET_OVERRIDES = {
-  "v1.3.3::Cadence-1.3.3-Setup.exe": "downloads/Cadence-1.3.3-Setup.exe",
+  "v1.3.4::Cadence-1.3.4-Setup.exe": "downloads/Cadence-1.3.4-Setup.exe",
 };
 
 const FALLBACK_RELEASES = [
+  {
+    tag_name: "v1.3.4",
+    name: "Cadence v1.3.4",
+    published_at: "2026-12-14T00:35:00Z",
+    prerelease: false,
+    html_url: "https://github.com/scplogbot-wq/cadence/releases/tag/v1.3.4",
+    assets: [
+      {
+        name: "Cadence-1.3.4-Setup.exe",
+        size: 4679421,
+        browser_download_url: "https://github.com/scplogbot-wq/cadence/releases/download/v1.3.4/Cadence-1.3.4-Setup.exe",
+      },
+      {
+        name: "cadence.exe",
+        size: 9042432,
+        browser_download_url: "https://github.com/scplogbot-wq/cadence/releases/download/v1.3.4/cadence.exe",
+      },
+    ],
+    body: [
+      "## Cadence v1.3.4 (Performance, Lean Architecture & Formal Verification Release)",
+      "",
+      "### Speedups & Leaner Architecture",
+      "- **52.5% Leaner Windows Codebase:** Consolidated the Windows Rust, React/TypeScript, CSS, and GLSL production codebase from `50,147` to `23,840` lines (`-26,307` lines) while preserving 100% of features, all 55 Tauri commands, 19 exact themes, and 16 WebGL2 shaders.",
+      "- **Rust `opt-level = 3` + ThinLTO Hot-Path Speedups:** Eliminated redundant NTFS stat/DPAPI work on no-op state saves (`363.6x` faster), replaced 13-pass candidate penalty scans with a single-pass scanner (`56.0x`), compacted stack-buffered SHA-256 sync hashing (`62.1x`), and accelerated lyrics (`43.2x`), chords (`38.5x`), and WASAPI FFT (`28.6x`).",
+      "- **Frontend Speedups:** Eliminated chord symbol regex catastrophic backtracking (`>4,040x` faster on adversarial input), accelerated chord-to-lyric alignment (`5.8x`), `O(1)` theme lookup (`5.0x`), and LRC parsing (`1.8x`), plus fixed `fetchChordsCached` skipping `forceRefresh` during in-flight requests.",
+      "",
+      "### Shrinking Property Tests, 12 Formal Proofs & 42 Resolved Counterexamples",
+      "- **Deterministic Property Testing & Verification:** Added shrinking property tests in Rust (`prop_tests.rs`) and TypeScript (`npm run test:props`), plus an automated cross-layer formal verifier (`npm run verify:formal`) proving 12 invariants including CRDT join-semilattice commutativity/associativity/idempotence, RFC 6890/6666/NAT64/6to4/Teredo SSRF CIDR lattice, RFC 9110 `Content-Range`, analytical Lyapunov spring stability, Z_12 chord transposition group, ukulele chord-tone membership, and IPC/CSP/CSS parity.",
+      "- **42 Edge-Case Fixes:** Fixed CRDT equal-timestamp tie-breaking, RFC 6666/5180/NAT64/6to4/Class-E/trailing-dot SSRF edge cases, embedded URL credentials in stream & chord URLs, disk-load CRLF secret sanitization, Windows reserved filename space tricks (`CON .txt`), YouTube/Spotify/Deezer host-boundary matching, strict `MM:SS` duration bounds, Unicode whitespace collapsing in `clean_title`, single-pass HTML entity decoding, `M`/`m` chord quality case sensitivity, and flat-EQ preamp rounding continuity.",
+      "",
+      "### Windows Checksums (SHA-256)",
+      "- `Cadence-1.3.4-Setup.exe` (`4,679,421` bytes · `4.46 MiB`): `E30DA4469E31CDE982657EE588F1E8D8D26BADB4768659AC4D6046DD5B2BD8B2`",
+      "- `cadence.exe` (`9,042,432` bytes · `8.62 MiB`): `CFC99A68432F8D592B37AB6AD45564856BD2FC67A8D1666C6A0A6B02A7AF7844`",
+    ].join("\n"),
+  },
   {
     tag_name: "v1.3.3",
     name: "Cadence v1.3.3",

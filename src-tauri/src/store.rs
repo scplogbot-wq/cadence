@@ -4,9 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 
-use crate::account_crypto::{
-    decrypt_secret_field, try_encrypt_secret_field, SECRET_FIELD_PREFIX,
-};
+use crate::account_crypto::{decrypt_secret_field, try_encrypt_secret_field, SECRET_FIELD_PREFIX};
 use crate::models::{LinkedAccounts, PersistedState};
 
 static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -17,19 +15,168 @@ pub fn init_data_dir(dir: PathBuf) {
 }
 
 pub fn data_dir() -> PathBuf {
-    if let Some(dir) = DATA_DIR.get() {
-        return dir.clone();
-    }
+    if let Some(dir) = DATA_DIR.get() { return dir.clone(); }
     #[cfg(target_os = "android")]
-    {
-        return std::env::temp_dir().join("CadenceBeta");
-    }
+    { return std::env::temp_dir().join("CadenceBeta"); }
     #[cfg(not(target_os = "android"))]
-    {
-        dirs::config_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("Cadence")
+    { dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("Cadence") }
+}
+
+/// Zero-allocation, zero-clone direct binary FNV-1a 64-bit state hasher for O(n) fast dirty-checking.
+struct Fnv64(u64);
+impl Fnv64 {
+    fn new() -> Self { Self(0xcbf29ce484222325) }
+    #[inline]
+    fn bytes(&mut self, b: &[u8]) {
+        let mut h = self.0;
+        for &x in b { h ^= x as u64; h = h.wrapping_mul(0x100000001b3); }
+        self.0 = h;
     }
+    #[inline] fn u64(&mut self, v: u64) { self.bytes(&v.to_le_bytes()); }
+    #[inline] fn u32(&mut self, v: u32) { self.bytes(&v.to_le_bytes()); }
+    #[inline] fn f32(&mut self, v: f32) { self.u32(if v.is_nan() { 0x7fc0_0000 } else if v == 0.0 { 0 } else { v.to_bits() }); }
+    #[inline] fn str(&mut self, s: &str) { self.u64(s.len() as u64); self.bytes(s.as_bytes()); }
+    #[inline] fn opt_str(&mut self, s: &Option<String>) {
+        match s { Some(v) => { self.bytes(&[1]); self.str(v); } None => self.bytes(&[0]) }
+    }
+    #[inline] fn secret_str(&mut self, s: &str) {
+        let t = s.trim();
+        let mut h = self.0;
+        let mut n = 0u64;
+        for &b in t.as_bytes() {
+            if b != b'\r' && b != b'\n' && b != 0 { h ^= b as u64; h = h.wrapping_mul(0x100000001b3); n += 1; }
+        }
+        self.0 = h;
+        self.u64(n);
+    }
+    fn track(&mut self, t: &crate::models::Track) {
+        self.str(&t.id); self.str(&t.title); self.str(&t.artist); self.str(&t.album);
+        self.u64(t.duration_ms); self.str(&t.artwork_url); self.u32(t.provider as u32);
+        self.str(&t.source_id); self.str(&t.external_url);
+        self.opt_str(&t.played_at); self.opt_str(&t.platform);
+    }
+}
+
+fn state_plaintext_sig(s: &PersistedState) -> (u64, usize) {
+    let mut h = Fnv64::new();
+    h.str(&s.theme_id);
+    h.str(&s.shader.id); h.f32(s.shader.reactivity); h.f32(s.shader.speed); h.u32(s.shader.frost); h.f32(s.shader.calm); h.u32(s.shader.paused as u32);
+    h.str(&s.appearance.material); h.f32(s.appearance.glass_clarity); h.f32(s.appearance.specular_sheen);
+    h.str(&s.appearance.corner_scale); h.str(&s.appearance.density); h.str(&s.appearance.performance_mode);
+    h.str(&s.appearance.beat_motion); h.str(&s.appearance.custom_accent);
+    h.u64(s.appearance.custom_themes.len() as u64);
+    for c in &s.appearance.custom_themes {
+        h.str(&c.id); h.str(&c.name); h.str(&c.polarity); h.str(&c.accent); h.str(&c.base); h.str(&c.secondary); h.str(&c.default_shader);
+    }
+    h.str(&s.eq.preset); h.u64(s.eq.bands.len() as u64); for &b in &s.eq.bands { h.f32(b); }
+    h.u32(s.eq.enabled as u32); h.u32(s.eq.limiter as u32); h.f32(s.eq.spatial_width);
+    h.f32(s.eq.playback_rate); h.u32(s.eq.preserves_pitch as u32); h.u32(s.eq.crossfade_sec);
+    h.f32(s.eq.preamp_db); h.u32(s.eq.auto_headroom as u32);
+    h.u32(s.lyrics_chords.enabled as u32); h.str(&s.lyrics_chords.instrument); h.str(&s.lyrics_chords.pitch_mode);
+    h.u32(s.lyrics_chords.show_chord_bar as u32); h.str(&s.lyrics_chords.view_preference); h.u32(s.lyrics_chords.lookahead_clarity as u32);
+    h.f32(s.volume); h.u32(((s.muted as u32) << 1) | (s.shuffle as u32)); h.str(&s.repeat);
+    h.str(&s.statsfm_handle); h.secret_str(&s.statsfm_token);
+    h.str(&s.accounts.soundcloud_handle); h.secret_str(&s.accounts.soundcloud_token);
+    h.secret_str(&s.accounts.soundcloud_client_id); h.secret_str(&s.accounts.spotify_token);
+    h.secret_str(&s.accounts.youtube_cookie); h.secret_str(&s.accounts.youtube_po_token);
+    h.str(&s.accounts.invidious_instance); h.str(&s.accounts.audius_handle);
+    h.secret_str(&s.accounts.jamendo_client_id); h.str(&s.accounts.listenbrainz_user);
+    h.u64(s.accounts.provider_order.len() as u64); for p in &s.accounts.provider_order { h.str(p); }
+    h.u64(s.accounts.disabled_providers.len() as u64); for p in &s.accounts.disabled_providers { h.str(p); }
+    h.u32(s.accounts.auto_radio as u32);
+    h.u64(s.favorites.len() as u64); for t in &s.favorites { h.track(t); }
+    h.u64(s.playlists.len() as u64);
+    for pl in &s.playlists {
+        h.str(&pl.id); h.str(&pl.name); h.str(&pl.created_at); h.u64(pl.updated_at_ms);
+        h.str(&pl.source); h.str(&pl.artwork_url);
+        h.u64(pl.tracks.len() as u64); for t in &pl.tracks { h.track(t); }
+    }
+    h.u64(s.recent_searches.len() as u64); for r in &s.recent_searches { h.str(r); }
+    h.u64(s.plugins.len() as u64);
+    for p in &s.plugins {
+        h.str(&p.id); h.u32(p.enabled as u32);
+        h.u64(p.approved_permissions.len() as u64); for perm in &p.approved_permissions { h.str(perm); }
+        let mut keys: Vec<&str> = p.settings.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        for k in keys { h.str(k); if let Ok(v) = serde_json::to_vec(&p.settings[k]) { h.bytes(&v); } }
+    }
+    (h.0, s.favorites.len().wrapping_mul(31).wrapping_add(s.playlists.len()))
+}
+
+#[cfg(all(target_os = "windows", feature = "win-dpapi"))]
+pub fn atomic_replace_file(src: &Path, dst: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
+    let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
+    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
+    if unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } != 0 {
+        Ok(())
+    } else {
+        Err(format!("Failed replacing file: {}", std::io::Error::last_os_error()))
+    }
+}
+
+#[cfg(not(all(target_os = "windows", feature = "win-dpapi")))]
+pub fn atomic_replace_file(src: &Path, dst: &Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        if fs::rename(src, dst).is_ok() { return Ok(()); }
+        if dst.exists() { let _ = fs::remove_file(dst); }
+    }
+    fs::rename(src, dst).map_err(|e| format!("Failed replacing file: {e}"))
+}
+
+fn sanitize_secret_header_value(raw: &str) -> String {
+    raw.chars().filter(|&c| c != '\r' && c != '\n' && c != '\0').collect::<String>().trim().to_string()
+}
+
+fn secret_fields_mut(s: &mut PersistedState) -> [&mut String; 7] {
+    [
+        &mut s.statsfm_token, &mut s.accounts.soundcloud_token, &mut s.accounts.soundcloud_client_id,
+        &mut s.accounts.spotify_token, &mut s.accounts.youtube_cookie,
+        &mut s.accounts.youtube_po_token, &mut s.accounts.jamendo_client_id,
+    ]
+}
+
+fn has_plaintext_secrets(s: &PersistedState) -> bool {
+    [
+        s.statsfm_token.as_str(), s.accounts.soundcloud_token.as_str(), s.accounts.soundcloud_client_id.as_str(),
+        s.accounts.spotify_token.as_str(), s.accounts.youtube_cookie.as_str(),
+        s.accounts.youtube_po_token.as_str(), s.accounts.jamendo_client_id.as_str(),
+    ].iter().any(|v| !v.trim().is_empty() && !v.starts_with(SECRET_FIELD_PREFIX))
+}
+
+fn sanitize_state_secrets(state: &mut PersistedState) {
+    for f in secret_fields_mut(state) { *f = sanitize_secret_header_value(f); }
+}
+
+fn encrypt_state_secrets(dir: &Path, state: &PersistedState) -> Result<PersistedState, String> {
+    let mut out = state.clone();
+    for f in secret_fields_mut(&mut out) {
+        let clean = sanitize_secret_header_value(f);
+        *f = try_encrypt_secret_field(dir, &clean)?;
+    }
+    Ok(out)
+}
+
+fn decrypt_state_secrets(dir: &Path, state: &mut PersistedState) {
+    for f in secret_fields_mut(state) { *f = decrypt_secret_field(dir, f); }
+}
+
+fn load_state_file(path: &Path, dir: &Path) -> (PersistedState, bool) {
+    let tmp = path.with_extension("json.tmp");
+    let mut loaded = [path, tmp.as_path()]
+        .iter()
+        .find_map(|p| fs::read_to_string(p).ok().and_then(|raw| serde_json::from_str::<PersistedState>(&raw).ok()))
+        .unwrap_or_default();
+    let mut migrated = has_plaintext_secrets(&loaded);
+    decrypt_state_secrets(dir, &mut loaded);
+    sanitize_state_secrets(&mut loaded);
+    if loaded.appearance.performance_mode.eq_ignore_ascii_case("feather") {
+        loaded.appearance.performance_mode = "balanced".into();
+        migrated = true;
+    }
+    (loaded, migrated)
 }
 
 pub struct Store {
@@ -40,110 +187,6 @@ pub struct Store {
     save_seq: AtomicU64,
 }
 
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
-}
-
-#[cfg(all(target_os = "windows", feature = "win-dpapi"))]
-pub fn atomic_replace_file(src: &Path, dst: &Path) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-    };
-
-    let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
-    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
-    let ok = unsafe {
-        MoveFileExW(
-            src_w.as_ptr(),
-            dst_w.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok != 0 {
-        Ok(())
-    } else {
-        Err(format!(
-            "Failed replacing file: {}",
-            std::io::Error::last_os_error()
-        ))
-    }
-}
-
-#[cfg(not(all(target_os = "windows", feature = "win-dpapi")))]
-pub fn atomic_replace_file(src: &Path, dst: &Path) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        if fs::rename(src, dst).is_ok() {
-            return Ok(());
-        }
-        if dst.exists() {
-            let _ = fs::remove_file(dst);
-        }
-        fs::rename(src, dst).map_err(|e| format!("Failed replacing file: {e}"))
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        fs::rename(src, dst).map_err(|e| format!("Failed replacing file: {e}"))
-    }
-}
-
-fn sanitize_secret_header_value(raw: &str) -> String {
-    raw.chars()
-        .filter(|&c| c != '\r' && c != '\n' && c != '\0')
-        .collect::<String>()
-        .trim()
-        .to_string()
-}
-
-fn has_plaintext_secrets(s: &PersistedState) -> bool {
-    [
-        s.statsfm_token.as_str(),
-        s.accounts.soundcloud_token.as_str(),
-        s.accounts.soundcloud_client_id.as_str(),
-        s.accounts.spotify_token.as_str(),
-        s.accounts.youtube_cookie.as_str(),
-        s.accounts.youtube_po_token.as_str(),
-        s.accounts.jamendo_client_id.as_str(),
-    ]
-    .iter()
-    .any(|v| !v.trim().is_empty() && !v.trim().starts_with(SECRET_FIELD_PREFIX))
-}
-
-fn encrypt_state_secrets(dir: &Path, state: &PersistedState) -> Result<PersistedState, String> {
-    let mut out = state.clone();
-    out.statsfm_token = try_encrypt_secret_field(dir, &sanitize_secret_header_value(&out.statsfm_token))?;
-    out.accounts.soundcloud_token =
-        try_encrypt_secret_field(dir, &sanitize_secret_header_value(&out.accounts.soundcloud_token))?;
-    out.accounts.soundcloud_client_id =
-        try_encrypt_secret_field(dir, &sanitize_secret_header_value(&out.accounts.soundcloud_client_id))?;
-    out.accounts.spotify_token =
-        try_encrypt_secret_field(dir, &sanitize_secret_header_value(&out.accounts.spotify_token))?;
-    out.accounts.youtube_cookie =
-        try_encrypt_secret_field(dir, &sanitize_secret_header_value(&out.accounts.youtube_cookie))?;
-    out.accounts.youtube_po_token =
-        try_encrypt_secret_field(dir, &sanitize_secret_header_value(&out.accounts.youtube_po_token))?;
-    out.accounts.jamendo_client_id =
-        try_encrypt_secret_field(dir, &sanitize_secret_header_value(&out.accounts.jamendo_client_id))?;
-    Ok(out)
-}
-
-fn decrypt_state_secrets(dir: &Path, state: &mut PersistedState) {
-    state.statsfm_token = decrypt_secret_field(dir, &state.statsfm_token);
-    state.accounts.soundcloud_token = decrypt_secret_field(dir, &state.accounts.soundcloud_token);
-    state.accounts.soundcloud_client_id =
-        decrypt_secret_field(dir, &state.accounts.soundcloud_client_id);
-    state.accounts.spotify_token = decrypt_secret_field(dir, &state.accounts.spotify_token);
-    state.accounts.youtube_cookie = decrypt_secret_field(dir, &state.accounts.youtube_cookie);
-    state.accounts.youtube_po_token = decrypt_secret_field(dir, &state.accounts.youtube_po_token);
-    state.accounts.jamendo_client_id = decrypt_secret_field(dir, &state.accounts.jamendo_client_id);
-}
-
 impl Store {
     pub fn open() -> Self {
         let dir = data_dir();
@@ -152,42 +195,13 @@ impl Store {
     }
 
     pub fn open_at(path: PathBuf) -> Self {
-        let dir = path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."));
+        let dir = path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
         let tmp = path.with_extension("json.tmp");
-        let mut migrated = false;
-        let mut loaded = fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<PersistedState>(&raw).ok())
-            .or_else(|| {
-                fs::read_to_string(&tmp)
-                    .ok()
-                    .and_then(|raw| serde_json::from_str::<PersistedState>(&raw).ok())
-            })
-            .unwrap_or_default();
-
-        if has_plaintext_secrets(&loaded) {
-            migrated = true;
-        }
-        decrypt_state_secrets(&dir, &mut loaded);
-
-        if loaded
-            .appearance
-            .performance_mode
-            .eq_ignore_ascii_case("feather")
-        {
-            loaded.appearance.performance_mode = "balanced".into();
-            migrated = true;
-        }
-
+        let (loaded, migrated) = load_state_file(&path, &dir);
+        let init_sig = if !migrated && path.exists() { Some(state_plaintext_sig(&loaded)) } else { None };
         let store = Self {
-            path,
-            dir,
-            state: RwLock::new(loaded.clone()),
-            io_lock: Mutex::new((0, None)),
-            save_seq: AtomicU64::new(0),
+            path, dir, state: RwLock::new(loaded.clone()),
+            io_lock: Mutex::new((0, init_sig)), save_seq: AtomicU64::new(0),
         };
         if migrated && (store.path.exists() || tmp.exists()) {
             let _ = store.save(loaded);
@@ -195,87 +209,34 @@ impl Store {
         store
     }
 
-    pub fn dir(&self) -> &Path {
-        &self.dir
-    }
+    pub fn dir(&self) -> &Path { &self.dir }
 
-    pub fn read_guest_from_disk(&self) -> PersistedState {
-        let tmp = self.path.with_extension("json.tmp");
-        let mut loaded = fs::read_to_string(&self.path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<PersistedState>(&raw).ok())
-            .or_else(|| {
-                fs::read_to_string(&tmp)
-                    .ok()
-                    .and_then(|raw| serde_json::from_str::<PersistedState>(&raw).ok())
-            })
-            .unwrap_or_default();
-        decrypt_state_secrets(&self.dir, &mut loaded);
-        if loaded
-            .appearance
-            .performance_mode
-            .eq_ignore_ascii_case("feather")
-        {
-            loaded.appearance.performance_mode = "balanced".into();
-        }
-        loaded
-    }
+    pub fn read_guest_from_disk(&self) -> PersistedState { load_state_file(&self.path, &self.dir).0 }
 
     pub fn set_active_in_memory(&self, next: PersistedState) {
-        if let Ok(mut guard) = self.state.write() {
-            *guard = next;
-        }
+        if let Ok(mut g) = self.state.write() { *g = next; }
     }
 
-    pub fn get(&self) -> PersistedState {
-        self.state
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default()
-    }
+    pub fn get(&self) -> PersistedState { self.state.read().map(|g| g.clone()).unwrap_or_default() }
+    pub fn get_accounts(&self) -> LinkedAccounts { self.state.read().map(|g| g.accounts.clone()).unwrap_or_default() }
+    pub fn get_spotify_token(&self) -> String { self.state.read().map(|g| g.accounts.spotify_token.clone()).unwrap_or_default() }
+    pub fn next_save_seq(&self) -> u64 { self.save_seq.fetch_add(1, Ordering::SeqCst) + 1 }
+    pub fn save(&self, next: PersistedState) -> Result<(), String> { self.save_with_seq(self.next_save_seq(), next) }
 
-    pub fn get_accounts(&self) -> LinkedAccounts {
-        self.state
-            .read()
-            .map(|g| g.accounts.clone())
-            .unwrap_or_default()
-    }
-
-    pub fn get_spotify_token(&self) -> String {
-        self.state
-            .read()
-            .map(|g| g.accounts.spotify_token.clone())
-            .unwrap_or_default()
-    }
-
-    pub fn next_save_seq(&self) -> u64 {
-        self.save_seq.fetch_add(1, Ordering::SeqCst) + 1
-    }
-
-    pub fn save(&self, next: PersistedState) -> Result<(), String> {
-        let seq = self.next_save_seq();
-        self.save_with_seq(seq, next)
-    }
-
-    /// Persists ONLY device-local fields (`volume`, `muted`, `performance_mode`) into Guest `state.json`
-    /// while preserving all Guest favorites, playlists, themes, and linked tokens untouched on disk.
     pub fn save_device_local_fields(&self, active_next: &PersistedState) -> Result<(), String> {
         let seq = self.next_save_seq();
         {
-            let mut guard_io = self
-                .io_lock
-                .lock()
-                .map_err(|_| "State persistence lock poisoned".to_string())?;
+            let mut guard_io = self.io_lock.lock().map_err(|_| "State persistence lock poisoned".to_string())?;
             if seq >= guard_io.0 {
                 let mut guest = self.read_guest_from_disk();
-                let changed = (guest.volume - active_next.volume).abs() > f32::EPSILON
+                let next_vol = if active_next.volume.is_finite() { active_next.volume.clamp(0.0, 1.0) } else { guest.volume };
+                let changed = (guest.volume - next_vol).abs() > f32::EPSILON
                     || guest.muted != active_next.muted
                     || guest.appearance.performance_mode != active_next.appearance.performance_mode;
                 if changed {
-                    guest.volume = active_next.volume;
+                    guest.volume = next_vol;
                     guest.muted = active_next.muted;
-                    guest.appearance.performance_mode =
-                        active_next.appearance.performance_mode.clone();
+                    guest.appearance.performance_mode = active_next.appearance.performance_mode.clone();
                     self.write_disk_locked(&mut guard_io, seq, &guest)?;
                 }
             }
@@ -284,32 +245,26 @@ impl Store {
         Ok(())
     }
 
-    fn write_disk_locked(
-        &self,
-        guard_io: &mut (u64, Option<(u64, usize)>),
-        seq: u64,
-        state_to_write: &PersistedState,
-    ) -> Result<bool, String> {
-        if seq < guard_io.0 {
-            return Ok(false);
-        }
-        let encrypted = encrypt_state_secrets(&self.dir, state_to_write)?;
-        let json = serde_json::to_vec(&encrypted)
-            .map_err(|e| format!("Failed serializing state: {e}"))?;
-        let sig = (fnv1a_64(&json), json.len());
-        if guard_io.1 == Some(sig) && self.path.exists() {
+    fn write_disk_locked(&self, guard_io: &mut (u64, Option<(u64, usize)>), seq: u64, state_to_write: &PersistedState) -> Result<bool, String> {
+        if seq < guard_io.0 { return Ok(false); }
+        // Zero-clone canonical plaintext hash BEFORE DPAPI (DPAPI uses random salt per call!).
+        // guard_io.1 is only Some(sig) after open_at confirmed path.exists() or after atomic_replace_file succeeded.
+        let sig = state_plaintext_sig(state_to_write);
+        if guard_io.1 == Some(sig) {
             guard_io.0 = seq;
             return Ok(true);
         }
+        let mut normalized = state_to_write.clone();
+        sanitize_state_secrets(&mut normalized);
+        let encrypted = encrypt_state_secrets(&self.dir, &normalized)?;
+        let json = serde_json::to_vec(&encrypted).map_err(|e| format!("Failed serializing state: {e}"))?;
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("Failed creating data dir: {e}"))?;
         }
         let tmp = self.path.with_extension("json.tmp");
         {
-            let mut file =
-                File::create(&tmp).map_err(|e| format!("Failed creating temp state: {e}"))?;
-            file.write_all(&json)
-                .map_err(|e| format!("Failed writing temp state: {e}"))?;
+            let mut file = File::create(&tmp).map_err(|e| format!("Failed creating temp state: {e}"))?;
+            file.write_all(&json).map_err(|e| format!("Failed writing temp state: {e}"))?;
             let _ = file.sync_all();
         }
         atomic_replace_file(&tmp, &self.path)?;
@@ -320,15 +275,10 @@ impl Store {
 
     pub fn save_with_seq(&self, seq: u64, next: PersistedState) -> Result<(), String> {
         let applied = {
-            let mut guard_io = self
-                .io_lock
-                .lock()
-                .map_err(|_| "State persistence lock poisoned".to_string())?;
+            let mut guard_io = self.io_lock.lock().map_err(|_| "State persistence lock poisoned".to_string())?;
             self.write_disk_locked(&mut guard_io, seq, &next)?
         };
-        if applied {
-            self.set_active_in_memory(next);
-        }
+        if applied { self.set_active_in_memory(next); }
         Ok(())
     }
 }

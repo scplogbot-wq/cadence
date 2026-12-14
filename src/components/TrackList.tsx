@@ -7,219 +7,96 @@ import { formatClock, formatRelativeIso, providerLabel } from "../utils/format";
 const VIRTUAL_THRESHOLD = 40;
 const VIRTUAL_OVERSCAN = 8;
 
-/**
- * Zero-dependency fixed-row-height virtual windowing bound to the nearest `.scroll-region`.
- * Activates only when `count > 40`, capping live DOM nodes at ~25 rows for 400+ track playlists.
- */
 export function useVirtualWindow(
-  containerRef: RefObject<HTMLDivElement | null>,
-  count: number,
-  defaultStride = 64,
+  containerRef: RefObject<HTMLDivElement | null>, count: number, defaultStride = 64,
 ): { start: number; end: number; padTop: number; padBottom: number } {
   const active = count > VIRTUAL_THRESHOLD;
   const strideRef = useRef(defaultStride);
-  const [range, setRange] = useState<{ start: number; end: number; stride: number }>({
-    start: 0,
-    end: active ? Math.min(count, 28) : count,
-    stride: defaultStride,
-  });
+  const [range, setRange] = useState({ start: 0, end: active ? Math.min(count, 28) : count, stride: defaultStride });
 
   useEffect(() => {
     if (!active) {
-      setRange((prev) =>
-        prev.start === 0 && prev.end === count ? prev : { start: 0, end: count, stride: strideRef.current },
-      );
+      setRange((p) => (p.start === 0 && p.end === count ? p : { start: 0, end: count, stride: strideRef.current }));
       return;
     }
     const container = containerRef.current;
-    if (!container) return;
-    const scroller = (container.closest(".scroll-region") as HTMLElement | null) ?? container.parentElement;
-    if (!scroller) return;
+    const scroller = (container?.closest(".scroll-region") as HTMLElement | null) ?? container?.parentElement;
+    if (!container || !scroller) return;
 
-    let raf = 0;
-    let strideMeasured = false;
-    const measureAndUpdate = (remeasureStride = false) => {
+    let raf = 0, measured = false;
+    const update = (remeasure = false) => {
       raf = 0;
-      if (remeasureStride || !strideMeasured) {
-        const sampleRow = container.querySelector(".track-row") as HTMLElement | null;
-        if (sampleRow && sampleRow.offsetHeight >= 36) {
-          strideRef.current = sampleRow.offsetHeight + 4;
-          strideMeasured = true;
-        }
+      if (remeasure || !measured) {
+        const sample = container.querySelector(".track-row") as HTMLElement | null;
+        if (sample && sample.offsetHeight >= 36) { strideRef.current = sample.offsetHeight + 4; measured = true; }
       }
       const stride = strideRef.current;
-      const scrollerRect = scroller.getBoundingClientRect();
-      const listRect = container.getBoundingClientRect();
-      const visibleTop = Math.max(0, scrollerRect.top - listRect.top);
-      const viewportH = scroller.clientHeight || 600;
-      const maxStart = Math.max(0, count - 1);
-      const start = Math.min(maxStart, Math.max(0, Math.floor(visibleTop / stride) - VIRTUAL_OVERSCAN));
-      const end = Math.min(
-        count,
-        Math.max(start, Math.ceil((visibleTop + viewportH) / stride) + VIRTUAL_OVERSCAN),
-      );
-      setRange((prev) =>
-        prev.start === start && prev.end === end && prev.stride === stride
-          ? prev
-          : { start, end, stride },
-      );
+      const top = Math.max(0, scroller.getBoundingClientRect().top - container.getBoundingClientRect().top);
+      const start = Math.min(Math.max(0, count - 1), Math.max(0, Math.floor(top / stride) - VIRTUAL_OVERSCAN));
+      const end = Math.min(count, Math.max(start, Math.ceil((top + (scroller.clientHeight || 600)) / stride) + VIRTUAL_OVERSCAN));
+      setRange((p) => (p.start === start && p.end === end && p.stride === stride ? p : { start, end, stride }));
     };
+    const onScroll = () => { if (!raf) raf = requestAnimationFrame(() => update(false)); };
+    const onResize = () => { measured = false; if (!raf) raf = requestAnimationFrame(() => update(true)); };
 
-    const scheduleScroll = () => {
-      if (raf === 0) raf = requestAnimationFrame(() => measureAndUpdate(false));
-    };
-    const scheduleResize = () => {
-      strideMeasured = false;
-      if (raf === 0) raf = requestAnimationFrame(() => measureAndUpdate(true));
-    };
-
-    measureAndUpdate(true);
-    scroller.addEventListener("scroll", scheduleScroll, { passive: true });
-    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(scheduleResize) : null;
-    ro?.observe(scroller);
-    ro?.observe(container);
-    return () => {
-      scroller.removeEventListener("scroll", scheduleScroll);
-      ro?.disconnect();
-      if (raf !== 0) cancelAnimationFrame(raf);
-    };
+    update(true);
+    scroller.addEventListener("scroll", onScroll, { passive: true });
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(onResize) : null;
+    ro?.observe(scroller); ro?.observe(container);
+    return () => { scroller.removeEventListener("scroll", onScroll); ro?.disconnect(); if (raf) cancelAnimationFrame(raf); };
   }, [active, count, containerRef]);
 
-  if (!active) {
-    return { start: 0, end: count, padTop: 0, padBottom: 0 };
-  }
+  if (!active) return { start: 0, end: count, padTop: 0, padBottom: 0 };
   const start = Math.min(Math.max(0, range.start), Math.max(0, count - 1));
   const end = Math.min(Math.max(range.end, start), count);
-  return {
-    start,
-    end,
-    padTop: start * range.stride,
-    padBottom: Math.max(0, (count - end) * range.stride),
-  };
+  return { start, end, padTop: start * range.stride, padBottom: Math.max(0, (count - end) * range.stride) };
 }
 
 interface TrackRowProps {
-  track: Track;
-  idx: number;
-  tracks: Track[];
-  isCurrent: boolean;
-  isPlaying: boolean;
-  isFav: boolean;
+  track: Track; idx: number; tracks: Track[]; isCurrent: boolean; isPlaying: boolean; isFav: boolean;
   onPlayTrack: (track: Track, index: number, list: Track[]) => void;
-  onAddToQueue: (track: Track) => void;
-  onToggleFavorite: (track: Track) => void;
-  onAddToPlaylist?: (track: Track) => void;
-  onRemoveTrack?: (track: Track, index: number) => void;
+  onAddToQueue: (track: Track) => void; onToggleFavorite: (track: Track) => void;
+  onAddToPlaylist?: (track: Track) => void; onRemoveTrack?: (track: Track, index: number) => void;
 }
 
 const TrackRow = memo(function TrackRow({
-  track,
-  idx,
-  tracks,
-  isCurrent,
-  isPlaying,
-  isFav,
-  onPlayTrack,
-  onAddToQueue,
-  onToggleFavorite,
-  onAddToPlaylist,
-  onRemoveTrack,
+  track, idx, tracks, isCurrent, isPlaying, isFav,
+  onPlayTrack, onAddToQueue, onToggleFavorite, onAddToPlaylist, onRemoveTrack,
 }: TrackRowProps) {
-  const secondaryLine = [track.artist, track.playedAt ? formatRelativeIso(track.playedAt) : ""]
-    .filter(Boolean)
-    .join(" · ");
-
+  const secondary = [track.artist, track.playedAt ? formatRelativeIso(track.playedAt) : ""].filter(Boolean).join(" · ");
   return (
-    <div
-      role="listitem"
-      tabIndex={0}
-      className={`track-row ${isCurrent ? "track-row--active" : ""}`}
+    <div role="listitem" tabIndex={0} className={`track-row ${isCurrent ? "track-row--active" : ""}`}
       onClick={() => onPlayTrack(track, idx, tracks)}
-      onKeyDown={(e) => {
-        if (e.target !== e.currentTarget) return;
-        if (e.key === "Enter") {
-          e.preventDefault();
-          e.stopPropagation();
-          onPlayTrack(track, idx, tracks);
-        }
-      }}
-    >
+      onKeyDown={(e) => { if (e.target === e.currentTarget && e.key === "Enter") { e.preventDefault(); e.stopPropagation(); onPlayTrack(track, idx, tracks); } }}>
       <div className="track-index">
-        {isCurrent && isPlaying ? (
-          <span className="eq-bars" aria-label="Playing">
-            <span />
-            <span />
-            <span />
-          </span>
-        ) : (
-          <span>{String(idx + 1).padStart(2, "0")}</span>
-        )}
+        {isCurrent && isPlaying ? <span className="eq-bars" aria-label="Playing"><span /><span /><span /></span> : <span>{String(idx + 1).padStart(2, "0")}</span>}
       </div>
-
       <div className="track-art">
         <ArtworkImg rawUrl={track.artworkUrl} size="thumb" fallback={<Music size={17} />} />
-        <span className="track-art__play" aria-hidden="true">
-          <Play size={14} fill="currentColor" />
-        </span>
+        <span className="track-art__play" aria-hidden="true"><Play size={14} fill="currentColor" /></span>
       </div>
-
       <div className="track-primary">
         <div className="track-title">{track.title}</div>
-        <div className="track-artist">{secondaryLine || "Unknown artist"}</div>
+        <div className="track-artist">{secondary || "Unknown artist"}</div>
       </div>
-
-      <div className="track-album">{track.album || (track.platform ? track.platform : "")}</div>
-
+      <div className="track-album">{track.album || track.platform || ""}</div>
       <div className="track-row-right">
         <span className="provider-pill">{providerLabel(track.provider)}</span>
-        <span className="mono-num track-duration">
-          {track.durationMs > 0 ? formatClock(track.durationMs, true) : "—"}
-        </span>
+        <span className="mono-num track-duration">{track.durationMs > 0 ? formatClock(track.durationMs, true) : "—"}</span>
       </div>
-
-      <div
-        className="track-actions"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <button
-          type="button"
-          className={`icon-circle icon-circle--sm track-action-fav ${isFav ? "icon-circle--active track-action-fav--pinned" : ""}`}
-          onClick={() => onToggleFavorite(track)}
-          aria-label={isFav ? `Remove ${track.title} from favorites` : `Favorite ${track.title}`}
-          title={isFav ? "Remove favorite" : "Favorite"}
-        >
-          <Heart size={14} fill={isFav ? "currentColor" : "none"} />
-        </button>
-        <button
-          type="button"
-          className="icon-circle icon-circle--sm track-action-reveal"
-          onClick={() => onAddToQueue(track)}
-          aria-label={`Queue ${track.title}`}
-          title="Add to queue"
-        >
-          <ListPlus size={15} />
-        </button>
+      <div className="track-actions" onClick={(e) => e.stopPropagation()}>
+        <button type="button" className={`icon-circle icon-circle--sm track-action-fav ${isFav ? "icon-circle--active track-action-fav--pinned" : ""}`}
+          onClick={() => onToggleFavorite(track)} aria-label={isFav ? `Remove ${track.title} from favorites` : `Favorite ${track.title}`}
+          title={isFav ? "Remove favorite" : "Favorite"}><Heart size={14} fill={isFav ? "currentColor" : "none"} /></button>
+        <button type="button" className="icon-circle icon-circle--sm track-action-reveal" onClick={() => onAddToQueue(track)}
+          aria-label={`Queue ${track.title}`} title="Add to queue"><ListPlus size={15} /></button>
         {onAddToPlaylist && (
-          <button
-            type="button"
-            className="icon-circle icon-circle--sm track-action-reveal"
-            onClick={() => onAddToPlaylist(track)}
-            aria-label={`Save ${track.title} to playlist`}
-            title="Save to playlist"
-          >
-            <Plus size={15} />
-          </button>
+          <button type="button" className="icon-circle icon-circle--sm track-action-reveal" onClick={() => onAddToPlaylist(track)}
+            aria-label={`Save ${track.title} to playlist`} title="Save to playlist"><Plus size={15} /></button>
         )}
         {onRemoveTrack && (
-          <button
-            type="button"
-            className="icon-circle icon-circle--sm track-action-reveal"
-            onClick={() => onRemoveTrack(track, idx)}
-            aria-label={`Remove ${track.title} from playlist`}
-            title="Remove from playlist"
-          >
-            <Trash2 size={14} />
-          </button>
+          <button type="button" className="icon-circle icon-circle--sm track-action-reveal" onClick={() => onRemoveTrack(track, idx)}
+            aria-label={`Remove ${track.title} from playlist`} title="Remove from playlist"><Trash2 size={14} /></button>
         )}
       </div>
     </div>
@@ -227,73 +104,33 @@ const TrackRow = memo(function TrackRow({
 });
 
 interface TrackListProps {
-  tracks: Track[];
-  currentTrackId?: string;
-  isPlaying?: boolean;
-  favoriteIds: Set<string>;
-  proxyBase: string;
-  onPlayTrack: (track: Track, index: number, list: Track[]) => void;
-  onAddToQueue: (track: Track) => void;
-  onToggleFavorite: (track: Track) => void;
-  onAddToPlaylist?: (track: Track) => void;
-  onRemoveTrack?: (track: Track, index: number) => void;
-  emptyTitle?: string;
-  emptyHint?: string;
+  tracks: Track[]; currentTrackId?: string; isPlaying?: boolean; favoriteIds: Set<string>; proxyBase: string;
+  onPlayTrack: (track: Track, index: number, list: Track[]) => void; onAddToQueue: (track: Track) => void;
+  onToggleFavorite: (track: Track) => void; onAddToPlaylist?: (track: Track) => void;
+  onRemoveTrack?: (track: Track, index: number) => void; emptyTitle?: string; emptyHint?: string;
 }
 
 export const TrackList = memo(function TrackList({
-  tracks,
-  currentTrackId,
-  isPlaying = false,
-  favoriteIds,
-  proxyBase: _proxyBase,
-  onPlayTrack,
-  onAddToQueue,
-  onToggleFavorite,
-  onAddToPlaylist,
-  onRemoveTrack,
-  emptyTitle = "No tracks loaded yet",
+  tracks, currentTrackId, isPlaying = false, favoriteIds, onPlayTrack, onAddToQueue, onToggleFavorite,
+  onAddToPlaylist, onRemoveTrack, emptyTitle = "No tracks loaded yet",
   emptyHint = "Search any artist, paste a playlist link, or connect stats.fm.",
 }: TrackListProps) {
   const listRef = useRef<HTMLDivElement | null>(null);
   const { start, end, padTop, padBottom } = useVirtualWindow(listRef, tracks.length);
-
-  if (tracks.length === 0) {
-    return (
-      <div className="empty-capsule">
-        <div className="empty-capsule__title">{emptyTitle}</div>
-        <div className="empty-capsule__hint">{emptyHint}</div>
-      </div>
-    );
+  if (!tracks.length) {
+    return <div className="empty-capsule"><div className="empty-capsule__title">{emptyTitle}</div><div className="empty-capsule__hint">{emptyHint}</div></div>;
   }
-
   const visible = start === 0 && end === tracks.length ? tracks : tracks.slice(start, end);
-
   return (
-    <div
-      ref={listRef}
-      className="track-list"
-      role="list"
-      style={padTop > 0 || padBottom > 0 ? { paddingTop: padTop, paddingBottom: padBottom } : undefined}
-    >
-      {visible.map((track, offset) => {
-        const idx = start + offset;
-        const isCurrent = currentTrackId === track.id;
+    <div ref={listRef} className="track-list" role="list"
+      style={padTop || padBottom ? { paddingTop: padTop, paddingBottom: padBottom } : undefined}>
+      {visible.map((track, off) => {
+        const idx = start + off, isCurrent = currentTrackId === track.id;
         return (
-          <TrackRow
-            key={`${track.id}-${idx}`}
-            track={track}
-            idx={idx}
-            tracks={tracks}
-            isCurrent={isCurrent}
-            isPlaying={isCurrent && isPlaying}
-            isFav={favoriteIds.has(track.id)}
-            onPlayTrack={onPlayTrack}
-            onAddToQueue={onAddToQueue}
-            onToggleFavorite={onToggleFavorite}
-            onAddToPlaylist={onAddToPlaylist}
-            onRemoveTrack={onRemoveTrack}
-          />
+          <TrackRow key={`${track.id}-${idx}`} track={track} idx={idx} tracks={tracks} isCurrent={isCurrent}
+            isPlaying={isCurrent && isPlaying} isFav={favoriteIds.has(track.id)} onPlayTrack={onPlayTrack}
+            onAddToQueue={onAddToQueue} onToggleFavorite={onToggleFavorite} onAddToPlaylist={onAddToPlaylist}
+            onRemoveTrack={onRemoveTrack} />
         );
       })}
     </div>

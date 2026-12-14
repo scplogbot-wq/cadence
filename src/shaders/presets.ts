@@ -5,137 +5,55 @@ export interface ShaderPreset {
   name: string;
   description: string;
   category: "glass" | "organic" | "optical" | "audio";
-  /** Relative pixel fill-rate scale (soft ambient shaders look identical at lower fill-rate). */
   fillScale?: number;
   loadSource: () => Promise<string>;
 }
 
-// All GLSL sources load lazily on demand so unused shaders never consume V8 or GPU memory
-export const SHADER_PRESETS: ShaderPreset[] = [
-  {
-    id: "album-mesh",
-    name: "Living Album Mesh",
-    description: "Swirling diffused cover-art color pools reacting softly to bass & mood",
-    category: "organic",
-    fillScale: 0.44,
-    loadSource: () => import("./glsl/album-mesh.frag?raw").then((m) => m.default),
-  },
-  {
-    id: "liquid-glass",
-    name: "Liquid Glass",
-    description: "Refractive meniscus droplets with dual-edge optical specular catchlight",
-    category: "glass",
-    loadSource: () => import("./glsl/liquid-glass.frag?raw").then((m) => m.default),
-  },
-  {
-    id: "silk-folds",
-    name: "Silk Folds",
-    description: "Domain-warped liquid satin folds breathing on bass swells",
-    category: "organic",
-    fillScale: 0.72,
-    loadSource: () => import("./glsl/silk-folds.frag?raw").then((m) => m.default),
-  },
-  {
-    id: "velvet-bokeh",
-    name: "Velvet Bokeh",
-    description: "Depth-layered studio glass bokeh orbs pulsing to live FFT slices",
-    category: "glass",
-    loadSource: () => import("./glsl/velvet-bokeh.frag?raw").then((m) => m.default),
-  },
-  {
-    id: "fluted-glass",
-    name: "Fluted Glass",
-    description: "Reeded architectural glass refracting moving color columns",
-    category: "glass",
-    loadSource: () => import("./glsl/fluted-glass.frag?raw").then((m) => m.default),
-  },
-  {
-    id: "water-caustics",
-    name: "Water Caustics",
-    description: "Dual-layer refractive caustic lattice pulsing on beats",
-    category: "optical",
-    loadSource: () => import("./glsl/water-caustics.frag?raw").then((m) => m.default),
-  },
-  {
-    id: "aurora-curtains",
-    name: "Aurora Curtains",
-    description: "S-curve northern light curtains shimmering to treble detail",
-    category: "organic",
-    loadSource: () => import("./glsl/aurora-curtains.frag?raw").then((m) => m.default),
-  },
-  {
-    id: "prism-dispersion",
-    name: "Prism Dispersion",
-    description: "Spectral chromatic dispersion bands refracting across the deck",
-    category: "optical",
-    loadSource: () => import("./glsl/prism-dispersion.frag?raw").then((m) => m.default),
-  },
-  {
-    id: "gradient-mesh",
-    name: "Gradient Mesh",
-    description: "Organic 5-node fluid color mesh with filmic anti-band dithering",
-    category: "organic",
-    fillScale: 0.56,
-    loadSource: () => import("./glsl/gradient-mesh.frag?raw").then((m) => m.default),
-  },
-  {
-    id: "grain-gradient",
-    name: "Grain Gradient",
-    description: "Luminous slow-breathing studio washes with 35mm analog grain",
-    category: "organic",
-    fillScale: 0.66,
-    loadSource: () => import("./glsl/grain-gradient.frag?raw").then((m) => m.default),
-  },
-  {
-    id: "orb-sphere",
-    name: "Resonant Orb",
-    description: "Raymarched translucent SDF sphere with audio-modulated Fresnel rim",
-    category: "optical",
-    loadSource: () => import("./glsl/orb-sphere.frag?raw").then((m) => m.default),
-  },
-  {
-    id: "painterly-horizon",
-    name: "Painterly Horizon",
-    description: "Layered atmospheric ridges shifting luminance with track energy",
-    category: "organic",
-    loadSource: () => import("./glsl/painterly-horizon.frag?raw").then((m) => m.default),
-  },
-  {
-    id: "ridgeline-waves",
-    name: "Harmonic Ridgelines",
-    description: "Stacked studio spectrum ridgelines driven live by 64 FFT bins",
-    category: "audio",
-    loadSource: () => import("./glsl/ridgeline-waves.frag?raw").then((m) => m.default),
-  },
-  {
-    id: "film-light-leak",
-    name: "Film Light Leak",
-    description: "Warm optical lens flares and soft bokeh discs drifting smoothly",
-    category: "optical",
-    loadSource: () => import("./glsl/film-light-leak.frag?raw").then((m) => m.default),
-  },
-  {
-    id: "cymatics-halo",
-    name: "Cymatics Halo",
-    description: "Chladni radial standing-wave interference tuned to harmonics",
-    category: "audio",
-    loadSource: () => import("./glsl/cymatics-halo.frag?raw").then((m) => m.default),
-  },
-  {
-    id: "event-horizon",
-    name: "Event Horizon",
-    description: "Interstellar gravitational lensing accretion disc & relativistic photon ring",
-    category: "optical",
-    loadSource: () => import("./glsl/event-horizon.frag?raw").then((m) => m.default),
-  },
+const LOADERS: Record<string, () => Promise<{ default: string }>> = {
+  "album-mesh": () => import("./glsl/album-mesh.frag?raw"),
+  "liquid-glass": () => import("./glsl/liquid-glass.frag?raw"),
+  "silk-folds": () => import("./glsl/silk-folds.frag?raw"),
+  "velvet-bokeh": () => import("./glsl/velvet-bokeh.frag?raw"),
+  "fluted-glass": () => import("./glsl/fluted-glass.frag?raw"),
+  "water-caustics": () => import("./glsl/water-caustics.frag?raw"),
+  "aurora-curtains": () => import("./glsl/aurora-curtains.frag?raw"),
+  "prism-dispersion": () => import("./glsl/prism-dispersion.frag?raw"),
+  "gradient-mesh": () => import("./glsl/gradient-mesh.frag?raw"),
+  "grain-gradient": () => import("./glsl/grain-gradient.frag?raw"),
+  "orb-sphere": () => import("./glsl/orb-sphere.frag?raw"),
+  "painterly-horizon": () => import("./glsl/painterly-horizon.frag?raw"),
+  "ridgeline-waves": () => import("./glsl/ridgeline-waves.frag?raw"),
+  "film-light-leak": () => import("./glsl/film-light-leak.frag?raw"),
+  "cymatics-halo": () => import("./glsl/cymatics-halo.frag?raw"),
+  "event-horizon": () => import("./glsl/event-horizon.frag?raw"),
+};
+
+type PresetRow = [string, string, string, ShaderPreset["category"], number?];
+const ROWS: PresetRow[] = [
+  ["album-mesh", "Living Album Mesh", "Swirling diffused cover-art color pools reacting softly to bass & mood", "organic", 0.44],
+  ["liquid-glass", "Liquid Glass", "Refractive meniscus droplets with dual-edge optical specular catchlight", "glass"],
+  ["silk-folds", "Silk Folds", "Domain-warped liquid satin folds breathing on bass swells", "organic", 0.72],
+  ["velvet-bokeh", "Velvet Bokeh", "Depth-layered studio glass bokeh orbs pulsing to live FFT slices", "glass"],
+  ["fluted-glass", "Fluted Glass", "Reeded architectural glass refracting moving color columns", "glass"],
+  ["water-caustics", "Water Caustics", "Dual-layer refractive caustic lattice pulsing on beats", "optical"],
+  ["aurora-curtains", "Aurora Curtains", "S-curve northern light curtains shimmering to treble detail", "organic"],
+  ["prism-dispersion", "Prism Dispersion", "Spectral chromatic dispersion bands refracting across the deck", "optical"],
+  ["gradient-mesh", "Gradient Mesh", "Organic 5-node fluid color mesh with filmic anti-band dithering", "organic", 0.56],
+  ["grain-gradient", "Grain Gradient", "Luminous slow-breathing studio washes with 35mm analog grain", "organic", 0.66],
+  ["orb-sphere", "Resonant Orb", "Raymarched translucent SDF sphere with audio-modulated Fresnel rim", "optical"],
+  ["painterly-horizon", "Painterly Horizon", "Layered atmospheric ridges shifting luminance with track energy", "organic"],
+  ["ridgeline-waves", "Harmonic Ridgelines", "Stacked studio spectrum ridgelines driven live by 64 FFT bins", "audio"],
+  ["film-light-leak", "Film Light Leak", "Warm optical lens flares and soft bokeh discs drifting smoothly", "optical"],
+  ["cymatics-halo", "Cymatics Halo", "Chladni radial standing-wave interference tuned to harmonics", "audio"],
+  ["event-horizon", "Event Horizon", "Interstellar gravitational lensing accretion disc & relativistic photon ring", "optical"],
 ];
 
+export const SHADER_PRESETS: ShaderPreset[] = ROWS.map(([id, name, description, category, fillScale]) => {
+  const p: ShaderPreset = { id, name, description, category, loadSource: () => LOADERS[id]().then((m) => m.default) };
+  if (fillScale !== undefined) p.fillScale = fillScale;
+  return p;
+});
+
 let pluginShaderPresets: ShaderPreset[] = [];
-
-export function setPluginShaderPresets(presets: ShaderPreset[]): void {
-  pluginShaderPresets = presets;
-}
-
-export function getAllShaderPresets(): ShaderPreset[] {
-  return [...SHADER_PRESETS, ...pluginShaderPresets];
-}
+export function setPluginShaderPresets(presets: ShaderPreset[]): void { pluginShaderPresets = presets; }
+export function getAllShaderPresets(): ShaderPreset[] { return [...SHADER_PRESETS, ...pluginShaderPresets]; }

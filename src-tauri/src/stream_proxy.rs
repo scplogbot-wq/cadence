@@ -7,11 +7,10 @@ use axum::{
     Router,
 };
 use futures_core::Stream;
-use rand_core::{OsRng, RngCore};
 use regex::Regex;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll};
@@ -19,6 +18,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, RwLock};
 use url::Url;
 
+use crate::account_crypto::random_hex_128;
 use crate::models::ResolvedStream;
 use crate::plugins::PluginManager;
 
@@ -31,23 +31,10 @@ const MAX_ARTWORK_CACHE_ENTRIES: usize = 4;
 const MAX_ARTWORK_ENTRY_BYTES: usize = 48 * 1024;
 const MAX_ARTWORK_STREAM_BYTES: usize = 5 * 1024 * 1024;
 
-fn epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
+static HLS_URI_ATTR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"URI="([^"]+)""#).expect("hls uri regex"));
+static YT_EMBED_ID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]{11}$").expect("yt embed id regex"));
 
-fn random_hex_128() -> String {
-    let mut bytes = [0u8; 16];
-    OsRng.fill_bytes(&mut bytes);
-    let mut out = String::with_capacity(32);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
-}
+fn epoch_secs() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
 
 #[derive(Debug, Clone)]
 pub struct WarmedHead {
@@ -58,171 +45,126 @@ pub struct WarmedHead {
     pub cached_at_secs: u64,
 }
 
-pub struct HlsHostCache {
-    pub set: HashSet<String>,
+#[derive(Clone)]
+struct StoredWarmedHead {
+    url: String,
+    content_type: String,
+    bytes: Bytes,
+    total_len: u64,
+    cached_at_secs: u64,
+}
+
+/// Generic bounded LRU map backing stream registry, HLS host cache, and zero-copy artwork cache.
+pub struct BoundedLru<V> {
+    pub map: HashMap<String, V>,
     pub order: VecDeque<String>,
+    cap: usize,
 }
 
-impl HlsHostCache {
-    pub fn new() -> Self {
-        Self {
-            set: HashSet::with_capacity(MAX_HLS_HOSTS),
-            order: VecDeque::with_capacity(MAX_HLS_HOSTS),
-        }
+impl<V> BoundedLru<V> {
+    pub fn with_capacity(cap: usize) -> Self {
+        Self { map: HashMap::with_capacity(cap), order: VecDeque::with_capacity(cap), cap }
     }
-
-    pub fn contains(&self, host: &str) -> bool {
-        self.set.contains(host)
-    }
-
-    pub fn insert(&mut self, host: String) {
-        if self.set.contains(&host) {
-            self.order.retain(|h| h != &host);
-            self.order.push_back(host);
-            return;
-        }
-        while self.set.len() >= MAX_HLS_HOSTS {
-            if let Some(oldest) = self.order.pop_front() {
-                self.set.remove(&oldest);
-            } else {
-                self.set.clear();
-                break;
-            }
-        }
-        self.order.push_back(host.clone());
-        self.set.insert(host);
-    }
-
-    pub fn clear(&mut self) {
-        self.set.clear();
-        self.order.clear();
-    }
-
-    pub fn shrink_to_fit(&mut self) {
-        self.set.shrink_to_fit();
-        self.order.shrink_to_fit();
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.set.is_empty()
-    }
-
-    pub fn len(&self) -> usize {
-        self.set.len()
-    }
-}
-
-pub struct ArtworkCache {
-    pub map: HashMap<String, (String, Vec<u8>)>,
-    pub order: VecDeque<String>,
-}
-
-impl ArtworkCache {
-    fn new() -> Self {
-        Self {
-            map: HashMap::with_capacity(MAX_ARTWORK_CACHE_ENTRIES),
-            order: VecDeque::with_capacity(MAX_ARTWORK_CACHE_ENTRIES),
-        }
-    }
-
-    fn get(&mut self, key: &str) -> Option<(String, Vec<u8>)> {
-        let hit = self.map.get(key).cloned()?;
+    pub fn contains(&self, key: &str) -> bool { self.map.contains_key(key) }
+    pub fn len(&self) -> usize { self.map.len() }
+    pub fn is_empty(&self) -> bool { self.map.is_empty() }
+    pub fn clear(&mut self) { self.map.clear(); self.order.clear(); }
+    pub fn shrink_to_fit(&mut self) { self.map.shrink_to_fit(); self.order.shrink_to_fit(); }
+    pub fn get_cloned(&mut self, key: &str) -> Option<V> where V: Clone {
+        let hit = self.map.get(key)?.clone();
         self.order.retain(|k| k != key);
         self.order.push_back(key.to_string());
         Some(hit)
     }
-
-    fn insert(&mut self, key: String, content_type: String, bytes: Vec<u8>) {
-        if bytes.len() > MAX_ARTWORK_ENTRY_BYTES {
-            return;
-        }
+    pub fn insert_val(&mut self, key: String, val: V) {
         if self.map.contains_key(&key) {
             self.order.retain(|k| k != &key);
         } else {
-            while self.map.len() >= MAX_ARTWORK_CACHE_ENTRIES {
-                if let Some(oldest) = self.order.pop_front() {
-                    self.map.remove(&oldest);
-                } else {
-                    self.map.clear();
-                    break;
-                }
+            while self.map.len() >= self.cap {
+                if let Some(oldest) = self.order.pop_front() { self.map.remove(&oldest); }
+                else { self.map.clear(); break; }
             }
         }
         self.order.push_back(key.clone());
-        self.map.insert(key, (content_type, bytes));
+        self.map.insert(key, val);
     }
 }
 
-static HLS_URI_ATTR_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"URI="([^"]+)""#).expect("hls uri regex"));
-static YT_EMBED_ID_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]{11}$").expect("yt embed id regex"));
+pub struct HlsHostCache(BoundedLru<()>);
+impl HlsHostCache {
+    pub fn new() -> Self { Self(BoundedLru::with_capacity(MAX_HLS_HOSTS)) }
+    pub fn contains(&self, host: &str) -> bool { self.0.contains(host) }
+    pub fn insert(&mut self, host: String) { self.0.insert_val(host, ()); }
+    pub fn clear(&mut self) { self.0.clear(); }
+    pub fn shrink_to_fit(&mut self) { self.0.shrink_to_fit(); }
+    pub fn is_empty(&self) -> bool { self.0.is_empty() }
+    pub fn len(&self) -> usize { self.0.len() }
+}
+
+pub struct ArtworkCache(BoundedLru<(String, Bytes)>);
+impl ArtworkCache {
+    pub(crate) fn new() -> Self { Self(BoundedLru::with_capacity(MAX_ARTWORK_CACHE_ENTRIES)) }
+    pub(crate) fn get(&mut self, key: &str) -> Option<(String, Bytes)> { self.0.get_cloned(key) }
+    pub(crate) fn insert(&mut self, key: String, ct: String, bytes: Bytes) {
+        if bytes.len() <= MAX_ARTWORK_ENTRY_BYTES { self.0.insert_val(key, (ct, bytes)); }
+    }
+    pub(crate) fn clear_and_shrink(&mut self) { self.0.clear(); self.0.shrink_to_fit(); }
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize { self.0.len() }
+}
 
 struct ChannelStream(mpsc::Receiver<Result<Bytes, std::io::Error>>);
-
 impl Stream for ChannelStream {
     type Item = Result<Bytes, std::io::Error>;
-
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         self.0.poll_recv(cx)
     }
 }
 
-fn parse_content_range_bounds(header_val: &str) -> Option<(u64, u64, Option<u64>)> {
-    let rest = header_val.trim().strip_prefix("bytes ")?.trim();
-    let (range_part, total_part) = rest.split_once('/')?;
+/// Strictly parses RFC 9110 `Content-Range: bytes <start>-<end>/<total|*>` enforcing `start <= end < total`.
+pub(crate) fn parse_content_range_bounds(header_val: &str) -> Option<(u64, u64, Option<u64>)> {
+    let trimmed = header_val.trim();
+    if trimmed.len() < 7 || !trimmed[..6].eq_ignore_ascii_case("bytes ") { return None; }
+    let (range_part, total_part) = trimmed[6..].trim().split_once('/')?;
     let (start_s, end_s) = range_part.trim().split_once('-')?;
     let start = start_s.trim().parse::<u64>().ok()?;
     let end = end_s.trim().parse::<u64>().ok()?;
-    if end < start {
-        return None;
-    }
-    let total = if total_part.trim() == "*" {
+    if end < start { return None; }
+    let tp = total_part.trim();
+    let total = if tp == "*" {
         None
     } else {
-        total_part.trim().parse::<u64>().ok()
+        let t = tp.parse::<u64>().ok()?;
+        if end >= t { return None; }
+        Some(t)
     };
     Some((start, end, total))
 }
 
-async fn send_upstream_with_retry<F>(
-    build_req: F,
-    timeout: Duration,
-) -> Result<reqwest::Response, &'static str>
-where
-    F: Fn() -> reqwest::RequestBuilder,
-{
+pub(crate) fn parse_content_range_total(header_val: &str) -> Option<u64> {
+    parse_content_range_bounds(header_val).and_then(|(_, _, t)| t)
+}
+
+async fn send_upstream_with_retry<F>(build_req: F, timeout: Duration) -> Result<reqwest::Response, &'static str>
+where F: Fn() -> reqwest::RequestBuilder {
     for attempt in 0..2 {
         match tokio::time::timeout(timeout, build_req().send()).await {
             Ok(Ok(resp)) => {
-                let code = resp.status().as_u16();
-                if attempt == 0 && matches!(code, 502 | 503 | 504) {
+                if attempt == 0 && matches!(resp.status().as_u16(), 502 | 503 | 504) {
                     tokio::time::sleep(Duration::from_millis(180)).await;
                     continue;
                 }
                 return Ok(resp);
             }
-            Ok(Err(_)) => {
-                if attempt == 0 {
-                    tokio::time::sleep(Duration::from_millis(180)).await;
-                    continue;
-                }
-                return Err("Upstream stream request failed");
-            }
+            Ok(Err(_)) if attempt == 0 => tokio::time::sleep(Duration::from_millis(180)).await,
+            Ok(Err(_)) => return Err("Upstream stream request failed"),
             Err(_) => return Err("Upstream stream headers timed out"),
         }
     }
     Err("Upstream stream request failed")
 }
 
-fn next_stream_token() -> String {
-    random_hex_128()
-}
-
-pub struct StreamRegistry {
-    pub map: HashMap<String, ResolvedStream>,
-    pub order: VecDeque<String>,
-}
+pub type StreamRegistry = BoundedLru<ResolvedStream>;
 
 #[derive(Clone)]
 pub struct ProxyState {
@@ -231,1177 +173,539 @@ pub struct ProxyState {
     pub hls_hosts: Arc<RwLock<HlsHostCache>>,
     pub allowed_plugin_hosts: Arc<RwLock<HashSet<String>>>,
     pub plugins: Arc<RwLock<Option<Arc<PluginManager>>>>,
-    pub warmed_head: Arc<RwLock<Option<WarmedHead>>>,
+    warmed_head: Arc<RwLock<Option<StoredWarmedHead>>>,
     pub artwork_cache: Arc<RwLock<ArtworkCache>>,
     pub origin: Arc<str>,
     pub base_url: Arc<str>,
     pub allow_loopback_upstream: bool,
 }
 
-#[derive(Deserialize)]
-pub struct ArtworkQuery {
-    pub url: String,
-}
-
-#[derive(Deserialize)]
-pub struct SegmentQuery {
-    pub u: String,
-}
-
+#[derive(Deserialize)] pub struct ArtworkQuery { pub url: String }
+#[derive(Deserialize)] pub struct SegmentQuery { pub u: String }
 #[derive(Deserialize, Default)]
-pub struct EmbedQuery {
-    #[serde(rename = "hostOrigin", default)]
-    pub host_origin: Option<String>,
-}
+pub struct EmbedQuery { #[serde(rename = "hostOrigin", default)] pub host_origin: Option<String> }
 
-pub struct StreamProxyHandle {
-    pub base_url: String,
-    pub state: ProxyState,
-}
+pub struct StreamProxyHandle { pub base_url: String, pub state: ProxyState }
 
 fn is_allowed_app_origin(origin: &str, proxy_origin: &str) -> bool {
-    let norm = origin.trim().trim_end_matches('/').to_ascii_lowercase();
-    if norm == "http://tauri.localhost"
-        || norm == "https://tauri.localhost"
-        || norm == "tauri://localhost"
-        || norm == proxy_origin.to_ascii_lowercase()
-    {
-        return true;
-    }
+    let norm = origin.trim().trim_end_matches('/');
+    if norm.eq_ignore_ascii_case("http://tauri.localhost")
+        || norm.eq_ignore_ascii_case("https://tauri.localhost")
+        || norm.eq_ignore_ascii_case("tauri://localhost")
+        || norm.eq_ignore_ascii_case(proxy_origin)
+    { return true; }
     #[cfg(debug_assertions)]
-    {
-        if norm == "http://localhost:1420" || norm == "http://127.0.0.1:1420" {
-            return true;
-        }
+    if norm.eq_ignore_ascii_case("http://localhost:1420") || norm.eq_ignore_ascii_case("http://127.0.0.1:1420") {
+        return true;
     }
     false
 }
 
 fn cors_headers_for(state: &ProxyState, req_headers: &HeaderMap) -> HeaderMap {
-    let mut headers = HeaderMap::new();
-    headers.insert(header::VARY, HeaderValue::from_static("Origin"));
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    if let Some(raw_origin) = req_headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-        if is_allowed_app_origin(raw_origin, state.origin.as_ref()) {
-            if let Ok(hv) = HeaderValue::from_str(raw_origin.trim()) {
-                headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, hv);
-                headers.insert(
-                    header::ACCESS_CONTROL_ALLOW_METHODS,
-                    HeaderValue::from_static("GET, HEAD, OPTIONS"),
-                );
-                headers.insert(
-                    header::ACCESS_CONTROL_ALLOW_HEADERS,
-                    HeaderValue::from_static("Range, Content-Type, Accept, Origin"),
-                );
-                headers.insert(
-                    header::ACCESS_CONTROL_EXPOSE_HEADERS,
-                    HeaderValue::from_static(
-                        "Content-Length, Content-Range, Accept-Ranges, Content-Type, X-Cadence-Upstream-Status",
-                    ),
-                );
-                headers.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("86400"));
+    let mut h = HeaderMap::new();
+    h.insert(header::VARY, HeaderValue::from_static("Origin"));
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    if let Some(raw) = req_headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        if is_allowed_app_origin(raw, &state.origin) {
+            if let Ok(hv) = HeaderValue::from_str(raw.trim()) {
+                h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, hv);
+                h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, HEAD, OPTIONS"));
+                h.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("Range, Content-Type, Accept, Origin"));
+                h.insert(header::ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static("Content-Length, Content-Range, Accept-Ranges, Content-Type, X-Cadence-Upstream-Status"));
+                h.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("86400"));
             }
         }
     }
-    headers
+    h
 }
 
-async fn cors_preflight(
-    State(state): State<ProxyState>,
-    req_headers: HeaderMap,
-) -> impl IntoResponse {
-    if let Some(raw_origin) = req_headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-        if !is_allowed_app_origin(raw_origin, state.origin.as_ref()) {
-            return (
-                StatusCode::FORBIDDEN,
-                cors_headers_for(&state, &req_headers),
-                "Origin not allowed",
-            )
-                .into_response();
+async fn cors_preflight(State(state): State<ProxyState>, req_headers: HeaderMap) -> impl IntoResponse {
+    if let Some(raw) = req_headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        if !is_allowed_app_origin(raw, &state.origin) {
+            return (StatusCode::FORBIDDEN, cors_headers_for(&state, &req_headers), "Origin not allowed").into_response();
         }
     }
     (StatusCode::NO_CONTENT, cors_headers_for(&state, &req_headers)).into_response()
 }
 
-fn cors_error(
-    state: &ProxyState,
-    req_headers: &HeaderMap,
-    status: StatusCode,
-    msg: &'static str,
-) -> axum::response::Response {
+fn cors_error(state: &ProxyState, req_headers: &HeaderMap, status: StatusCode, msg: &'static str) -> axum::response::Response {
     (status, cors_headers_for(state, req_headers), msg).into_response()
 }
 
 fn frame_ancestors_directive(proxy_origin: &str) -> String {
     #[cfg(debug_assertions)]
-    {
-        format!(
-            "http://tauri.localhost https://tauri.localhost tauri://localhost {proxy_origin} http://localhost:1420 http://127.0.0.1:1420"
-        )
-    }
+    { format!("http://tauri.localhost https://tauri.localhost tauri://localhost {proxy_origin} http://localhost:1420 http://127.0.0.1:1420") }
     #[cfg(not(debug_assertions))]
-    {
-        format!("http://tauri.localhost https://tauri.localhost tauri://localhost {proxy_origin}")
-    }
+    { format!("http://tauri.localhost https://tauri.localhost tauri://localhost {proxy_origin}") }
 }
 
-fn validate_embed_host_origin(raw: Option<&str>, proxy_origin: &str) -> Option<String> {
-    let trimmed = raw?.trim().trim_end_matches('/');
-    if is_allowed_app_origin(trimmed, proxy_origin) {
-        Some(trimmed.to_string())
-    } else {
-        None
-    }
+fn check_redirect_safe(resp: &reqwest::Response, allow_local: bool) -> bool {
+    if allow_local { return true; }
+    validate_public_http_url(resp.url().as_str()).is_ok()
+        && resp.remote_addr().map(|a| !is_private_or_local_ip(a.ip())).unwrap_or(true)
+}
+
+fn copy_header_str(dst: &mut HeaderMap, name: header::HeaderName, val: &str) {
+    if let Ok(hv) = HeaderValue::from_str(val) { dst.insert(name, hv); }
 }
 
 impl StreamProxyHandle {
-    pub async fn start(client: reqwest::Client) -> Result<Self, String> {
-        Self::start_with_loopback(client, false).await
-    }
+    pub async fn start(client: reqwest::Client) -> Result<Self, String> { Self::start_with_loopback(client, false).await }
 
     #[cfg(test)]
-    pub(crate) async fn start_allow_loopback_for_test(
-        client: reqwest::Client,
-    ) -> Result<Self, String> {
+    pub(crate) async fn start_allow_loopback_for_test(client: reqwest::Client) -> Result<Self, String> {
         Self::start_with_loopback(client, true).await
     }
 
-    async fn start_with_loopback(
-        client: reqwest::Client,
-        allow_loopback_upstream: bool,
-    ) -> Result<Self, String> {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .map_err(|e| format!("Failed binding loopback audio proxy: {e}"))?;
-        let port = listener
-            .local_addr()
-            .map_err(|e| format!("Failed reading loopback port: {e}"))?
-            .port();
+    async fn start_with_loopback(client: reqwest::Client, allow_loopback_upstream: bool) -> Result<Self, String> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.map_err(|e| format!("Failed binding loopback audio proxy: {e}"))?;
+        let port = listener.local_addr().map_err(|e| format!("Failed reading loopback port: {e}"))?.port();
         let origin = format!("http://127.0.0.1:{port}");
         let session_secret = random_hex_128();
         let base_url = format!("{origin}/{session_secret}");
-
         let state = ProxyState {
-            client,
-            registry: Arc::new(RwLock::new(StreamRegistry {
-                map: HashMap::with_capacity(MAX_PROXY_STREAMS),
-                order: VecDeque::with_capacity(MAX_PROXY_STREAMS),
-            })),
+            client, registry: Arc::new(RwLock::new(StreamRegistry::with_capacity(MAX_PROXY_STREAMS))),
             hls_hosts: Arc::new(RwLock::new(HlsHostCache::new())),
             allowed_plugin_hosts: Arc::new(RwLock::new(HashSet::new())),
-            plugins: Arc::new(RwLock::new(None)),
-            warmed_head: Arc::new(RwLock::new(None)),
+            plugins: Arc::new(RwLock::new(None)), warmed_head: Arc::new(RwLock::new(None)),
             artwork_cache: Arc::new(RwLock::new(ArtworkCache::new())),
-            origin: Arc::from(origin.as_str()),
-            base_url: Arc::from(base_url.as_str()),
-            allow_loopback_upstream,
+            origin: Arc::from(origin.as_str()), base_url: Arc::from(base_url.as_str()), allow_loopback_upstream,
         };
-
-        let protected_routes = Router::new()
-            .route(
-                "/stream/{token}",
-                get(serve_stream).head(serve_stream).options(cors_preflight),
-            )
-            .route(
-                "/hls/{token}/index.m3u8",
-                get(serve_hls_playlist)
-                    .head(serve_hls_playlist)
-                    .options(cors_preflight),
-            )
-            .route(
-                "/hls-seg/{token}",
-                get(serve_hls_segment)
-                    .head(serve_hls_segment)
-                    .options(cors_preflight),
-            )
-            .route(
-                "/artwork",
-                get(serve_artwork)
-                    .head(serve_artwork)
-                    .options(cors_preflight),
-            )
+        let protected = Router::new()
+            .route("/stream/{token}", get(serve_stream).head(serve_stream).options(cors_preflight))
+            .route("/hls/{token}/index.m3u8", get(serve_hls_playlist).head(serve_hls_playlist).options(cors_preflight))
+            .route("/hls-seg/{token}", get(serve_hls_segment).head(serve_hls_segment).options(cors_preflight))
+            .route("/artwork", get(serve_artwork).head(serve_artwork).options(cors_preflight))
             .route("/yt-embed/{video_id}", get(serve_yt_embed))
             .route("/yt-video/{video_id}", get(serve_yt_video))
             .route("/plugin-app/_bridge.js", get(serve_plugin_bridge_js))
             .route("/plugin-app/{plugin_id}/{*file_path}", get(serve_plugin_app_file));
-
-        // Mount all operational proxy endpoints under the per-launch 128-bit session secret path.
-        // Keep `/plugin-app/_bridge.js` readable at root as well because existing plugin HTML files
-        // reference `<script src="/plugin-app/_bridge.js">` (static boilerplate, zero secrets).
         let app = Router::new()
-            .nest(&format!("/{session_secret}"), protected_routes)
+            .nest(&format!("/{session_secret}"), protected)
             .route("/plugin-app/_bridge.js", get(serve_plugin_bridge_js))
             .with_state(state.clone());
-
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
+        tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
         Ok(Self { base_url, state })
     }
 
-    pub async fn set_allowed_plugin_hosts(&self, hosts: HashSet<String>) {
-        let mut guard = self.state.allowed_plugin_hosts.write().await;
-        *guard = hosts;
-    }
-
-    pub async fn set_plugin_manager(&self, plugins: Arc<PluginManager>) {
-        let mut guard = self.state.plugins.write().await;
-        *guard = Some(plugins);
-    }
+    pub async fn set_allowed_plugin_hosts(&self, hosts: HashSet<String>) { *self.state.allowed_plugin_hosts.write().await = hosts; }
+    pub async fn set_plugin_manager(&self, plugins: Arc<PluginManager>) { *self.state.plugins.write().await = Some(plugins); }
 
     pub async fn register_stream(&self, mut stream: ResolvedStream) -> String {
-        if let Some(vid) = stream.youtube_embed_id() {
-            return format!("{}/yt-embed/{vid}", self.base_url);
-        }
+        if let Some(vid) = stream.youtube_embed_id() { return format!("{}/yt-embed/{vid}", self.base_url); }
         stream.warmed_head = None;
-        let token = next_stream_token();
-        let is_hls = stream.is_hls;
-        let mut reg = self.state.registry.write().await;
-        while reg.map.len() >= MAX_PROXY_STREAMS {
-            if let Some(oldest) = reg.order.pop_front() {
-                reg.map.remove(&oldest);
-            } else {
-                reg.map.clear();
-                break;
-            }
-        }
-        reg.map.insert(token.clone(), stream);
-        reg.order.push_back(token.clone());
-        drop(reg);
-        if is_hls {
-            format!("{}/hls/{token}/index.m3u8", self.base_url)
-        } else {
-            format!("{}/stream/{token}", self.base_url)
-        }
+        let (token, is_hls) = (random_hex_128(), stream.is_hls);
+        self.state.registry.write().await.insert_val(token.clone(), stream);
+        if is_hls { format!("{}/hls/{token}/index.m3u8", self.base_url) } else { format!("{}/stream/{token}", self.base_url) }
     }
 
     pub async fn seed_warmed_head(&self, head: WarmedHead) -> bool {
-        if head.url.is_empty() || head.bytes.is_empty() || head.bytes.len() > WARM_HEAD_MAX_BYTES {
+        let Some(total) = head.total_len else { return false; };
+        if head.url.is_empty() || head.bytes.is_empty() || head.bytes.len() > WARM_HEAD_MAX_BYTES || total < head.bytes.len() as u64 {
             return false;
         }
-        if let Some(total) = head.total_len {
-            if total < head.bytes.len() as u64 {
-                return false;
-            }
-        } else {
-            return false;
-        }
-        let mut guard = self.state.warmed_head.write().await;
-        *guard = Some(head);
+        *self.state.warmed_head.write().await = Some(StoredWarmedHead {
+            url: head.url, content_type: head.content_type, bytes: Bytes::from(head.bytes),
+            total_len: total, cached_at_secs: head.cached_at_secs,
+        });
         true
     }
 
-    /// Pre-fetches the first 96 KB of an upcoming progressive stream into a single bounded slot
-    /// so track transitions start decoding immediately from localhost RAM.
     pub async fn warm_stream_head(&self, stream: &ResolvedStream) -> bool {
-        if stream.is_hls || stream.url.is_empty() {
-            return false;
+        if stream.is_hls || stream.url.is_empty() { return false; }
+        if !self.state.allow_loopback_upstream && validate_public_http_url_dns(&stream.url).await.is_err() { return false; }
+        if let Some(w) = self.state.warmed_head.read().await.as_ref() {
+            if w.url == stream.url && epoch_secs().saturating_sub(w.cached_at_secs) < WARM_HEAD_TTL_SECS { return true; }
         }
-        if !self.state.allow_loopback_upstream
-            && validate_public_http_url_dns(&stream.url).await.is_err()
-        {
-            return false;
-        }
-        {
-            let guard = self.state.warmed_head.read().await;
-            if let Some(existing) = guard.as_ref() {
-                if existing.url == stream.url
-                    && epoch_secs().saturating_sub(existing.cached_at_secs) < WARM_HEAD_TTL_SECS
-                {
-                    return true;
-                }
-            }
-        }
-
-        let range_hdr = format!("bytes=0-{}", WARM_HEAD_CHUNK_BYTES - 1);
-        let mut req = self
-            .state
-            .client
-            .get(&stream.url)
-            .timeout(std::time::Duration::from_secs(10))
+        let mut req = self.state.client.get(&stream.url).timeout(Duration::from_secs(10))
             .header(reqwest::header::USER_AGENT, &stream.user_agent)
-            .header(reqwest::header::RANGE, range_hdr);
-        if let Some(ref_url) = &stream.referer {
-            req = req.header(reqwest::header::REFERER, ref_url);
-        }
-        if let Some(auth) = &stream.auth_header {
-            req = req.header(reqwest::header::AUTHORIZATION, auth);
-        }
-
-        let Ok(resp) = req.send().await else {
-            return false;
-        };
-        if !self.state.allow_loopback_upstream {
-            if validate_public_http_url(resp.url().as_str()).is_err() {
-                return false;
-            }
-            if let Some(remote) = resp.remote_addr() {
-                if is_private_or_local_ip(remote.ip()) {
-                    return false;
-                }
-            }
-        }
+            .header(reqwest::header::RANGE, format!("bytes=0-{}", WARM_HEAD_CHUNK_BYTES - 1));
+        if let Some(r) = &stream.referer { req = req.header(reqwest::header::REFERER, r); }
+        if let Some(a) = &stream.auth_header { req = req.header(reqwest::header::AUTHORIZATION, a); }
+        let Ok(resp) = req.send().await else { return false; };
+        if !check_redirect_safe(&resp, self.state.allow_loopback_upstream) { return false; }
         let code = resp.status().as_u16();
-        if code != 200 && code != 206 {
-            return false;
-        }
-        let ct = resp
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string)
-            .filter(|s| {
-                let low = s.to_ascii_lowercase();
-                !low.starts_with("text/") && !low.starts_with("application/octet-stream")
-            })
+        if code != 200 && code != 206 { return false; }
+        let ct = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string)
+            .filter(|s| { let l = s.to_ascii_lowercase(); !l.starts_with("text/") && !l.starts_with("application/octet-stream") })
             .unwrap_or_else(|| stream.mime_type.clone());
-
         let total_len = if code == 206 {
-            resp.headers()
-                .get(reqwest::header::CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok())
-                .and_then(parse_content_range_total)
+            resp.headers().get(reqwest::header::CONTENT_RANGE).and_then(|v| v.to_str().ok()).and_then(parse_content_range_total)
         } else {
-            resp.headers()
-                .get(reqwest::header::CONTENT_LENGTH)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<u64>().ok())
+            resp.headers().get(reqwest::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<u64>().ok())
         };
-        if code == 200 && total_len.map(|n| n as usize > WARM_HEAD_MAX_BYTES).unwrap_or(true) {
-            return false;
-        }
-
-        let Ok(chunk) = resp.bytes().await else {
-            return false;
-        };
-        if chunk.is_empty() || chunk.len() > WARM_HEAD_MAX_BYTES {
-            return false;
-        }
-        let final_total = total_len.or(if code == 200 {
-            Some(chunk.len() as u64)
-        } else {
-            None
-        });
-        let Some(total) = final_total else {
-            return false;
-        };
-        if total < chunk.len() as u64 {
-            return false;
-        }
-
-        let mut guard = self.state.warmed_head.write().await;
-        *guard = Some(WarmedHead {
-            url: stream.url.clone(),
-            content_type: ct,
-            bytes: chunk.to_vec(),
-            total_len: Some(total),
-            cached_at_secs: epoch_secs(),
+        if code == 200 && total_len.map(|n| n as usize > WARM_HEAD_MAX_BYTES).unwrap_or(true) { return false; }
+        let Ok(chunk) = resp.bytes().await else { return false; };
+        if chunk.is_empty() || chunk.len() > WARM_HEAD_MAX_BYTES { return false; }
+        let Some(total) = total_len.or(if code == 200 { Some(chunk.len() as u64) } else { None }) else { return false; };
+        if total < chunk.len() as u64 { return false; }
+        *self.state.warmed_head.write().await = Some(StoredWarmedHead {
+            url: stream.url.clone(), content_type: ct, bytes: chunk, total_len: total, cached_at_secs: epoch_secs(),
         });
         true
     }
 
     pub async fn purge_caches(&self) {
         *self.state.warmed_head.write().await = None;
-        let mut art = self.state.artwork_cache.write().await;
-        art.map.clear();
-        art.map.shrink_to_fit();
-        art.order.clear();
-        art.order.shrink_to_fit();
-        drop(art);
-
-        let has_active_hls = self
-            .state
-            .registry
-            .read()
-            .await
-            .map
-            .values()
-            .any(|s| s.is_hls);
-        if !has_active_hls {
-            let mut hosts = self.state.hls_hosts.write().await;
-            hosts.clear();
-            hosts.shrink_to_fit();
+        self.state.artwork_cache.write().await.clear_and_shrink();
+        if !self.state.registry.read().await.map.values().any(|s| s.is_hls) {
+            let mut h = self.state.hls_hosts.write().await;
+            h.clear(); h.shrink_to_fit();
         }
     }
-}
-
-pub(crate) fn parse_content_range_total(header_val: &str) -> Option<u64> {
-    let slash = header_val.rfind('/')?;
-    let total_str = header_val[slash + 1..].trim();
-    if total_str == "*" {
-        return None;
-    }
-    total_str.parse::<u64>().ok()
 }
 
 fn parse_head_range_request(range_hdr: Option<&str>) -> Option<Option<usize>> {
-    let Some(raw) = range_hdr else {
-        return Some(None);
-    };
+    let Some(raw) = range_hdr else { return Some(None); };
     let spec = raw.strip_prefix("bytes=")?.trim();
-    if spec.contains(',') {
-        return None;
-    }
+    if spec.contains(',') { return None; }
     let (start_s, end_s) = spec.split_once('-')?;
-    if start_s.trim() != "0" {
-        return None;
-    }
-    let end_trim = end_s.trim();
-    if end_trim.is_empty() {
-        return Some(Some(usize::MAX));
-    }
-    let end = end_trim.parse::<usize>().ok()?;
-    Some(Some(end))
+    if start_s.trim() != "0" { return None; }
+    let end_t = end_s.trim();
+    if end_t.is_empty() { Some(Some(usize::MAX)) } else { Some(Some(end_t.parse::<usize>().ok()?)) }
 }
 
-async fn serve_local_file(
-    state: &ProxyState,
-    req_headers: &HeaderMap,
-    local_path: &str,
-    mime_type: &str,
-    method: Method,
-    range_hdr: Option<&str>,
-) -> axum::response::Response {
+async fn serve_local_file(state: &ProxyState, req_headers: &HeaderMap, local_path: &str, mime_type: &str, method: Method, range_hdr: Option<&str>) -> axum::response::Response {
     use std::io::{Read, Seek, SeekFrom};
-
     let path = std::path::PathBuf::from(local_path);
-    let Ok(meta) = std::fs::metadata(&path) else {
-        return cors_error(state, req_headers, StatusCode::NOT_FOUND, "Local audio file not found");
-    };
-    if !meta.is_file() {
-        return cors_error(state, req_headers, StatusCode::FORBIDDEN, "Not a regular audio file");
-    }
+    let Ok(meta) = std::fs::metadata(&path) else { return cors_error(state, req_headers, StatusCode::NOT_FOUND, "Local audio file not found"); };
+    if !meta.is_file() { return cors_error(state, req_headers, StatusCode::FORBIDDEN, "Not a regular audio file"); }
     let total = meta.len();
-    if total == 0 {
-        return cors_error(state, req_headers, StatusCode::NO_CONTENT, "Empty audio file");
-    }
-
-    let (start, end_incl, is_partial) = if let Some(raw_range) = range_hdr {
-        if let Some(rest) = raw_range.trim().strip_prefix("bytes=") {
-            let first = rest.split(',').next().unwrap_or("").trim();
-            if let Some((a, b)) = first.split_once('-') {
-                let a = a.trim();
-                let b = b.trim();
-                if a.is_empty() {
-                    let suffix = b.parse::<u64>().unwrap_or(0);
-                    if suffix == 0 {
-                        return cors_error(
-                            state,
-                            req_headers,
-                            StatusCode::RANGE_NOT_SATISFIABLE,
-                            "Invalid suffix range",
-                        );
-                    }
-                    let s = total.saturating_sub(suffix);
-                    (s, total - 1, true)
-                } else {
-                    let Ok(s) = a.parse::<u64>() else {
-                        return cors_error(
-                            state,
-                            req_headers,
-                            StatusCode::RANGE_NOT_SATISFIABLE,
-                            "Invalid range start",
-                        );
-                    };
-                    if s >= total {
-                        return cors_error(
-                            state,
-                            req_headers,
-                            StatusCode::RANGE_NOT_SATISFIABLE,
-                            "Range out of bounds",
-                        );
-                    }
-                    let e = if b.is_empty() {
-                        total - 1
-                    } else {
-                        b.parse::<u64>().unwrap_or(total - 1).min(total - 1)
-                    };
-                    if e < s {
-                        return cors_error(
-                            state,
-                            req_headers,
-                            StatusCode::RANGE_NOT_SATISFIABLE,
-                            "Invalid range end",
-                        );
-                    }
-                    (s, e, true)
-                }
+    if total == 0 { return cors_error(state, req_headers, StatusCode::NO_CONTENT, "Empty audio file"); }
+    let (start, end_incl, is_partial) = if let Some(rest) = range_hdr.and_then(|r| r.trim().strip_prefix("bytes=")) {
+        if let Some((a, b)) = rest.split(',').next().unwrap_or("").trim().split_once('-') {
+            let (a, b) = (a.trim(), b.trim());
+            if a.is_empty() {
+                let suf = b.parse::<u64>().unwrap_or(0);
+                if suf == 0 { return cors_error(state, req_headers, StatusCode::RANGE_NOT_SATISFIABLE, "Invalid suffix range"); }
+                (total.saturating_sub(suf), total - 1, true)
             } else {
-                (0, total - 1, false)
+                let Ok(s) = a.parse::<u64>() else { return cors_error(state, req_headers, StatusCode::RANGE_NOT_SATISFIABLE, "Invalid range start"); };
+                if s >= total { return cors_error(state, req_headers, StatusCode::RANGE_NOT_SATISFIABLE, "Range out of bounds"); }
+                let e = if b.is_empty() { total - 1 } else { b.parse::<u64>().unwrap_or(total - 1).min(total - 1) };
+                if e < s { return cors_error(state, req_headers, StatusCode::RANGE_NOT_SATISFIABLE, "Invalid range end"); }
+                (s, e, true)
             }
-        } else {
-            (0, total - 1, false)
-        }
-    } else {
-        (0, total - 1, false)
-    };
+        } else { (0, total - 1, false) }
+    } else { (0, total - 1, false) };
 
     let content_len = end_incl - start + 1;
-    let mut out_headers = cors_headers_for(state, req_headers);
-    if let Ok(hv) = HeaderValue::from_str(mime_type) {
-        out_headers.insert(header::CONTENT_TYPE, hv);
-    }
-    if let Ok(hv) = HeaderValue::from_str(&content_len.to_string()) {
-        out_headers.insert(header::CONTENT_LENGTH, hv);
-    }
-    if is_partial {
-        if let Ok(hv) = HeaderValue::from_str(&format!("bytes {start}-{end_incl}/{total}")) {
-            out_headers.insert(header::CONTENT_RANGE, hv);
-        }
-    }
-    out_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    out_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-
-    let status = if is_partial {
-        StatusCode::PARTIAL_CONTENT
-    } else {
-        StatusCode::OK
-    };
-    if method == Method::HEAD {
-        return (status, out_headers, Body::empty()).into_response();
-    }
+    let mut out = cors_headers_for(state, req_headers);
+    copy_header_str(&mut out, header::CONTENT_TYPE, mime_type);
+    copy_header_str(&mut out, header::CONTENT_LENGTH, &content_len.to_string());
+    if is_partial { copy_header_str(&mut out, header::CONTENT_RANGE, &format!("bytes {start}-{end_incl}/{total}")); }
+    out.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    out.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    let status = if is_partial { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK };
+    if method == Method::HEAD { return (status, out, Body::empty()).into_response(); }
 
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(8);
     tokio::task::spawn_blocking(move || {
         let Ok(mut file) = std::fs::File::open(&path) else {
-            let _ = tx.blocking_send(Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "Failed opening local audio file",
-            )));
+            let _ = tx.blocking_send(Err(std::io::Error::new(std::io::ErrorKind::NotFound, "Failed opening local audio file")));
             return;
         };
-        if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
-            return;
-        }
-        let mut remaining = content_len;
-        let mut buf = vec![0u8; 64 * 1024];
-        while remaining > 0 {
-            let to_read = (remaining as usize).min(buf.len());
+        if start > 0 && file.seek(SeekFrom::Start(start)).is_err() { return; }
+        let (mut rem, mut buf) = (content_len, vec![0u8; 64 * 1024]);
+        while rem > 0 {
+            let to_read = (rem as usize).min(buf.len());
             match file.read(&mut buf[..to_read]) {
                 Ok(0) => break,
-                Ok(n) => {
-                    remaining = remaining.saturating_sub(n as u64);
-                    if tx.blocking_send(Ok(Bytes::copy_from_slice(&buf[..n]))).is_err() {
-                        break;
-                    }
-                }
-                Err(e) => {
-                    let _ = tx.blocking_send(Err(e));
-                    break;
-                }
+                Ok(n) => { rem = rem.saturating_sub(n as u64); if tx.blocking_send(Ok(Bytes::copy_from_slice(&buf[..n]))).is_err() { break; } }
+                Err(e) => { let _ = tx.blocking_send(Err(e)); break; }
             }
         }
     });
-
-    (status, out_headers, Body::from_stream(ChannelStream(rx))).into_response()
+    (status, out, Body::from_stream(ChannelStream(rx))).into_response()
 }
 
 async fn is_allowed_plugin_host(state: &ProxyState, url_str: &str) -> bool {
-    let Ok(parsed) = Url::parse(url_str) else {
-        return false;
-    };
-    if parsed.scheme() != "http" && parsed.scheme() != "https" {
-        return false;
-    }
-    let h = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let Ok(p) = Url::parse(url_str) else { return false; };
+    if p.scheme() != "http" && p.scheme() != "https" { return false; }
+    let h = p.host_str().unwrap_or("").to_ascii_lowercase();
     !h.is_empty() && state.allowed_plugin_hosts.read().await.contains(&h)
 }
 
-async fn serve_stream(
-    method: Method,
-    State(state): State<ProxyState>,
-    Path(token): Path<String>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
+async fn serve_stream(method: Method, State(state): State<ProxyState>, Path(token): Path<String>, headers: HeaderMap) -> impl IntoResponse {
     let Some(spec) = state.registry.read().await.map.get(&token).cloned() else {
         return cors_error(&state, &headers, StatusCode::NOT_FOUND, "Unknown stream token");
     };
-    let range_hdr = headers
-        .get(header::RANGE)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim);
-
+    let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok()).map(str::trim);
     if let Some(local_path) = spec.url.strip_prefix("local-file:") {
-        return serve_local_file(&state, &headers, local_path, &spec.mime_type, method, range_hdr)
-            .await;
+        return serve_local_file(&state, &headers, local_path, &spec.mime_type, method, range_hdr).await;
     }
-
-    let explicit_plugin_host = is_allowed_plugin_host(&state, &spec.url).await;
-    let url_allowed = if state.allow_loopback_upstream || explicit_plugin_host {
-        true
-    } else {
-        validate_public_http_url_dns(&spec.url).await.is_ok()
-    };
-    if !url_allowed {
+    let explicit_plugin = is_allowed_plugin_host(&state, &spec.url).await;
+    if !state.allow_loopback_upstream && !explicit_plugin && validate_public_http_url_dns(&spec.url).await.is_err() {
         return cors_error(&state, &headers, StatusCode::FORBIDDEN, "Disallowed stream host");
     }
 
     if method == Method::GET {
         if let Some(req_end_opt) = parse_head_range_request(range_hdr) {
-            let hit = {
-                let guard = state.warmed_head.read().await;
-                guard.as_ref().and_then(|w| {
-                    if w.url == spec.url
-                        && epoch_secs().saturating_sub(w.cached_at_secs) < WARM_HEAD_TTL_SECS
-                        && !w.bytes.is_empty()
-                    {
-                        let total = w.total_len?;
-                        match req_end_opt {
-                            None => {
-                                if total == w.bytes.len() as u64 {
-                                    Some((w.content_type.clone(), w.bytes.clone(), total, false))
-                                } else {
-                                    None
-                                }
-                            }
-                            Some(usize::MAX) => {
-                                Some((w.content_type.clone(), w.bytes.clone(), total, true))
-                            }
-                            Some(end_idx) if end_idx < w.bytes.len() => Some((
-                                w.content_type.clone(),
-                                w.bytes[0..=end_idx].to_vec(),
-                                total,
-                                true,
-                            )),
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    }
-                })
-            };
+            let hit = state.warmed_head.read().await.as_ref().and_then(|w| {
+                if w.url != spec.url || epoch_secs().saturating_sub(w.cached_at_secs) >= WARM_HEAD_TTL_SECS || w.bytes.is_empty() {
+                    return None;
+                }
+                let full_in_ram = w.total_len == w.bytes.len() as u64;
+                match req_end_opt {
+                    None if full_in_ram => Some((w.content_type.clone(), w.bytes.clone(), w.total_len, false)),
+                    Some(usize::MAX) => Some((w.content_type.clone(), w.bytes.clone(), w.total_len, true)),
+                    Some(end_idx) if end_idx < w.bytes.len() => Some((w.content_type.clone(), w.bytes.slice(0..=end_idx), w.total_len, true)),
+                    Some(_) if full_in_ram => Some((w.content_type.clone(), w.bytes.clone(), w.total_len, true)),
+                    _ => None,
+                }
+            });
             if let Some((ct, bytes, total, is_partial)) = hit {
                 let len = bytes.len();
-                let mut out_headers = cors_headers_for(&state, &headers);
-                if let Ok(hv) = HeaderValue::from_str(&ct) {
-                    out_headers.insert(header::CONTENT_TYPE, hv);
-                }
-                if is_partial {
-                    if let Ok(hv) = HeaderValue::from_str(&format!("bytes 0-{}/{total}", len - 1)) {
-                        out_headers.insert(header::CONTENT_RANGE, hv);
-                    }
-                }
-                if let Ok(hv) = HeaderValue::from_str(&len.to_string()) {
-                    out_headers.insert(header::CONTENT_LENGTH, hv);
-                }
-                out_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-                out_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-                let status = if is_partial {
-                    StatusCode::PARTIAL_CONTENT
-                } else {
-                    StatusCode::OK
-                };
-                return (status, out_headers, Body::from(bytes)).into_response();
+                let mut out = cors_headers_for(&state, &headers);
+                copy_header_str(&mut out, header::CONTENT_TYPE, &ct);
+                if is_partial { copy_header_str(&mut out, header::CONTENT_RANGE, &format!("bytes 0-{}/{total}", len - 1)); }
+                copy_header_str(&mut out, header::CONTENT_LENGTH, &len.to_string());
+                out.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+                out.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                return (if is_partial { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK }, out, Body::from(bytes)).into_response();
             }
         }
     }
 
-    let req_method = if method == Method::HEAD {
-        reqwest::Method::HEAD
-    } else {
-        reqwest::Method::GET
-    };
-
-    let build_upstream = |range_override: Option<&str>| {
-        let mut req = state
-            .client
-            .request(req_method.clone(), &spec.url)
-            .header(reqwest::header::USER_AGENT, &spec.user_agent);
-        if let Some(ref_url) = &spec.referer {
-            req = req.header(reqwest::header::REFERER, ref_url);
-        }
-        if let Some(auth) = &spec.auth_header {
-            req = req.header(reqwest::header::AUTHORIZATION, auth);
-        }
-        if let Some(range_val) = range_override {
-            req = req.header(reqwest::header::RANGE, range_val);
-        }
+    let req_method = if method == Method::HEAD { reqwest::Method::HEAD } else { reqwest::Method::GET };
+    let build_upstream = |range_ov: Option<&str>| {
+        let mut req = state.client.request(req_method.clone(), &spec.url).header(reqwest::header::USER_AGENT, &spec.user_agent);
+        if let Some(r) = &spec.referer { req = req.header(reqwest::header::REFERER, r); }
+        if let Some(a) = &spec.auth_header { req = req.header(reqwest::header::AUTHORIZATION, a); }
+        if let Some(rv) = range_ov { req = req.header(reqwest::header::RANGE, rv); }
         req
     };
-
-    let upstream = match send_upstream_with_retry(
-        || build_upstream(range_hdr),
-        Duration::from_secs(20),
-    )
-    .await
-    {
+    let upstream = match send_upstream_with_retry(|| build_upstream(range_hdr), Duration::from_secs(20)).await {
         Ok(r) => r,
-        Err(msg) if msg.contains("timed out") => {
-            return cors_error(&state, &headers, StatusCode::GATEWAY_TIMEOUT, msg)
-        }
+        Err(msg) if msg.contains("timed out") => return cors_error(&state, &headers, StatusCode::GATEWAY_TIMEOUT, msg),
         Err(msg) => return cors_error(&state, &headers, StatusCode::BAD_GATEWAY, msg),
     };
-    let redirect_plugin_ok = is_allowed_plugin_host(&state, upstream.url().as_str()).await;
-    let upstream_redirect_allowed = if state.allow_loopback_upstream || redirect_plugin_ok {
-        true
-    } else {
-        let url_ok = validate_public_http_url(upstream.url().as_str()).is_ok();
-        let ip_ok = upstream
-            .remote_addr()
-            .map(|a| !is_private_or_local_ip(a.ip()))
-            .unwrap_or(true);
-        url_ok && ip_ok
-    };
-    if !upstream_redirect_allowed {
-        return cors_error(
-            &state,
-            &headers,
-            StatusCode::FORBIDDEN,
-            "Disallowed stream redirect host",
-        );
+    let redir_plugin = is_allowed_plugin_host(&state, upstream.url().as_str()).await;
+    if !check_redirect_safe(&upstream, state.allow_loopback_upstream || redir_plugin) {
+        return cors_error(&state, &headers, StatusCode::FORBIDDEN, "Disallowed stream redirect host");
     }
-
     let raw_status = upstream.status().as_u16();
-    if raw_status == 403 || raw_status == 404 || raw_status == 410 {
+    if matches!(raw_status, 403 | 404 | 410) {
         let mut hdrs = cors_headers_for(&state, &headers);
-        if let Ok(hv) = HeaderValue::from_str(&raw_status.to_string()) {
-            hdrs.insert(
-                header::HeaderName::from_static("x-cadence-upstream-status"),
-                hv,
-            );
-        }
+        copy_header_str(&mut hdrs, header::HeaderName::from_static("x-cadence-upstream-status"), &raw_status.to_string());
         return (StatusCode::BAD_GATEWAY, hdrs, "Upstream stream expired").into_response();
     }
-
     let status = StatusCode::from_u16(raw_status).unwrap_or(StatusCode::OK);
-    let mut out_headers = cors_headers_for(&state, &headers);
-
-    if let Some(ct) = upstream
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-    {
-        let ct_low = ct.to_ascii_lowercase();
-        if !ct_low.starts_with("text/") && !ct_low.starts_with("application/octet-stream") {
-            if let Ok(hv) = HeaderValue::from_str(ct) {
-                out_headers.insert(header::CONTENT_TYPE, hv);
-            }
-        }
+    let mut out = cors_headers_for(&state, &headers);
+    if let Some(ct) = upstream.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
+        let low = ct.to_ascii_lowercase();
+        if !low.starts_with("text/") && !low.starts_with("application/octet-stream") { copy_header_str(&mut out, header::CONTENT_TYPE, ct); }
     }
-    if !out_headers.contains_key(header::CONTENT_TYPE) {
-        if let Ok(hv) = HeaderValue::from_str(&spec.mime_type) {
-            out_headers.insert(header::CONTENT_TYPE, hv);
-        }
-    }
-
-    let content_range_str = upstream
-        .headers()
-        .get(reqwest::header::CONTENT_RANGE)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let content_length_num = upstream
-        .headers()
-        .get(reqwest::header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok());
-    let accept_ranges_bytes = upstream
-        .headers()
-        .get(reqwest::header::ACCEPT_RANGES)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.eq_ignore_ascii_case("bytes"))
-        .unwrap_or(false);
-
-    for key in [
-        reqwest::header::CONTENT_LENGTH,
-        reqwest::header::CONTENT_RANGE,
-        reqwest::header::ACCEPT_RANGES,
+    if !out.contains_key(header::CONTENT_TYPE) { copy_header_str(&mut out, header::CONTENT_TYPE, &spec.mime_type); }
+    let cr_str = upstream.headers().get(reqwest::header::CONTENT_RANGE).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let cl_num = upstream.headers().get(reqwest::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<u64>().ok());
+    let accept_bytes = upstream.headers().get(reqwest::header::ACCEPT_RANGES).and_then(|v| v.to_str().ok()).map(|s| s.eq_ignore_ascii_case("bytes")).unwrap_or(false);
+    for (rk, ak) in [
+        (reqwest::header::CONTENT_LENGTH, header::CONTENT_LENGTH),
+        (reqwest::header::CONTENT_RANGE, header::CONTENT_RANGE),
+        (reqwest::header::ACCEPT_RANGES, header::ACCEPT_RANGES),
     ] {
-        if let Some(val) = upstream.headers().get(&key).and_then(|v| v.to_str().ok()) {
-            if let (Ok(ax_name), Ok(ax_val)) = (
-                header::HeaderName::from_bytes(key.as_str().as_bytes()),
-                HeaderValue::from_str(val),
-            ) {
-                out_headers.insert(ax_name, ax_val);
-            }
-        }
+        if let Some(v) = upstream.headers().get(rk).and_then(|v| v.to_str().ok()) { copy_header_str(&mut out, ak, v); }
     }
-
-    if !out_headers.contains_key(header::ACCEPT_RANGES)
-        && (raw_status == 206 || content_length_num.is_some())
-    {
-        out_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if !out.contains_key(header::ACCEPT_RANGES) && (raw_status == 206 || cl_num.is_some()) {
+        out.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     }
-    out_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    out.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if method == Method::HEAD { return (status, out, Body::empty()).into_response(); }
 
-    if method == Method::HEAD {
-        return (status, out_headers, Body::empty()).into_response();
-    }
-
-    let resume_bounds: Option<(u64, u64)> = if raw_status == 206 {
-        content_range_str
-            .as_deref()
-            .and_then(parse_content_range_bounds)
-            .map(|(s, e, _)| (s, e))
-    } else if raw_status == 200 && accept_ranges_bytes {
-        content_length_num
-            .filter(|&cl| cl > 0)
-            .map(|cl| (0, cl - 1))
-    } else {
-        None
-    };
-
+    let resume_bounds = if raw_status == 206 {
+        cr_str.as_deref().and_then(parse_content_range_bounds).map(|(s, e, _)| (s, e))
+    } else if raw_status == 200 && accept_bytes {
+        cl_num.filter(|&cl| cl > 0).map(|cl| (0, cl - 1))
+    } else { None };
     let Some((start_offset, end_incl)) = resume_bounds else {
-        let body = Body::from_stream(upstream.bytes_stream());
-        return (status, out_headers, body).into_response();
+        return (status, out, Body::from_stream(upstream.bytes_stream())).into_response();
     };
 
-    let resume_url = upstream.url().to_string();
-    let client_clone = state.client.clone();
-    let allow_lb = state.allow_loopback_upstream || redirect_plugin_ok;
-    let spec_clone = spec.clone();
+    let (resume_url, client_c, allow_lb, spec_c) = (upstream.url().to_string(), state.client.clone(), state.allow_loopback_upstream || redir_plugin, spec.clone());
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(8);
-
     tokio::spawn(async move {
-        let mut resp = upstream;
-        let mut cursor = start_offset;
-        let mut retries_left = 3u8;
-        let backoffs_ms = [200u64, 500, 1000];
-
+        let (mut resp, mut cursor, mut retries_left) = (upstream, start_offset, 3u8);
+        let backoffs = [200u64, 500, 1000];
         loop {
             loop {
                 match resp.chunk().await {
+                    Ok(Some(chunk)) if chunk.is_empty() => continue,
                     Ok(Some(chunk)) => {
-                        if chunk.is_empty() {
-                            continue;
-                        }
-                        let remaining = end_incl.saturating_sub(cursor).saturating_add(1) as usize;
-                        let piece = if chunk.len() > remaining {
-                            chunk.slice(0..remaining)
-                        } else {
-                            chunk
-                        };
+                        if cursor > end_incl { return; }
+                        let rem = end_incl.saturating_sub(cursor).saturating_add(1) as usize;
+                        let piece = if chunk.len() > rem { chunk.slice(0..rem) } else { chunk };
                         cursor = cursor.saturating_add(piece.len() as u64);
-                        if tx.send(Ok(piece)).await.is_err() {
-                            return;
-                        }
-                        if cursor > end_incl {
-                            return;
-                        }
+                        if tx.send(Ok(piece)).await.is_err() || cursor > end_incl { return; }
                     }
-                    Ok(None) => {
-                        if cursor > end_incl {
-                            return;
-                        }
-                        break;
-                    }
-                    Err(_) => {
-                        if cursor > end_incl {
-                            return;
-                        }
-                        break;
-                    }
+                    Ok(None) | Err(_) => { if cursor > end_incl { return; } break; }
                 }
             }
-
             if retries_left == 0 {
-                let _ = tx
-                    .send(Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "Upstream stream interrupted",
-                    )))
-                    .await;
+                let _ = tx.send(Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "Upstream stream interrupted"))).await;
                 return;
             }
-
-            let attempt_idx = (3 - retries_left) as usize;
+            let idx = (3 - retries_left) as usize;
             retries_left -= 1;
-            tokio::time::sleep(Duration::from_millis(
-                backoffs_ms.get(attempt_idx).copied().unwrap_or(1000),
-            ))
-            .await;
-
-            if tx.is_closed() {
-                return;
-            }
-
-            let range_val = format!("bytes={cursor}-{end_incl}");
-            let mut next_req = client_clone
-                .get(&resume_url)
-                .header(reqwest::header::USER_AGENT, &spec_clone.user_agent)
-                .header(reqwest::header::RANGE, &range_val);
-            if let Some(ref_url) = &spec_clone.referer {
-                next_req = next_req.header(reqwest::header::REFERER, ref_url);
-            }
-            if let Some(auth) = &spec_clone.auth_header {
-                next_req = next_req.header(reqwest::header::AUTHORIZATION, auth);
-            }
-
-            let Ok(Ok(next_resp)) =
-                tokio::time::timeout(Duration::from_secs(15), next_req.send()).await
-            else {
-                continue;
-            };
-            if !allow_lb {
-                if validate_public_http_url(next_resp.url().as_str()).is_err() {
-                    break;
-                }
-                if let Some(remote) = next_resp.remote_addr() {
-                    if is_private_or_local_ip(remote.ip()) {
-                        break;
-                    }
-                }
-            }
-            if next_resp.status().as_u16() != 206 {
-                break;
-            }
-            let aligned = next_resp
-                .headers()
-                .get(reqwest::header::CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok())
-                .and_then(parse_content_range_bounds)
-                .map(|(s, _, _)| s == cursor)
-                .unwrap_or(false);
-            if !aligned {
-                break;
-            }
-            resp = next_resp;
+            tokio::time::sleep(Duration::from_millis(backoffs.get(idx).copied().unwrap_or(1000))).await;
+            if tx.is_closed() { return; }
+            let mut next_req = client_c.get(&resume_url)
+                .header(reqwest::header::USER_AGENT, &spec_c.user_agent)
+                .header(reqwest::header::RANGE, format!("bytes={cursor}-{end_incl}"));
+            if let Some(r) = &spec_c.referer { next_req = next_req.header(reqwest::header::REFERER, r); }
+            if let Some(a) = &spec_c.auth_header { next_req = next_req.header(reqwest::header::AUTHORIZATION, a); }
+            let Ok(Ok(nr)) = tokio::time::timeout(Duration::from_secs(15), next_req.send()).await else { continue; };
+            if !check_redirect_safe(&nr, allow_lb) || nr.status().as_u16() != 206 { break; }
+            let aligned = nr.headers().get(reqwest::header::CONTENT_RANGE).and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range_bounds).map(|(s, e, _)| s == cursor && e >= cursor).unwrap_or(false);
+            if !aligned { break; }
+            resp = nr;
         }
-
-        let _ = tx
-            .send(Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "Upstream stream reconnect failed",
-            )))
-            .await;
+        let _ = tx.send(Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "Upstream stream reconnect failed"))).await;
     });
-
-    (status, out_headers, Body::from_stream(ChannelStream(rx))).into_response()
+    (status, out, Body::from_stream(ChannelStream(rx))).into_response()
 }
 
-fn rewrite_hls_target(base_manifest: &Url, raw: &str, proxy_base: &str, token: &str) -> String {
-    let resolved = base_manifest
-        .join(raw.trim())
-        .map(|u| u.to_string())
-        .unwrap_or_else(|_| raw.trim().to_string());
-    let encoded: String = url::form_urlencoded::byte_serialize(resolved.as_bytes()).collect();
-    format!("{proxy_base}/hls-seg/{token}?u={encoded}")
+fn rewrite_hls_target(base: &Url, raw: &str, proxy_base: &str, token: &str) -> String {
+    let resolved = base.join(raw.trim()).map(|u| u.to_string()).unwrap_or_else(|_| raw.trim().to_string());
+    let enc: String = url::form_urlencoded::byte_serialize(resolved.as_bytes()).collect();
+    format!("{proxy_base}/hls-seg/{token}?u={enc}")
 }
 
-fn rewrite_hls_manifest(
-    manifest: &str,
-    final_url: &Url,
-    proxy_base: &str,
-    token: &str,
-) -> (String, Vec<String>) {
-    let mut rewritten = String::with_capacity(manifest.len() + 2048);
-    let mut discovered_hosts: Vec<String> = Vec::new();
-
+fn rewrite_hls_manifest(manifest: &str, final_url: &Url, proxy_base: &str, token: &str) -> (String, Vec<String>) {
+    let (mut out, mut hosts) = (String::with_capacity(manifest.len() + 2048), Vec::new());
+    let mut record = |raw: &str| {
+        if let Ok(u) = final_url.join(raw.trim()) {
+            if let Some(h) = u.host_str() { hosts.push(h.to_ascii_lowercase()); }
+        }
+    };
     for line in manifest.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            rewritten.push('\n');
-        } else if trimmed.starts_with('#') {
-            let replaced = HLS_URI_ATTR_RE.replace_all(trimmed, |caps: &regex::Captures| {
-                let raw_uri = &caps[1];
-                if let Ok(u) = final_url.join(raw_uri.trim()) {
-                    if let Some(h) = u.host_str() {
-                        discovered_hosts.push(h.to_lowercase());
-                    }
-                }
-                let proxied = rewrite_hls_target(final_url, raw_uri, proxy_base, token);
-                format!(r#"URI="{proxied}""#)
+        let t = line.trim();
+        if t.is_empty() { out.push('\n'); }
+        else if t.starts_with('#') {
+            let rep = HLS_URI_ATTR_RE.replace_all(t, |caps: &regex::Captures| {
+                record(&caps[1]);
+                format!(r#"URI="{}""#, rewrite_hls_target(final_url, &caps[1], proxy_base, token))
             });
-            rewritten.push_str(&replaced);
-            rewritten.push('\n');
+            out.push_str(&rep); out.push('\n');
         } else {
-            if let Ok(u) = final_url.join(trimmed) {
-                if let Some(h) = u.host_str() {
-                    discovered_hosts.push(h.to_lowercase());
-                }
-            }
-            let proxied = rewrite_hls_target(final_url, trimmed, proxy_base, token);
-            rewritten.push_str(&proxied);
-            rewritten.push('\n');
+            record(t);
+            out.push_str(&rewrite_hls_target(final_url, t, proxy_base, token)); out.push('\n');
         }
     }
-    (rewritten, discovered_hosts)
+    (out, hosts)
 }
 
-async fn register_discovered_hosts(state: &ProxyState, discovered_hosts: Vec<String>) {
-    if discovered_hosts.is_empty() {
-        return;
-    }
-    let mut guard = state.hls_hosts.write().await;
-    for h in discovered_hosts {
-        if state.allow_loopback_upstream || !is_private_or_local_host(&h) {
-            guard.insert(h);
-        }
-    }
+async fn register_discovered_hosts(state: &ProxyState, hosts: Vec<String>) {
+    if hosts.is_empty() { return; }
+    let mut g = state.hls_hosts.write().await;
+    for h in hosts { if state.allow_loopback_upstream || !is_private_or_local_host(&h) { g.insert(h); } }
 }
 
-async fn serve_hls_playlist(
-    State(state): State<ProxyState>,
-    method: Method,
-    Path(token): Path<String>,
-    req_headers: HeaderMap,
-) -> impl IntoResponse {
+async fn serve_hls_playlist(State(state): State<ProxyState>, method: Method, Path(token): Path<String>, req_headers: HeaderMap) -> impl IntoResponse {
     let Some(spec) = state.registry.read().await.map.get(&token).cloned() else {
         return cors_error(&state, &req_headers, StatusCode::NOT_FOUND, "Unknown HLS token");
     };
     let plugin_ok = is_allowed_plugin_host(&state, &spec.url).await;
     if !state.allow_loopback_upstream && !plugin_ok && validate_public_http_url_dns(&spec.url).await.is_err() {
-        return cors_error(
-            &state,
-            &req_headers,
-            StatusCode::FORBIDDEN,
-            "Disallowed HLS playlist host",
-        );
+        return cors_error(&state, &req_headers, StatusCode::FORBIDDEN, "Disallowed HLS playlist host");
     }
-    if method == Method::HEAD {
-        let mut out = cors_headers_for(&state, &req_headers);
-        out.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/vnd.apple.mpegurl"),
-        );
-        out.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        return (StatusCode::OK, out, Body::empty()).into_response();
-    }
-
-    let upstream = match send_upstream_with_retry(
-        || {
-            let mut req = state
-                .client
-                .get(&spec.url)
-                .header(reqwest::header::USER_AGENT, &spec.user_agent);
-            if let Some(ref_url) = &spec.referer {
-                req = req.header(reqwest::header::REFERER, ref_url);
-            }
-            if let Some(auth) = &spec.auth_header {
-                req = req.header(reqwest::header::AUTHORIZATION, auth);
-            }
-            req
-        },
-        Duration::from_secs(20),
-    )
-    .await
-    {
+    let m3u8_headers = || {
+        let mut o = cors_headers_for(&state, &req_headers);
+        o.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/vnd.apple.mpegurl"));
+        o.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        o
+    };
+    if method == Method::HEAD { return (StatusCode::OK, m3u8_headers(), Body::empty()).into_response(); }
+    let upstream = match send_upstream_with_retry(|| {
+        let mut req = state.client.get(&spec.url).header(reqwest::header::USER_AGENT, &spec.user_agent);
+        if let Some(r) = &spec.referer { req = req.header(reqwest::header::REFERER, r); }
+        if let Some(a) = &spec.auth_header { req = req.header(reqwest::header::AUTHORIZATION, a); }
+        req
+    }, Duration::from_secs(20)).await {
         Ok(r) => r,
-        Err(msg) if msg.contains("timed out") => {
-            return cors_error(
-                &state,
-                &req_headers,
-                StatusCode::GATEWAY_TIMEOUT,
-                "HLS playlist fetch timed out",
-            )
-        }
-        Err(_) => {
-            return cors_error(
-                &state,
-                &req_headers,
-                StatusCode::BAD_GATEWAY,
-                "HLS playlist fetch failed",
-            )
-        }
+        Err(m) if m.contains("timed out") => return cors_error(&state, &req_headers, StatusCode::GATEWAY_TIMEOUT, "HLS playlist fetch timed out"),
+        Err(_) => return cors_error(&state, &req_headers, StatusCode::BAD_GATEWAY, "HLS playlist fetch failed"),
     };
-    let redir_plugin_ok = is_allowed_plugin_host(&state, upstream.url().as_str()).await;
-    if !state.allow_loopback_upstream && !redir_plugin_ok {
-        let url_ok = validate_public_http_url(upstream.url().as_str()).is_ok();
-        let ip_ok = upstream
-            .remote_addr()
-            .map(|a| !is_private_or_local_ip(a.ip()))
-            .unwrap_or(true);
-        if !url_ok || !ip_ok {
-            return cors_error(
-                &state,
-                &req_headers,
-                StatusCode::FORBIDDEN,
-                "Disallowed HLS redirect host",
-            );
-        }
+    let redir_ok = is_allowed_plugin_host(&state, upstream.url().as_str()).await;
+    if !check_redirect_safe(&upstream, state.allow_loopback_upstream || redir_ok) {
+        return cors_error(&state, &req_headers, StatusCode::FORBIDDEN, "Disallowed HLS redirect host");
     }
-    if !upstream.status().is_success() {
-        return cors_error(
-            &state,
-            &req_headers,
-            StatusCode::BAD_GATEWAY,
-            "HLS playlist upstream error",
-        );
-    }
-
+    if !upstream.status().is_success() { return cors_error(&state, &req_headers, StatusCode::BAD_GATEWAY, "HLS playlist upstream error"); }
     let final_url = upstream.url().clone();
-    let Ok(manifest) = upstream.text().await else {
-        return cors_error(
-            &state,
-            &req_headers,
-            StatusCode::BAD_GATEWAY,
-            "HLS playlist read failed",
-        );
-    };
-
-    let (rewritten, discovered_hosts) =
-        rewrite_hls_manifest(&manifest, &final_url, &state.base_url, &token);
-    register_discovered_hosts(&state, discovered_hosts).await;
-
-    let mut out = cors_headers_for(&state, &req_headers);
-    out.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/vnd.apple.mpegurl"),
-    );
-    out.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    (StatusCode::OK, out, rewritten).into_response()
+    let Ok(manifest) = upstream.text().await else { return cors_error(&state, &req_headers, StatusCode::BAD_GATEWAY, "HLS playlist read failed"); };
+    let (rewritten, hosts) = rewrite_hls_manifest(&manifest, &final_url, &state.base_url, &token);
+    register_discovered_hosts(&state, hosts).await;
+    (StatusCode::OK, m3u8_headers(), rewritten).into_response()
 }
 
+/// Complete IANA RFC 6890 / RFC 5737 / NAT64 / 6to4 / Teredo non-public IP guard.
 pub(crate) fn is_private_or_local_ip(ip: IpAddr) -> bool {
-    fn is_non_public_v4(v4: std::net::Ipv4Addr) -> bool {
-        let oct = v4.octets();
-        v4.is_loopback()
-            || v4.is_private()
-            || v4.is_link_local()
-            || v4.is_unspecified()
-            || v4.is_broadcast()
-            || v4.is_multicast()
-            || oct[0] == 0 // 0.0.0.0/8 "this network"
-            || (oct[0] == 100 && (oct[1] & 0b1100_0000) == 64) // 100.64.0.0/10 CGNAT
-            || (oct[0] == 198 && (oct[1] & 0xfe) == 18) // 198.18.0.0/15 benchmark
+    fn is_non_public_v4(v4: Ipv4Addr) -> bool {
+        let o = v4.octets();
+        v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+            || v4.is_broadcast() || v4.is_multicast()
+            || o[0] == 0                                      // 0.0.0.0/8
+            || (o[0] == 100 && (o[1] & 0b1100_0000) == 64)    // 100.64.0.0/10 CGNAT
+            || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2)) // 192.0.0.0/24 & TEST-NET-1
+            || (o[0] == 198 && (o[1] & 0xfe) == 18)           // 198.18.0.0/15 benchmark
+            || (o[0] == 198 && o[1] == 51 && o[2] == 100)     // 198.51.100.0/24 TEST-NET-2
+            || (o[0] == 203 && o[1] == 0 && o[2] == 113)      // 203.0.113.0/24 TEST-NET-3
+            || o[0] >= 240                                    // 240.0.0.0/4 Class E reserved
     }
     match ip {
         IpAddr::V4(v4) => is_non_public_v4(v4),
         IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
-                return is_non_public_v4(mapped);
+            if let Some(m) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) { return is_non_public_v4(m); }
+            let seg = v6.segments();
+            // NAT64 well-known prefix 64:ff9b::/96 -> embedded IPv4 in last 32 bits
+            if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0 {
+                let b = v6.octets();
+                return is_non_public_v4(Ipv4Addr::new(b[12], b[13], b[14], b[15]));
             }
-            let seg0 = v6.segments()[0];
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (seg0 & 0xfe00) == 0xfc00 // fc00::/7 ULA
-                || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 link-local
+            // 6to4 2002::/16 -> embedded IPv4 in bits 16..48
+            if seg[0] == 0x2002 {
+                let b = v6.octets();
+                if is_non_public_v4(Ipv4Addr::new(b[2], b[3], b[4], b[5])) { return true; }
+            }
+            v6.is_loopback() || v6.is_unspecified() || v6.is_multicast()
+                || (seg[0] & 0xfe00) == 0xfc00                       // fc00::/7 ULA
+                || (seg[0] & 0xffc0) == 0xfe80                       // fe80::/10 link-local
+                || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0) // 100::/64 RFC 6666 discard-only
+                || (seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0) // 2001:2::/48 RFC 5180 benchmark
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8)            // 2001:db8::/32 documentation
+                || (seg[0] == 0x2001 && seg[1] == 0x0000)            // 2001::/32 Teredo
         }
     }
 }
 
+pub(crate) fn is_private_or_local_host(host: &str) -> bool {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty() || h == "localhost" || h.ends_with(".localhost") || h.ends_with(".local") || h.ends_with(".internal") {
+        return true;
+    }
+    h.parse::<IpAddr>().map(is_private_or_local_ip).unwrap_or(false)
+}
+
 pub(crate) fn validate_public_http_url(raw: &str) -> Result<Url, String> {
     let parsed = Url::parse(raw.trim()).map_err(|_| "Invalid stream URL".to_string())?;
-    if parsed.scheme() != "http" && parsed.scheme() != "https" {
-        return Err("Unsupported stream URL scheme".to_string());
-    }
+    if parsed.scheme() != "http" && parsed.scheme() != "https" { return Err("Unsupported stream URL scheme".into()); }
+    if !parsed.username().is_empty() || parsed.password().is_some() { return Err("Stream URL cannot contain embedded credentials".into()); }
     let host = parsed.host_str().unwrap_or("");
-    if host.is_empty() || is_private_or_local_host(host) {
-        return Err("Disallowed private or local stream host".to_string());
-    }
+    if host.is_empty() || is_private_or_local_host(host) { return Err("Disallowed private or local stream host".into()); }
     Ok(parsed)
 }
 
 pub(crate) async fn validate_public_http_url_dns(raw: &str) -> Result<Url, String> {
     let parsed = validate_public_http_url(raw)?;
-    let host = parsed.host_str().unwrap_or("");
-    let clean_host = host.trim_start_matches('[').trim_end_matches(']');
+    let clean_host = parsed.host_str().unwrap_or("").trim_start_matches('[').trim_end_matches(']').trim_end_matches('.');
     if let Ok(ip) = clean_host.parse::<IpAddr>() {
-        if is_private_or_local_ip(ip) {
-            return Err("Disallowed private or local IP".to_string());
-        }
-        return Ok(parsed);
+        return if is_private_or_local_ip(ip) { Err("Disallowed private or local IP".into()) } else { Ok(parsed) };
     }
     let port = parsed.port_or_known_default().unwrap_or(443);
     if let Ok(addrs) = tokio::net::lookup_host((clean_host, port)).await {
-        for addr in addrs {
-            if is_private_or_local_ip(addr.ip()) {
-                return Err("Resolved host points to a private or local IP".to_string());
-            }
+        for a in addrs {
+            if is_private_or_local_ip(a.ip()) { return Err("Resolved host points to a private or local IP".into()); }
         }
     }
     Ok(parsed)
@@ -1409,1065 +713,290 @@ pub(crate) async fn validate_public_http_url_dns(raw: &str) -> Result<Url, Strin
 
 pub(crate) fn build_public_redirect_policy(max_hops: usize) -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(move |attempt| {
-        if attempt.previous().len() >= max_hops {
-            return attempt.error("Too many redirects");
-        }
+        if attempt.previous().len() >= max_hops { return attempt.error("Too many redirects"); }
         let target = attempt.url();
-        if target.scheme() != "http" && target.scheme() != "https" {
-            return attempt.error("Disallowed redirect URL scheme");
-        }
+        if target.scheme() != "http" && target.scheme() != "https" { return attempt.error("Disallowed redirect URL scheme"); }
         let host = target.host_str().unwrap_or("");
-        if host.is_empty() {
-            return attempt.error("Missing redirect host");
-        }
+        if host.is_empty() { return attempt.error("Missing redirect host"); }
         if is_private_or_local_host(host) {
-            let same_initial_host = attempt
-                .previous()
-                .first()
-                .and_then(|u| u.host_str())
-                .map(|prev| prev.eq_ignore_ascii_case(host))
-                .unwrap_or(false);
-            if !same_initial_host {
-                return attempt.error("Disallowed private or local redirect target");
-            }
+            let same = attempt.previous().first().and_then(|u| u.host_str()).map(|p| p.eq_ignore_ascii_case(host)).unwrap_or(false);
+            if !same { return attempt.error("Disallowed private or local redirect target"); }
         }
         attempt.follow()
     })
 }
 
-pub(crate) fn is_private_or_local_host(host: &str) -> bool {
-    let h = host
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_ascii_lowercase();
-    if h.is_empty()
-        || h == "localhost"
-        || h.ends_with(".localhost")
-        || h.ends_with(".local")
-        || h.ends_with(".internal")
-    {
-        return true;
-    }
-    if let Ok(ip) = h.parse::<IpAddr>() {
-        return is_private_or_local_ip(ip);
-    }
-    false
-}
-
 pub(crate) fn is_allowed_hls_host(host: &str, dynamic_hosts: &HlsHostCache) -> bool {
-    let h = host.to_lowercase();
-    if is_private_or_local_host(&h) {
-        return false;
-    }
-    if dynamic_hosts.contains(&h) {
-        return true;
-    }
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    if is_private_or_local_host(&h) { return false; }
+    if dynamic_hosts.contains(&h) { return true; }
     const ALLOWED: &[&str] = &[
-        "sndcdn.com",
-        "soundcloud.com",
-        "soundcloud.cloud",
-        "googlevideo.com",
-        "akamaized.net",
-        "cloudfront.net",
-        "fastly.net",
-        "audius.co",
-        "audius.org",
-        "saavncdn.com",
-        "bcbits.com",
-        "jamendo.com",
-        "archive.org",
+        "sndcdn.com", "soundcloud.com", "soundcloud.cloud", "googlevideo.com", "akamaized.net",
+        "cloudfront.net", "fastly.net", "audius.co", "audius.org", "saavncdn.com", "bcbits.com", "jamendo.com", "archive.org",
     ];
-    ALLOWED.iter().any(|s| {
-        h == *s
-            || (h.len() > s.len()
-                && h.ends_with(s)
-                && h.as_bytes()[h.len() - s.len() - 1] == b'.')
-    })
+    ALLOWED.iter().any(|s| h == *s || (h.len() > s.len() && h.ends_with(s) && h.as_bytes()[h.len() - s.len() - 1] == b'.'))
 }
 
 pub(crate) fn should_forward_segment_auth(spec_url: &str, seg_host: &str) -> bool {
-    let sh = seg_host.to_ascii_lowercase();
-    if sh.is_empty() {
-        return false;
-    }
-    if sh == "soundcloud.com" || sh.ends_with(".soundcloud.com") {
-        return true;
-    }
-    Url::parse(spec_url)
-        .ok()
-        .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case(&sh)))
-        .unwrap_or(false)
+    let sh = seg_host.trim_end_matches('.').to_ascii_lowercase();
+    if sh.is_empty() { return false; }
+    if sh == "soundcloud.com" || sh.ends_with(".soundcloud.com") { return true; }
+    Url::parse(spec_url).ok().and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case(&sh))).unwrap_or(false)
 }
 
-async fn serve_hls_segment(
-    State(state): State<ProxyState>,
-    method: Method,
-    Path(token): Path<String>,
-    Query(q): Query<SegmentQuery>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
+async fn serve_hls_segment(State(state): State<ProxyState>, method: Method, Path(token): Path<String>, Query(q): Query<SegmentQuery>, headers: HeaderMap) -> impl IntoResponse {
     let Some(spec) = state.registry.read().await.map.get(&token).cloned() else {
         return cors_error(&state, &headers, StatusCode::NOT_FOUND, "Unknown HLS token");
     };
-    let spec_plugin_ok = is_allowed_plugin_host(&state, &spec.url).await;
-    if !state.allow_loopback_upstream && !spec_plugin_ok && validate_public_http_url(&spec.url).is_err() {
-        return cors_error(
-            &state,
-            &headers,
-            StatusCode::FORBIDDEN,
-            "Disallowed HLS playlist host",
-        );
+    let spec_plugin = is_allowed_plugin_host(&state, &spec.url).await;
+    if !state.allow_loopback_upstream && !spec_plugin && validate_public_http_url(&spec.url).is_err() {
+        return cors_error(&state, &headers, StatusCode::FORBIDDEN, "Disallowed HLS playlist host");
     }
-    let Ok(parsed) = Url::parse(&q.u) else {
-        return cors_error(&state, &headers, StatusCode::BAD_REQUEST, "Invalid segment URL");
-    };
+    let Ok(parsed) = Url::parse(&q.u) else { return cors_error(&state, &headers, StatusCode::BAD_REQUEST, "Invalid segment URL"); };
     let host = parsed.host_str().unwrap_or("");
-    let seg_plugin_ok = is_allowed_plugin_host(&state, parsed.as_str()).await;
-    let allowed = {
-        let dyn_hosts = state.hls_hosts.read().await;
-        (parsed.scheme() == "https" || parsed.scheme() == "http")
-            && (state.allow_loopback_upstream || seg_plugin_ok || is_allowed_hls_host(host, &dyn_hosts))
-    };
-    if !allowed {
+    let seg_plugin = is_allowed_plugin_host(&state, parsed.as_str()).await;
+    let allowed = (parsed.scheme() == "https" || parsed.scheme() == "http")
+        && (state.allow_loopback_upstream || seg_plugin || is_allowed_hls_host(host, &*state.hls_hosts.read().await));
+    if !allowed || (!state.allow_loopback_upstream && !seg_plugin && validate_public_http_url_dns(parsed.as_str()).await.is_err()) {
         return cors_error(&state, &headers, StatusCode::FORBIDDEN, "Disallowed segment host");
     }
-    if !state.allow_loopback_upstream
-        && !seg_plugin_ok
-        && validate_public_http_url_dns(parsed.as_str()).await.is_err()
-    {
-        return cors_error(&state, &headers, StatusCode::FORBIDDEN, "Disallowed segment host");
-    }
-
-    let range_hdr = headers
-        .get(header::RANGE)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim);
-
-    let upstream = match send_upstream_with_retry(
-        || {
-            let mut req = if method == Method::HEAD {
-                state.client.head(parsed.as_str())
-            } else {
-                state.client.get(parsed.as_str())
-            }
+    let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok()).map(str::trim);
+    let upstream = match send_upstream_with_retry(|| {
+        let mut req = if method == Method::HEAD { state.client.head(parsed.as_str()) } else { state.client.get(parsed.as_str()) }
             .header(reqwest::header::USER_AGENT, &spec.user_agent);
-            if let Some(ref_url) = &spec.referer {
-                req = req.header(reqwest::header::REFERER, ref_url);
-            }
-            if let Some(auth) = &spec.auth_header {
-                if should_forward_segment_auth(&spec.url, host) {
-                    req = req.header(reqwest::header::AUTHORIZATION, auth);
-                }
-            }
-            if let Some(range_val) = range_hdr {
-                req = req.header(reqwest::header::RANGE, range_val);
-            }
-            req
-        },
-        Duration::from_secs(20),
-    )
-    .await
-    {
+        if let Some(r) = &spec.referer { req = req.header(reqwest::header::REFERER, r); }
+        if let Some(a) = &spec.auth_header { if should_forward_segment_auth(&spec.url, host) { req = req.header(reqwest::header::AUTHORIZATION, a); } }
+        if let Some(rv) = range_hdr { req = req.header(reqwest::header::RANGE, rv); }
+        req
+    }, Duration::from_secs(20)).await {
         Ok(r) => r,
-        Err(msg) if msg.contains("timed out") => {
-            return cors_error(
-                &state,
-                &headers,
-                StatusCode::GATEWAY_TIMEOUT,
-                "HLS segment fetch timed out",
-            )
-        }
-        Err(_) => {
-            return cors_error(
-                &state,
-                &headers,
-                StatusCode::BAD_GATEWAY,
-                "HLS segment fetch failed",
-            )
-        }
+        Err(m) if m.contains("timed out") => return cors_error(&state, &headers, StatusCode::GATEWAY_TIMEOUT, "HLS segment fetch timed out"),
+        Err(_) => return cors_error(&state, &headers, StatusCode::BAD_GATEWAY, "HLS segment fetch failed"),
     };
-    let redir_plugin_ok = is_allowed_plugin_host(&state, upstream.url().as_str()).await;
-    if !state.allow_loopback_upstream && !redir_plugin_ok {
-        let url_ok = validate_public_http_url(upstream.url().as_str()).is_ok();
-        let ip_ok = upstream
-            .remote_addr()
-            .map(|a| !is_private_or_local_ip(a.ip()))
-            .unwrap_or(true);
-        if !url_ok || !ip_ok {
-            return cors_error(
-                &state,
-                &headers,
-                StatusCode::FORBIDDEN,
-                "Disallowed segment redirect host",
-            );
-        }
+    let redir_plugin = is_allowed_plugin_host(&state, upstream.url().as_str()).await;
+    if !check_redirect_safe(&upstream, state.allow_loopback_upstream || redir_plugin) {
+        return cors_error(&state, &headers, StatusCode::FORBIDDEN, "Disallowed segment redirect host");
     }
     let raw_status = upstream.status().as_u16();
-    if !upstream.status().is_success() {
-        return cors_error(
-            &state,
-            &headers,
-            StatusCode::BAD_GATEWAY,
-            "HLS segment upstream error",
-        );
-    }
+    if !upstream.status().is_success() { return cors_error(&state, &headers, StatusCode::BAD_GATEWAY, "HLS segment upstream error"); }
     let status = StatusCode::from_u16(raw_status).unwrap_or(StatusCode::OK);
+    let ct_raw = upstream.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
 
-    let ct_raw = upstream
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    if method == Method::HEAD {
-        let mut out = cors_headers_for(&state, &headers);
-        if !ct_raw.is_empty() {
-            if let Ok(hv) = HeaderValue::from_str(&ct_raw) {
-                out.insert(header::CONTENT_TYPE, hv);
-            }
-        }
-        if let Some(cl) = upstream
-            .headers()
-            .get(reqwest::header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-        {
-            if let Ok(hv) = HeaderValue::from_str(cl) {
-                out.insert(header::CONTENT_LENGTH, hv);
-            }
-        }
-        out.insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("private, max-age=300"),
-        );
-        return (StatusCode::OK, out, Body::empty()).into_response();
-    }
-    let is_nested_manifest = ct_raw.to_ascii_lowercase().contains("mpegurl")
-        || parsed.path().to_ascii_lowercase().ends_with(".m3u8");
-    if is_nested_manifest {
+    if method != Method::HEAD && (ct_raw.to_ascii_lowercase().contains("mpegurl") || parsed.path().to_ascii_lowercase().ends_with(".m3u8")) {
         let final_url = upstream.url().clone();
-        if let Ok(manifest) = upstream.text().await {
-            let (rewritten, discovered_hosts) =
-                rewrite_hls_manifest(&manifest, &final_url, &state.base_url, &token);
-            register_discovered_hosts(&state, discovered_hosts).await;
-            let mut out = cors_headers_for(&state, &headers);
-            out.insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/vnd.apple.mpegurl"),
-            );
-            out.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            return (StatusCode::OK, out, rewritten).into_response();
-        }
-        return cors_error(
-            &state,
-            &headers,
-            StatusCode::BAD_GATEWAY,
-            "Nested HLS playlist read failed",
-        );
+        let Ok(manifest) = upstream.text().await else { return cors_error(&state, &headers, StatusCode::BAD_GATEWAY, "Nested HLS playlist read failed"); };
+        let (rewritten, hosts) = rewrite_hls_manifest(&manifest, &final_url, &state.base_url, &token);
+        register_discovered_hosts(&state, hosts).await;
+        let mut out = cors_headers_for(&state, &headers);
+        out.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/vnd.apple.mpegurl"));
+        out.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return (StatusCode::OK, out, rewritten).into_response();
     }
-
     let mut out = cors_headers_for(&state, &headers);
-    if !ct_raw.is_empty() {
-        if let Ok(hv) = HeaderValue::from_str(&ct_raw) {
-            out.insert(header::CONTENT_TYPE, hv);
-        }
+    if !ct_raw.is_empty() { copy_header_str(&mut out, header::CONTENT_TYPE, &ct_raw); }
+    for (rk, ak) in [(reqwest::header::CONTENT_LENGTH, header::CONTENT_LENGTH), (reqwest::header::CONTENT_RANGE, header::CONTENT_RANGE)] {
+        if let Some(v) = upstream.headers().get(rk).and_then(|v| v.to_str().ok()) { copy_header_str(&mut out, ak, v); }
     }
-    if let Some(cl) = upstream
-        .headers()
-        .get(reqwest::header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-    {
-        if let Ok(hv) = HeaderValue::from_str(cl) {
-            out.insert(header::CONTENT_LENGTH, hv);
-        }
-    }
-    if let Some(cr) = upstream
-        .headers()
-        .get(reqwest::header::CONTENT_RANGE)
-        .and_then(|v| v.to_str().ok())
-    {
-        if let Ok(hv) = HeaderValue::from_str(cr) {
-            out.insert(header::CONTENT_RANGE, hv);
-        }
-    }
-    out.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("private, max-age=300"),
-    );
+    out.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=300"));
+    if method == Method::HEAD { return (StatusCode::OK, out, Body::empty()).into_response(); }
     (status, out, Body::from_stream(upstream.bytes_stream())).into_response()
 }
 
-/// Loopback YouTube IFrame Player bridge page for YouTube-exclusive tracks when no direct
-/// audio provider has the song. Served over `http://127.0.0.1:{port}/{session_secret}` so YouTube
-/// receives a valid HTTP Origin & Referer (preventing Error 153 on custom `tauri://` / `https://tauri.localhost` origins).
-async fn serve_yt_embed(
-    State(state): State<ProxyState>,
-    Path(video_id): Path<String>,
-    Query(q): Query<EmbedQuery>,
-) -> impl IntoResponse {
-    if !YT_EMBED_ID_RE.is_match(&video_id) {
-        return (StatusCode::BAD_REQUEST, "Invalid video ID").into_response();
-    }
-    let host_origin = validate_embed_host_origin(q.host_origin.as_deref(), state.origin.as_ref())
-        .unwrap_or_default();
-    let host_origin_js = serde_json::to_string(&host_origin).unwrap_or_else(|_| "\"\"".into());
-    let html = format!(
-        r#"<!doctype html>
-<html>
-<head>
-<meta charset="utf-8">
-<meta name="referrer" content="strict-origin-when-cross-origin">
-<style>html,body,#p{{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#000}}</style>
-</head>
-<body>
-<div id="p"></div>
-<script>
-(function(){{
-  var VIDEO_ID = "{video_id}";
-  var HOST_ORIGIN = {host_origin_js};
-  var ALLOWED_ORIGINS = ["http://tauri.localhost","https://tauri.localhost","tauri://localhost","http://localhost:1420","http://127.0.0.1:1420"];
-  var player = null;
-  var ready = false;
-  var pending = [];
-  var tickId = 0;
-
-  function targetOrigin() {{
-    return HOST_ORIGIN || "*";
-  }}
-
-  function isAllowedOrigin(o) {{
-    if (!o) return false;
-    var norm = String(o).replace(/\/+$/, "").toLowerCase();
-    return ALLOWED_ORIGINS.indexOf(norm) !== -1;
-  }}
-
-  function emit(kind, data) {{
-    try {{
-      window.parent.postMessage(Object.assign({{ source: "cadence-yt-embed", videoId: VIDEO_ID, kind: kind }}, data || {{}}), targetOrigin());
-    }} catch (_) {{}}
-  }}
-
-  function startTick() {{
-    if (tickId) return;
-    tickId = setInterval(function() {{
-      if (!player || !ready) return;
-      try {{
-        var cur = Number(player.getCurrentTime()) || 0;
-        var dur = Number(player.getDuration()) || 0;
-        emit("time", {{ currentTime: cur, duration: dur }});
-      }} catch (_) {{}}
-    }}, 250);
-  }}
-
-  function stopTick() {{
-    if (tickId) {{ clearInterval(tickId); tickId = 0; }}
-  }}
-
-  function runCmd(cmd) {{
-    if (!player || !ready) {{ pending.push(cmd); return; }}
-    try {{
-      if (cmd.action === "play") {{ player.playVideo(); }}
-      else if (cmd.action === "pause") {{ player.pauseVideo(); }}
-      else if (cmd.action === "stop") {{ stopTick(); player.stopVideo(); }}
-      else if (cmd.action === "seek") {{ player.seekTo(Math.max(0, Number(cmd.seconds) || 0), true); }}
-      else if (cmd.action === "volume") {{ player.setVolume(Math.max(0, Math.min(100, Math.round(Number(cmd.volume) || 0)))); }}
-      else if (cmd.action === "mute") {{ if (cmd.muted) player.mute(); else player.unMute(); }}
-      else if (cmd.action === "rate") {{ player.setPlaybackRate(Number(cmd.rate) || 1); }}
-    }} catch (_) {{}}
-  }}
-
-  window.addEventListener("message", function(ev) {{
-    if (ev.source !== window.parent) return;
-    if (HOST_ORIGIN && ev.origin !== HOST_ORIGIN) return;
-    if (!HOST_ORIGIN && !isAllowedOrigin(ev.origin)) return;
-    if (!HOST_ORIGIN && ev.origin) HOST_ORIGIN = ev.origin;
-    var d = ev && ev.data;
-    if (!d || d.target !== "cadence-yt-embed") return;
-    runCmd(d);
-  }});
-
-  window.onYouTubeIframeAPIReady = function() {{
-    player = new YT.Player("p", {{
-      width: "100%",
-      height: "100%",
-      videoId: VIDEO_ID,
-      playerVars: {{
-        autoplay: 1,
-        controls: 0,
-        disablekb: 1,
-        fs: 0,
-        modestbranding: 1,
-        playsinline: 1,
-        rel: 0,
-        enablejsapi: 1,
-        origin: window.location.origin
-      }},
-      events: {{
-        onReady: function(ev) {{
-          ready = true;
-          var dur = 0;
-          try {{ dur = Number(ev.target.getDuration()) || 0; }} catch (_) {{}}
-          emit("ready", {{ duration: dur }});
-          while (pending.length) runCmd(pending.shift());
-          try {{ ev.target.playVideo(); }} catch (_) {{}}
-          startTick();
-        }},
-        onStateChange: function(ev) {{
-          var st = ev.data;
-          var cur = 0, dur = 0;
-          try {{ cur = Number(player.getCurrentTime()) || 0; dur = Number(player.getDuration()) || 0; }} catch (_) {{}}
-          if (st === 0) {{
-            stopTick();
-            emit("ended", {{ currentTime: cur, duration: dur }});
-          }} else {{
-            if (st === 1) startTick();
-            else if (st === 2) stopTick();
-            emit("state", {{ state: st, playing: st === 1, buffering: st === 3, currentTime: cur, duration: dur }});
-          }}
-        }},
-        onError: function(ev) {{
-          stopTick();
-          emit("error", {{ code: ev.data }});
-        }}
-      }}
-    }});
-  }};
-
-  var s = document.createElement("script");
-  s.src = "https://www.youtube.com/iframe_api";
-  s.onerror = function() {{ emit("error", {{ code: -1 }}); }};
-  document.head.appendChild(s);
-}})();
-</script>
-</body>
-</html>"#
-    );
-    let ancestors = frame_ancestors_directive(state.origin.as_ref());
-    let csp = format!(
-        "default-src 'none'; script-src 'unsafe-inline' https://www.youtube.com https://s.ytimg.com; style-src 'unsafe-inline'; frame-src https://www.youtube.com https://www.youtube-nocookie.com; img-src https:; connect-src https://www.youtube.com https://*.googlevideo.com; frame-ancestors {ancestors}"
-    );
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/html; charset=utf-8"),
-    );
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    if let Ok(hv) = HeaderValue::from_str(&csp) {
-        headers.insert(header::CONTENT_SECURITY_POLICY, hv);
-    }
-    headers.insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("strict-origin-when-cross-origin"),
-    );
-    (StatusCode::OK, headers, html).into_response()
+fn yt_embed_response(state: &ProxyState, html: String) -> axum::response::Response {
+    let ancestors = frame_ancestors_directive(&state.origin);
+    let csp = format!("default-src 'none'; script-src 'unsafe-inline' https://www.youtube.com https://s.ytimg.com; style-src 'unsafe-inline'; frame-src https://www.youtube.com https://www.youtube-nocookie.com; img-src https:; connect-src https://www.youtube.com https://*.googlevideo.com; frame-ancestors {ancestors}");
+    let mut h = HeaderMap::new();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    copy_header_str(&mut h, header::CONTENT_SECURITY_POLICY, &csp);
+    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("strict-origin-when-cross-origin"));
+    (StatusCode::OK, h, html).into_response()
 }
 
-/// Interactive loopback YouTube video embed for plugins (controls enabled, fullscreen allowed,
-/// valid http://127.0.0.1 origin to prevent WebView2 Error 153).
-async fn serve_yt_video(
-    State(state): State<ProxyState>,
-    Path(video_id): Path<String>,
-) -> impl IntoResponse {
-    if !YT_EMBED_ID_RE.is_match(&video_id) {
-        return (StatusCode::BAD_REQUEST, "Invalid video ID").into_response();
-    }
-    let html = format!(
-        r#"<!doctype html>
-<html>
-<head>
-<meta charset="utf-8">
-<meta name="referrer" content="strict-origin-when-cross-origin">
-<style>html,body,#p{{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#000}}</style>
-</head>
-<body>
-<div id="p"></div>
-<script>
-(function(){{
-  var VIDEO_ID = "{video_id}";
-  var player = null;
-  function emit(kind, data) {{
-    try {{
-      window.parent.postMessage(Object.assign({{ source: "cadence-yt-video", videoId: VIDEO_ID, kind: kind }}, data || {{}}), window.location.origin);
-    }} catch (_) {{}}
-  }}
-  window.onYouTubeIframeAPIReady = function() {{
-    player = new YT.Player("p", {{
-      width: "100%",
-      height: "100%",
-      videoId: VIDEO_ID,
-      playerVars: {{
-        autoplay: 1,
-        controls: 1,
-        disablekb: 0,
-        fs: 1,
-        modestbranding: 1,
-        playsinline: 1,
-        rel: 0,
-        enablejsapi: 1,
-        origin: window.location.origin
-      }},
-      events: {{
-        onReady: function() {{ emit("ready"); }},
-        onStateChange: function(ev) {{
-          if (ev.data === 1) emit("playing");
-          else if (ev.data === 2) emit("paused");
-          else if (ev.data === 0) emit("ended");
-        }},
-        onError: function(ev) {{ emit("error", {{ code: ev.data }}); }}
-      }}
-    }});
-  }};
-  var s = document.createElement("script");
-  s.src = "https://www.youtube.com/iframe_api";
-  s.onerror = function() {{ emit("error", {{ code: -1 }}); }};
-  document.head.appendChild(s);
-}})();
-</script>
-</body>
-</html>"#
-    );
-    let ancestors = frame_ancestors_directive(state.origin.as_ref());
-    let csp = format!(
-        "default-src 'none'; script-src 'unsafe-inline' https://www.youtube.com https://s.ytimg.com; style-src 'unsafe-inline'; frame-src https://www.youtube.com https://www.youtube-nocookie.com; img-src https:; connect-src https://www.youtube.com https://*.googlevideo.com; frame-ancestors {ancestors}"
-    );
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/html; charset=utf-8"),
-    );
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    if let Ok(hv) = HeaderValue::from_str(&csp) {
-        headers.insert(header::CONTENT_SECURITY_POLICY, hv);
-    }
-    headers.insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("strict-origin-when-cross-origin"),
-    );
-    (StatusCode::OK, headers, html).into_response()
+async fn serve_yt_embed(State(state): State<ProxyState>, Path(video_id): Path<String>, Query(q): Query<EmbedQuery>) -> impl IntoResponse {
+    if !YT_EMBED_ID_RE.is_match(&video_id) { return (StatusCode::BAD_REQUEST, "Invalid video ID").into_response(); }
+    let host_origin = q.host_origin.as_deref().map(|s| s.trim().trim_end_matches('/')).filter(|s| is_allowed_app_origin(s, &state.origin)).unwrap_or("");
+    let host_js = serde_json::to_string(host_origin).unwrap_or_else(|_| "\"\"".into());
+    let html = format!(r#"<!doctype html><html><head><meta charset="utf-8"><meta name="referrer" content="strict-origin-when-cross-origin"><style>html,body,#p{{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#000}}</style></head><body><div id="p"></div><script>(function(){{
+var VIDEO_ID="{video_id}",HOST_ORIGIN={host_js},ALLOWED=["http://tauri.localhost","https://tauri.localhost","tauri://localhost","http://localhost:1420","http://127.0.0.1:1420"],player=null,ready=false,pending=[],tickId=0;
+function okO(o){{return !!o&&ALLOWED.indexOf(String(o).replace(/\/+$/,"").toLowerCase())!==-1}}
+function emit(k,d){{try{{window.parent.postMessage(Object.assign({{source:"cadence-yt-embed",videoId:VIDEO_ID,kind:k}},d||{{}}),HOST_ORIGIN||"*")}}catch(_){{}}}}
+function startTick(){{if(tickId)return;tickId=setInterval(function(){{if(!player||!ready)return;try{{emit("time",{{currentTime:Number(player.getCurrentTime())||0,duration:Number(player.getDuration())||0}})}}catch(_){{}}}},250)}}
+function stopTick(){{if(tickId){{clearInterval(tickId);tickId=0}}}}
+function runCmd(c){{if(!player||!ready){{pending.push(c);return}}try{{if(c.action==="play")player.playVideo();else if(c.action==="pause")player.pauseVideo();else if(c.action==="stop"){{stopTick();player.stopVideo()}}else if(c.action==="seek")player.seekTo(Math.max(0,Number(c.seconds)||0),true);else if(c.action==="volume")player.setVolume(Math.max(0,Math.min(100,Math.round(Number(c.volume)||0))));else if(c.action==="mute"){{if(c.muted)player.mute();else player.unMute()}}else if(c.action==="rate")player.setPlaybackRate(Number(c.rate)||1)}}catch(_){{}}}}
+window.addEventListener("message",function(ev){{if(ev.source!==window.parent)return;if(HOST_ORIGIN&&ev.origin!==HOST_ORIGIN)return;if(!HOST_ORIGIN&&!okO(ev.origin))return;if(!HOST_ORIGIN&&ev.origin)HOST_ORIGIN=ev.origin;var d=ev&&ev.data;if(d&&d.target==="cadence-yt-embed")runCmd(d)}});
+window.onYouTubeIframeAPIReady=function(){{player=new YT.Player("p",{{width:"100%",height:"100%",videoId:VIDEO_ID,playerVars:{{autoplay:1,controls:0,disablekb:1,fs:0,modestbranding:1,playsinline:1,rel:0,enablejsapi:1,origin:window.location.origin}},events:{{
+onReady:function(ev){{ready=true;var dur=0;try{{dur=Number(ev.target.getDuration())||0}}catch(_){{}}emit("ready",{{duration:dur}});while(pending.length)runCmd(pending.shift());try{{ev.target.playVideo()}}catch(_){{}}startTick()}},
+onStateChange:function(ev){{var st=ev.data,cur=0,dur=0;try{{cur=Number(player.getCurrentTime())||0;dur=Number(player.getDuration())||0}}catch(_){{}}if(st===0){{stopTick();emit("ended",{{currentTime:cur,duration:dur}})}}else{{if(st===1)startTick();else if(st===2)stopTick();emit("state",{{state:st,playing:st===1,buffering:st===3,currentTime:cur,duration:dur}})}}}},
+onError:function(ev){{stopTick();emit("error",{{code:ev.data}})}}}}}})}};
+var s=document.createElement("script");s.src="https://www.youtube.com/iframe_api";s.onerror=function(){{emit("error",{{code:-1}})}};document.head.appendChild(s);
+}})();</script></body></html>"#);
+    yt_embed_response(&state, html)
 }
 
-const PLUGIN_APP_BRIDGE_JS: &str = r#"(function(){
-  "use strict";
-  var params = new URLSearchParams(window.location.search);
-  var TOKEN = String(params.get("token") || "").trim();
-  var ALLOWED_HOST_ORIGINS = [
-    "http://tauri.localhost",
-    "https://tauri.localhost",
-    "tauri://localhost",
-    "http://localhost:1420",
-    "http://127.0.0.1:1420"
-  ];
-  function isAllowedHostOrigin(origin) {
-    if (!origin) return false;
-    var norm = String(origin).replace(/\/+$/, "").toLowerCase();
-    return ALLOWED_HOST_ORIGINS.indexOf(norm) !== -1;
-  }
-  var rawHostOrigin = String(params.get("hostOrigin") || "").trim().replace(/\/+$/, "");
-  var HOST_ORIGIN = isAllowedHostOrigin(rawHostOrigin) ? rawHostOrigin : "";
+async fn serve_yt_video(State(state): State<ProxyState>, Path(video_id): Path<String>) -> impl IntoResponse {
+    if !YT_EMBED_ID_RE.is_match(&video_id) { return (StatusCode::BAD_REQUEST, "Invalid video ID").into_response(); }
+    let html = format!(r#"<!doctype html><html><head><meta charset="utf-8"><meta name="referrer" content="strict-origin-when-cross-origin"><style>html,body,#p{{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#000}}</style></head><body><div id="p"></div><script>(function(){{
+var VIDEO_ID="{video_id}";
+function emit(k,d){{try{{window.parent.postMessage(Object.assign({{source:"cadence-yt-video",videoId:VIDEO_ID,kind:k}},d||{{}}),window.location.origin)}}catch(_){{}}}}
+window.onYouTubeIframeAPIReady=function(){{new YT.Player("p",{{width:"100%",height:"100%",videoId:VIDEO_ID,playerVars:{{autoplay:1,controls: 1,disablekb:0,fs:1,modestbranding:1,playsinline:1,rel:0,enablejsapi:1,origin:window.location.origin}},events:{{
+onReady:function(){{emit("ready")}},onStateChange:function(ev){{if(ev.data===1)emit("playing");else if(ev.data===2)emit("paused");else if(ev.data===0)emit("ended")}},onError:function(ev){{emit("error",{{code:ev.data}})}}}}}})}};
+var s=document.createElement("script");s.src="https://www.youtube.com/iframe_api";s.onerror=function(){{emit("error",{{code:-1}})}};document.head.appendChild(s);
+}})();</script></body></html>"#);
+    yt_embed_response(&state, html)
+}
 
-  function deriveProxyBase() {
-    var href = String(window.location.href || "");
-    var m = href.match(/^(https?:\/\/127\.0\.0\.1:\d+\/[a-f0-9]+)\/plugin-app\//i);
-    if (m && m[1]) return m[1];
-    return String(window.location.origin || "").replace(/\/+$/, "");
-  }
-  var PROXY_BASE = deriveProxyBase();
-  var seq = 1;
-  var pending = new Map();
-  var themeListeners = new Set();
-  var energyListeners = new Set();
-  var currentTheme = {};
-  var currentAudio = { playing: false, title: "", artist: "", album: "", bass: 0, mid: 0, treble: 0, beatPulse: 0 };
-  var readyResolve = null;
-  var readyDone = false;
-  var readyPromise = new Promise(function(resolve){ readyResolve = resolve; });
+const PLUGIN_APP_BRIDGE_JS: &str = r#"(function(){"use strict";
+var params=new URLSearchParams(window.location.search),TOKEN=String(params.get("token")||"").trim();
+var ALLOWED=["http://tauri.localhost","https://tauri.localhost","tauri://localhost","http://localhost:1420","http://127.0.0.1:1420"];
+function okO(o){return !!o&&ALLOWED.indexOf(String(o).replace(/\/+$/,"").toLowerCase())!==-1}
+var rawH=String(params.get("hostOrigin")||"").trim().replace(/\/+$/,""),HOST_ORIGIN=okO(rawH)?rawH:"";
+var m=String(window.location.href||"").match(/^(https?:\/\/127\.0\.0\.1:\d+\/[a-f0-9]+)\/plugin-app\//i);
+var PROXY_BASE=(m&&m[1])||String(window.location.origin||"").replace(/\/+$/,"");
+var seq=1,pending=new Map(),themeLs=new Set(),energyLs=new Set(),curTheme={},curAudio={playing:false,title:"",artist:"",album:"",bass:0,mid:0,treble:0,beatPulse:0},readyRes=null,readyDone=false;
+var readyPromise=new Promise(function(r){readyRes=r});
+function post(p){if(!TOKEN||!window.parent||window.parent===window)return;window.parent.postMessage(p,HOST_ORIGIN||"*")}
+function applyTheme(t){if(!t||typeof t!=="object")return;curTheme=t;var r=document.documentElement.style;for(var k in t)if(Object.prototype.hasOwnProperty.call(t,k)&&k.indexOf("--")===0)r.setProperty(k,String(t[k]));themeLs.forEach(function(fn){try{fn(t)}catch(_){}})}
+function rpc(method,payload,ms){return new Promise(function(resolve,reject){if(!TOKEN){reject(new Error("Missing Cadence bridge session token"));return}var id=seq++,timer=setTimeout(function(){pending.delete(id);reject(new Error("Cadence bridge timeout: "+method))},ms||18000);pending.set(id,{resolve:resolve,reject:reject,timer:timer});post({source:"cadence-plugin-app",token:TOKEN,kind:"rpc",id:id,method:method,params:payload||{}})})}
+window.addEventListener("message",function(ev){
+  if(!TOKEN||ev.source!==window.parent)return;if(HOST_ORIGIN&&ev.origin!==HOST_ORIGIN)return;if(!HOST_ORIGIN&&!okO(ev.origin))return;
+  var msg=ev&&ev.data;if(!msg||msg.source!=="cadence-host"||msg.token!==TOKEN)return;if(!HOST_ORIGIN&&ev.origin)HOST_ORIGIN=ev.origin;
+  if(msg.kind==="rpc-reply"){var e=pending.get(msg.id);if(!e)return;pending.delete(msg.id);clearTimeout(e.timer);if(msg.error)e.reject(new Error(String(msg.error)));else e.resolve(msg.result)}
+  else if(msg.kind==="ready-ack"){if(msg.theme)applyTheme(msg.theme);if(msg.audio)curAudio=msg.audio;if(typeof msg.proxyBase==="string"){var nb=msg.proxyBase.replace(/\/+$/,""),ep=String(window.location.origin||"").replace(/\/+$/,"")+"/";if(nb.indexOf(ep)===0)PROXY_BASE=nb}if(!readyDone){readyDone=true;readyRes({theme:curTheme,audio:curAudio,proxyBase:PROXY_BASE})}}
+  else if(msg.kind==="theme")applyTheme(msg.theme);
+  else if(msg.kind==="audio-energy"){curAudio=msg.frame||curAudio;energyLs.forEach(function(fn){try{fn(curAudio)}catch(_){}})}
+});
+if(TOKEN)post({source:"cadence-plugin-app",token:TOKEN,kind:"ready"});
+setTimeout(function(){if(!readyDone){readyDone=true;readyRes({theme:curTheme,audio:curAudio,proxyBase:PROXY_BASE})}},1500);
+window.cadenceApp=Object.freeze({
+  ready:function(){return readyPromise},
+  storage:Object.freeze({get:function(){return rpc("storage.get",{})},set:function(d){return rpc("storage.set",{data:d})}}),
+  http:Object.freeze({fetch:function(r){return rpc("http.fetch",r,22000)}}),
+  audio:Object.freeze({getState:function(){return rpc("audio.getState",{})},pause:function(){return rpc("audio.pause",{})},playYouTubeTrack:function(v){return rpc("audio.playYouTubeTrack",v)},onEnergy:function(fn){energyLs.add(fn);return function(){energyLs.delete(fn)}}}),
+  theme:Object.freeze({get:function(){return curTheme},onChange:function(fn){themeLs.add(fn);return function(){themeLs.delete(fn)}}}),
+  youtube:Object.freeze({embedUrl:function(vid){return PROXY_BASE+"/yt-video/"+encodeURIComponent(String(vid||"").trim())}}),
+  toast:function(m){post({source:"cadence-plugin-app",token:TOKEN,kind:"toast",message:String(m||"")})}
+});
+})();"#;
 
-  function postToHost(payload) {
-    if (!TOKEN || !window.parent || window.parent === window) return;
-    var target = HOST_ORIGIN || "*";
-    window.parent.postMessage(payload, target);
-  }
-
-  function applyThemeVars(tokens) {
-    if (!tokens || typeof tokens !== "object") return;
-    currentTheme = tokens;
-    var root = document.documentElement.style;
-    for (var k in tokens) {
-      if (Object.prototype.hasOwnProperty.call(tokens, k) && k.indexOf("--") === 0) {
-        root.setProperty(k, String(tokens[k]));
-      }
-    }
-    themeListeners.forEach(function(fn){ try { fn(tokens); } catch (_) {} });
-  }
-
-  function rpc(method, payload, timeoutMs) {
-    return new Promise(function(resolve, reject){
-      if (!TOKEN) {
-        reject(new Error("Missing Cadence bridge session token"));
-        return;
-      }
-      var id = seq++;
-      var timer = setTimeout(function(){
-        pending.delete(id);
-        reject(new Error("Cadence bridge timeout: " + method));
-      }, timeoutMs || 18000);
-      pending.set(id, { resolve: resolve, reject: reject, timer: timer });
-      postToHost({
-        source: "cadence-plugin-app",
-        token: TOKEN,
-        kind: "rpc",
-        id: id,
-        method: method,
-        params: payload || {}
-      });
-    });
-  }
-
-  window.addEventListener("message", function(ev){
-    if (!TOKEN || ev.source !== window.parent) return;
-    if (HOST_ORIGIN && ev.origin !== HOST_ORIGIN) return;
-    if (!HOST_ORIGIN && !isAllowedHostOrigin(ev.origin)) return;
-    var msg = ev && ev.data;
-    if (!msg || msg.source !== "cadence-host" || msg.token !== TOKEN) return;
-    if (!HOST_ORIGIN && ev.origin) HOST_ORIGIN = ev.origin;
-    if (msg.kind === "rpc-reply") {
-      var entry = pending.get(msg.id);
-      if (!entry) return;
-      pending.delete(msg.id);
-      clearTimeout(entry.timer);
-      if (msg.error) entry.reject(new Error(String(msg.error)));
-      else entry.resolve(msg.result);
-    } else if (msg.kind === "ready-ack") {
-      if (msg.theme) applyThemeVars(msg.theme);
-      if (msg.audio) currentAudio = msg.audio;
-      if (typeof msg.proxyBase === "string") {
-        var nextBase = msg.proxyBase.replace(/\/+$/, "");
-        var expectedPrefix = String(window.location.origin || "").replace(/\/+$/, "") + "/";
-        if (nextBase.indexOf(expectedPrefix) === 0) {
-          PROXY_BASE = nextBase;
-        }
-      }
-      if (!readyDone) {
-        readyDone = true;
-        readyResolve({ theme: currentTheme, audio: currentAudio, proxyBase: PROXY_BASE });
-      }
-    } else if (msg.kind === "theme") {
-      applyThemeVars(msg.theme);
-    } else if (msg.kind === "audio-energy") {
-      currentAudio = msg.frame || currentAudio;
-      energyListeners.forEach(function(fn){ try { fn(currentAudio); } catch (_) {} });
-    }
-  });
-
-  if (TOKEN) {
-    postToHost({ source: "cadence-plugin-app", token: TOKEN, kind: "ready" });
-  }
-  setTimeout(function(){
-    if (!readyDone) {
-      readyDone = true;
-      readyResolve({ theme: currentTheme, audio: currentAudio, proxyBase: PROXY_BASE });
-    }
-  }, 1500);
-
-  window.cadenceApp = Object.freeze({
-    ready: function() { return readyPromise; },
-    storage: Object.freeze({
-      get: function() { return rpc("storage.get", {}); },
-      set: function(data) { return rpc("storage.set", { data: data }); }
-    }),
-    http: Object.freeze({
-      fetch: function(req) { return rpc("http.fetch", req, 22000); }
-    }),
-    audio: Object.freeze({
-      getState: function() { return rpc("audio.getState", {}); },
-      pause: function() { return rpc("audio.pause", {}); },
-      playYouTubeTrack: function(video) { return rpc("audio.playYouTubeTrack", video); },
-      onEnergy: function(fn) {
-        energyListeners.add(fn);
-        return function() { energyListeners.delete(fn); };
-      }
-    }),
-    theme: Object.freeze({
-      get: function() { return currentTheme; },
-      onChange: function(fn) {
-        themeListeners.add(fn);
-        return function() { themeListeners.delete(fn); };
-      }
-    }),
-    youtube: Object.freeze({
-      embedUrl: function(videoId) {
-        return PROXY_BASE + "/yt-video/" + encodeURIComponent(String(videoId || "").trim());
-      }
-    }),
-    toast: function(message) {
-      postToHost({
-        source: "cadence-plugin-app",
-        token: TOKEN,
-        kind: "toast",
-        message: String(message || "")
-      });
-    }
-  });
-})();
-"#;
-
-async fn serve_plugin_bridge_js(
-    State(state): State<ProxyState>,
-    req_headers: HeaderMap,
-) -> impl IntoResponse {
-    let mut headers = cors_headers_for(&state, &req_headers);
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/javascript; charset=utf-8"),
-    );
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    (StatusCode::OK, headers, PLUGIN_APP_BRIDGE_JS).into_response()
+async fn serve_plugin_bridge_js(State(state): State<ProxyState>, req_headers: HeaderMap) -> impl IntoResponse {
+    let mut h = cors_headers_for(&state, &req_headers);
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/javascript; charset=utf-8"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    (StatusCode::OK, h, PLUGIN_APP_BRIDGE_JS).into_response()
 }
 
 fn plugin_asset_mime(path: &std::path::Path) -> &'static str {
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "html" | "htm" => "text/html; charset=utf-8",
-        "js" | "mjs" => "application/javascript; charset=utf-8",
-        "css" => "text/css; charset=utf-8",
-        "svg" => "image/svg+xml",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "webp" => "image/webp",
-        "json" => "application/json; charset=utf-8",
-        "woff2" => "font/woff2",
-        _ => "application/octet-stream",
+    match path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
+        "html" | "htm" => "text/html; charset=utf-8", "js" | "mjs" => "application/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8", "svg" => "image/svg+xml", "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg", "webp" => "image/webp", "json" => "application/json; charset=utf-8",
+        "woff2" => "font/woff2", _ => "application/octet-stream",
     }
 }
 
-async fn serve_plugin_app_file(
-    State(state): State<ProxyState>,
-    Path((plugin_id, file_path)): Path<(String, String)>,
-    req_headers: HeaderMap,
-) -> impl IntoResponse {
-    let plugins_opt = state.plugins.read().await.clone();
-    let Some(plugins) = plugins_opt else {
-        return cors_error(
-            &state,
-            &req_headers,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Plugin host unavailable",
-        );
+async fn serve_plugin_app_file(State(state): State<ProxyState>, Path((plugin_id, file_path)): Path<(String, String)>, req_headers: HeaderMap) -> impl IntoResponse {
+    let Some(plugins) = state.plugins.read().await.clone() else {
+        return cors_error(&state, &req_headers, StatusCode::SERVICE_UNAVAILABLE, "Plugin host unavailable");
     };
-    let resolved = tokio::task::spawn_blocking(move || {
-        plugins.resolve_plugin_app_file(&plugin_id, &file_path)
-    })
-    .await;
-    let (canon_path, allow_embed_video) = match resolved {
+    let (canon_path, allow_embed) = match tokio::task::spawn_blocking(move || plugins.resolve_plugin_app_file(&plugin_id, &file_path)).await {
         Ok(Ok(pair)) => pair,
-        Ok(Err(_)) => {
-            return cors_error(
-                &state,
-                &req_headers,
-                StatusCode::NOT_FOUND,
-                "Plugin asset not found",
-            )
-        }
-        Err(_) => {
-            return cors_error(
-                &state,
-                &req_headers,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Plugin asset error",
-            )
-        }
+        Ok(Err(_)) => return cors_error(&state, &req_headers, StatusCode::NOT_FOUND, "Plugin asset not found"),
+        Err(_) => return cors_error(&state, &req_headers, StatusCode::INTERNAL_SERVER_ERROR, "Plugin asset error"),
     };
-    let mime = plugin_asset_mime(&canon_path);
-    let bytes = match tokio::fs::read(&canon_path).await {
-        Ok(b) => b,
-        Err(_) => {
-            return cors_error(
-                &state,
-                &req_headers,
-                StatusCode::NOT_FOUND,
-                "Plugin asset unreadable",
-            )
-        }
+    let Ok(bytes) = tokio::fs::read(&canon_path).await else {
+        return cors_error(&state, &req_headers, StatusCode::NOT_FOUND, "Plugin asset unreadable");
     };
-    let origin = state.origin.as_ref();
-    let ancestors = frame_ancestors_directive(origin);
-    let csp = if allow_embed_video {
-        format!(
-            "default-src {origin} 'unsafe-inline' data: blob:; img-src {origin} data: blob: https://i.ytimg.com https://yt3.ggpht.com; frame-src {origin} https://www.youtube.com https://www.youtube-nocookie.com; connect-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors {ancestors}"
-        )
+    let (origin, ancestors) = (state.origin.as_ref(), frame_ancestors_directive(&state.origin));
+    let csp = if allow_embed {
+        format!("default-src {origin} 'unsafe-inline' data: blob:; img-src {origin} data: blob: https://i.ytimg.com https://yt3.ggpht.com; frame-src {origin} https://www.youtube.com https://www.youtube-nocookie.com; connect-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors {ancestors}")
     } else {
-        format!(
-            "default-src {origin} 'unsafe-inline' data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors {ancestors}"
-        )
+        format!("default-src {origin} 'unsafe-inline' data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors {ancestors}")
     };
-    let mut headers = cors_headers_for(&state, &req_headers);
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    if let Ok(hv) = HeaderValue::from_str(&csp) {
-        headers.insert(header::CONTENT_SECURITY_POLICY, hv);
-    }
-    headers.insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("strict-origin-when-cross-origin"),
-    );
-    (StatusCode::OK, headers, bytes).into_response()
+    let mut h = cors_headers_for(&state, &req_headers);
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(plugin_asset_mime(&canon_path)));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    copy_header_str(&mut h, header::CONTENT_SECURITY_POLICY, &csp);
+    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("strict-origin-when-cross-origin"));
+    (StatusCode::OK, h, bytes).into_response()
 }
 
-fn is_allowed_artwork_host(host: &str) -> bool {
-    !host.is_empty() && !is_private_or_local_host(host)
+fn is_allowed_raster_image_mime(ct: &str) -> bool {
+    matches!(ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase().as_str(),
+        "image/jpeg" | "image/jpg" | "image/png" | "image/webp" | "image/gif" | "image/avif" | "image/bmp" | "image/x-icon" | "image/vnd.microsoft.icon")
 }
 
-fn is_allowed_raster_image_mime(content_type: &str) -> bool {
-    let base = content_type
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    matches!(
-        base.as_str(),
-        "image/jpeg"
-            | "image/jpg"
-            | "image/png"
-            | "image/webp"
-            | "image/gif"
-            | "image/avif"
-            | "image/bmp"
-            | "image/x-icon"
-            | "image/vnd.microsoft.icon"
-    )
-}
-
-async fn serve_artwork(
-    State(state): State<ProxyState>,
-    method: Method,
-    Query(q): Query<ArtworkQuery>,
-    req_headers: HeaderMap,
-) -> impl IntoResponse {
-    let Ok(parsed) = Url::parse(&q.url) else {
-        return cors_error(&state, &req_headers, StatusCode::BAD_REQUEST, "Invalid URL");
-    };
+async fn serve_artwork(State(state): State<ProxyState>, method: Method, Query(q): Query<ArtworkQuery>, req_headers: HeaderMap) -> impl IntoResponse {
+    let Ok(parsed) = Url::parse(&q.url) else { return cors_error(&state, &req_headers, StatusCode::BAD_REQUEST, "Invalid URL"); };
     let host = parsed.host_str().unwrap_or("");
-    if (parsed.scheme() != "https" && parsed.scheme() != "http") || !is_allowed_artwork_host(host) {
-        return cors_error(
-            &state,
-            &req_headers,
-            StatusCode::FORBIDDEN,
-            "Disallowed artwork host",
-        );
+    if (parsed.scheme() != "https" && parsed.scheme() != "http") || (!state.allow_loopback_upstream && (host.is_empty() || is_private_or_local_host(host))) {
+        return cors_error(&state, &req_headers, StatusCode::FORBIDDEN, "Disallowed artwork host");
     }
     if !state.allow_loopback_upstream && validate_public_http_url_dns(parsed.as_str()).await.is_err() {
-        return cors_error(
-            &state,
-            &req_headers,
-            StatusCode::FORBIDDEN,
-            "Disallowed artwork host",
-        );
+        return cors_error(&state, &req_headers, StatusCode::FORBIDDEN, "Disallowed artwork host");
     }
-
+    let art_headers = |ct: &str, len: Option<usize>| {
+        let mut o = cors_headers_for(&state, &req_headers);
+        copy_header_str(&mut o, header::CONTENT_TYPE, ct);
+        if let Some(n) = len { copy_header_str(&mut o, header::CONTENT_LENGTH, &n.to_string()); }
+        o.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'; sandbox"));
+        o.insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=86400"));
+        o
+    };
     let cache_key = parsed.as_str().to_string();
     if let Some((ct, bytes)) = state.artwork_cache.write().await.get(&cache_key) {
-        let mut out = cors_headers_for(&state, &req_headers);
-        if let Ok(hv) = HeaderValue::from_str(&ct) {
-            out.insert(header::CONTENT_TYPE, hv);
-        }
-        if let Ok(hv) = HeaderValue::from_str(&bytes.len().to_string()) {
-            out.insert(header::CONTENT_LENGTH, hv);
-        }
-        out.insert(
-            header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static("default-src 'none'; sandbox"),
-        );
-        out.insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("public, max-age=86400"),
-        );
-        let body = if method == Method::HEAD {
-            Body::empty()
-        } else {
-            Body::from(bytes)
-        };
-        return (StatusCode::OK, out, body).into_response();
+        let out = art_headers(&ct, Some(bytes.len()));
+        return (StatusCode::OK, out, if method == Method::HEAD { Body::empty() } else { Body::from(bytes) }).into_response();
     }
-
-    let req = if method == Method::HEAD {
-        state.client.head(parsed.as_str())
-    } else {
-        state.client.get(parsed.as_str())
+    let req = if method == Method::HEAD { state.client.head(parsed.as_str()) } else { state.client.get(parsed.as_str()) };
+    let Ok(mut upstream) = req.timeout(Duration::from_secs(14)).header(reqwest::header::USER_AGENT, "Cadence/1.0").send().await else {
+        return cors_error(&state, &req_headers, StatusCode::BAD_GATEWAY, "Artwork fetch failed");
     };
-    let Ok(mut upstream) = req
-        .timeout(std::time::Duration::from_secs(14))
-        .header(reqwest::header::USER_AGENT, "Cadence/1.0")
-        .send()
-        .await
-    else {
-        return cors_error(
-            &state,
-            &req_headers,
-            StatusCode::BAD_GATEWAY,
-            "Artwork fetch failed",
-        );
-    };
-    if !state.allow_loopback_upstream {
-        let url_ok = validate_public_http_url(upstream.url().as_str()).is_ok();
-        let ip_ok = upstream
-            .remote_addr()
-            .map(|a| !is_private_or_local_ip(a.ip()))
-            .unwrap_or(true);
-        if !url_ok || !ip_ok {
-            return cors_error(
-                &state,
-                &req_headers,
-                StatusCode::FORBIDDEN,
-                "Disallowed artwork redirect host",
-            );
-        }
+    if !check_redirect_safe(&upstream, state.allow_loopback_upstream) {
+        return cors_error(&state, &req_headers, StatusCode::FORBIDDEN, "Disallowed artwork redirect host");
     }
-
-    if !upstream.status().is_success() {
-        return cors_error(
-            &state,
-            &req_headers,
-            StatusCode::BAD_GATEWAY,
-            "Artwork upstream error",
-        );
-    }
-
-    let ct = upstream
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("image/jpeg")
-        .to_string();
-    if !is_allowed_raster_image_mime(&ct) {
-        return cors_error(
-            &state,
-            &req_headers,
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "Unsupported artwork media type",
-        );
-    }
-    let cl_num = upstream
-        .headers()
-        .get(reqwest::header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<usize>().ok());
+    if !upstream.status().is_success() { return cors_error(&state, &req_headers, StatusCode::BAD_GATEWAY, "Artwork upstream error"); }
+    let ct = upstream.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("image/jpeg").to_string();
+    if !is_allowed_raster_image_mime(&ct) { return cors_error(&state, &req_headers, StatusCode::UNSUPPORTED_MEDIA_TYPE, "Unsupported artwork media type"); }
+    let cl_num = upstream.headers().get(reqwest::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<usize>().ok());
     if cl_num.map(|n| n > MAX_ARTWORK_STREAM_BYTES).unwrap_or(false) {
-        return cors_error(
-            &state,
-            &req_headers,
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "Artwork exceeds size limit",
-        );
+        return cors_error(&state, &req_headers, StatusCode::PAYLOAD_TOO_LARGE, "Artwork exceeds size limit");
     }
-
-    let mut out = cors_headers_for(&state, &req_headers);
-    if let Ok(hv) = HeaderValue::from_str(&ct) {
-        out.insert(header::CONTENT_TYPE, hv);
-    }
-    out.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static("default-src 'none'; sandbox"),
-    );
-    out.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=86400"),
-    );
-
-    if method == Method::HEAD {
-        if let Some(len) = cl_num {
-            if let Ok(hv) = HeaderValue::from_str(&len.to_string()) {
-                out.insert(header::CONTENT_LENGTH, hv);
-            }
-        }
-        return (StatusCode::OK, out, Body::empty()).into_response();
-    }
-
+    if method == Method::HEAD { return (StatusCode::OK, art_headers(&ct, cl_num), Body::empty()).into_response(); }
     if cl_num.map(|n| n <= MAX_ARTWORK_ENTRY_BYTES).unwrap_or(true) {
         let mut vec = Vec::with_capacity(cl_num.unwrap_or(16 * 1024).min(MAX_ARTWORK_STREAM_BYTES));
         loop {
             match upstream.chunk().await {
                 Ok(Some(chunk)) => {
                     if vec.len() + chunk.len() > MAX_ARTWORK_STREAM_BYTES {
-                        return cors_error(
-                            &state,
-                            &req_headers,
-                            StatusCode::PAYLOAD_TOO_LARGE,
-                            "Artwork exceeds size limit",
-                        );
+                        return cors_error(&state, &req_headers, StatusCode::PAYLOAD_TOO_LARGE, "Artwork exceeds size limit");
                     }
                     vec.extend_from_slice(&chunk);
                 }
                 Ok(None) => break,
-                Err(_) => {
-                    return cors_error(
-                        &state,
-                        &req_headers,
-                        StatusCode::BAD_GATEWAY,
-                        "Artwork read failed",
-                    )
-                }
+                Err(_) => return cors_error(&state, &req_headers, StatusCode::BAD_GATEWAY, "Artwork read failed"),
             }
         }
-        if let Ok(hv) = HeaderValue::from_str(&vec.len().to_string()) {
-            out.insert(header::CONTENT_LENGTH, hv);
+        let bytes = Bytes::from(vec);
+        let out = art_headers(&ct, Some(bytes.len()));
+        if bytes.len() <= MAX_ARTWORK_ENTRY_BYTES {
+            state.artwork_cache.write().await.insert(cache_key, ct, bytes.clone());
         }
-        if vec.len() <= MAX_ARTWORK_ENTRY_BYTES {
-            state
-                .artwork_cache
-                .write()
-                .await
-                .insert(cache_key, ct, vec.clone());
-        }
-        return (StatusCode::OK, out, Body::from(vec)).into_response();
+        return (StatusCode::OK, out, Body::from(bytes)).into_response();
     }
-
-    if let Some(len) = cl_num {
-        if let Ok(hv) = HeaderValue::from_str(&len.to_string()) {
-            out.insert(header::CONTENT_LENGTH, hv);
-        }
-    }
-    (StatusCode::OK, out, Body::from_stream(upstream.bytes_stream())).into_response()
+    (StatusCode::OK, art_headers(&ct, cl_num), Body::from_stream(upstream.bytes_stream())).into_response()
 }
 
 #[cfg(test)]
 pub(crate) fn test_artwork_lru_helper() -> (usize, bool) {
     let mut cache = ArtworkCache::new();
     for i in 0..MAX_ARTWORK_CACHE_ENTRIES {
-        cache.insert(
-            format!("https://img.example/{i}.jpg"),
-            "image/jpeg".into(),
-            vec![1u8; 1024],
-        );
+        cache.insert(format!("https://img.example/{i}.jpg"), "image/jpeg".into(), Bytes::from(vec![1u8; 1024]));
     }
     let _ = cache.get("https://img.example/0.jpg");
-    cache.insert(
-        "https://img.example/new.jpg".into(),
-        "image/jpeg".into(),
-        vec![1u8; 1024],
-    );
-    let lru_preserved = cache.get("https://img.example/0.jpg").is_some()
-        && cache.get("https://img.example/1.jpg").is_none();
-    cache.insert(
-        "https://img.example/huge.jpg".into(),
-        "image/jpeg".into(),
-        vec![2u8; MAX_ARTWORK_ENTRY_BYTES + 1],
-    );
-    (
-        cache.map.len(),
-        lru_preserved && cache.get("https://img.example/huge.jpg").is_none(),
-    )
+    cache.insert("https://img.example/new.jpg".into(), "image/jpeg".into(), Bytes::from(vec![1u8; 1024]));
+    let lru_ok = cache.get("https://img.example/0.jpg").is_some() && cache.get("https://img.example/1.jpg").is_none();
+    cache.insert("https://img.example/huge.jpg".into(), "image/jpeg".into(), Bytes::from(vec![2u8; MAX_ARTWORK_ENTRY_BYTES + 1]));
+    (cache.len(), lru_ok && cache.get("https://img.example/huge.jpg").is_none())
 }

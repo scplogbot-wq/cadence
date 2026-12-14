@@ -1,10 +1,10 @@
-# Cadence 1.3.3 Website
+# Cadence 1.3.4 Website
 
 Standalone landing, download page, built-in zero-knowledge `/api/sync` Edge relay, and Upstash-backed `/api/marketplace` Official Plugin Marketplace for Cadence (`player/website/`).
 
 ## Included
 
-- Direct Windows installer download: `downloads/Cadence-1.3.3-Setup.exe` (`4,682,926` bytes / `4.47 MiB`, version `1.3.3`, SHA-256 `EB5F0FADE70F82D433E9C66B1A40A8345EA8CC52331DE6A598D68F6E764D14DD`).
+- Direct Windows installer download: `downloads/Cadence-1.3.4-Setup.exe` (`4,679,421` bytes / `4.46 MiB`, version `1.3.4`, SHA-256 `E30DA4469E31CDE982657EE588F1E8D8D26BADB4768659AC4D6046DD5B2BD8B2`).
 - Hardened static headers (`vercel.json` CSP, HSTS, `X-Frame-Options`, `X-Content-Type-Options`, `Permissions-Policy`) and exposed-file blocking (`.vercelignore`).
 - Interactive Cadence app preview (track switching, pointer-captured 10-band equalizer sliders, studio presets, and world swatch preview).
 - Multi-source audio routing diagram with local full-colour SVG marks (`assets/icons/`).

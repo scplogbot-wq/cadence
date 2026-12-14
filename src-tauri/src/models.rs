@@ -4,19 +4,8 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProviderKind {
-    Youtube,
-    Soundcloud,
-    Audius,
-    Jiosaavn,
-    Deezer,
-    Radio,
-    Jamendo,
-    Archive,
-    Spotify,
-    StatsFm,
-    ListenBrainz,
-    Local,
-    Plugin,
+    Youtube, Soundcloud, Audius, Jiosaavn, Deezer, Radio, Jamendo,
+    Archive, Spotify, StatsFm, ListenBrainz, Local, Plugin,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,9 +126,7 @@ pub struct ChordBarre {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChordVoicing {
-    /// 6-string guitar frets in standard low-E to high-e order (-1 = muted, 0 = open, >0 = absolute fret).
     pub frets: Vec<i8>,
-    /// Matching left-hand finger indices in low-E to high-e order (0 = open/muted, 1..4 = index..pinky).
     pub fingers: Vec<u8>,
     pub base_fret: u8,
     pub barres: Vec<ChordBarre>,
@@ -169,10 +156,8 @@ pub struct ChordChartData {
     pub tuning: Option<String>,
     pub rating: f64,
     pub votes: u64,
-    /// "exact" | "cover" | "manual"
     pub match_confidence: String,
     pub content: String,
-    /// "ug" | "chordpro" | "plain"
     pub content_format: String,
     pub voicings: HashMap<String, Vec<ChordVoicing>>,
     pub versions: Vec<ChordChartVersion>,
@@ -342,24 +327,13 @@ pub struct LinkedAccounts {
 impl Default for LinkedAccounts {
     fn default() -> Self {
         Self {
-            soundcloud_handle: String::new(),
-            soundcloud_token: String::new(),
-            soundcloud_client_id: String::new(),
-            spotify_token: String::new(),
-            youtube_cookie: String::new(),
-            youtube_po_token: String::new(),
-            invidious_instance: String::new(),
-            audius_handle: String::new(),
-            jamendo_client_id: String::new(),
-            listenbrainz_user: String::new(),
-            provider_order: vec![
-                "youtube".into(),
-                "soundcloud".into(),
-                "jiosaavn".into(),
-                "audius".into(),
-                "jamendo".into(),
-                "archive".into(),
-            ],
+            soundcloud_handle: String::new(), soundcloud_token: String::new(),
+            soundcloud_client_id: String::new(), spotify_token: String::new(),
+            youtube_cookie: String::new(), youtube_po_token: String::new(),
+            invidious_instance: String::new(), audius_handle: String::new(),
+            jamendo_client_id: String::new(), listenbrainz_user: String::new(),
+            provider_order: ["youtube", "soundcloud", "jiosaavn", "audius", "jamendo", "archive"]
+                .into_iter().map(str::to_string).collect(),
             disabled_providers: Vec::new(),
             auto_radio: true,
         }
@@ -379,14 +353,7 @@ pub struct ShaderConfig {
 
 impl Default for ShaderConfig {
     fn default() -> Self {
-        Self {
-            id: "liquid-glass".into(),
-            reactivity: 0.85,
-            speed: 1.0,
-            frost: 18,
-            calm: 0.42,
-            paused: false,
-        }
+        Self { id: "liquid-glass".into(), reactivity: 0.85, speed: 1.0, frost: 18, calm: 0.42, paused: false }
     }
 }
 
@@ -408,16 +375,9 @@ pub struct EqConfig {
 impl Default for EqConfig {
     fn default() -> Self {
         Self {
-            preset: "Flat".into(),
-            bands: vec![0.0; 10],
-            enabled: true,
-            limiter: !cfg!(target_os = "android"),
-            spatial_width: 0.0,
-            playback_rate: 1.0,
-            preserves_pitch: true,
-            crossfade_sec: 0,
-            preamp_db: 0.0,
-            auto_headroom: true,
+            preset: "Flat".into(), bands: vec![0.0; 10], enabled: true,
+            limiter: !cfg!(target_os = "android"), spatial_width: 0.0, playback_rate: 1.0,
+            preserves_pitch: true, crossfade_sec: 0, preamp_db: 0.0, auto_headroom: true,
         }
     }
 }
@@ -437,12 +397,8 @@ pub struct CustomThemePreset {
 impl Default for CustomThemePreset {
     fn default() -> Self {
         Self {
-            id: String::new(),
-            name: "Custom Theme".into(),
-            polarity: "dark".into(),
-            accent: "#e87a3e".into(),
-            base: "#0c0b0a".into(),
-            secondary: "#f3b075".into(),
+            id: String::new(), name: "Custom Theme".into(), polarity: "dark".into(),
+            accent: "#e87a3e".into(), base: "#0c0b0a".into(), secondary: "#f3b075".into(),
             default_shader: "liquid-glass".into(),
         }
     }
@@ -465,15 +421,10 @@ pub struct AppearanceConfig {
 impl Default for AppearanceConfig {
     fn default() -> Self {
         Self {
-            material: "liquid-glass".into(),
-            glass_clarity: 0.54,
-            specular_sheen: 0.90,
-            corner_scale: "apple".into(),
-            density: "comfortable".into(),
-            performance_mode: "balanced".into(),
-            beat_motion: "pulse".into(),
-            custom_accent: String::new(),
-            custom_themes: Vec::new(),
+            material: "liquid-glass".into(), glass_clarity: 0.54, specular_sheen: 0.90,
+            corner_scale: "apple".into(), density: "comfortable".into(),
+            performance_mode: "balanced".into(), beat_motion: "pulse".into(),
+            custom_accent: String::new(), custom_themes: Vec::new(),
         }
     }
 }
@@ -511,22 +462,14 @@ pub struct PersistedState {
 impl Default for PersistedState {
     fn default() -> Self {
         Self {
-            theme_id: "obsidian-ember".into(),
-            shader: ShaderConfig::default(),
-            appearance: AppearanceConfig::default(),
-            eq: EqConfig::default(),
+            theme_id: "obsidian-ember".into(), shader: ShaderConfig::default(),
+            appearance: AppearanceConfig::default(), eq: EqConfig::default(),
             lyrics_chords: LyricsChordConfig::default(),
             volume: if cfg!(target_os = "android") { 1.0 } else { 0.85 },
-            muted: false,
-            shuffle: false,
-            repeat: "off".into(),
-            statsfm_handle: String::new(),
-            statsfm_token: String::new(),
-            accounts: LinkedAccounts::default(),
-            favorites: Vec::new(),
-            playlists: Vec::new(),
-            recent_searches: Vec::new(),
-            plugins: Vec::new(),
+            muted: false, shuffle: false, repeat: "off".into(),
+            statsfm_handle: String::new(), statsfm_token: String::new(),
+            accounts: LinkedAccounts::default(), favorites: Vec::new(),
+            playlists: Vec::new(), recent_searches: Vec::new(), plugins: Vec::new(),
         }
     }
 }
@@ -534,18 +477,13 @@ impl Default for PersistedState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountStatus {
-    /// "guest" | "account"
     pub mode: String,
     pub signed_in: bool,
     pub username: Option<String>,
     pub sync_server_url: String,
-    /// "cloud" | "custom" | "local"
     pub sync_mode: String,
-    /// Non-empty only when `sync_mode == "custom"`
     pub custom_sync_server_url: String,
-    /// True when signed into a legacy/offline local vault with no cloud session while sync_mode != "local"
     pub needs_cloud_link: bool,
-    /// "guest" | "synced" | "pending" | "offline" | "local_only"
     pub sync_state: String,
     pub revision: u64,
     pub last_synced_at: Option<String>,
