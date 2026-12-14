@@ -781,6 +781,26 @@ fn list_installed_plugins(runtime: State<'_, Arc<AppRuntime>>) -> Vec<InstalledP
     runtime.plugins.list_installed()
 }
 #[tauri::command]
+fn get_plugin_catalog_fast(runtime: State<'_, Arc<AppRuntime>>) -> OfficialCatalogResponse {
+    if !plugins::PLUGINS_ENABLED {
+        return OfficialCatalogResponse {
+            entries: Vec::new(), source: "disabled".into(),
+            catalog_url: String::new(), error: Some(PLUGINS_DISABLED_MSG.into()),
+        };
+    }
+    runtime.plugins.get_cached_or_bundled_catalog()
+}
+#[tauri::command]
+async fn sync_official_plugin_catalog(runtime: State<'_, Arc<AppRuntime>>, force: Option<bool>) -> Result<OfficialCatalogResponse, String> {
+    if !plugins::PLUGINS_ENABLED {
+        return Ok(OfficialCatalogResponse {
+            entries: Vec::new(), source: "disabled".into(),
+            catalog_url: String::new(), error: Some(PLUGINS_DISABLED_MSG.into()),
+        });
+    }
+    Ok(runtime.plugins.sync_official_catalog(&runtime.client, force.unwrap_or(false)).await)
+}
+#[tauri::command]
 async fn get_official_plugin_catalog(runtime: State<'_, Arc<AppRuntime>>) -> Result<OfficialCatalogResponse, String> {
     if !plugins::PLUGINS_ENABLED {
         return Ok(OfficialCatalogResponse {
@@ -789,6 +809,66 @@ async fn get_official_plugin_catalog(runtime: State<'_, Arc<AppRuntime>>) -> Res
         });
     }
     Ok(runtime.plugins.get_official_catalog(&runtime.client).await)
+}
+#[tauri::command]
+async fn update_plugin_permissions(runtime: State<'_, Arc<AppRuntime>>, plugin_id: String, approved_permissions: Vec<String>) -> Result<Vec<String>, String> {
+    if !plugins::PLUGINS_ENABLED { return Err(PLUGINS_DISABLED_MSG.into()); }
+    let res = runtime.plugins.update_approved_permissions(&plugin_id, approved_permissions)?;
+    runtime.sync_proxy_plugin_hosts().await;
+    Ok(res)
+}
+#[tauri::command]
+fn read_plugin_skin_css(runtime: State<'_, Arc<AppRuntime>>, plugin_id: String, css_rel_path: String) -> Result<String, String> {
+    if !plugins::PLUGINS_ENABLED { return Err(PLUGINS_DISABLED_MSG.into()); }
+    runtime.plugins.read_plugin_skin_css(&plugin_id, &css_rel_path)
+}
+#[tauri::command]
+async fn pick_local_folder(title: Option<String>) -> Result<Option<String>, String> {
+    let dialog_title = title.as_deref().map(|s| sanitize_short_text(s, 80)).filter(|s| !s.is_empty()).unwrap_or_else(|| "Select Folder".to_string());
+    let picked = rfd::AsyncFileDialog::new().set_title(&dialog_title).pick_folder().await;
+    Ok(picked.map(|h| h.path().to_string_lossy().into_owned()))
+}
+#[tauri::command]
+async fn export_plugin_skin_package(
+    runtime: State<'_, Arc<AppRuntime>>,
+    manifest_json: String,
+    css_text: String,
+    suggested_name: Option<String>,
+) -> Result<Option<String>, String> {
+    if !plugins::PLUGINS_ENABLED { return Err(PLUGINS_DISABLED_MSG.into()); }
+    let manifest: PluginManifest = serde_json::from_str(&manifest_json).map_err(|e| format!("Invalid skin manifest JSON: {e}"))?;
+    plugins::validate_manifest(&manifest)?;
+    let _ = &runtime;
+    let pretty_manifest = serde_json::to_vec_pretty(&manifest).map_err(|e| format!("Failed formatting manifest: {e}"))?;
+    let mut entries: Vec<(&str, &[u8])> = vec![("cadence-plugin.json", &pretty_manifest)];
+    let css_bytes = css_text.as_bytes();
+    if !css_text.trim().is_empty() {
+        entries.push(("skin.css", css_bytes));
+    }
+    let zip_bytes = plugins::build_zip_package(&entries)?;
+    let safe_file: String = suggested_name
+        .as_deref()
+        .unwrap_or(&manifest.id)
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .take(64)
+        .collect();
+    let fname = if safe_file.is_empty() { "cadence-skin.cadence-plugin".to_string() }
+        else if safe_file.ends_with(".cadence-plugin") { safe_file }
+        else { format!("{safe_file}.cadence-plugin") };
+    let handle = rfd::AsyncFileDialog::new()
+        .set_title("Export Cadence UI Skin Package")
+        .add_filter("Cadence Plugin", &["cadence-plugin"])
+        .set_file_name(&fname)
+        .save_file()
+        .await;
+    let Some(target) = handle else { return Ok(None); };
+    let path = target.path().to_path_buf();
+    let path_str = path.to_string_lossy().into_owned();
+    tokio::task::spawn_blocking(move || std::fs::write(&path, &zip_bytes).map_err(|e| format!("Failed saving plugin package: {e}")))
+        .await
+        .map_err(|e| format!("Export task failed: {e}"))??;
+    Ok(Some(path_str))
 }
 #[tauri::command]
 fn get_plugin_catalog_url(runtime: State<'_, Arc<AppRuntime>>) -> String {
@@ -1055,9 +1135,13 @@ pub fn run() {
     tauri::async_runtime::set(rt.handle().clone());
 
     let runtime = Arc::new(AppRuntime::new());
-    let (event_rt, warm_rt) = (Arc::clone(&runtime), Arc::clone(&runtime));
+    let (event_rt, warm_rt, setup_rt) = (Arc::clone(&runtime), Arc::clone(&runtime), Arc::clone(&runtime));
 
     tauri::async_runtime::spawn(async move {
+        // Pre-warm local loopback proxy immediately so plugin previews & stages load with zero cold-start delay.
+        if plugins::PLUGINS_ENABLED {
+            let _ = warm_rt.get_proxy().await;
+        }
         tokio::time::sleep(Duration::from_millis(600)).await;
         let (accounts, c) = (warm_rt.store.get_accounts(), &warm_rt.client);
         let _ = tokio::join!(
@@ -1074,6 +1158,33 @@ pub fn run() {
     tauri::Builder::default()
         .manage(runtime)
         .setup(move |app| {
+            // Wire bundled official plugin packages (release resource dir, portable exe sibling, or dev manifest fallback).
+            let mut bundled_found = false;
+            if let Ok(res_dir) = app.path().resource_dir() {
+                let candidate = res_dir.join("bundled-plugins");
+                if candidate.join("catalog.json").is_file() {
+                    setup_rt.plugins.set_bundled_dir(candidate);
+                    bundled_found = true;
+                }
+            }
+            if !bundled_found {
+                if let Ok(exe_path) = std::env::current_exe() {
+                    if let Some(exe_dir) = exe_path.parent() {
+                        let candidate = exe_dir.join("bundled-plugins");
+                        if candidate.join("catalog.json").is_file() {
+                            setup_rt.plugins.set_bundled_dir(candidate);
+                            bundled_found = true;
+                        }
+                    }
+                }
+            }
+            #[cfg(debug_assertions)]
+            if !bundled_found {
+                let dev_candidate = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("bundled-plugins");
+                if dev_candidate.join("catalog.json").is_file() {
+                    setup_rt.plugins.set_bundled_dir(dev_candidate);
+                }
+            }
             let builder = tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("index.html".into()))
                 .title("Cadence").inner_size(1160.0, 656.0).min_inner_size(820.0, 560.0)
                 .decorations(false).transparent(false).shadow(true)
@@ -1171,10 +1282,12 @@ pub fn run() {
             fetch_lyrics, fetch_chords, check_providers_health, statsfm_charts, statsfm_dashboard,
             open_auth_window, open_statsfm_auth_window, prefetch_track_stream,
             get_memory_stats, trim_runtime_memory,
-            list_installed_plugins, get_official_plugin_catalog, get_plugin_catalog_url,
+            list_installed_plugins, get_plugin_catalog_fast, sync_official_plugin_catalog,
+            get_official_plugin_catalog, get_plugin_catalog_url,
             set_plugin_catalog_url, install_official_plugin, inspect_plugin_package_b64,
             inspect_plugin_folder, install_plugin_package_b64, install_plugin_from_folder,
-            uninstall_plugin, set_plugin_enabled, update_plugin_settings,
+            uninstall_plugin, set_plugin_enabled, update_plugin_settings, update_plugin_permissions,
+            read_plugin_skin_css, pick_local_folder, export_plugin_skin_package,
             plugin_http_fetch, plugin_storage_get, plugin_storage_set,
             scan_local_library_tracks, register_plugin_stream, set_embed_fft_active, quit_app,
         ])

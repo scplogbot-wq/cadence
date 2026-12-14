@@ -26,6 +26,7 @@ import {
   validateNewPasswordStrength,
 } from "../utils/sanitize.ts";
 import { PLUGINS_ENABLED } from "../plugins/types.ts";
+import { resolvePluginAssetUrl, sanitizeCssTokenMap, sanitizePluginCss } from "../plugins/cssSanitizer.ts";
 
 /** Deterministic SplitMix32 PRNG for reproducible property tests. */
 class Rng {
@@ -281,8 +282,31 @@ describe("Cadence Frontend Shrinking Property Tests (Every Bug Family + TS-CE1..
     assert.notEqual(validateNewPasswordStrength("alice", "aAaAaAaAaA"), null);
     // H-04: non-ASCII smart quotes stripped from HTTP header tokens
     assert.equal(sanitizeHeaderToken("tok\u201Cen\u201D\r\n"), "token");
-    // Phase 1: plugins disabled cleanly
-    assert.equal(PLUGINS_ENABLED, false);
+    // Plugin ecosystem v2 enabled
+    assert.equal(PLUGINS_ENABLED, true);
+
+    // CSS Sanitizer security invariants: strips @import, remote URLs, </style>, expression(), preserves local plugin-asset://
+    const dirtyCss = [
+      `@import url("https://evil.example/a.css");`,
+      `body { background: url("https://evil.example/bg.png"); color: red; }`,
+      `.ok { background: url("plugin-asset://assets/brushed.webp"); }`,
+      `.bad { width: expression(alert(1)); behavior: url(x.htc); }`,
+      `</style><script>alert(1)</script>`,
+    ].join("\n");
+    const cleanCss = sanitizePluginCss(dirtyCss, {
+      pluginId: "cadence.hifi-console-skin",
+      proxyBase: "http://127.0.0.1:44123/deadbeef",
+    });
+    assert.ok(!cleanCss.toLowerCase().includes("@import"));
+    assert.ok(!cleanCss.toLowerCase().includes("evil.example"));
+    assert.ok(!cleanCss.toLowerCase().includes("</style"));
+    assert.ok(!cleanCss.toLowerCase().includes("expression("));
+    assert.ok(cleanCss.includes("http://127.0.0.1:44123/deadbeef/plugin-app/cadence.hifi-console-skin/assets/brushed.webp"));
+    assert.equal(resolvePluginAssetUrl("http://127.0.0.1:44123/deadbeef", "cadence.ui-studio", "../escape.png"), null);
+    const tokens = sanitizeCssTokenMap({ "--accent": "#e85d2a", "not-a-var": "red", "--bad": "url(https://evil.example/x)" });
+    assert.equal(tokens["--accent"], "#e85d2a");
+    assert.equal(tokens["not-a-var"], undefined);
+    assert.equal(tokens["--bad"], undefined);
 
     // URL credential & dangerous scheme rejection
     for (const bad of [

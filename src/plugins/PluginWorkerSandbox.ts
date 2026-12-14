@@ -37,6 +37,15 @@ self.onmessage = async (ev) => {
     } else if (m.method === "resolveStream") {
       if (!_provider || typeof _provider.resolveStream !== "function") throw new Error("Plugin does not implement resolveStream()");
       reply(await _provider.resolveStream(m.params.track, m.params.settings || {}));
+    } else if (m.method === "testConnection") {
+      if (_provider && typeof _provider.testConnection === "function") {
+        reply(await _provider.testConnection(m.params.settings || {}));
+      } else if (_provider && typeof _provider.search === "function") {
+        await _provider.search("a", m.params.settings || {});
+        reply({ ok: true, detail: "Provider responded cleanly." });
+      } else {
+        throw new Error("Plugin does not implement testConnection()");
+      }
     } else throw new Error("Unknown plugin RPC method: " + m.method);
   } catch (err) { reply(null, err instanceof Error ? err.message : String(err)); }
 };
@@ -137,6 +146,11 @@ export class PluginWorkerSandbox {
   async resolveStream(track: Track, settings: Record<string, unknown>): Promise<PluginResolvedStream> {
     await this.readyPromise;
     return this.call<PluginResolvedStream>("resolveStream", { track, settings });
+  }
+
+  async testConnection(settings: Record<string, unknown>): Promise<{ ok: boolean; detail: string }> {
+    await this.readyPromise;
+    return this.call<{ ok: boolean; detail: string }>("testConnection", { settings }, 12_000);
   }
 
   private rejectAll(err: Error): void {

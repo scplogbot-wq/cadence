@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, type ReactNode, useEffect, useRef, useState } from "react";
 import {
   Heart, ListOrdered, Maximize2, Moon, Music, Pause, Play, Radio,
   Repeat, Repeat1, Shuffle, SkipBack, SkipForward, Sliders, Volume2, VolumeX,
@@ -19,6 +19,7 @@ interface TransportDockProps {
   onToggleFavorite: () => void; onOpenSources: () => void; onOpenStage: () => void;
   onOpenEq: () => void; onOpenQueue: () => void; sleepRemainingSec: number | null;
   onCycleSleepTimer: () => void; activeNav?: NavSection; suspended?: boolean;
+  transportWidgetSlot?: ReactNode;
 }
 
 const pctX = (el: HTMLElement, x: number) => {
@@ -30,7 +31,7 @@ export const TransportDock = memo(function TransportDock({
   audio, currentTrack, activeQualityLabel, playing, buffering, duration, volume, muted,
   shuffle, repeat, isFavorite, onTogglePlay, onNext, onPrev, onSeek, onVolumeChange,
   onToggleMute, onToggleShuffle, onCycleRepeat, onToggleFavorite, onOpenSources,
-  onOpenStage, onOpenEq, onOpenQueue, sleepRemainingSec, onCycleSleepTimer, activeNav, suspended = false,
+  onOpenStage, onOpenEq, onOpenQueue, sleepRemainingSec, onCycleSleepTimer, activeNav, suspended = false, transportWidgetSlot,
 }: TransportDockProps) {
   const scrubRef = useRef<HTMLDivElement | null>(null);
   const scrubFillRef = useRef<HTMLDivElement | null>(null);
@@ -190,6 +191,7 @@ export const TransportDock = memo(function TransportDock({
       </div>
 
       <div className="dock-right">
+        {transportWidgetSlot}
         <div className="volume-capsule">
           <button type="button" className="icon-circle icon-circle--xs" onClick={onToggleMute}
             aria-label={muted ? "Unmute" : "Mute"} title="Mute (M)">

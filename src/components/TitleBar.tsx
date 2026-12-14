@@ -1,7 +1,7 @@
-import { FormEvent, memo, RefObject, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { FormEvent, memo, type ReactNode, RefObject, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { ArrowRight, AudioLines, ChevronRight, Command, Layers, Maximize2, Minimize2, Minus, Palette, Search, X } from "lucide-react";
+import { ArrowRight, AudioLines, ChevronRight, Command, Layers, Maximize2, Minimize2, Minus, Palette, Search, ShieldAlert, X } from "lucide-react";
 import { isTauriRuntime, ProviderKind } from "../api/bridge";
 import { PLUGINS_ENABLED } from "../plugins/types";
 import { CadenceSelect, CadenceSwitch } from "./CadenceControls";
@@ -12,6 +12,7 @@ interface TitleBarProps {
   searchInputRef: RefObject<HTMLInputElement | null>; activeThemeName: string; activeShaderName: string;
   shaderPaused: boolean; onCycleTheme: () => void; onCycleShader: () => void; onToggleShaderPause: () => void;
   onOpenPalette: () => void; onOpenThemes?: () => void; hasPluginSearch?: boolean;
+  titlebarWidgetSlot?: ReactNode; hasUiCustomizations?: boolean; uiSafeMode?: boolean; onToggleUiSafeMode?: () => void;
 }
 
 const PROVIDERS: ReadonlyArray<{ value: ProviderKind | "all"; label: string }> = [
@@ -27,6 +28,7 @@ export const TitleBar = memo(function TitleBar({
   query, onQueryChange, onSearchSubmit, onClearSearch, providerFilter, onProviderChange,
   searchInputRef, activeThemeName, activeShaderName, shaderPaused,
   onCycleTheme, onCycleShader, onToggleShaderPause, onOpenPalette, onOpenThemes, hasPluginSearch = false,
+  titlebarWidgetSlot, hasUiCustomizations = false, uiSafeMode = false, onToggleUiSafeMode,
 }: TitleBarProps) {
   const providerOptions = useMemo(
     () => (PLUGINS_ENABLED && hasPluginSearch ? [...PROVIDERS, { value: "plugin" as const, label: "Plugins" }] : PROVIDERS),
@@ -125,6 +127,13 @@ export const TitleBar = memo(function TitleBar({
       </form>
 
       <div className="titlebar-actions">
+        {titlebarWidgetSlot}
+        {uiSafeMode && onToggleUiSafeMode && (
+          <button type="button" className="pill-btn pill-btn--sm cadence-safemode-pill" onClick={onToggleUiSafeMode}
+            title="UI Safe Mode is active — click or press Ctrl+Shift+0 to re-enable custom UI skins">
+            <ShieldAlert size={13} /><span>Safe Mode</span>
+          </button>
+        )}
         <button ref={btnRef} type="button"
           className={`pill-btn pill-btn--ghost titlebar-appearance-btn ${appearanceOpen ? "titlebar-appearance-btn--open" : ""}`}
           onClick={() => setAppearanceOpen((v) => !v)} aria-expanded={appearanceOpen} aria-haspopup="dialog"
@@ -178,6 +187,16 @@ export const TitleBar = memo(function TitleBar({
             <CadenceSwitch size="sm" checked={!shaderPaused} onChange={onToggleShaderPause}
               ariaLabel={shaderPaused ? "Resume backdrop motion" : "Pause backdrop motion"} />
           </div>
+          {hasUiCustomizations && onToggleUiSafeMode && (
+            <div className="quick-appearance-toggle">
+              <span className="quick-appearance-row__copy">
+                <span className="quick-appearance-row__label">UI Safe Mode (Ctrl+Shift+0)</span>
+                <span className="quick-appearance-row__value">{uiSafeMode ? "Skins paused" : "Custom UI active"}</span>
+              </span>
+              <CadenceSwitch size="sm" checked={uiSafeMode} onChange={onToggleUiSafeMode}
+                ariaLabel={uiSafeMode ? "Exit UI Safe Mode" : "Enable UI Safe Mode"} />
+            </div>
+          )}
           {onOpenThemes && (
             <button type="button" className="quick-appearance-studio-btn" onClick={() => { setAppearanceOpen(false); onOpenThemes(); }}>
               <span>Open Themes &amp; Shaders</span><ArrowRight size={13} aria-hidden="true" />

@@ -21,7 +21,9 @@ import { NavSection, SidebarRail } from "./components/SidebarRail";
 import { TitleBar } from "./components/TitleBar";
 import { TransportDock } from "./components/TransportDock";
 import { pluginHost } from "./plugins/PluginHost";
+import { applyUiCustomizations } from "./plugins/UiCustomizationEngine";
 import { PLUGINS_ENABLED } from "./plugins/types";
+import { PluginWidgetSlot } from "./components/PluginWidgetSlot";
 import { getAllShaderPresets, SHADER_PRESETS } from "./shaders/presets";
 import type { ShaderEngine } from "./shaders/ShaderEngine";
 import {
@@ -48,7 +50,7 @@ const QueueView = lazyNamed(() => import("./views/QueueView"), "QueueView");
 const EqualizerView = lazyNamed(() => import("./views/EqualizerView"), "EqualizerView");
 const ThemesShadersView = lazyNamed(() => import("./views/ThemesShadersView"), "ThemesShadersView");
 const PluginsView = lazyNamed(() => import("./views/PluginsView"), "PluginsView");
-const PluginAppHost = lazyNamed(() => import("./components/PluginAppHost"), "PluginAppHost");
+const PluginStagePool = lazyNamed(() => import("./components/PluginAppHost"), "PluginStagePool");
 const SettingsView = lazyNamed(() => import("./views/SettingsView"), "SettingsView");
 
 const DISCOVER_CACHE_KEY = "cadence.cache.discover.v1";
@@ -312,6 +314,7 @@ export default function App() {
   const [audioSnap, setAudioSnap] = useState(() => audio.getSnapshot());
   const [pluginSnap, setPluginSnap] = useState(() => pluginHost.getSnapshot());
   const [activePluginApp, setActivePluginApp] = useState<{ pluginId: string; appId: string } | null>(null);
+  const [mountedPluginApps, setMountedPluginApps] = useState<string[]>([]);
   const [queue, setQueue] = useState<Track[]>([]);
   const [queueIndex, setQueueIndex] = useState(-1);
   const [history, setHistory] = useState<Track[]>([]);
@@ -1000,22 +1003,59 @@ export default function App() {
     return () => { clearTimers(); document.removeEventListener("visibilitychange", onVisibility); };
   }, [audio, purgeFrontendCaches, loadAudiusFeed, loadRadioFeed, runAccountSync]);
 
-  // 5d. Plugin Host bootstrap, DSP/shader sync & Windows Embed WASAPI FFT tap
+  // 5d. Plugin Host bootstrap (instant local hydration + non-blocking background remote sync), UI Engine & FFT tap
   useEffect(() => {
     if (!PLUGINS_ENABLED) return;
     const unsub = pluginHost.subscribe(() => {
-      setPluginSnap(pluginHost.getSnapshot());
+      const snap = pluginHost.getSnapshot();
+      setPluginSnap(snap);
+      if (snap.proxyBase) setProxyBase((prev) => prev || snap.proxyBase);
       searchCacheRef.current.clear();
     });
-    void pluginHost.refresh();
+    void pluginHost.refreshLocal({ backgroundSync: true });
     return () => { unsub(); pluginHost.dispose(); };
   }, []);
+
+  const effectiveProxyBase = proxyBase || pluginSnap.proxyBase;
+
+  // Apply active UI skins, layout overrides, wallpapers, and sanitized user CSS live
+  useEffect(() => {
+    if (!PLUGINS_ENABLED) return;
+    applyUiCustomizations({
+      safeMode: pluginSnap.safeMode,
+      activeSkins: pluginSnap.uiSkins.filter((s) => s.active).map((s) => ({
+        pluginId: s.pluginId, skin: s, cssText: s.cssText,
+      })),
+      userOverrides: pluginSnap.userUiOverrides,
+      proxyBase: effectiveProxyBase,
+    });
+  }, [pluginSnap.safeMode, pluginSnap.uiSkins, pluginSnap.userUiOverrides, effectiveProxyBase]);
+
+  const hasAnyUiCustomizations = useMemo(() => {
+    const u = pluginSnap.userUiOverrides;
+    return pluginSnap.uiSkins.some((s) => s.active)
+      || pluginSnap.widgets.some((w) => w.active)
+      || Object.keys(u.layout || {}).length > 0
+      || Object.keys(u.typography || {}).length > 0
+      || Object.keys(u.surface || {}).length > 0
+      || Object.keys(u.tokens || {}).length > 0
+      || Boolean((u.customCss || "").trim());
+  }, [pluginSnap.uiSkins, pluginSnap.widgets, pluginSnap.userUiOverrides]);
+
+  const handleToggleUiSafeMode = useCallback(() => {
+    const next = !pluginHost.getSnapshot().safeMode;
+    pluginHost.setSafeMode(next);
+    showToast(next ? "UI Safe Mode enabled — custom skins & CSS paused (Ctrl+Shift+0)" : "UI Safe Mode off — custom UI restored");
+  }, [showToast]);
 
   const resolvedPluginApp = useMemo(
     () => PLUGINS_ENABLED && activePluginApp ? (pluginSnap.apps.find((a) => a.pluginId === activePluginApp.pluginId && a.id === activePluginApp.appId) ?? null) : null,
     [activePluginApp, pluginSnap.apps],
   );
-  const pluginNeedsAudio = PLUGINS_ENABLED && activeNav === "plugin-app" && Boolean(resolvedPluginApp?.approvedPermissions.includes("audio:reactive"));
+  const pluginNeedsAudio = PLUGINS_ENABLED && (
+    (activeNav === "plugin-app" && Boolean(resolvedPluginApp?.approvedPermissions.includes("audio:reactive")))
+    || (!pluginSnap.safeMode && pluginSnap.widgets.some((w) => w.active && w.approvedPermissions.includes("audio:reactive")))
+  );
   const pluginNeedsAudioRef = useRef(pluginNeedsAudio);
   pluginNeedsAudioRef.current = pluginNeedsAudio;
 
@@ -1031,20 +1071,41 @@ export default function App() {
       }
       return;
     }
+    const validAppKeys = new Set(pluginSnap.apps.map((a) => `${a.pluginId}:${a.id}`));
+    setMountedPluginApps((prev) => {
+      const next = prev.filter((k) => validAppKeys.has(k));
+      return next.length === prev.length ? prev : next;
+    });
     if (activeNav === "plugin-app" && !resolvedPluginApp) {
       setActiveNav("plugins");
       setActivePluginApp(null);
     }
-  }, [activeNav, resolvedPluginApp, providerFilter]);
+  }, [activeNav, resolvedPluginApp, providerFilter, pluginSnap.apps]);
 
   const handleLaunchPluginApp = useCallback((pluginId: string, appId: string) => {
     if (!PLUGINS_ENABLED) return;
+    const key = `${pluginId}:${appId}`;
     setActivePluginApp({ pluginId, appId });
+    setMountedPluginApps((prev) => {
+      const dedup = prev.filter((k) => k !== key);
+      return [...dedup.slice(-2), key]; // Keep up to 3 warm stages in LRU pool
+    });
     setActiveNav("plugin-app");
-    if (!proxyBase && isTauriRuntime()) {
+    if (!effectiveProxyBase && isTauriRuntime()) {
       void pluginHost.ensureProxyBase().then((base) => { if (base) setProxyBase(base); }).catch(() => {});
     }
-  }, [proxyBase]);
+  }, [effectiveProxyBase]);
+
+  const handleClosePluginStage = useCallback((key: string) => {
+    setMountedPluginApps((prev) => prev.filter((k) => k !== key));
+    setActivePluginApp((cur) => {
+      if (cur && `${cur.pluginId}:${cur.appId}` === key) {
+        setActiveNav("plugins");
+        return null;
+      }
+      return cur;
+    });
+  }, []);
 
   useEffect(() => {
     if (!PLUGINS_ENABLED) return;
@@ -2144,6 +2205,12 @@ export default function App() {
           if (accountModalOpen || paletteOpen || sourcePickerOpen || stageOpen) return;
           e.preventDefault(); searchInputRef.current?.focus(); searchInputRef.current?.select(); return;
         }
+        if (e.shiftKey && (e.code === "Digit0" || e.key === ")" || e.key === "0")) {
+          if (!PLUGINS_ENABLED) return;
+          e.preventDefault();
+          handleToggleUiSafeMode();
+          return;
+        }
       }
       const targetEl = e.target as HTMLElement | null;
       const tag = targetEl?.tagName;
@@ -2186,7 +2253,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [audio, handleTogglePlay, handleNext, handlePrev, handleToggleMute, cycleTheme, cycleShader, stageOpen, sourcePickerOpen, paletteOpen, accountModalOpen, activeNav]);
+  }, [audio, handleTogglePlay, handleNext, handlePrev, handleToggleMute, cycleTheme, cycleShader, handleToggleUiSafeMode, stageOpen, sourcePickerOpen, paletteOpen, accountModalOpen, activeNav]);
 
   const paletteActions = useMemo<PaletteAction[]>(() => {
     if (!paletteOpen) return [];
@@ -2253,6 +2320,11 @@ export default function App() {
       })),
       ...(PLUGINS_ENABLED ? [
         { id: "nav-plugins", label: "Open Official Plugins & Extensions", category: "Plugins", hint: `${pluginSnap.enabledCount} enabled · Browse official catalog or import`, run: () => setActiveNav("plugins") },
+        { id: "plugin-safe-mode", label: pluginSnap.safeMode ? "Exit UI Safe Mode (Restore Custom UI)" : "Enable UI Safe Mode (Disable Custom UI)", category: "Plugins", hint: "Shortcut: Ctrl+Shift+0", run: handleToggleUiSafeMode },
+        ...pluginSnap.uiSkins.map((skin) => ({
+          id: `plugin-skin-${skin.key}`, label: `${skin.active ? "Disable" : "Apply"} UI Skin: ${skin.name}`, category: "Plugins",
+          hint: skin.pluginName, run: () => { pluginHost.setSkinActive(skin.key, !skin.active); showToast(`${skin.name} ${skin.active ? "disabled" : "applied"}`); },
+        })),
         ...pluginSnap.apps.map((app) => ({
           id: `plugin-app-${app.pluginId}-${app.id}`, label: `Launch ${app.title}`, category: "Plugins",
           hint: app.subtitle || app.pluginName, run: () => handleLaunchPluginApp(app.pluginId, app.id),
@@ -2270,7 +2342,7 @@ export default function App() {
       ] : []),
       { id: "app-quit", label: "Quit Cadence", category: "App", hint: "Exit completely from system tray", run: handleGracefulQuit },
     ];
-  }, [paletteOpen, accountStatus, state.appearance.customThemes, pluginSnap.enabledCount, pluginSnap.commands, pluginSnap.apps, pluginSnap.shaderSources, handleLaunchPluginApp, handleSelectTheme, audio, handleOpenAccount, handleSignOutFromSettings, runAccountSync, handleOpenStage, handleChangeLyricsChords, setSleepTimerMinutes, showToast, handleGracefulQuit]);
+  }, [paletteOpen, accountStatus, state.appearance.customThemes, pluginSnap.enabledCount, pluginSnap.safeMode, pluginSnap.uiSkins, pluginSnap.commands, pluginSnap.apps, pluginSnap.shaderSources, handleLaunchPluginApp, handleToggleUiSafeMode, handleSelectTheme, audio, handleOpenAccount, handleSignOutFromSettings, runAccountSync, handleOpenStage, handleChangeLyricsChords, setSleepTimerMinutes, showToast, handleGracefulQuit]);
 
   const handleOpenPalette = useCallback(() => setPaletteOpen(true), []);
   const handleOpenThemes = useCallback(() => setActiveNav("themes"), []);
@@ -2287,6 +2359,7 @@ export default function App() {
       <div className="shader-backdrop" aria-hidden="true">
         {!shaderUnsupported && <canvas ref={shaderCanvasRef} />}
       </div>
+      <div className="cadence-ui-wallpaper" aria-hidden="true" />
       {state.appearance.material !== "solid" && <div ref={pointerGlowRef} className="glass-pointer-glow" aria-hidden="true" />}
 
       <TitleBar
@@ -2295,6 +2368,11 @@ export default function App() {
         activeThemeName={activeTheme.name} activeShaderName={activeShaderPreset.name} shaderPaused={state.shader.paused}
         onCycleTheme={cycleTheme} onCycleShader={cycleShader} onToggleShaderPause={handleToggleShaderPause}
         onOpenPalette={handleOpenPalette} onOpenThemes={handleOpenThemes} hasPluginSearch={PLUGINS_ENABLED && pluginSnap.providers.length > 0}
+        hasUiCustomizations={hasAnyUiCustomizations} uiSafeMode={pluginSnap.safeMode} onToggleUiSafeMode={handleToggleUiSafeMode}
+        titlebarWidgetSlot={PLUGINS_ENABLED ? (
+          <PluginWidgetSlot slot="titlebar" widgets={pluginSnap.widgets} safeMode={pluginSnap.safeMode}
+            proxyBase={effectiveProxyBase} themeKey={themeKey} audio={audio} isPlaying={audioSnap.playing} currentTrack={currentTrack} />
+        ) : null}
       />
 
       <div className="workspace-body">
@@ -2307,6 +2385,10 @@ export default function App() {
           statsfmProfile={statsDashboard?.profile ?? (cachedStatsProfile && cachedStatsProfile.handle === state.statsfmHandle ? cachedStatsProfile.profile : null)}
           statsfmCurrent={statsDashboard?.currentlyPlaying ?? null} linkedHandle={state.statsfmHandle}
           accountStatus={accountStatus} accountSyncing={accountSyncing} onOpenAccount={handleOpenAccount}
+          sidebarWidgetSlot={PLUGINS_ENABLED ? (
+            <PluginWidgetSlot slot="sidebar" widgets={pluginSnap.widgets} safeMode={pluginSnap.safeMode}
+              proxyBase={effectiveProxyBase} themeKey={themeKey} audio={audio} isPlaying={audioSnap.playing} currentTrack={currentTrack} />
+          ) : null}
         />
 
         <main className="glass-panel main-stage">
@@ -2384,18 +2466,31 @@ export default function App() {
                   onUninstall={(id) => pluginHost.uninstall(id)}
                   onSetEnabled={(id, en) => pluginHost.setEnabled(id, en)}
                   onUpdateSettings={(id, s) => pluginHost.updateSettings(id, s)}
+                  onUpdatePermissions={(id, perms) => pluginHost.updatePermissions(id, perms)}
                   onSetCatalogUrl={(u) => pluginHost.setCatalogUrl(u)}
                   onRefreshCatalog={async () => { await pluginHost.refresh(); }}
                   onScanLocalLibrary={() => pluginHost.scanLocalLibrary()}
                   onPlayLocalTracks={(tracks, idx = 0) => { if (tracks[idx]) void handlePlayTrack(tracks[idx], idx, tracks); }}
                   onLaunchApp={handleLaunchPluginApp}
+                  onToggleSkin={(key, on) => pluginHost.setSkinActive(key, on)}
+                  onToggleWidget={(key, on) => pluginHost.setWidgetActive(key, on)}
+                  onToggleSafeMode={handleToggleUiSafeMode}
+                  onResetUserUiOverrides={() => { pluginHost.resetUserUiOverrides(); showToast("Custom UI overrides reset"); }}
                 />
               )}
 
-              {PLUGINS_ENABLED && activeNav === "plugin-app" && resolvedPluginApp && (
-                <PluginAppHost
-                  app={resolvedPluginApp} proxyBase={proxyBase} themeKey={themeKey} audio={audio}
-                  isPlaying={audioSnap.playing} currentTrack={currentTrack} onPauseMusic={() => audio.pause()}
+              {PLUGINS_ENABLED && mountedPluginApps.length > 0 && (
+                <PluginStagePool
+                  apps={pluginSnap.apps}
+                  activeAppKey={activePluginApp ? `${activePluginApp.pluginId}:${activePluginApp.appId}` : null}
+                  mountedKeys={mountedPluginApps}
+                  isPluginAppView={activeNav === "plugin-app"}
+                  proxyBase={effectiveProxyBase}
+                  themeKey={themeKey}
+                  audio={audio}
+                  isPlaying={audioSnap.playing}
+                  currentTrack={currentTrack}
+                  onPauseMusic={() => audio.pause()}
                   onPlayYouTubeVideoAudio={(video) => {
                     const track: Track = {
                       id: `yt-${video.videoId}`, title: video.title, artist: video.artist, album: "YouTube",
@@ -2405,7 +2500,9 @@ export default function App() {
                     void handlePlayTrack(track, 0, [track]);
                     showToast(`Playing "${video.title}" in Cadence Audio EQ`);
                   }}
-                  onToast={showToast} onBackToPlugins={() => setActiveNav("plugins")}
+                  onToast={showToast}
+                  onBackToPlugins={() => setActiveNav("plugins")}
+                  onCloseStage={handleClosePluginStage}
                 />
               )}
 
@@ -2441,6 +2538,10 @@ export default function App() {
         onCycleRepeat={handleCycleRepeat} onToggleFavorite={handleToggleCurrentFavorite} onOpenSources={handleOpenSourcePicker}
         onOpenStage={handleOpenStage} onOpenEq={handleOpenEq} onOpenQueue={handleOpenQueue}
         sleepRemainingSec={sleepRemainingSec} onCycleSleepTimer={handleCycleSleepTimer} activeNav={activeNav} suspended={stageOpen}
+        transportWidgetSlot={PLUGINS_ENABLED ? (
+          <PluginWidgetSlot slot="transport" widgets={pluginSnap.widgets} safeMode={pluginSnap.safeMode}
+            proxyBase={effectiveProxyBase} themeKey={themeKey} audio={audio} isPlaying={audioSnap.playing} currentTrack={currentTrack} />
+        ) : null}
       />
 
       {paletteOpen && (

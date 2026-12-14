@@ -7,6 +7,7 @@ export interface MarketplaceManifest {
   name: string;
   version: string;
   author: string;
+  tagline?: string | null;
   description: string;
   minAppVersion: string;
   official: boolean;
@@ -15,6 +16,9 @@ export interface MarketplaceManifest {
   homepage: string;
   entry?: string | null;
   sha256?: string | null;
+  previewImage?: string | null;
+  iconImage?: string | null;
+  screenshots?: string[];
   permissions: string[];
   allowedHosts: string[];
   contributions: Record<string, unknown>;
@@ -55,8 +59,8 @@ export interface MarketplaceHandlerOptions {
   rateLimitDisabled?: boolean;
 }
 
-const MAX_PACKAGE_BYTES = 5 * 1024 * 1024; // 5 MiB per .cadence-plugin zip
-const MAX_PUBLISH_BODY_BYTES = 8 * 1024 * 1024;
+const MAX_PACKAGE_BYTES = 8 * 1024 * 1024; // 8 MiB per .cadence-plugin zip
+const MAX_PUBLISH_BODY_BYTES = 12 * 1024 * 1024;
 const MAX_REORDER_BODY_BYTES = 64 * 1024;
 const MIN_ADMIN_TOKEN_LEN = 32;
 const ADMIN_LOCKOUT_MAX_FAILURES = 5;
@@ -88,6 +92,8 @@ const VALID_PERMISSIONS = new Set([
   "local-folders",
   "storage",
   "ui:app",
+  "ui:customize",
+  "ui:widget",
   "ui:embed-video",
   "audio:control",
   "audio:reactive",
@@ -248,6 +254,12 @@ function validateEntryPath(raw: string): boolean {
   return true;
 }
 
+function validateRelativeImagePath(raw: string): boolean {
+  if (!/^[a-zA-Z0-9._/-]{1,128}\.(?:webp|png|jpe?g|svg|avif)$/i.test(raw)) return false;
+  if (raw.startsWith("/") || raw.includes("..") || raw.includes("\\")) return false;
+  return true;
+}
+
 function validatePublishManifest(
   raw: unknown,
 ): { ok: true; manifest: MarketplaceManifest } | { ok: false; error: string } {
@@ -325,6 +337,27 @@ function validatePublishManifest(
     return { ok: false, error: "Manifest settingsSchema payload exceeds 32 KiB cap." };
   }
 
+  const tagline = typeof m.tagline === "string" && m.tagline.trim() ? m.tagline.trim() : null;
+  if (tagline !== null && tagline.length > 160) {
+    return { ok: false, error: "Manifest tagline must be <= 160 characters." };
+  }
+  const previewImage = typeof m.previewImage === "string" && m.previewImage.trim() ? m.previewImage.trim() : null;
+  if (previewImage !== null && !validateRelativeImagePath(previewImage)) {
+    return { ok: false, error: "Manifest previewImage must be a safe relative image path." };
+  }
+  const iconImage = typeof m.iconImage === "string" && m.iconImage.trim() ? m.iconImage.trim() : null;
+  if (iconImage !== null && !validateRelativeImagePath(iconImage)) {
+    return { ok: false, error: "Manifest iconImage must be a safe relative image path." };
+  }
+  const screenshots = Array.isArray(m.screenshots)
+    ? m.screenshots.map(String).map((s) => s.trim()).filter(Boolean).slice(0, 8)
+    : [];
+  for (const s of screenshots) {
+    if (!validateRelativeImagePath(s)) {
+      return { ok: false, error: `Invalid screenshot path: '${s}'` };
+    }
+  }
+
   return {
     ok: true,
     manifest: {
@@ -333,6 +366,7 @@ function validatePublishManifest(
       name,
       version,
       author,
+      tagline,
       description,
       minAppVersion:
         typeof m.minAppVersion === "string" && m.minAppVersion.trim() && m.minAppVersion.trim().length <= 32
@@ -344,6 +378,9 @@ function validatePublishManifest(
       homepage,
       entry,
       sha256: null,
+      previewImage,
+      iconImage,
+      screenshots,
       permissions,
       allowedHosts,
       contributions,
@@ -700,7 +737,7 @@ export function createMarketplaceHandler(opts: MarketplaceHandlerOptions) {
         }
         const pkgBytes = decodeBase64(body.packageBase64);
         if (!pkgBytes || pkgBytes.byteLength < 22 || pkgBytes.byteLength > MAX_PACKAGE_BYTES) {
-          return jsonRes({ error: "Invalid or oversized .cadence-plugin archive (max 5 MiB)." }, 400);
+          return jsonRes({ error: "Invalid or oversized .cadence-plugin archive (max 8 MiB)." }, 400);
         }
         if (pkgBytes[0] !== 0x50 || pkgBytes[1] !== 0x4b || pkgBytes[2] !== 0x03 || pkgBytes[3] !== 0x04) {
           return jsonRes({ error: "Package payload must be a valid ZIP archive." }, 400);

@@ -1,4 +1,4 @@
-import { memo } from "react";
+import { memo, type ReactNode } from "react";
 import { Activity, Compass, Link2, ListMusic, ListOrdered, Palette, Puzzle, Settings, ShieldCheck, Sliders, User } from "lucide-react";
 import { AccountStatus, describeAccountSyncState, StatsFmProfile, Track } from "../api/bridge";
 import type { RegisteredPluginApp } from "../plugins/PluginHost";
@@ -14,12 +14,13 @@ interface SidebarRailProps {
   activePluginAppKey?: string | null; onLaunchPluginApp?: (pluginId: string, appId: string) => void;
   statsfmProfile: StatsFmProfile | null; statsfmCurrent: Track | null; linkedHandle: string;
   accountStatus: AccountStatus; accountSyncing: boolean; onOpenAccount: () => void;
+  sidebarWidgetSlot?: ReactNode;
 }
 
 export const SidebarRail = memo(function SidebarRail({
   active, onSelect, queueCount, favoritesCount, linkedAccountsCount, pluginsCount = 0,
   pluginApps = [], activePluginAppKey = null, onLaunchPluginApp,
-  statsfmProfile, statsfmCurrent, linkedHandle, accountStatus, accountSyncing, onOpenAccount,
+  statsfmProfile, statsfmCurrent, linkedHandle, accountStatus, accountSyncing, onOpenAccount, sidebarWidgetSlot,
 }: SidebarRailProps) {
   const syncMeta = describeAccountSyncState(accountStatus);
   const initials = (accountStatus.username || "G").slice(0, 2).toUpperCase();
@@ -77,6 +78,7 @@ export const SidebarRail = memo(function SidebarRail({
           </div>
         )}
       </nav>
+      {sidebarWidgetSlot}
       <div className="sidebar-footer">
         <button type="button" className={`sidebar-account-pill sidebar-account-pill--${syncMeta.tone}`} onClick={onOpenAccount}
           title={accountStatus.signedIn ? `Cadence Account @${accountStatus.username} (${syncMeta.label})` : "Guest Mode · Optional encrypted account sync"}

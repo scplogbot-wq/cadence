@@ -318,7 +318,8 @@ impl StreamProxyHandle {
             .route("/yt-embed/{video_id}", get(serve_yt_embed))
             .route("/yt-video/{video_id}", get(serve_yt_video))
             .route("/plugin-app/_bridge.js", get(serve_plugin_bridge_js))
-            .route("/plugin-app/{plugin_id}/{*file_path}", get(serve_plugin_app_file));
+            .route("/plugin-app/{plugin_id}/{*file_path}", get(serve_plugin_app_file))
+            .route("/plugin-preview/{plugin_id}/{*file_path}", get(serve_plugin_preview_file));
         let app = Router::new()
             .nest(&format!("/{session_secret}"), protected)
             .with_state(state.clone());
@@ -952,28 +953,54 @@ const PLUGIN_APP_BRIDGE_JS_BODY: &str = r#"function okO(o){return !!o&&ALLOWED.i
 var rawH=String(params.get("hostOrigin")||"").trim().replace(/\/+$/,""),HOST_ORIGIN=okO(rawH)?rawH:"";
 var m=String(window.location.href||"").match(/^(https?:\/\/127\.0\.0\.1:\d+\/[a-f0-9]+)\/plugin-app\//i);
 var PROXY_BASE=(m&&m[1])||"";
-var seq=1,pending=new Map(),themeLs=new Set(),energyLs=new Set(),curTheme={},curAudio={playing:false,title:"",artist:"",album:"",bass:0,mid:0,treble:0,beatPulse:0},readyRes=null,readyDone=false;
+var seq=1,pending=new Map(),themeLs=new Set(),energyLs=new Set(),trackLs=new Set(),visLs=new Set(),curTheme={},curAudio={playing:false,title:"",artist:"",album:"",artworkUrl:"",bass:0,mid:0,treble:0,beatPulse:0},curTrack={playing:false,title:"",artist:"",album:"",artworkUrl:""},curVisible=true,readyRes=null,readyDone=false;
 var readyPromise=new Promise(function(r){readyRes=r});
 function post(p){if(!TOKEN||!HOST_ORIGIN||!window.parent||window.parent===window)return;window.parent.postMessage(p,HOST_ORIGIN)}
 function applyTheme(t){if(!t||typeof t!=="object")return;curTheme=t;var root=document.documentElement,r=root.style;for(var k in t)if(Object.prototype.hasOwnProperty.call(t,k)&&k.indexOf("--")===0)r.setProperty(k,String(t[k]));if(t["--polarity"])root.dataset.polarity=String(t["--polarity"]);themeLs.forEach(function(fn){try{fn(t)}catch(_){}})}
+function applyTrack(tr){if(!tr||typeof tr!=="object")return;curTrack=tr;trackLs.forEach(function(fn){try{fn(tr)}catch(_){}})}
 function rpc(method,payload,ms){return new Promise(function(resolve,reject){if(!TOKEN){reject(new Error("Missing Cadence bridge session token"));return}var id=seq++,timer=setTimeout(function(){pending.delete(id);reject(new Error("Cadence bridge timeout: "+method))},ms||18000);pending.set(id,{resolve:resolve,reject:reject,timer:timer});post({source:"cadence-plugin-app",token:TOKEN,kind:"rpc",id:id,method:method,params:payload||{}})})}
 window.addEventListener("message",function(ev){
   if(!TOKEN||ev.source!==window.parent)return;if(HOST_ORIGIN&&ev.origin!==HOST_ORIGIN)return;if(!HOST_ORIGIN&&!okO(ev.origin))return;
   var msg=ev&&ev.data;if(!msg||msg.source!=="cadence-host"||msg.token!==TOKEN)return;if(!HOST_ORIGIN&&ev.origin)HOST_ORIGIN=ev.origin;
+  if(msg.kind==="host-hello"){if(!readyDone)post({source:"cadence-plugin-app",token:TOKEN,kind:"ready"});return}
   if(msg.kind==="rpc-reply"){var e=pending.get(msg.id);if(!e)return;pending.delete(msg.id);clearTimeout(e.timer);if(msg.error)e.reject(new Error(String(msg.error)));else e.resolve(msg.result)}
-  else if(msg.kind==="ready-ack"){if(msg.theme)applyTheme(msg.theme);if(msg.audio)curAudio=msg.audio;if(typeof msg.proxyBase==="string"){var nb=msg.proxyBase.trim().replace(/\/+$/,"");if(/^http:\/\/127\.0\.0\.1:\d+\/[a-f0-9]+$/i.test(nb))PROXY_BASE=nb}if(!readyDone){readyDone=true;readyRes({theme:curTheme,audio:curAudio,proxyBase:PROXY_BASE})}}
+  else if(msg.kind==="ready-ack"){if(msg.theme)applyTheme(msg.theme);if(msg.audio)curAudio=msg.audio;if(msg.track)applyTrack(msg.track);if(typeof msg.visible==="boolean")curVisible=msg.visible;if(typeof msg.proxyBase==="string"){var nb=msg.proxyBase.trim().replace(/\/+$/,"");if(/^http:\/\/127\.0\.0\.1:\d+\/[a-f0-9]+$/i.test(nb))PROXY_BASE=nb}if(!readyDone){readyDone=true;readyRes({theme:curTheme,audio:curAudio,track:curTrack,visible:curVisible,proxyBase:PROXY_BASE})}}
   else if(msg.kind==="theme")applyTheme(msg.theme);
+  else if(msg.kind==="track")applyTrack(msg.track);
+  else if(msg.kind==="visibility"){var nv=!!msg.visible;if(nv!==curVisible){curVisible=nv;visLs.forEach(function(fn){try{fn(curVisible)}catch(_){}})}}
   else if(msg.kind==="audio-energy"){curAudio=msg.frame||curAudio;energyLs.forEach(function(fn){try{fn(curAudio)}catch(_){}})}
 });
 var readyTries=0;
-function sendReady(){if(readyDone||!TOKEN)return;post({source:"cadence-plugin-app",token:TOKEN,kind:"ready"});if(++readyTries<8)setTimeout(sendReady,150)}
+function sendReady(){if(readyDone||!TOKEN)return;post({source:"cadence-plugin-app",token:TOKEN,kind:"ready"});if(++readyTries<8)setTimeout(sendReady,100)}
 if(TOKEN)sendReady();
-setTimeout(function(){if(!readyDone){readyDone=true;readyRes({theme:curTheme,audio:curAudio,proxyBase:PROXY_BASE})}},1500);
+setTimeout(function(){if(!readyDone){readyDone=true;readyRes({theme:curTheme,audio:curAudio,track:curTrack,visible:curVisible,proxyBase:PROXY_BASE})}},1200);
 window.cadenceApp=Object.freeze({
   ready:function(){return readyPromise},
   storage:Object.freeze({get:function(){return rpc("storage.get",{},5000)},set:function(d){return rpc("storage.set",{data:d},5000)}}),
   http:Object.freeze({fetch:function(r){return rpc("http.fetch",r,22000)}}),
-  audio:Object.freeze({getState:function(){return rpc("audio.getState",{},5000)},pause:function(){return rpc("audio.pause",{},5000)},playYouTubeTrack:function(v){return rpc("audio.playYouTubeTrack",v,10000)},onEnergy:function(fn){energyLs.add(fn);return function(){energyLs.delete(fn)}}}),
+  audio:Object.freeze({
+    getState:function(){return rpc("audio.getState",{},5000)},
+    getTrack:function(){return curTrack},
+    pause:function(){return rpc("audio.pause",{},5000)},
+    playYouTubeTrack:function(v){return rpc("audio.playYouTubeTrack",v,10000)},
+    onEnergy:function(fn){energyLs.add(fn);return function(){energyLs.delete(fn)}},
+    onTrack:function(fn){trackLs.add(fn);return function(){trackLs.delete(fn)}}
+  }),
+  visibility:Object.freeze({
+    isVisible:function(){return curVisible},
+    onChange:function(fn){visLs.add(fn);return function(){visLs.delete(fn)}}
+  }),
+  ui:Object.freeze({
+    getState:function(){return rpc("ui.getState",{},5000)},
+    applyOverrides:function(patch){return rpc("ui.applyOverrides",{patch:patch},5000)},
+    resetOverrides:function(){return rpc("ui.resetOverrides",{},5000)},
+    setSkinActive:function(skinKey,enabled){return rpc("ui.setSkinActive",{skinKey:skinKey,enabled:!!enabled},5000)},
+    setSafeMode:function(enabled){return rpc("ui.setSafeMode",{enabled:!!enabled},5000)},
+    exportSkin:function(payload){return rpc("ui.exportSkin",{payload:payload},30000)}
+  }),
+  widget:Object.freeze({
+    resize:function(w,h){post({source:"cadence-plugin-app",token:TOKEN,kind:"widget-resize",width:Number(w)||0,height:Number(h)||0})}
+  }),
   theme:Object.freeze({get:function(){return curTheme},onChange:function(fn){themeLs.add(fn);return function(){themeLs.delete(fn)}}}),
   youtube:Object.freeze({embedUrl:function(vid){return PROXY_BASE+"/yt-video/"+encodeURIComponent(String(vid||"").trim())}}),
   toast:function(m){post({source:"cadence-plugin-app",token:TOKEN,kind:"toast",message:String(m||"")})}
@@ -986,7 +1013,7 @@ async fn serve_plugin_bridge_js(State(state): State<ProxyState>, req_headers: He
     }
     let mut h = cors_headers_for(&state, &req_headers);
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/javascript; charset=utf-8"));
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=300"));
     let script = format!(
         "(function(){{\"use strict\";\nvar params=new URLSearchParams(window.location.search),TOKEN=String(params.get(\"token\")||\"\").trim();\nvar ALLOWED={};\n{}",
         allowed_origins_js(),
@@ -997,11 +1024,30 @@ async fn serve_plugin_bridge_js(State(state): State<ProxyState>, req_headers: He
 
 fn plugin_asset_mime(path: &std::path::Path) -> &'static str {
     match path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
-        "html" | "htm" => "text/html; charset=utf-8", "js" | "mjs" => "application/javascript; charset=utf-8",
-        "css" => "text/css; charset=utf-8", "svg" => "image/svg+xml", "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg", "webp" => "image/webp", "json" => "application/json; charset=utf-8",
-        "woff2" => "font/woff2", _ => "application/octet-stream",
+        "html" | "htm" => "text/html; charset=utf-8",
+        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "gif" => "image/gif",
+        "mp3" => "audio/mpeg",
+        "ogg" => "audio/ogg",
+        "wav" => "audio/wav",
+        "m4a" => "audio/mp4",
+        "json" => "application/json; charset=utf-8",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "wasm" => "application/wasm",
+        _ => "application/octet-stream",
     }
+}
+
+fn is_cacheable_plugin_asset(path: &std::path::Path) -> bool {
+    !matches!(path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str(), "html" | "htm")
 }
 
 async fn serve_plugin_app_file(State(state): State<ProxyState>, Path((plugin_id, file_path)): Path<(String, String)>, req_headers: HeaderMap) -> impl IntoResponse {
@@ -1013,20 +1059,59 @@ async fn serve_plugin_app_file(State(state): State<ProxyState>, Path((plugin_id,
         Ok(Err(_)) => return cors_error(&state, &req_headers, StatusCode::NOT_FOUND, "Plugin asset not found"),
         Err(_) => return cors_error(&state, &req_headers, StatusCode::INTERNAL_SERVER_ERROR, "Plugin asset error"),
     };
+    let Ok(meta) = tokio::fs::metadata(&canon_path).await else {
+        return cors_error(&state, &req_headers, StatusCode::NOT_FOUND, "Plugin asset unreadable");
+    };
+    let mtime_ns = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
+    let etag = format!("\"p-{:x}-{:x}\"", meta.len(), mtime_ns);
+    let cacheable = is_cacheable_plugin_asset(&canon_path);
+    if cacheable {
+        if let Some(inm) = req_headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
+            if inm.trim() == etag {
+                let mut h = cors_headers_for(&state, &req_headers);
+                copy_header_str(&mut h, header::ETAG, &etag);
+                h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=3600"));
+                return (StatusCode::NOT_MODIFIED, h, Body::empty()).into_response();
+            }
+        }
+    }
     let Ok(bytes) = tokio::fs::read(&canon_path).await else {
         return cors_error(&state, &req_headers, StatusCode::NOT_FOUND, "Plugin asset unreadable");
     };
     let (origin, ancestors) = (state.origin.as_ref(), frame_ancestors_directive(&state.origin));
     let csp = if allow_embed {
-        format!("default-src {origin} 'unsafe-inline' data: blob:; img-src {origin} data: blob: https://*.ytimg.com https://*.ggpht.com https://lh3.googleusercontent.com; frame-src {origin} https://www.youtube.com https://www.youtube-nocookie.com; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors {ancestors}")
+        format!("default-src {origin} 'unsafe-inline' data: blob:; style-src {origin} 'unsafe-inline' data:; font-src {origin} data:; media-src {origin} data: blob:; img-src {origin} data: blob: https://*.ytimg.com https://*.ggpht.com https://lh3.googleusercontent.com; frame-src {origin} https://www.youtube.com https://www.youtube-nocookie.com; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors {ancestors}")
     } else {
-        format!("default-src {origin} 'unsafe-inline' data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors {ancestors}")
+        format!("default-src {origin} 'unsafe-inline' data: blob:; style-src {origin} 'unsafe-inline' data:; font-src {origin} data:; media-src {origin} data: blob:; img-src {origin} data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors {ancestors}")
     };
     let mut h = cors_headers_for(&state, &req_headers);
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(plugin_asset_mime(&canon_path)));
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if cacheable {
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=3600"));
+        copy_header_str(&mut h, header::ETAG, &etag);
+    } else {
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     copy_header_str(&mut h, header::CONTENT_SECURITY_POLICY, &csp);
     h.insert(header::REFERRER_POLICY, HeaderValue::from_static("strict-origin-when-cross-origin"));
+    (StatusCode::OK, h, bytes).into_response()
+}
+
+async fn serve_plugin_preview_file(State(state): State<ProxyState>, Path((plugin_id, file_path)): Path<(String, String)>, req_headers: HeaderMap) -> impl IntoResponse {
+    let Some(plugins) = state.plugins.read().await.clone() else {
+        return cors_error(&state, &req_headers, StatusCode::NOT_FOUND, "Plugin host disabled");
+    };
+    let canon_path = match tokio::task::spawn_blocking(move || plugins.resolve_preview_file(&plugin_id, &file_path)).await {
+        Ok(Ok(p)) => p,
+        Ok(Err(_)) => return cors_error(&state, &req_headers, StatusCode::NOT_FOUND, "Plugin preview not found"),
+        Err(_) => return cors_error(&state, &req_headers, StatusCode::INTERNAL_SERVER_ERROR, "Plugin preview error"),
+    };
+    let Ok(bytes) = tokio::fs::read(&canon_path).await else {
+        return cors_error(&state, &req_headers, StatusCode::NOT_FOUND, "Plugin preview unreadable");
+    };
+    let mut h = cors_headers_for(&state, &req_headers);
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(plugin_asset_mime(&canon_path)));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=3600"));
     (StatusCode::OK, h, bytes).into_response()
 }
 

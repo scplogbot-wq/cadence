@@ -1,14 +1,20 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle, CheckCircle2, Cloud, CloudOff, Download, FolderOpen, Gamepad2, Globe,
-  HardDrive, Palette, Play, Power, Puzzle, RefreshCw, ShieldCheck, Sliders, Trash2, Upload, X,
+  HardDrive, Layers, Paintbrush, Play, Power, Puzzle, RefreshCw, RotateCcw, Search,
+  ShieldAlert, ShieldCheck, Sliders, Sparkles, Trash2, Upload, X,
 } from "lucide-react";
 import type { Track } from "../api/bridge";
-import { CadenceSwitch } from "../components/CadenceControls";
+import { PluginDetailSheet } from "../components/PluginDetailSheet";
 import { renderPluginAppIcon } from "../plugins/icons";
-import { DEFAULT_MARKETPLACE_CATALOG_URL, pluginHost, PluginHostSnapshot } from "../plugins/PluginHost";
+import { DEFAULT_MARKETPLACE_CATALOG_URL, pluginHost, type PluginHostSnapshot } from "../plugins/PluginHost";
+import {
+  type InstalledPluginRecord,
+  type OfficialCatalogEntry,
+  PERMISSION_DESCRIPTIONS,
+  type PluginManifest,
+} from "../plugins/types";
 import { sanitizeExternalUrl, sanitizeSingleLine } from "../utils/sanitize";
-import { InstalledPluginRecord, OfficialCatalogEntry, PERMISSION_DESCRIPTIONS, PluginManifest } from "../plugins/types";
 
 interface PluginsViewProps {
   snapshot: PluginHostSnapshot;
@@ -18,75 +24,118 @@ interface PluginsViewProps {
   onUninstall: (pluginId: string) => Promise<void>;
   onSetEnabled: (pluginId: string, enabled: boolean) => Promise<void>;
   onUpdateSettings: (pluginId: string, settings: Record<string, unknown>) => Promise<void>;
+  onUpdatePermissions: (pluginId: string, approvedPermissions: string[]) => Promise<void>;
   onSetCatalogUrl: (url: string) => Promise<void>;
   onRefreshCatalog: () => Promise<void>;
   onScanLocalLibrary: () => Promise<Track[]>;
   onPlayLocalTracks: (tracks: Track[], startIdx?: number) => void;
   onLaunchApp: (pluginId: string, appId: string) => void;
+  onToggleSkin: (skinKey: string, active: boolean) => void;
+  onToggleWidget: (widgetKey: string, active: boolean) => void;
+  onToggleSafeMode: () => void;
+  onResetUserUiOverrides: () => void;
 }
 
-type PendingConsent =
-  | { kind: "official"; manifest: PluginManifest }
+type PendingImport =
   | { kind: "package"; manifest: PluginManifest; fileName: string; bytes: Uint8Array }
   | { kind: "folder"; manifest: PluginManifest; folderPath: string };
 
 const CATEGORIES = [
-  { id: "all", label: "All Official" }, { id: "apps", label: "Games & Apps" },
-  { id: "providers", label: "Providers & Local" }, { id: "audio", label: "Audio & EQ" },
-  { id: "visuals", label: "Themes & Shaders" },
+  { id: "all", label: "All" },
+  { id: "ui", label: "UI & Skins" },
+  { id: "apps", label: "Games & Apps" },
+  { id: "audio", label: "Audio & EQ" },
+  { id: "providers", label: "Providers & Local" },
+  { id: "visuals", label: "Shaders" },
 ] as const;
 
 const catIcon = (cat: string, appIcon?: string) =>
-  appIcon ? renderPluginAppIcon(appIcon, 15) : cat === "apps" ? <Gamepad2 size={15} />
-    : cat === "audio" ? <Sliders size={15} /> : cat === "visuals" ? <Palette size={15} />
-    : cat === "providers" ? <HardDrive size={15} /> : <Puzzle size={15} />;
+  appIcon ? renderPluginAppIcon(appIcon, 15)
+    : cat === "ui" ? <Paintbrush size={15} />
+    : cat === "apps" ? <Gamepad2 size={15} />
+    : cat === "audio" ? <Sliders size={15} />
+    : cat === "visuals" ? <Sparkles size={15} />
+    : cat === "providers" ? <HardDrive size={15} />
+    : <Puzzle size={15} />;
 
-const fmtBytes = (b?: number) => (!b || b <= 0 ? "" : b < 1024 ? `${b} B` : b < 1048576 ? `${(b / 1024).toFixed(1)} KB` : `${(b / 1048576).toFixed(2)} MB`);
+const fmtBytes = (b?: number) =>
+  !b || b <= 0 ? "" : b < 1024 ? `${b} B` : b < 1048576 ? `${(b / 1024).toFixed(1)} KB` : `${(b / 1048576).toFixed(2)} MB`;
 
 export const PluginsView = memo(function PluginsView({
   snapshot, onInstallOfficial, onInstallPackageBytes, onInstallFromFolder, onUninstall,
-  onSetEnabled, onUpdateSettings, onSetCatalogUrl, onRefreshCatalog, onScanLocalLibrary, onPlayLocalTracks, onLaunchApp,
+  onSetEnabled, onUpdateSettings, onUpdatePermissions, onSetCatalogUrl, onRefreshCatalog,
+  onScanLocalLibrary, onPlayLocalTracks, onLaunchApp, onToggleSkin, onToggleWidget,
+  onToggleSafeMode, onResetUserUiOverrides,
 }: PluginsViewProps) {
   const [tab, setTab] = useState<"catalog" | "installed" | "import">("catalog");
   const [category, setCategory] = useState("all");
+  const [query, setQuery] = useState("");
+  const [spotlightIdx, setSpotlightIdx] = useState(0);
+  const [detailPluginId, setDetailPluginId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [consent, setConsent] = useState<PendingConsent | null>(null);
+  const [pendingImport, setPendingImport] = useState<PendingImport | null>(null);
+  const [importPerms, setImportPerms] = useState<string[]>([]);
   const [devFolder, setDevFolder] = useState("");
+  const [dropActive, setDropActive] = useState(false);
   const [catalogUrlDraft, setCatalogUrlDraft] = useState(snapshot.catalogUrl);
   const [localTracks, setLocalTracks] = useState<Track[]>([]);
   const [scanningLocal, setScanningLocal] = useState(false);
-  const [drafts, setDrafts] = useState<Record<string, Record<string, unknown>>>({});
   const fileRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => { setCatalogUrlDraft(snapshot.catalogUrl); }, [snapshot.catalogUrl]);
 
   useEffect(() => {
-    if (!consent) return;
+    if (!pendingImport) return;
+    setImportPerms([...pendingImport.manifest.permissions]);
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); setConsent(null); }
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); setPendingImport(null); }
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [consent]);
+  }, [pendingImport]);
 
   const installedById = useMemo(() => new Map(snapshot.installed.map((r) => [r.manifest.id, r])), [snapshot.installed]);
-  const filteredCatalog = useMemo(() => (category === "all" ? snapshot.catalog : snapshot.catalog.filter((c) => c.manifest.category === category)), [snapshot.catalog, category]);
-  const buildMergedSettings = (r: InstalledPluginRecord, overrides?: Record<string, unknown>) => {
-    const base: Record<string, unknown> = {};
-    for (const f of r.manifest.settingsSchema) base[f.key] = f.default;
-    return { ...base, ...r.settings, ...(overrides ?? {}) };
-  };
-  const getDraft = (r: InstalledPluginRecord) => drafts[r.manifest.id] ?? buildMergedSettings(r);
-  const setDraftField = (r: InstalledPluginRecord, key: string, val: unknown) =>
-    setDrafts((p) => ({ ...p, [r.manifest.id]: { ...(p[r.manifest.id] ?? buildMergedSettings(r)), [key]: val } }));
-  const clearDraft = (id: string) => setDrafts((p) => {
-    if (!(id in p)) return p;
-    const next = { ...p };
-    delete next[id];
-    return next;
-  });
+  const catalogById = useMemo(() => new Map(snapshot.catalog.map((e) => [e.manifest.id, e])), [snapshot.catalog]);
+
+  const featuredEntries = useMemo(() => {
+    const feat = snapshot.catalog.filter((e) => e.featured);
+    return feat.length ? feat.slice(0, 5) : snapshot.catalog.slice(0, 4);
+  }, [snapshot.catalog]);
+
+  const activeSpotlight = featuredEntries[spotlightIdx % Math.max(1, featuredEntries.length)] ?? null;
+
+  const filteredCatalog = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return snapshot.catalog.filter((c) => {
+      if (category !== "all" && c.manifest.category !== category) return false;
+      if (!q) return true;
+      const hay = `${c.manifest.name} ${c.manifest.tagline || ""} ${c.manifest.description} ${c.manifest.category}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [snapshot.catalog, category, query]);
+
+  const filteredInstalled = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return snapshot.installed;
+    return snapshot.installed.filter((r) =>
+      `${r.manifest.name} ${r.manifest.description} ${r.manifest.category}`.toLowerCase().includes(q),
+    );
+  }, [snapshot.installed, query]);
+
+  const activeSkins = useMemo(() => snapshot.uiSkins.filter((s) => s.active), [snapshot.uiSkins]);
+  const activeWidgets = useMemo(() => snapshot.widgets.filter((w) => w.active), [snapshot.widgets]);
+  const hasUserUiCustom = useMemo(() => {
+    const u = snapshot.userUiOverrides;
+    return Object.keys(u.layout || {}).length > 0
+      || Object.keys(u.typography || {}).length > 0
+      || Object.keys(u.surface || {}).length > 0
+      || Object.keys(u.tokens || {}).length > 0
+      || Boolean((u.customCss || "").trim());
+  }, [snapshot.userUiOverrides]);
+
+  const showUiLayersBar = snapshot.uiSkins.length > 0 || snapshot.widgets.length > 0 || hasUserUiCustom || snapshot.safeMode;
 
   const run = async (id: string, fn: () => Promise<void>, okMsg?: string) => {
     setBusyId(id); setError(null); setNotice(null);
@@ -95,34 +144,55 @@ export const PluginsView = memo(function PluginsView({
     finally { setBusyId(null); }
   };
 
-  const requestOfficial = (entry: OfficialCatalogEntry) => {
+  const quickInstallOrReview = (entry: OfficialCatalogEntry) => {
     if (entry.manifest.permissions.some((p) => PERMISSION_DESCRIPTIONS[p]?.sensitive)) {
-      return setConsent({ kind: "official", manifest: entry.manifest });
+      setDetailPluginId(entry.manifest.id);
+      return;
     }
-    void run(entry.manifest.id, () => onInstallOfficial(entry.manifest.id, entry.manifest.permissions), `Installed ${entry.manifest.name}`);
+    void run(
+      entry.manifest.id,
+      () => onInstallOfficial(entry.manifest.id, entry.manifest.permissions),
+      `Installed ${entry.manifest.name}`,
+    );
   };
 
   const pickFile = async (file: File) => {
     setError(null); setNotice(null);
     const bytes = new Uint8Array(await file.arrayBuffer());
-    try { setConsent({ kind: "package", manifest: await pluginHost.inspectPackageBytes(bytes), fileName: file.name, bytes }); }
+    try { setPendingImport({ kind: "package", manifest: await pluginHost.inspectPackageBytes(bytes), fileName: file.name, bytes }); }
     catch (err) { setError(err instanceof Error ? err.message : String(err)); }
+  };
+
+  const browseDevFolder = async () => {
+    try {
+      const picked = await pluginHost.pickLocalFolder("Select Developer Plugin Folder");
+      if (picked) {
+        setDevFolder(picked);
+        setError(null);
+        setPendingImport({ kind: "folder", manifest: await pluginHost.inspectLocalFolder(picked), folderPath: picked });
+      }
+    } catch (err) { setError(err instanceof Error ? err.message : String(err)); }
   };
 
   const inspectFolder = async () => {
     const clean = sanitizeSingleLine(devFolder, 512);
     if (!clean) return;
     setError(null); setNotice(null);
-    try { setConsent({ kind: "folder", manifest: await pluginHost.inspectLocalFolder(clean), folderPath: clean }); }
+    try { setPendingImport({ kind: "folder", manifest: await pluginHost.inspectLocalFolder(clean), folderPath: clean }); }
     catch (err) { setError(err instanceof Error ? err.message : String(err)); }
   };
 
-  const confirmConsent = async () => {
-    if (!consent) return;
-    const cur = consent; setConsent(null);
-    if (cur.kind === "official") await run(cur.manifest.id, () => onInstallOfficial(cur.manifest.id, cur.manifest.permissions), `Installed ${cur.manifest.name}`);
-    else if (cur.kind === "package") { await run("import-package", () => onInstallPackageBytes(cur.bytes, cur.manifest.permissions), `Installed package ${cur.manifest.name}`); setTab("installed"); }
-    else { await run("import-folder", () => onInstallFromFolder(cur.folderPath, cur.manifest.permissions), `Loaded developer plugin ${cur.manifest.name}`); setDevFolder(""); setTab("installed"); }
+  const confirmImport = async () => {
+    if (!pendingImport) return;
+    const cur = pendingImport; setPendingImport(null);
+    if (cur.kind === "package") {
+      await run("import-package", () => onInstallPackageBytes(cur.bytes, importPerms), `Installed package ${cur.manifest.name}`);
+      setTab("installed");
+    } else {
+      await run("import-folder", () => onInstallFromFolder(cur.folderPath, importPerms), `Loaded developer plugin ${cur.manifest.name}`);
+      setDevFolder("");
+      setTab("installed");
+    }
   };
 
   const scanLocal = async () => {
@@ -135,37 +205,159 @@ export const PluginsView = memo(function PluginsView({
     finally { setScanningLocal(false); }
   };
 
+  const detailManifest = detailPluginId
+    ? (installedById.get(detailPluginId)?.manifest ?? catalogById.get(detailPluginId)?.manifest ?? null)
+    : null;
+  const uiStudioInstalled = installedById.get("cadence.ui-studio");
   const localLibInstalled = snapshot.installed.some(
     (p) => p.manifest.id === "cadence.local-library" && p.enabled && p.approvedPermissions.includes("local-folders"),
   );
+
+  const statusLabel = snapshot.catalogSyncing
+    ? "Syncing…"
+    : snapshot.catalogSource === "live"
+      ? `Live · ${snapshot.catalog.length} verified`
+      : snapshot.catalogSource === "bundled"
+        ? `Offline Ready · ${snapshot.catalog.length} bundled`
+        : snapshot.catalogSource === "cache"
+          ? "Cached Catalog"
+          : "Offline";
 
   return (
     <div className="view-stack">
       <div className="view-header">
         <div className="view-header__copy">
           <h1 className="view-title">Plugins</h1>
-          <p className="view-subtitle">Extensions, audio packs, visualizers, and in-app tools</p>
+          <p className="view-subtitle">UI skins, interactive studio apps, hardware widgets, audio packs, and local providers</p>
         </div>
         <div className="view-header__actions">
-          <button type="button" className="pill-btn pill-btn--sm" disabled={busyId === "refresh"} onClick={() => void run("refresh", onRefreshCatalog, "Plugin catalog refreshed")}>
-            <RefreshCw size={13} className={busyId === "refresh" ? "spin-icon" : ""} /><span>Refresh</span>
+          <div className="plugin-search-wrap">
+            <Search size={13} className="plugin-search-wrap__icon" aria-hidden="true" />
+            <input
+              type="text"
+              className="plugin-search-input"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="Filter plugins…"
+              aria-label="Filter plugins"
+            />
+            {query && (
+              <button type="button" className="icon-circle icon-circle--xs" aria-label="Clear filter" onClick={() => setQuery("")}>
+                <X size={11} />
+              </button>
+            )}
+          </div>
+          <button
+            type="button"
+            className="pill-btn pill-btn--sm"
+            disabled={busyId === "refresh" || snapshot.catalogSyncing}
+            onClick={() => void run("refresh", onRefreshCatalog, "Plugin catalog synced")}
+          >
+            <RefreshCw size={13} className={busyId === "refresh" || snapshot.catalogSyncing ? "spin-icon" : ""} />
+            <span>Sync</span>
           </button>
-          <button type="button" className="pill-btn pill-btn--accent pill-btn--sm" onClick={() => setTab("import")}><Upload size={13} /><span>Install Package</span></button>
+          <button type="button" className="pill-btn pill-btn--accent pill-btn--sm" onClick={() => setTab("import")}>
+            <Upload size={13} /><span>Install Package</span>
+          </button>
         </div>
       </div>
 
       <div className="toolbar-row">
         <div className="pill-tabs" role="tablist" aria-label="Plugins sections">
-          {([["catalog", `Official Catalog (${snapshot.catalog.length})`], ["installed", `Installed (${snapshot.installed.length})`], ["import", "Import & Developer"]] as const).map(([id, label]) => (
-            <button key={id} type="button" role="tab" aria-selected={tab === id} className={`pill-tab ${tab === id ? "pill-tab--active" : ""}`} onClick={() => setTab(id)}>{label}</button>
+          {([
+            ["catalog", `Catalog (${snapshot.catalog.length})`],
+            ["installed", `Installed (${snapshot.installed.length})`],
+            ["import", "Import & Developer"],
+          ] as const).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              aria-selected={tab === id}
+              className={`pill-tab ${tab === id ? "pill-tab--active" : ""}`}
+              onClick={() => setTab(id)}
+            >
+              {label}
+            </button>
           ))}
         </div>
-        <span className={`market-status-pill ${snapshot.catalogSource === "live" ? "market-status-pill--live" : "market-status-pill--offline"}`}
-          title={snapshot.catalogSource === "live" ? "SHA-256 verified packages loaded from Cadence Official Marketplace" : snapshot.catalogError || "Offline cache active"}>
-          {snapshot.catalogSource === "live" ? <Cloud size={12} aria-hidden="true" /> : <CloudOff size={12} aria-hidden="true" />}
-          <span>{snapshot.catalogSource === "live" ? `Live · ${snapshot.catalog.length} verified` : snapshot.catalogSource === "cache" ? "Offline Cache" : "Offline"}</span>
+        <span
+          className={`market-status-pill ${snapshot.catalogSource === "live" || snapshot.catalogSource === "bundled" ? "market-status-pill--live" : "market-status-pill--offline"}`}
+          title={snapshot.catalogError || "Official SHA-256 verified packages"}
+        >
+          {snapshot.catalogSource === "offline" ? <CloudOff size={12} aria-hidden="true" /> : <Cloud size={12} aria-hidden="true" />}
+          <span>{statusLabel}</span>
         </span>
       </div>
+
+      {showUiLayersBar && (
+        <div className={`ui-layers-bar glass-raised ${snapshot.safeMode ? "ui-layers-bar--safe" : ""}`}>
+          <div className="ui-layers-bar__left">
+            <span className="ui-layers-bar__label">
+              <Layers size={14} className="accent-icon" aria-hidden="true" />
+              <span>UI Layers</span>
+            </span>
+            <div className="ui-layers-chips">
+              {snapshot.uiSkins.map((skin) => (
+                <button
+                  key={skin.key}
+                  type="button"
+                  className={`ui-layer-chip ${skin.active && !snapshot.safeMode ? "ui-layer-chip--active" : ""}`}
+                  onClick={() => onToggleSkin(skin.key, !skin.active)}
+                  title={skin.active ? `Disable ${skin.name}` : `Apply ${skin.name}`}
+                >
+                  <Paintbrush size={11} />
+                  <span>{skin.name}</span>
+                </button>
+              ))}
+              {snapshot.widgets.map((w) => (
+                <button
+                  key={w.key}
+                  type="button"
+                  className={`ui-layer-chip ${w.active && !snapshot.safeMode ? "ui-layer-chip--active" : ""}`}
+                  onClick={() => onToggleWidget(w.key, !w.active)}
+                  title={`${w.active ? "Hide" : "Show"} ${w.title} in ${w.slot}`}
+                >
+                  <span>{w.title}</span>
+                </button>
+              ))}
+              {hasUserUiCustom && (
+                <span className={`ui-layer-chip ${!snapshot.safeMode ? "ui-layer-chip--active" : ""}`}>
+                  <span>Custom CSS / Layout</span>
+                </span>
+              )}
+              {!activeSkins.length && !activeWidgets.length && !hasUserUiCustom && !snapshot.safeMode && (
+                <span className="field-hint">Stock Cadence Liquid Glass</span>
+              )}
+            </div>
+          </div>
+          <div className="ui-layers-bar__right">
+            {uiStudioInstalled?.enabled && uiStudioInstalled.approvedPermissions.includes("ui:app") && (
+              <button
+                type="button"
+                className="pill-btn pill-btn--sm"
+                onClick={() => onLaunchApp("cadence.ui-studio", "ui-studio")}
+              >
+                <Paintbrush size={12} /><span>UI Studio</span>
+              </button>
+            )}
+            {hasUserUiCustom && (
+              <button type="button" className="pill-btn pill-btn--ghost pill-btn--sm" onClick={onResetUserUiOverrides}>
+                <RotateCcw size={12} /><span>Reset Custom</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className={`pill-btn pill-btn--sm cadence-safemode-pill ${snapshot.safeMode ? "pill-btn--accent" : ""}`}
+              onClick={onToggleSafeMode}
+              title="Toggle UI Safe Mode (Ctrl+Shift+0)"
+            >
+              <ShieldAlert size={13} />
+              <span>{snapshot.safeMode ? "Exit Safe Mode" : "Safe Mode"}</span>
+            </button>
+          </div>
+        </div>
+      )}
 
       {(error || notice) && (
         <div className={`status-banner ${error ? "status-banner--err" : "status-banner--ok"}`} role="status">
@@ -173,55 +365,175 @@ export const PluginsView = memo(function PluginsView({
             {error ? <AlertTriangle size={15} className="status-banner__icon" aria-hidden="true" /> : <CheckCircle2 size={15} className="status-banner__icon" aria-hidden="true" />}
             <span className="status-banner__text">{error || notice}</span>
           </span>
-          <button type="button" className="icon-circle icon-circle--xs" aria-label="Dismiss message" onClick={() => { setError(null); setNotice(null); }}><X size={13} /></button>
+          <button type="button" className="icon-circle icon-circle--xs" aria-label="Dismiss message" onClick={() => { setError(null); setNotice(null); }}>
+            <X size={13} />
+          </button>
         </div>
       )}
 
       {tab === "catalog" && (
         <div className="view-stack">
+          {!query.trim() && category === "all" && activeSpotlight && (
+            <section className="plugin-spotlight glass-raised" aria-label="Featured plugin spotlight">
+              <div className="plugin-spotlight__media" onClick={() => setDetailPluginId(activeSpotlight.manifest.id)}>
+                {pluginHost.previewUrlFor(activeSpotlight.manifest.id, activeSpotlight.manifest.previewImage) ? (
+                  <img
+                    src={pluginHost.previewUrlFor(activeSpotlight.manifest.id, activeSpotlight.manifest.previewImage)}
+                    alt={activeSpotlight.manifest.name}
+                  />
+                ) : (
+                  <div className="plugin-spotlight__fallback">
+                    {catIcon(activeSpotlight.manifest.category, activeSpotlight.manifest.contributions.apps?.[0]?.icon)}
+                  </div>
+                )}
+              </div>
+              <div className="plugin-spotlight__content">
+                <div className="plugin-spotlight__head">
+                  <span className="provider-pill provider-pill--accent"><ShieldCheck size={11} /><span>Featured Official</span></span>
+                  <span className="mono-num plugin-card__meta">v{activeSpotlight.manifest.version}{activeSpotlight.bundled ? " · Instant Install" : ""}</span>
+                </div>
+                <h2 className="plugin-spotlight__title">{activeSpotlight.manifest.name}</h2>
+                <p className="plugin-spotlight__desc">{activeSpotlight.manifest.tagline || activeSpotlight.manifest.description}</p>
+                <div className="plugin-spotlight__footer">
+                  <div className="plugin-card__actions">
+                    {(() => {
+                      const m = activeSpotlight.manifest;
+                      const inst = installedById.get(m.id);
+                      const app = m.contributions.apps?.[0];
+                      const skin = snapshot.uiSkins.find((s) => s.pluginId === m.id);
+                      if (inst && app && inst.enabled && inst.approvedPermissions.includes("ui:app")) {
+                        return (
+                          <button type="button" className="pill-btn pill-btn--accent" onClick={() => onLaunchApp(m.id, app.id)}>
+                            <Play size={13} fill="currentColor" /><span>Open {app.title}</span>
+                          </button>
+                        );
+                      }
+                      if (inst && skin) {
+                        return (
+                          <button type="button" className="pill-btn pill-btn--accent" onClick={() => onToggleSkin(skin.key, !skin.active)}>
+                            <Paintbrush size={13} /><span>{skin.active ? "Disable Skin" : "Apply Skin"}</span>
+                          </button>
+                        );
+                      }
+                      if (inst) {
+                        return (
+                          <button type="button" className="pill-btn" onClick={() => setDetailPluginId(m.id)}>
+                            <CheckCircle2 size={13} /><span>Configure</span>
+                          </button>
+                        );
+                      }
+                      return (
+                        <button type="button" className="pill-btn pill-btn--accent" disabled={busyId === m.id} onClick={() => quickInstallOrReview(activeSpotlight)}>
+                          <Download size={13} /><span>{busyId === m.id ? "Installing…" : "Install"}</span>
+                        </button>
+                      );
+                    })()}
+                    <button type="button" className="pill-btn pill-btn--ghost" onClick={() => setDetailPluginId(activeSpotlight.manifest.id)}>
+                      <span>Details</span>
+                    </button>
+                  </div>
+                  <div className="plugin-spotlight__switcher" role="tablist" aria-label="Featured plugins">
+                    {featuredEntries.map((fe, idx) => (
+                      <button
+                        key={fe.manifest.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={fe.manifest.id === activeSpotlight.manifest.id}
+                        className={`spotlight-dot ${fe.manifest.id === activeSpotlight.manifest.id ? "spotlight-dot--active" : ""}`}
+                        onClick={() => setSpotlightIdx(idx)}
+                        title={fe.manifest.name}
+                      >
+                        {fe.manifest.name.replace(/^Cadence\s+/i, "")}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </section>
+          )}
+
           <div className="preset-pills-row">
             {CATEGORIES.map((c) => (
-              <button key={c.id} type="button" className={`pill-btn pill-btn--sm ${category === c.id ? "pill-btn--accent" : ""}`} onClick={() => setCategory(c.id)}>{c.label}</button>
+              <button
+                key={c.id}
+                type="button"
+                className={`pill-btn pill-btn--sm ${category === c.id ? "pill-btn--accent" : ""}`}
+                onClick={() => setCategory(c.id)}
+              >
+                {c.label}
+              </button>
             ))}
           </div>
+
           {!filteredCatalog.length ? (
             <div className="empty-capsule">
               <CloudOff size={24} className="empty-capsule__icon" aria-hidden="true" />
-              <div className="empty-capsule__title">{snapshot.catalog.length ? "No plugins in this category" : "No marketplace packages loaded"}</div>
-              <div className="empty-capsule__hint">{snapshot.catalogError || "Press Refresh to sync the official plugin catalog."}</div>
-              <button type="button" className="pill-btn pill-btn--accent pill-btn--sm" disabled={busyId === "refresh"} onClick={() => void run("refresh", onRefreshCatalog, "Plugin catalog refreshed")}>
-                <RefreshCw size={13} className={busyId === "refresh" ? "spin-icon" : ""} /><span>Retry Sync</span>
-              </button>
+              <div className="empty-capsule__title">{snapshot.catalog.length ? "No matching plugins" : "No marketplace packages loaded"}</div>
+              <div className="empty-capsule__hint">{query.trim() ? "Try another search phrase or clear your category filter." : snapshot.catalogError || "Press Sync to load the official plugin catalog."}</div>
             </div>
           ) : (
-            <div className="plugin-grid">
+            <div className="plugin-grid plugin-grid--visual">
               {filteredCatalog.map((entry) => {
-                const m = entry.manifest, busy = busyId === m.id, app = m.contributions.apps?.[0];
+                const m = entry.manifest, busy = busyId === m.id;
+                const app = m.contributions.apps?.[0];
                 const installedRec = installedById.get(m.id);
-                const canOpenApp = Boolean(app && entry.enabled && installedRec?.approvedPermissions.includes("ui:app"));
-                const runtime = app ? "In-App Sandbox" : m.entry ? "Sandboxed Worker" : "Zero-JS Pack";
-                const sz = fmtBytes(entry.packageSize), dls = entry.downloads ?? 0;
+                const skinRec = snapshot.uiSkins.find((s) => s.pluginId === m.id);
+                const canOpenApp = Boolean(app && installedRec?.enabled && installedRec.approvedPermissions.includes("ui:app"));
+                const previewUrl = pluginHost.previewUrlFor(m.id, m.previewImage);
+                const sz = fmtBytes(entry.packageSize);
                 return (
-                  <article key={m.id} className="glass-raised plugin-card">
-                    <div className="plugin-card__body">
-                      <div className="plugin-card__head">
-                        <span className="plugin-card__title"><span className="accent-icon" aria-hidden="true">{catIcon(m.category, app?.icon)}</span><span>{m.name}</span></span>
-                        <span className="provider-pill provider-pill--accent"><ShieldCheck size={11} aria-hidden="true" /><span>Official</span></span>
-                      </div>
-                      <div className="plugin-card__meta mono-num">v{m.version} · {runtime}{sz ? ` · ${sz}` : ""}{dls > 0 ? ` · ${dls.toLocaleString()} installs` : ""}</div>
-                      <p className="plugin-card__desc">{m.description}</p>
-                      <div className="plugin-perm-tags">{m.permissions.map((perm) => <span key={perm} className="plugin-perm-tag">{PERMISSION_DESCRIPTIONS[perm]?.label ?? perm}</span>)}</div>
-                    </div>
-                    <div className="plugin-card__actions">
-                      {entry.installed ? (
-                        <>
-                          {canOpenApp && app && <button type="button" className="pill-btn pill-btn--accent pill-btn--sm" onClick={() => onLaunchApp(m.id, app.id)}><Play size={12} fill="currentColor" /><span>Open {app.title}</span></button>}
-                          {entry.updateAvailable && <button type="button" className="pill-btn pill-btn--accent pill-btn--sm" disabled={busy} onClick={() => requestOfficial(entry)}><Download size={12} /><span>{busy ? "Updating…" : `Update v${m.version}`}</span></button>}
-                          <button type="button" className="pill-btn pill-btn--sm" onClick={() => setTab("installed")}><CheckCircle2 size={12} /><span>{entry.enabled ? "Installed" : "Disabled"}</span></button>
-                        </>
+                  <article
+                    key={m.id}
+                    className="glass-raised plugin-vcard"
+                    onClick={() => setDetailPluginId(m.id)}
+                  >
+                    <div className="plugin-vcard__media">
+                      {previewUrl ? (
+                        <img src={previewUrl} alt="" loading="lazy" />
                       ) : (
-                        <button type="button" className="pill-btn pill-btn--accent pill-btn--sm" disabled={busy} onClick={() => requestOfficial(entry)}><Download size={12} /><span>{busy ? "Installing…" : "Install"}</span></button>
+                        <div className="plugin-vcard__placeholder">{catIcon(m.category, app?.icon)}</div>
                       )}
+                    </div>
+                    <div className="plugin-vcard__body">
+                      <div className="plugin-vcard__head">
+                        <span className="plugin-vcard__icon" aria-hidden="true">{catIcon(m.category, app?.icon)}</span>
+                        <div className="plugin-vcard__titles">
+                          <h3 className="plugin-vcard__name">{m.name}</h3>
+                          <div className="plugin-card__meta mono-num">v{m.version}{sz ? ` · ${sz}` : ""}{entry.bundled ? " · Instant" : ""}</div>
+                        </div>
+                      </div>
+                      <p className="plugin-vcard__desc">{m.tagline || m.description}</p>
+                      <div className="plugin-vcard__foot" onClick={(e) => e.stopPropagation()}>
+                        {installedRec ? (
+                          <>
+                            {canOpenApp && app ? (
+                              <button type="button" className="pill-btn pill-btn--accent pill-btn--sm" onClick={() => onLaunchApp(m.id, app.id)}>
+                                <Play size={12} fill="currentColor" /><span>Open</span>
+                              </button>
+                            ) : skinRec ? (
+                              <button type="button" className={`pill-btn pill-btn--sm ${skinRec.active && !snapshot.safeMode ? "pill-btn--accent" : ""}`} onClick={() => onToggleSkin(skinRec.key, !skinRec.active)}>
+                                <Paintbrush size={12} /><span>{skinRec.active && !snapshot.safeMode ? "Active" : "Apply Skin"}</span>
+                              </button>
+                            ) : (
+                              <button type="button" className="pill-btn pill-btn--sm" onClick={() => setDetailPluginId(m.id)}>
+                                <CheckCircle2 size={12} /><span>{installedRec.enabled ? "Installed" : "Disabled"}</span>
+                              </button>
+                            )}
+                            {entry.updateAvailable && (
+                              <button type="button" className="pill-btn pill-btn--accent pill-btn--sm" disabled={busy} onClick={() => quickInstallOrReview(entry)}>
+                                <Download size={12} /><span>Update</span>
+                              </button>
+                            )}
+                          </>
+                        ) : (
+                          <button type="button" className="pill-btn pill-btn--accent pill-btn--sm" disabled={busy} onClick={() => quickInstallOrReview(entry)}>
+                            <Download size={12} /><span>{busy ? "Installing…" : "Install"}</span>
+                          </button>
+                        )}
+                        <button type="button" className="pill-btn pill-btn--ghost pill-btn--sm" onClick={() => setDetailPluginId(m.id)}>
+                          <span>Details</span>
+                        </button>
+                      </div>
                     </div>
                   </article>
                 );
@@ -233,77 +545,81 @@ export const PluginsView = memo(function PluginsView({
 
       {tab === "installed" && (
         <div className="view-stack">
-          {!snapshot.installed.length ? (
+          {!filteredInstalled.length ? (
             <div className="empty-capsule">
               <Puzzle size={24} className="empty-capsule__icon" aria-hidden="true" />
-              <div className="empty-capsule__title">No plugins installed yet</div>
-              <div className="empty-capsule__hint">Install verified packages from Official Catalog or import a local .cadence-plugin file.</div>
+              <div className="empty-capsule__title">{snapshot.installed.length ? "No installed plugins match your filter" : "No plugins installed yet"}</div>
+              <div className="empty-capsule__hint">Install official plugins in one click from Catalog, or import a local `.cadence-plugin` package.</div>
               <button type="button" className="pill-btn pill-btn--accent pill-btn--sm" onClick={() => setTab("catalog")}>Browse Catalog</button>
             </div>
-          ) : snapshot.installed.map((rec) => {
-            const m = rec.manifest, draft = getDraft(rec), busy = busyId === m.id;
-            return (
-              <div key={m.id} className="glass-raised plugin-card">
-                <div className="plugin-installed-head">
-                  <div className="plugin-installed-copy">
-                    <div className="plugin-installed-title-row">
-                      <strong className="plugin-installed-name">{m.name}</strong>
-                      <span className="mono-num plugin-installed-ver">v{m.version}</span>
-                      {m.official && <span className="provider-pill provider-pill--accent">Official</span>}
-                      <span className="provider-pill">{rec.source}</span>
+          ) : (
+            <div className="plugin-installed-list">
+              {filteredInstalled.map((rec: InstalledPluginRecord) => {
+                const m = rec.manifest, busy = busyId === m.id;
+                const app = m.contributions.apps?.[0];
+                const skin = snapshot.uiSkins.find((s) => s.pluginId === m.id);
+                const previewUrl = pluginHost.previewUrlFor(m.id, m.previewImage);
+                return (
+                  <div key={m.id} className="glass-raised plugin-installed-row" onClick={() => setDetailPluginId(m.id)}>
+                    <div className="plugin-installed-row__thumb">
+                      {previewUrl ? <img src={previewUrl} alt="" /> : catIcon(m.category, app?.icon)}
                     </div>
-                    <p className="plugin-card__desc plugin-card__desc--compact">{m.description}</p>
-                    {rec.error && <div className="inline-error-text">Error: {rec.error}</div>}
-                  </div>
-                  <div className="plugin-card__actions">
-                    {rec.enabled && rec.approvedPermissions.includes("ui:app") && (m.contributions.apps || []).map((app) => (
-                      <button key={app.id} type="button" className="pill-btn pill-btn--accent pill-btn--sm" onClick={() => onLaunchApp(m.id, app.id)}><Play size={12} fill="currentColor" /><span>Open {app.title}</span></button>
-                    ))}
-                    <button type="button" className={`pill-btn pill-btn--sm ${rec.enabled ? "pill-btn--accent" : ""}`} disabled={busy}
-                      onClick={() => void run(m.id, () => onSetEnabled(m.id, !rec.enabled), `${m.name} ${rec.enabled ? "disabled" : "enabled"}`)}>
-                      <Power size={12} /><span>{rec.enabled ? "Enabled" : "Disabled"}</span>
-                    </button>
-                    <button type="button" className="pill-btn pill-btn--ghost pill-btn--sm" disabled={busy} aria-label={`Uninstall ${m.name}`}
-                      onClick={() => void run(m.id, async () => { await onUninstall(m.id); clearDraft(m.id); }, `Uninstalled ${m.name}`)}><Trash2 size={12} /><span>Remove</span></button>
-                  </div>
-                </div>
-                {m.settingsSchema.length > 0 && (
-                  <div className="plugin-settings-box">
-                    {m.settingsSchema.map((f) => {
-                      const val = draft[f.key] ?? f.default;
-                      return f.type === "boolean" ? (
-                        <div key={f.key} className="plugin-settings-toggle">
-                          <div><div className="plugin-settings-label">{f.label}</div>{f.description && <div className="field-hint">{f.description}</div>}</div>
-                          <CadenceSwitch size="sm" checked={Boolean(val)} onChange={(v) => setDraftField(rec, f.key, v)} ariaLabel={f.label} />
-                        </div>
-                      ) : (
-                        <label key={f.key} className="field-stack">
-                          <span className="plugin-settings-label">{f.label}</span>
-                          <input type={f.type === "password" ? "password" : "text"} className="cadence-input" value={String(val ?? "")}
-                            placeholder={f.placeholder || ""} spellCheck={false} onChange={(e) => setDraftField(rec, f.key, e.target.value)} />
-                          {f.description && <span className="field-hint">{f.description}</span>}
-                        </label>
-                      );
-                    })}
-                    <div className="plugin-card__actions">
-                      <button type="button" className="pill-btn pill-btn--accent pill-btn--sm" disabled={busy}
-                        onClick={() => void run(m.id, async () => { await onUpdateSettings(m.id, buildMergedSettings(rec, draft)); clearDraft(m.id); }, `Saved settings for ${m.name}`)}>Save Settings</button>
-                      {m.id === "cadence.local-library" && rec.enabled && rec.approvedPermissions.includes("local-folders") && (
-                        <button type="button" className="pill-btn pill-btn--sm" disabled={scanningLocal} onClick={() => void scanLocal()}>
-                          <RefreshCw size={12} className={scanningLocal ? "spin-icon" : ""} /><span>{scanningLocal ? "Scanning…" : "Scan Folder"}</span>
+                    <div className="plugin-installed-copy">
+                      <div className="plugin-installed-title-row">
+                        <strong className="plugin-installed-name">{m.name}</strong>
+                        <span className="mono-num plugin-installed-ver">v{m.version}</span>
+                        {m.official && <span className="provider-pill provider-pill--accent">Official</span>}
+                        <span className="provider-pill">{rec.source}</span>
+                      </div>
+                      <p className="plugin-card__desc plugin-card__desc--compact">{m.tagline || m.description}</p>
+                      {rec.error && <div className="inline-error-text">Error: {rec.error}</div>}
+                    </div>
+                    <div className="plugin-card__actions" onClick={(e) => e.stopPropagation()}>
+                      {rec.enabled && rec.approvedPermissions.includes("ui:app") && app && (
+                        <button type="button" className="pill-btn pill-btn--accent pill-btn--sm" onClick={() => onLaunchApp(m.id, app.id)}>
+                          <Play size={12} fill="currentColor" /><span>Open</span>
                         </button>
                       )}
+                      {rec.enabled && skin && (
+                        <button type="button" className={`pill-btn pill-btn--sm ${skin.active && !snapshot.safeMode ? "pill-btn--accent" : ""}`} onClick={() => onToggleSkin(skin.key, !skin.active)}>
+                          <Paintbrush size={12} /><span>{skin.active && !snapshot.safeMode ? "Skin Active" : "Apply Skin"}</span>
+                        </button>
+                      )}
+                      <button type="button" className="pill-btn pill-btn--sm" onClick={() => setDetailPluginId(m.id)}>
+                        <Sliders size={12} /><span>Configure</span>
+                      </button>
+                      <button
+                        type="button"
+                        className={`pill-btn pill-btn--sm ${rec.enabled ? "pill-btn--accent" : ""}`}
+                        disabled={busy}
+                        onClick={() => void run(m.id, () => onSetEnabled(m.id, !rec.enabled), `${m.name} ${rec.enabled ? "disabled" : "enabled"}`)}
+                      >
+                        <Power size={12} /><span>{rec.enabled ? "Enabled" : "Disabled"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-circle icon-circle--sm"
+                        disabled={busy}
+                        aria-label={`Uninstall ${m.name}`}
+                        title={`Uninstall ${m.name}`}
+                        onClick={() => void run(m.id, () => onUninstall(m.id), `Uninstalled ${m.name}`)}
+                      >
+                        <Trash2 size={14} />
+                      </button>
                     </div>
                   </div>
-                )}
-              </div>
-            );
-          })}
+                );
+              })}
+            </div>
+          )}
+
           {localLibInstalled && localTracks.length > 0 && (
             <div className="glass-raised panel-card panel-card--stack">
               <div className="panel-card__head">
                 <strong className="panel-card__title">Local Library ({localTracks.length} tracks)</strong>
-                <button type="button" className="pill-btn pill-btn--accent pill-btn--sm" onClick={() => onPlayLocalTracks(localTracks, 0)}><Play size={12} fill="currentColor" /><span>Play All</span></button>
+                <button type="button" className="pill-btn pill-btn--accent pill-btn--sm" onClick={() => onPlayLocalTracks(localTracks, 0)}>
+                  <Play size={12} fill="currentColor" /><span>Play All</span>
+                </button>
               </div>
               <div className="local-tracks-list">
                 {localTracks.slice(0, 100).map((t, idx) => (
@@ -320,11 +636,26 @@ export const PluginsView = memo(function PluginsView({
 
       {tab === "import" && (
         <div className="plugin-import-grid">
-          <div className="glass-raised panel-card panel-card--stack">
-            <div className="panel-card__title-line"><Upload size={15} className="accent-icon" aria-hidden="true" /><span className="panel-card__title">Install Package or Manifest</span></div>
-            <p className="panel-card__hint">Import a zipped <code>.cadence-plugin</code> archive or a standalone <code>.json</code> theme, shader, or EQ pack.</p>
-            <input ref={fileRef} type="file" accept=".cadence-plugin,.zip,.json" className="visually-hidden"
-              onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) void pickFile(f); }} />
+          <div
+            className={`glass-raised panel-card panel-card--stack plugin-dropzone ${dropActive ? "plugin-dropzone--active" : ""}`}
+            onDragOver={(e) => { e.preventDefault(); setDropActive(true); }}
+            onDragLeave={() => setDropActive(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setDropActive(false);
+              const f = e.dataTransfer.files?.[0];
+              if (f) void pickFile(f);
+            }}
+          >
+            <div className="panel-card__title-line"><Upload size={15} className="accent-icon" aria-hidden="true" /><span className="panel-card__title">Install Package or UI Skin</span></div>
+            <p className="panel-card__hint">Drop a <code>.cadence-plugin</code> archive here or browse to install a third-party plugin, custom UI skin, or JSON pack.</p>
+            <input
+              ref={fileRef}
+              type="file"
+              accept=".cadence-plugin,.zip,.json"
+              className="visually-hidden"
+              onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) void pickFile(f); }}
+            />
             <div className="panel-card__footer">
               <button type="button" className="pill-btn pill-btn--accent pill-btn--sm" disabled={busyId === "import-package"} onClick={() => fileRef.current?.click()}>
                 <Upload size={13} /><span>Choose Package…</span>
@@ -334,9 +665,21 @@ export const PluginsView = memo(function PluginsView({
 
           <div className="glass-raised panel-card panel-card--stack">
             <div className="panel-card__title-line"><FolderOpen size={15} className="accent-icon" aria-hidden="true" /><span className="panel-card__title">Load Developer Folder</span></div>
-            <p className="panel-card__hint">Point to a local directory containing <code>cadence-plugin.json</code> to test your plugin live.</p>
-            <input type="text" className="cadence-input" value={devFolder} onChange={(e) => setDevFolder(e.target.value)}
-              placeholder={String.raw`C:\Projects\my-cadence-plugin`} spellCheck={false} aria-label="Developer plugin folder path" />
+            <p className="panel-card__hint">Pick a local directory containing <code>cadence-plugin.json</code> to test your plugin or UI skin live.</p>
+            <div className="plugin-input-row">
+              <input
+                type="text"
+                className="cadence-input"
+                value={devFolder}
+                onChange={(e) => setDevFolder(e.target.value)}
+                placeholder={String.raw`C:\Projects\my-cadence-plugin`}
+                spellCheck={false}
+                aria-label="Developer plugin folder path"
+              />
+              <button type="button" className="pill-btn pill-btn--sm" onClick={() => void browseDevFolder()}>
+                <FolderOpen size={13} /><span>Browse…</span>
+              </button>
+            </div>
             <div className="panel-card__footer">
               <button type="button" className="pill-btn pill-btn--sm" disabled={!devFolder.trim() || busyId === "import-folder"} onClick={() => void inspectFolder()}>
                 <FolderOpen size={13} /><span>Load Folder</span>
@@ -347,45 +690,88 @@ export const PluginsView = memo(function PluginsView({
           <div className="glass-raised panel-card panel-card--stack">
             <div className="panel-card__title-line"><Globe size={15} className="accent-icon" aria-hidden="true" /><span className="panel-card__title">Catalog Endpoint</span></div>
             <p className="panel-card__hint">Leave empty to use the official marketplace, or enter a custom HTTPS catalog URL.</p>
-            <input type="url" className="cadence-input" value={catalogUrlDraft} onChange={(e) => setCatalogUrlDraft(e.target.value)}
-              placeholder={DEFAULT_MARKETPLACE_CATALOG_URL} spellCheck={false} aria-label="Marketplace catalog URL" />
+            <input
+              type="url"
+              className="cadence-input"
+              value={catalogUrlDraft}
+              onChange={(e) => setCatalogUrlDraft(e.target.value)}
+              placeholder={DEFAULT_MARKETPLACE_CATALOG_URL}
+              spellCheck={false}
+              aria-label="Marketplace catalog URL"
+            />
             <div className="panel-card__footer">
-              <button type="button" className="pill-btn pill-btn--sm" disabled={busyId === "catalog-url"} onClick={() => {
-                const t = catalogUrlDraft.trim();
-                if (t && !sanitizeExternalUrl(t, { allowHttp: false })) return setError("Custom marketplace catalog URL must be a valid https:// URL.");
-                void run("catalog-url", () => onSetCatalogUrl(t), t ? "Custom marketplace catalog URL saved" : "Using Cadence Official Marketplace");
-              }}>Save Endpoint</button>
+              <button
+                type="button"
+                className="pill-btn pill-btn--sm"
+                disabled={busyId === "catalog-url"}
+                onClick={() => {
+                  const t = catalogUrlDraft.trim();
+                  if (t && !sanitizeExternalUrl(t, { allowHttp: false })) return setError("Custom marketplace catalog URL must be a valid https:// URL.");
+                  void run("catalog-url", () => onSetCatalogUrl(t), t ? "Custom marketplace catalog URL saved" : "Using Cadence Official Marketplace");
+                }}
+              >
+                Save Endpoint
+              </button>
               {catalogUrlDraft.trim() && (
-                <button type="button" className="pill-btn pill-btn--ghost pill-btn--sm" disabled={busyId === "catalog-url"}
-                  onClick={() => { setCatalogUrlDraft(""); void run("catalog-url", () => onSetCatalogUrl(""), "Reset to Cadence Official Marketplace"); }}>Reset</button>
+                <button
+                  type="button"
+                  className="pill-btn pill-btn--ghost pill-btn--sm"
+                  disabled={busyId === "catalog-url"}
+                  onClick={() => { setCatalogUrlDraft(""); void run("catalog-url", () => onSetCatalogUrl(""), "Reset to Cadence Official Marketplace"); }}
+                >
+                  Reset
+                </button>
               )}
             </div>
           </div>
         </div>
       )}
 
-      {consent && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="plugin-consent-title" onClick={() => setConsent(null)}>
+      {detailManifest && (
+        <PluginDetailSheet
+          manifest={detailManifest}
+          catalogEntry={catalogById.get(detailManifest.id)}
+          installed={installedById.get(detailManifest.id)}
+          snapshot={snapshot}
+          busy={busyId === detailManifest.id}
+          onClose={() => setDetailPluginId(null)}
+          onInstallOfficial={(id, perms) => run(id, () => onInstallOfficial(id, perms), `Installed ${detailManifest.name}`)}
+          onUninstall={(id) => run(id, () => onUninstall(id), `Uninstalled ${detailManifest.name}`)}
+          onSetEnabled={(id, en) => run(id, () => onSetEnabled(id, en), `${detailManifest.name} ${en ? "enabled" : "disabled"}`)}
+          onUpdateSettings={(id, s) => run(id, () => onUpdateSettings(id, s), `Saved settings for ${detailManifest.name}`)}
+          onUpdatePermissions={(id, perms) => run(id, () => onUpdatePermissions(id, perms), `Updated permissions for ${detailManifest.name}`)}
+          onLaunchApp={onLaunchApp}
+          onToggleSkin={onToggleSkin}
+          onToggleWidget={onToggleWidget}
+          onScanLocalLibrary={detailManifest.id === "cadence.local-library" ? scanLocal : undefined}
+          scanningLocal={scanningLocal}
+        />
+      )}
+
+      {pendingImport && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="plugin-import-title" onClick={() => setPendingImport(null)}>
           <div className="glass-panel glass-panel--solid modal-dialog account-modal" onClick={(e) => e.stopPropagation()}>
             <header className="account-modal__header">
               <div className="account-modal__title-group">
                 <span className="account-modal__icon" aria-hidden="true"><ShieldCheck size={18} /></span>
                 <div>
-                  <h2 id="plugin-consent-title" className="account-modal__title">Approve Permissions</h2>
-                  <p className="account-modal__subtitle">{`${consent.manifest.name} v${consent.manifest.version}`}</p>
+                  <h2 id="plugin-import-title" className="account-modal__title">Review Imported Plugin</h2>
+                  <p className="account-modal__subtitle">{`${pendingImport.manifest.name} v${pendingImport.manifest.version}`}</p>
                 </div>
               </div>
-              <button type="button" className="icon-circle icon-circle--sm" aria-label="Cancel plugin install" onClick={() => setConsent(null)}><X size={15} /></button>
+              <button type="button" className="icon-circle icon-circle--sm" aria-label="Cancel plugin import" onClick={() => setPendingImport(null)}>
+                <X size={15} />
+              </button>
             </header>
             <div className="account-modal__body">
-              <p className="panel-card__hint">Plugins run in an isolated sandbox without access to your account keys or arbitrary files.</p>
+              <p className="panel-card__hint">Unverified local packages run in an isolated sandbox without access to account keys or arbitrary files.</p>
               <div className="plugin-perm-list">
-                {!consent.manifest.permissions.length ? (
+                {!pendingImport.manifest.permissions.length ? (
                   <div className="plugin-perm-card">
                     <div className="plugin-perm-card__label">No elevated permissions requested</div>
-                    <div className="plugin-perm-card__detail">This plugin does not request network, storage, or playback control capabilities.</div>
+                    <div className="plugin-perm-card__detail">This plugin requests no network, storage, UI customization, or playback capabilities.</div>
                   </div>
-                ) : consent.manifest.permissions.map((perm) => {
+                ) : pendingImport.manifest.permissions.map((perm) => {
                   const info = PERMISSION_DESCRIPTIONS[perm];
                   return (
                     <div key={perm} className={`plugin-perm-card ${info?.sensitive ? "plugin-perm-card--sensitive" : ""}`}>
@@ -396,8 +782,8 @@ export const PluginsView = memo(function PluginsView({
                 })}
               </div>
               <div className="modal-footer-actions">
-                <button type="button" className="pill-btn" onClick={() => setConsent(null)}>Cancel</button>
-                <button type="button" className="pill-btn pill-btn--accent" onClick={() => void confirmConsent()}>Approve &amp; Install</button>
+                <button type="button" className="pill-btn" onClick={() => setPendingImport(null)}>Cancel</button>
+                <button type="button" className="pill-btn pill-btn--accent" onClick={() => void confirmImport()}>Approve &amp; Install</button>
               </div>
             </div>
           </div>

@@ -3886,8 +3886,8 @@
 
     #[tokio::test]
     async fn test_audit_v2_critical_and_high_regressions() {
-        // 1. Plugin feature disabled cleanly in production runtime + proxy blocks plugin/yt-video routes when detached
-        assert!(!plugins::PLUGINS_ENABLED);
+        // 1. Plugin ecosystem v2 enabled + proxy still fail-closes plugin/yt-video routes when detached
+        assert!(plugins::PLUGINS_ENABLED);
         let client = Client::new();
         let proxy = StreamProxyHandle::start(client.clone()).await.unwrap();
         let base = proxy.base_url.clone();
@@ -4004,6 +4004,129 @@
         let loaded = mgr.hydrate_initial_state(&PersistedState::default());
         assert_eq!(loaded.favorites.len(), 1);
         assert_eq!(loaded.favorites[0].id, "yt-readd-1");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_plugin_v2_bundled_catalog_ui_skins_and_zip_roundtrip() {
+        let tmp_dir = std::env::temp_dir().join(format!("cadence_plugin_v2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let data_dir = tmp_dir.join("data");
+        let bundled_dir = tmp_dir.join("bundled");
+        std::fs::create_dir_all(bundled_dir.join("previews").join("community.test-skin").join("assets")).unwrap();
+
+        let manifest_json = serde_json::json!({
+            "schemaVersion": 1,
+            "id": "community.test-skin",
+            "name": "Test Studio Skin",
+            "version": "1.0.0",
+            "author": "Cadence Test",
+            "tagline": "Machined UI test skin",
+            "description": "Verifies UI skin CSS, widget serving, and bundled install",
+            "previewImage": "assets/preview.webp",
+            "minAppVersion": "1.3.0",
+            "official": true,
+            "category": "ui",
+            "license": "MIT",
+            "homepage": "https://cadence-self-omega.vercel.app/#plugins",
+            "entry": null,
+            "permissions": ["ui:customize", "ui:widget"],
+            "allowedHosts": [],
+            "contributions": {
+                "themes": [],
+                "shaders": [],
+                "eqPresets": [],
+                "audioDsp": [],
+                "providers": [],
+                "commands": [],
+                "apps": [],
+                "uiSkins": [{
+                    "id": "test-console",
+                    "name": "Test Console",
+                    "description": "Test skin",
+                    "cssFile": "skin.css"
+                }],
+                "widgets": [{
+                    "id": "test-vu",
+                    "title": "Test VU",
+                    "slot": "transport",
+                    "entryHtml": "widget.html",
+                    "widthPx": 140,
+                    "heightPx": 36,
+                    "defaultEnabled": true
+                }]
+            },
+            "settingsSchema": []
+        });
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest_json).unwrap();
+        let css_bytes = b".transport-dock { border-radius: 8px; }";
+        let widget_bytes = b"<!doctype html><html><body><script src=\"../_bridge.js\"></script></body></html>";
+        let preview_bytes = b"RIFF\x10\x00\x00\x00WEBPVP8 ";
+
+        let zip_bytes = plugins::build_zip_package(&[
+            ("cadence-plugin.json", &manifest_bytes),
+            ("skin.css", css_bytes),
+            ("widget.html", widget_bytes),
+            ("assets/preview.webp", preview_bytes),
+        ])
+        .unwrap();
+
+        let sha = {
+            use sha2::{Digest, Sha256};
+            let d = Sha256::digest(&zip_bytes);
+            d.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
+        std::fs::write(bundled_dir.join("community.test-skin.cadence-plugin"), &zip_bytes).unwrap();
+        std::fs::write(
+            bundled_dir.join("previews").join("community.test-skin").join("assets").join("preview.webp"),
+            preview_bytes,
+        )
+        .unwrap();
+        let mut cat_manifest = manifest_json.clone();
+        cat_manifest["sha256"] = serde_json::Value::String(sha.clone());
+        let catalog_json = serde_json::json!({
+            "schemaVersion": 1,
+            "updatedAt": "2026-12-14T00:00:00Z",
+            "plugins": [{
+                "manifest": cat_manifest,
+                "downloadUrl": "https://cadence-self-omega.vercel.app/api/marketplace/v1/packages/community.test-skin",
+                "sha256": sha,
+                "packageSize": zip_bytes.len(),
+                "downloads": 0,
+                "featured": true
+            }]
+        });
+        std::fs::write(bundled_dir.join("catalog.json"), serde_json::to_vec_pretty(&catalog_json).unwrap()).unwrap();
+
+        let pm = plugins::PluginManager::open(data_dir);
+        pm.set_bundled_dir(bundled_dir.clone());
+
+        // Instant bundled catalog + preview lookup before install
+        let fast = pm.get_cached_or_bundled_catalog();
+        assert_eq!(fast.source, "bundled");
+        assert_eq!(fast.entries.len(), 1);
+        assert!(fast.entries[0].bundled);
+        assert!(pm.resolve_preview_file("community.test-skin", "assets/preview.webp").is_ok());
+
+        // Instant offline-first install from bundled zip (no network calls)
+        let client = Client::new();
+        let rec = pm
+            .install_official(&client, "community.test-skin", vec!["ui:customize".into(), "ui:widget".into()])
+            .await
+            .unwrap();
+        assert_eq!(rec.manifest.id, "community.test-skin");
+        assert!(rec.enabled);
+
+        // Read skin CSS + resolve widget HTML
+        let css_read = pm.read_plugin_skin_css("community.test-skin", "skin.css").unwrap();
+        assert!(css_read.contains("border-radius: 8px"));
+        assert!(pm.resolve_plugin_app_file("community.test-skin", "widget.html").is_ok());
+
+        // Granular permission update revoking ui:customize blocks read_plugin_skin_css
+        let updated = pm.update_approved_permissions("community.test-skin", vec!["ui:widget".into()]).unwrap();
+        assert_eq!(updated, vec!["ui:widget".to_string()]);
+        assert!(pm.read_plugin_skin_css("community.test-skin", "skin.css").is_err());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

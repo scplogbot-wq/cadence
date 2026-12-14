@@ -17,7 +17,7 @@ use crate::providers::epoch_now;
 use crate::store::atomic_replace_file;
 use crate::stream_proxy::{is_private_or_local_host, is_private_or_local_ip, validate_public_http_url, validate_public_http_url_dns};
 
-pub const PLUGINS_ENABLED: bool = false;
+pub const PLUGINS_ENABLED: bool = true;
 pub const BUILTIN_MARKETPLACE_URL: &str = "https://cadence-self-omega.vercel.app/api/marketplace/v1/catalog";
 
 pub fn default_marketplace_url() -> &'static str {
@@ -39,13 +39,16 @@ const MAX_PLUGIN_HTTP_HEADER_VAL_LEN: usize = 1024;
 const MAX_PLUGIN_HTTP_REDIRECTS: usize = 5;
 const MAX_CATALOG_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PLUGIN_STORAGE_BYTES: usize = 512 * 1024;
+const MAX_PLUGIN_CSS_BYTES: usize = 256 * 1024;
 const MAX_LOCAL_SCAN_TRACKS: usize = 4_000;
+const CATALOG_CACHE_TTL_SECS: u64 = 300;
 
 const VALID_PERMISSIONS: &[&str] = &[
     "themes", "shaders", "eq-presets", "audio-dsp", "provider:search", "provider:stream",
     "provider:lyrics", "commands", "network", "network:local", "local-folders", "storage",
-    "ui:app", "ui:embed-video", "audio:control", "audio:reactive",
+    "ui:app", "ui:embed-video", "ui:customize", "ui:widget", "audio:control", "audio:reactive",
 ];
+const VALID_WIDGET_SLOTS: &[&str] = &["titlebar", "sidebar", "transport", "stage-overlay"];
 const AUDIO_EXTENSIONS: &[(&str, &str)] = &[
     ("mp3", "audio/mpeg"), ("flac", "audio/flac"), ("wav", "audio/wav"), ("ogg", "audio/ogg"),
     ("opus", "audio/ogg"), ("m4a", "audio/mp4"), ("aac", "audio/aac"), ("webm", "audio/webm"),
@@ -105,11 +108,29 @@ pub struct PluginAppContribution {
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
+pub struct PluginUiSkinContribution {
+    pub id: String, pub name: String, pub description: String,
+    pub preview_image: Option<String>,
+    pub layout: Value, pub typography: Value, pub surface: Value,
+    pub tokens: HashMap<String, String>,
+    pub css_file: Option<String>, pub custom_css: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PluginWidgetContribution {
+    pub id: String, pub title: String, pub slot: String,
+    pub entry_html: String, pub width_px: u16, pub height_px: u16,
+    pub default_enabled: bool,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
 pub struct PluginContributions {
     pub themes: Vec<PluginThemeContribution>, pub shaders: Vec<PluginShaderContribution>,
     pub eq_presets: Vec<PluginEqPresetContribution>, pub audio_dsp: Vec<PluginDspFilterContribution>,
     pub providers: Vec<PluginProviderContribution>, pub commands: Vec<PluginCommandContribution>,
     pub apps: Vec<PluginAppContribution>,
+    pub ui_skins: Vec<PluginUiSkinContribution>,
+    pub widgets: Vec<PluginWidgetContribution>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -121,9 +142,11 @@ pub struct PluginSettingField {
 #[serde(rename_all = "camelCase", default)]
 pub struct PluginManifest {
     pub schema_version: u32, pub id: String, pub name: String, pub version: String,
-    pub author: String, pub description: String, pub min_app_version: String, pub official: bool,
+    pub author: String, pub description: String, pub tagline: Option<String>,
+    pub min_app_version: String, pub official: bool,
     pub category: String, pub license: String, pub homepage: String, pub entry: Option<String>,
-    pub sha256: Option<String>, pub permissions: Vec<String>, pub allowed_hosts: Vec<String>,
+    pub sha256: Option<String>, pub preview_image: Option<String>, pub icon_image: Option<String>,
+    pub screenshots: Vec<String>, pub permissions: Vec<String>, pub allowed_hosts: Vec<String>,
     pub contributions: PluginContributions, pub settings_schema: Vec<PluginSettingField>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -290,6 +313,63 @@ pub fn validate_manifest(m: &PluginManifest) -> Result<(), String> {
             return Err(format!("Plugin app '{}' requires 'ui:app' permission in manifest.", app.id));
         }
     }
+    if let Some(prev) = m.preview_image.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        validate_relative_subpath(prev)?;
+    }
+    if let Some(icon) = m.icon_image.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        validate_relative_subpath(icon)?;
+    }
+    for shot in &m.screenshots {
+        if !shot.trim().is_empty() { validate_relative_subpath(shot)?; }
+    }
+    for skin in &m.contributions.ui_skins {
+        if skin.id.trim().is_empty() || skin.name.trim().is_empty() {
+            return Err("Plugin UI skin contribution must define non-empty id and name.".into());
+        }
+        if !m.permissions.iter().any(|p| p == "ui:customize") {
+            return Err(format!("Plugin UI skin '{}' requires 'ui:customize' permission in manifest.", skin.id));
+        }
+        if let Some(cf) = skin.css_file.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let rel = validate_relative_subpath(cf)?;
+            let ext = rel.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            if ext != "css" { return Err(format!("Plugin UI skin '{}' cssFile must be a .css file.", skin.id)); }
+        }
+        if let Some(raw_css) = skin.custom_css.as_deref() {
+            if raw_css.len() > MAX_PLUGIN_CSS_BYTES {
+                return Err(format!("Plugin UI skin '{}' customCss exceeds 256 KiB cap.", skin.id));
+            }
+        }
+        if let Some(prev) = skin.preview_image.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            validate_relative_subpath(prev)?;
+        }
+        if let Some(wp) = skin.surface.get("wallpaper").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            validate_relative_subpath(wp)?;
+        }
+        if let Some(fonts) = skin.typography.get("fontFiles").and_then(Value::as_array) {
+            for f in fonts {
+                if let Some(src) = f.get("src").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                    validate_relative_subpath(src)?;
+                }
+            }
+        }
+    }
+    for w in &m.contributions.widgets {
+        if w.id.trim().is_empty() || w.title.trim().is_empty() {
+            return Err("Plugin widget contribution must define non-empty id and title.".into());
+        }
+        if !VALID_WIDGET_SLOTS.contains(&w.slot.as_str()) {
+            return Err(format!("Invalid plugin widget slot '{}'.", w.slot));
+        }
+        let rel = validate_relative_subpath(&w.entry_html)?;
+        let ext = rel.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if ext != "html" && ext != "htm" { return Err(format!("Plugin widget '{}' entryHtml must be an .html file.", w.id)); }
+        if !m.permissions.iter().any(|p| p == "ui:widget") {
+            return Err(format!("Plugin widget '{}' requires 'ui:widget' permission in manifest.", w.id));
+        }
+        if !(32..=520).contains(&w.width_px) || !(20..=320).contains(&w.height_px) {
+            return Err(format!("Plugin widget '{}' dimensions out of bounds (width 32..=520, height 20..=320).", w.id));
+        }
+    }
     Ok(())
 }
 
@@ -393,6 +473,8 @@ pub fn extract_zip_package(zip_bytes: &[u8], dest_dir: &Path) -> Result<(), Stri
 pub struct PluginManager {
     data_dir: PathBuf,
     plugins_dir: PathBuf,
+    bundled_dir: RwLock<Option<PathBuf>>,
+    remote_cache: RwLock<Option<(Instant, Option<String>, Value)>>,
     registry: RwLock<PluginRegistryFile>,
     local_track_index: RwLock<HashMap<String, (PathBuf, String)>>,
     http_rate: Mutex<HashMap<String, VecDeque<Instant>>>,
@@ -409,11 +491,31 @@ impl PluginManager {
         let no_redirect_client = Client::builder().redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(6)).timeout(Duration::from_secs(15)).build().unwrap_or_else(|_| Client::new());
         let pm = Self {
-            data_dir, plugins_dir, registry: RwLock::new(reg), local_track_index: RwLock::new(HashMap::new()),
+            data_dir, plugins_dir, bundled_dir: RwLock::new(None), remote_cache: RwLock::new(None),
+            registry: RwLock::new(reg), local_track_index: RwLock::new(HashMap::new()),
             http_rate: Mutex::new(HashMap::new()), no_redirect_client, allow_loopback_catalog: AtomicBool::new(false),
         };
         pm.migrate_plaintext_secret_settings();
         pm
+    }
+
+    pub fn set_bundled_dir(&self, dir: PathBuf) {
+        if dir.is_dir() {
+            if let Ok(mut g) = self.bundled_dir.write() {
+                *g = Some(dir);
+            }
+        }
+    }
+
+    fn current_bundled_dir(&self) -> Option<PathBuf> {
+        self.bundled_dir.read().ok().and_then(|g| g.clone())
+    }
+
+    fn bundled_package_path(&self, plugin_id: &str) -> Option<PathBuf> {
+        validate_plugin_id(plugin_id).ok()?;
+        let dir = self.current_bundled_dir()?;
+        let candidate = dir.join(format!("{plugin_id}.cadence-plugin"));
+        candidate.is_file().then_some(candidate)
     }
 
     fn secret_setting_keys(m: &PluginManifest) -> HashSet<&str> {
@@ -570,23 +672,29 @@ impl PluginManager {
         out
     }
 
-    fn parse_catalog_value(&self, val: &Value) -> Vec<OfficialCatalogEntry> {
+    fn parse_catalog_value(&self, val: &Value, is_bundled_source: bool) -> Vec<OfficialCatalogEntry> {
         let installed: HashMap<String, (bool, String)> = self.list_installed().into_iter().map(|r| (r.manifest.id, (r.enabled, r.manifest.version))).collect();
         let Some(arr) = val.get("plugins").and_then(Value::as_array) else { return Vec::new(); };
         let mut seen = HashSet::new();
         arr.iter().take(128).filter_map(|item| {
             let mut manifest: PluginManifest = serde_json::from_value(item.get("manifest").cloned().unwrap_or_else(|| item.clone())).ok()?;
             if !seen.insert(manifest.id.clone()) || validate_manifest(&manifest).is_err() { return None; }
-            let du = item.get("downloadUrl").and_then(Value::as_str)?.to_string();
-            self.validate_catalog_endpoint(&du).ok()?;
+            let du = item.get("downloadUrl").and_then(Value::as_str).map(str::to_string);
+            if !is_bundled_source {
+                let Some(ref url_s) = du else { return None; };
+                self.validate_catalog_endpoint(url_s).ok()?;
+            } else if let Some(ref url_s) = du {
+                let _ = self.validate_catalog_endpoint(url_s);
+            }
             if manifest.sha256.is_none() { manifest.sha256 = item.get("sha256").and_then(Value::as_str).map(str::to_string); }
             manifest.official = true;
+            let has_bundled_zip = self.bundled_package_path(&manifest.id).is_some();
             let (inst, en, inst_v, upd) = match installed.get(&manifest.id) {
                 Some((e, v)) => (true, *e, Some(v.clone()), is_newer_semver(v, &manifest.version)),
                 None => (false, false, None, false),
             };
             Some(OfficialCatalogEntry {
-                manifest, download_url: Some(du), bundled: false, installed: inst, enabled: en,
+                manifest, download_url: du, bundled: is_bundled_source || has_bundled_zip, installed: inst, enabled: en,
                 installed_version: inst_v, update_available: upd,
                 downloads: item.get("downloads").and_then(Value::as_u64).unwrap_or(0),
                 package_size: item.get("packageSize").and_then(Value::as_u64).unwrap_or(0),
@@ -600,11 +708,72 @@ impl PluginManager {
         serde_json::from_str(&fs::read_to_string(self.plugins_dir.join("catalog-cache.json")).ok()?).ok()
     }
 
-    pub async fn get_official_catalog(&self, client: &Client) -> OfficialCatalogResponse {
+    fn load_bundled_catalog_value(&self) -> Option<Value> {
+        let dir = self.current_bundled_dir()?;
+        serde_json::from_str(&fs::read_to_string(dir.join("catalog.json")).ok()?).ok()
+    }
+
+    fn merge_bundled_and_remote(&self, mut remote: Vec<OfficialCatalogEntry>) -> Vec<OfficialCatalogEntry> {
+        let bundled = self.load_bundled_catalog_value()
+            .map(|v| self.parse_catalog_value(&v, true))
+            .unwrap_or_default();
+        if bundled.is_empty() { return remote; }
+        if remote.is_empty() { return bundled; }
+        let mut by_id: HashMap<String, OfficialCatalogEntry> = bundled.into_iter().map(|e| (e.manifest.id.clone(), e)).collect();
+        let mut out = Vec::with_capacity(remote.len().max(by_id.len()));
+        for mut r in remote.drain(..) {
+            if let Some(b) = by_id.remove(&r.manifest.id) {
+                if is_newer_semver(&r.manifest.version, &b.manifest.version) {
+                    // Bundled package is newer than remote catalog (e.g. before remote publish)
+                    let mut newer = b;
+                    newer.downloads = r.downloads;
+                    out.push(newer);
+                } else {
+                    r.bundled = b.bundled && !is_newer_semver(&b.manifest.version, &r.manifest.version);
+                    if r.manifest.preview_image.is_none() { r.manifest.preview_image = b.manifest.preview_image; }
+                    if r.manifest.tagline.is_none() { r.manifest.tagline = b.manifest.tagline; }
+                    out.push(r);
+                }
+            } else {
+                out.push(r);
+            }
+        }
+        // Append any bundled official plugins not yet published remotely
+        let mut remaining: Vec<OfficialCatalogEntry> = by_id.into_values().collect();
+        remaining.sort_by(|a, b| a.manifest.name.cmp(&b.manifest.name));
+        out.extend(remaining);
+        out
+    }
+
+    /// Instant (<5ms) zero-network catalog built from bundled desktop packages + disk cache.
+    pub fn get_cached_or_bundled_catalog(&self) -> OfficialCatalogResponse {
         let catalog_url = self.effective_catalog_url();
+        let cached = self.load_catalog_cache().map(|v| self.parse_catalog_value(&v, false)).unwrap_or_default();
+        let has_bundled = self.load_bundled_catalog_value().is_some();
+        let entries = self.merge_bundled_and_remote(cached);
+        let source = if has_bundled { "bundled" } else if !entries.is_empty() { "cache" } else { "offline" };
+        OfficialCatalogResponse { entries, source: source.into(), catalog_url, error: None }
+    }
+
+    pub async fn sync_official_catalog(&self, client: &Client, force: bool) -> OfficialCatalogResponse {
+        let catalog_url = self.effective_catalog_url();
+        let cached_etag = if let Ok(g) = self.remote_cache.read() {
+            if let Some((at, ref etag, ref val)) = *g {
+                if !force && at.elapsed() < Duration::from_secs(CATALOG_CACHE_TTL_SECS) {
+                    let entries = self.merge_bundled_and_remote(self.parse_catalog_value(val, false));
+                    return OfficialCatalogResponse { entries, source: "live".into(), catalog_url, error: None };
+                }
+                etag.clone()
+            } else { None }
+        } else { None };
+
         let fallback = |err: String, url: String| {
-            if let Some(entries) = self.load_catalog_cache().map(|v| self.parse_catalog_value(&v)).filter(|e| !e.is_empty()) {
-                return OfficialCatalogResponse { entries, source: "cache".into(), catalog_url: url, error: Some(err) };
+            let cached = self.load_catalog_cache().map(|v| self.parse_catalog_value(&v, false)).unwrap_or_default();
+            let has_bundled = self.load_bundled_catalog_value().is_some();
+            let entries = self.merge_bundled_and_remote(cached);
+            if !entries.is_empty() {
+                let src = if has_bundled { "bundled" } else { "cache" };
+                return OfficialCatalogResponse { entries, source: src.into(), catalog_url: url, error: if has_bundled { None } else { Some(err) } };
             }
             OfficialCatalogResponse { entries: Vec::new(), source: "offline".into(), catalog_url: url, error: Some(err) }
         };
@@ -612,8 +781,21 @@ impl PluginManager {
             Ok(u) => u,
             Err(e) => return fallback(e, catalog_url),
         };
-        let err_msg = match client.get(parsed.as_str()).timeout(Duration::from_secs(12)).header("User-Agent", "Cadence/1.3").send().await {
+        let mut req = client.get(parsed.as_str()).timeout(Duration::from_secs(8)).header("User-Agent", "Cadence/1.4");
+        if let Some(ref et) = cached_etag { req = req.header(reqwest::header::IF_NONE_MATCH, et.as_str()); }
+        let err_msg = match req.send().await {
+            Ok(resp) if resp.status() == reqwest::StatusCode::NOT_MODIFIED => {
+                if let Ok(mut g) = self.remote_cache.write() {
+                    if let Some((ref mut at, _, ref val)) = *g {
+                        *at = Instant::now();
+                        let entries = self.merge_bundled_and_remote(self.parse_catalog_value(val, false));
+                        return OfficialCatalogResponse { entries, source: "live".into(), catalog_url, error: None };
+                    }
+                }
+                "Received 304 Not Modified without cached catalog.".into()
+            }
             Ok(mut resp) if resp.status().is_success() => {
+                let etag = resp.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_string);
                 let mut bytes = Vec::new();
                 let mut read_err = None;
                 loop {
@@ -628,7 +810,8 @@ impl PluginManager {
                     Some(e) => e,
                     None => match serde_json::from_slice::<Value>(&bytes) {
                         Ok(val) => {
-                            let entries = self.parse_catalog_value(&val);
+                            let entries = self.merge_bundled_and_remote(self.parse_catalog_value(&val, false));
+                            if let Ok(mut g) = self.remote_cache.write() { *g = Some((Instant::now(), etag, val)); }
                             let _ = fs::create_dir_all(&self.plugins_dir);
                             let tmp = self.plugins_dir.join("catalog-cache.json.tmp");
                             if fs::write(&tmp, &bytes).is_ok() { let _ = atomic_replace_file(&tmp, &self.plugins_dir.join("catalog-cache.json")); }
@@ -644,17 +827,43 @@ impl PluginManager {
         fallback(err_msg, catalog_url)
     }
 
+    pub async fn get_official_catalog(&self, client: &Client) -> OfficialCatalogResponse {
+        self.sync_official_catalog(client, true).await
+    }
+
     pub async fn install_official(&self, client: &Client, plugin_id: &str, approved_permissions: Vec<String>) -> Result<InstalledPluginRecord, String> {
         validate_plugin_id(plugin_id)?;
-        let catalog = self.get_official_catalog(client).await;
-        let entry = catalog.entries.into_iter().find(|e| e.manifest.id == plugin_id).ok_or_else(|| {
-            if let Some(err) = catalog.error { format!("Official plugin '{plugin_id}' unavailable ({err}).") }
-            else { format!("Official plugin '{plugin_id}' not found in official marketplace.") }
-        })?;
+        // Fast path: check bundled/cached catalog first without stalling on a redundant HTTP catalog fetch.
+        let fast = self.get_cached_or_bundled_catalog();
+        let entry_opt = fast.entries.into_iter().find(|e| e.manifest.id == plugin_id);
+        let entry = match entry_opt {
+            Some(e) => e,
+            None => {
+                let remote = self.sync_official_catalog(client, false).await;
+                remote.entries.into_iter().find(|e| e.manifest.id == plugin_id).ok_or_else(|| {
+                    if let Some(err) = remote.error { format!("Official plugin '{plugin_id}' unavailable ({err}).") }
+                    else { format!("Official plugin '{plugin_id}' not found in official marketplace.") }
+                })?
+            }
+        };
+
+        // Instant offline-first install from SHA-256-verified bundled desktop package when current.
+        if entry.bundled {
+            if let Some(zip_path) = self.bundled_package_path(plugin_id) {
+                if let Ok(bytes) = fs::read(&zip_path) {
+                    let expected_sha = entry.manifest.sha256.as_deref().map(str::trim).filter(|s| s.len() == 64);
+                    let hash_ok = expected_sha.map(|sha| sha256_hex(&bytes).eq_ignore_ascii_case(sha)).unwrap_or(false);
+                    if hash_ok {
+                        return self.install_package_bytes(&bytes, "official", approved_permissions);
+                    }
+                }
+            }
+        }
+
         let parsed = self.validate_catalog_endpoint(entry.download_url.as_deref().ok_or("Marketplace entry missing downloadUrl.")?)?;
         let expected_sha = entry.manifest.sha256.as_deref().map(str::trim).filter(|s| s.len() == 64)
             .ok_or_else(|| format!("Marketplace entry '{plugin_id}' is missing a valid SHA-256 checksum."))?;
-        let mut resp = client.get(parsed.as_str()).timeout(Duration::from_secs(25)).header("User-Agent", "Cadence/1.3")
+        let mut resp = client.get(parsed.as_str()).timeout(Duration::from_secs(25)).header("User-Agent", "Cadence/1.4")
             .send().await.map_err(|e| format!("Failed downloading official plugin package: {e}"))?;
         if !resp.status().is_success() { return Err(format!("Plugin download returned HTTP {}", resp.status().as_u16())); }
         if resp.content_length().map(|cl| cl as usize > MAX_ZIP_TOTAL_BYTES).unwrap_or(false) {
@@ -684,7 +893,20 @@ impl PluginManager {
             if let Some(entry) = m.entry.as_deref().filter(|s| !s.trim().is_empty()) { check(entry, "Plugin entry script")?; }
         }
         for app in &m.contributions.apps { check(&app.entry_html, &format!("Plugin app '{}' entryHtml", app.id))?; }
+        for w in &m.contributions.widgets { check(&w.entry_html, &format!("Plugin widget '{}' entryHtml", w.id))?; }
+        for skin in &m.contributions.ui_skins {
+            if let Some(cf) = skin.css_file.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                check(cf, &format!("Plugin UI skin '{}' cssFile", skin.id))?;
+            }
+        }
         Ok(())
+    }
+
+    fn needs_archive_bundle(m: &PluginManifest) -> bool {
+        m.entry.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)
+            || !m.contributions.apps.is_empty()
+            || !m.contributions.widgets.is_empty()
+            || m.contributions.ui_skins.iter().any(|s| s.css_file.as_deref().map(|c| !c.trim().is_empty()).unwrap_or(false))
     }
 
     pub fn inspect_package_bytes(&self, bytes: &[u8]) -> Result<PluginManifest, String> {
@@ -692,25 +914,17 @@ impl PluginManager {
         if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
             let m: PluginManifest = serde_json::from_slice(bytes).map_err(|e| format!("Invalid plugin JSON manifest: {e}"))?;
             validate_manifest(&m)?;
-            if m.entry.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) || !m.contributions.apps.is_empty() {
-                return Err("Scripted or interactive app plugins must be packaged as a .cadence-plugin (.zip) archive or folder.".into());
+            if Self::needs_archive_bundle(&m) {
+                return Err("Scripted, interactive app, widget, or CSS-file plugins must be packaged as a .cadence-plugin (.zip) archive or folder.".into());
             }
             return Ok(m);
         }
         let dir = self.plugins_dir.join(format!(".inspect-{}", random_hex_128()));
         let res = (|| -> Result<PluginManifest, String> {
             extract_zip_package(bytes, &dir)?;
-            let m = self.read_manifest_at(&dir)?;
-            if let Some(entry) = m.entry.as_deref().filter(|s| !s.trim().is_empty()) {
-                if !dir.join(validate_relative_subpath(entry)?).is_file() {
-                    return Err(format!("Plugin entry script '{entry}' missing in archive."));
-                }
-            }
-            for app in &m.contributions.apps {
-                if !dir.join(validate_relative_subpath(&app.entry_html)?).is_file() {
-                    return Err(format!("Plugin app '{}' entryHtml '{}' missing in archive.", app.id, app.entry_html));
-                }
-            }
+            let canon = fs::canonicalize(&dir).map_err(|e| format!("Failed resolving inspect dir: {e}"))?;
+            let m = self.read_manifest_at(&canon)?;
+            Self::verify_folder_assets(&canon, &m, true)?;
             Ok(m)
         })();
         let _ = fs::remove_dir_all(&dir);
@@ -731,8 +945,8 @@ impl PluginManager {
         if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
             let m: PluginManifest = serde_json::from_slice(bytes).map_err(|e| format!("Invalid plugin JSON manifest: {e}"))?;
             validate_manifest(&m)?;
-            if m.entry.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) || !m.contributions.apps.is_empty() {
-                return Err("Scripted or interactive app plugins must be installed as a .cadence-plugin (.zip) package or folder.".into());
+            if Self::needs_archive_bundle(&m) {
+                return Err("Scripted, interactive app, widget, or CSS-file plugins must be installed as a .cadence-plugin (.zip) package or folder.".into());
             }
             let target = self.plugins_dir.join(&m.id);
             fs::create_dir_all(&target).map_err(|e| format!("Failed creating plugin folder: {e}"))?;
@@ -742,17 +956,9 @@ impl PluginManager {
         let stage = self.plugins_dir.join(format!(".stage-{}", random_hex_128()));
         let prep = (|| -> Result<PluginManifest, String> {
             extract_zip_package(bytes, &stage)?;
-            let m = self.read_manifest_at(&stage)?;
-            if let Some(entry) = m.entry.as_deref().filter(|s| !s.trim().is_empty()) {
-                if !stage.join(validate_relative_subpath(entry)?).is_file() {
-                    return Err(format!("Plugin entry script '{entry}' missing in archive."));
-                }
-            }
-            for app in &m.contributions.apps {
-                if !stage.join(validate_relative_subpath(&app.entry_html)?).is_file() {
-                    return Err(format!("Plugin app '{}' entryHtml '{}' missing in archive.", app.id, app.entry_html));
-                }
-            }
+            let canon = fs::canonicalize(&stage).map_err(|e| format!("Failed resolving stage dir: {e}"))?;
+            let m = self.read_manifest_at(&canon)?;
+            Self::verify_folder_assets(&canon, &m, true)?;
             Ok(m)
         })();
         let m = match prep {
@@ -848,6 +1054,37 @@ impl PluginManager {
         self.save_registry(&g)
     }
 
+    pub fn update_approved_permissions(&self, plugin_id: &str, approved: Vec<String>) -> Result<Vec<String>, String> {
+        validate_plugin_id(plugin_id)?;
+        let mut g = self.registry.write().map_err(|_| "Plugin lock poisoned".to_string())?;
+        let meta = g.installed.get_mut(plugin_id).ok_or_else(|| format!("Plugin '{plugin_id}' is not installed."))?;
+        let manifest = self.read_manifest_at(Path::new(&meta.install_path))?;
+        let declared: HashSet<&str> = manifest.permissions.iter().map(String::as_str).collect();
+        let mut seen = HashSet::new();
+        let effective: Vec<String> = approved.into_iter()
+            .filter(|p| VALID_PERMISSIONS.contains(&p.as_str()) && declared.contains(p.as_str()) && seen.insert(p.clone()))
+            .collect();
+        meta.approved_permissions = effective.clone();
+        self.save_registry(&g)?;
+        Ok(effective)
+    }
+
+    pub fn read_plugin_skin_css(&self, plugin_id: &str, css_rel_path: &str) -> Result<String, String> {
+        let rel = validate_relative_subpath(css_rel_path)?;
+        let ext = rel.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if ext != "css" { return Err("Skin stylesheet must be a .css file.".into()); }
+        let (manifest, meta) = self.load_enabled_plugin(plugin_id)?;
+        if !Self::has_effective_perm(&manifest, &meta, "ui:customize") {
+            return Err(format!("Plugin '{plugin_id}' lacks 'ui:customize' permission."));
+        }
+        let root = fs::canonicalize(&meta.install_path).map_err(|_| "Plugin install directory unavailable.".to_string())?;
+        let file = fs::canonicalize(root.join(&rel)).map_err(|_| "Skin stylesheet not found.".to_string())?;
+        if !file.starts_with(&root) || !file.is_file() { return Err("Skin stylesheet path traversal rejected.".into()); }
+        let meta_fs = fs::metadata(&file).map_err(|e| format!("Could not read stylesheet metadata: {e}"))?;
+        if meta_fs.len() as usize > MAX_PLUGIN_CSS_BYTES { return Err("Skin stylesheet exceeds 256 KiB cap.".into()); }
+        fs::read_to_string(&file).map_err(|e| format!("Failed reading skin stylesheet: {e}"))
+    }
+
     fn require_storage_perm(&self, plugin_id: &str) -> Result<(), String> {
         let (manifest, meta) = self.load_enabled_plugin(plugin_id)?;
         if !Self::has_effective_perm(&manifest, &meta, "storage") {
@@ -876,14 +1113,46 @@ impl PluginManager {
     pub fn resolve_plugin_app_file(&self, plugin_id: &str, rel_path: &str) -> Result<(PathBuf, bool), String> {
         let rel = validate_relative_subpath(rel_path)?;
         let (manifest, meta) = self.load_enabled_plugin(plugin_id)?;
-        if !Self::has_effective_perm(&manifest, &meta, "ui:app") {
-            return Err(format!("Plugin '{plugin_id}' lacks 'ui:app' permission."));
+        let allowed = Self::has_effective_perm(&manifest, &meta, "ui:app")
+            || Self::has_effective_perm(&manifest, &meta, "ui:widget")
+            || Self::has_effective_perm(&manifest, &meta, "ui:customize");
+        if !allowed {
+            return Err(format!("Plugin '{plugin_id}' lacks 'ui:app', 'ui:widget', or 'ui:customize' permission."));
         }
         let embed_ok = Self::has_effective_perm(&manifest, &meta, "ui:embed-video");
         let root = fs::canonicalize(&meta.install_path).map_err(|_| "Plugin install directory unavailable.".to_string())?;
         let file = fs::canonicalize(root.join(&rel)).map_err(|_| "Requested plugin asset not found.".to_string())?;
         if !file.starts_with(&root) || !file.is_file() { return Err("Plugin asset path traversal rejected.".into()); }
         Ok((file, embed_ok))
+    }
+
+    /// Read-only image-only resolver for catalog/installed plugin preview artwork.
+    pub fn resolve_preview_file(&self, plugin_id: &str, rel_path: &str) -> Result<PathBuf, String> {
+        validate_plugin_id(plugin_id)?;
+        let rel = validate_relative_subpath(rel_path)?;
+        let ext = rel.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if !matches!(ext.as_str(), "webp" | "png" | "jpg" | "jpeg" | "avif" | "svg") {
+            return Err("Preview endpoint only serves image assets.".into());
+        }
+        // 1. Check installed plugin folder if installed
+        if let Ok(g) = self.registry.read() {
+            if let Some(meta) = g.installed.get(plugin_id) {
+                if let Ok(root) = fs::canonicalize(&meta.install_path) {
+                    if let Ok(file) = fs::canonicalize(root.join(&rel)) {
+                        if file.starts_with(&root) && file.is_file() { return Ok(file); }
+                    }
+                }
+            }
+        }
+        // 2. Check bundled previews directory (previews/<plugin_id>/<rel>)
+        if let Some(bdir) = self.current_bundled_dir() {
+            if let Ok(root) = fs::canonicalize(bdir.join("previews").join(plugin_id)) {
+                if let Ok(file) = fs::canonicalize(root.join(&rel)) {
+                    if file.starts_with(&root) && file.is_file() { return Ok(file); }
+                }
+            }
+        }
+        Err("Plugin preview image not found.".into())
     }
 
     pub fn export_sync_entries(&self) -> Vec<PluginStateEntry> {
@@ -1109,4 +1378,77 @@ fn parse_local_filename(stem: &str, parent: Option<&Path>) -> (String, String) {
     }
     let artist = parent.and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or("Local Artist").into();
     (artist, working.into())
+}
+
+/// Pure-Rust Store/Deflate ZIP writer (compatible with `extract_zip_package`) for exporting UI Studio skins.
+pub fn build_zip_package(entries: &[(&str, &[u8])]) -> Result<Vec<u8>, String> {
+    use flate2::{write::DeflateEncoder, Compression};
+    use std::io::Write;
+    if entries.is_empty() || entries.len() > MAX_ZIP_ENTRIES {
+        return Err("Exported plugin archive entry count out of bounds.".into());
+    }
+    let mut out = Vec::new();
+    let mut cd = Vec::new();
+    let mut total_raw = 0usize;
+    for &(name, raw) in entries {
+        validate_relative_subpath(name)?;
+        total_raw = total_raw.saturating_add(raw.len());
+        if raw.len() > MAX_ZIP_FILE_BYTES || total_raw > MAX_ZIP_TOTAL_BYTES {
+            return Err("Exported plugin exceeds archive size limit.".into());
+        }
+        let mut crc = Crc::new();
+        crc.update(raw);
+        let crc_sum = crc.sum();
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(raw).map_err(|e| format!("ZIP compress failed: {e}"))?;
+        let deflated = enc.finish().map_err(|e| format!("ZIP finish failed: {e}"))?;
+        let (method, payload): (u16, &[u8]) = if deflated.len() < raw.len() { (8, &deflated) } else { (0, raw) };
+        let nb = name.as_bytes();
+        let lfh_off = out.len() as u32;
+
+        out.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc_sum.to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(nb);
+        out.extend_from_slice(payload);
+
+        cd.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&method.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&crc_sum.to_le_bytes());
+        cd.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        cd.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        cd.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&lfh_off.to_le_bytes());
+        cd.extend_from_slice(nb);
+    }
+    let cd_off = out.len() as u32;
+    let cd_size = cd.len() as u32;
+    out.extend_from_slice(&cd);
+    out.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_off.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    Ok(out)
 }

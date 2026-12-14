@@ -4,26 +4,66 @@ import type { PluginDspFilterSpec } from "../audio/AudioEngine";
 import type { PluginEqPreset } from "../views/EqualizerView";
 import { setPluginShaderPresets, type ShaderPreset } from "../shaders/presets";
 import { setPluginThemes } from "../themes/themes";
+import { resolvePluginAssetUrl } from "./cssSanitizer";
 import {
+  EMPTY_USER_UI_OVERRIDES,
   PLUGINS_ENABLED,
-  type InstalledPluginRecord, type OfficialCatalogEntry, type OfficialCatalogResponse, type PluginAppContribution,
-  type PluginCommandContribution, type PluginHttpRequest, type PluginHttpResponse, type PluginManifest, type PluginProviderContribution,
+  type InstalledPluginRecord,
+  type OfficialCatalogEntry,
+  type OfficialCatalogResponse,
+  type PluginAppContribution,
+  type PluginCommandContribution,
+  type PluginHttpRequest,
+  type PluginHttpResponse,
+  type PluginManifest,
+  type PluginProviderContribution,
+  type PluginUiSkinContribution,
+  type PluginWidgetContribution,
+  type UserUiCustomizationState,
 } from "./types";
 
 type SandboxInstance = InstanceType<typeof import("./PluginWorkerSandbox")["PluginWorkerSandbox"]>;
 export const DEFAULT_MARKETPLACE_CATALOG_URL = "https://cadence-self-omega.vercel.app/api/marketplace/v1/catalog";
+const UI_PREFS_STORAGE_KEY = "cadence.plugins.ui.v1";
 
 export interface RegisteredPluginApp extends PluginAppContribution {
   pluginId: string; pluginName: string; approvedPermissions: string[];
 }
+export interface RegisteredPluginSkin extends PluginUiSkinContribution {
+  key: string; pluginId: string; pluginName: string; cssText: string; active: boolean;
+}
+export interface RegisteredPluginWidget extends PluginWidgetContribution {
+  key: string; pluginId: string; pluginName: string; approvedPermissions: string[]; active: boolean;
+}
+
 export interface PluginHostSnapshot {
   revision: number;
-  installed: InstalledPluginRecord[]; catalog: OfficialCatalogEntry[]; catalogUrl: string;
-  effectiveCatalogUrl: string; catalogSource: "live" | "cache" | "offline" | string;
-  catalogError: string | null; eqPresets: PluginEqPreset[]; dspFilters: PluginDspFilterSpec[];
+  installed: InstalledPluginRecord[];
+  catalog: OfficialCatalogEntry[];
+  catalogUrl: string;
+  effectiveCatalogUrl: string;
+  catalogSource: "live" | "bundled" | "cache" | "offline" | string;
+  catalogSyncing: boolean;
+  catalogError: string | null;
+  proxyBase: string;
+  eqPresets: PluginEqPreset[];
+  dspFilters: PluginDspFilterSpec[];
   providers: Array<PluginProviderContribution & { pluginId: string; pluginName: string }>;
   commands: Array<PluginCommandContribution & { pluginId: string; pluginName: string }>;
-  apps: RegisteredPluginApp[]; shaderSources: Map<string, string>; enabledCount: number;
+  apps: RegisteredPluginApp[];
+  uiSkins: RegisteredPluginSkin[];
+  widgets: RegisteredPluginWidget[];
+  safeMode: boolean;
+  userUiOverrides: UserUiCustomizationState;
+  shaderSources: Map<string, string>;
+  enabledCount: number;
+}
+
+interface PersistedUiPluginPrefs {
+  activeSkins: string[];
+  disabledWidgets: string[];
+  safeMode: boolean;
+  userUiOverrides: UserUiCustomizationState;
 }
 
 const VALID_BIQUAD_TYPES = new Set<string>([
@@ -36,29 +76,71 @@ const bytesToB64 = (bytes: Uint8Array) => {
   return btoa(bin);
 };
 
+function loadUiPrefs(): PersistedUiPluginPrefs {
+  try {
+    const raw = typeof window !== "undefined" ? window.localStorage.getItem(UI_PREFS_STORAGE_KEY) : null;
+    if (!raw) return { activeSkins: [], disabledWidgets: [], safeMode: false, userUiOverrides: { ...EMPTY_USER_UI_OVERRIDES } };
+    const p = JSON.parse(raw) as Partial<PersistedUiPluginPrefs>;
+    return {
+      activeSkins: Array.isArray(p.activeSkins) ? p.activeSkins.map(String) : [],
+      disabledWidgets: Array.isArray(p.disabledWidgets) ? p.disabledWidgets.map(String) : [],
+      safeMode: Boolean(p.safeMode),
+      userUiOverrides: {
+        layout: (p.userUiOverrides?.layout && typeof p.userUiOverrides.layout === "object") ? p.userUiOverrides.layout : {},
+        typography: (p.userUiOverrides?.typography && typeof p.userUiOverrides.typography === "object") ? p.userUiOverrides.typography : {},
+        surface: (p.userUiOverrides?.surface && typeof p.userUiOverrides.surface === "object") ? p.userUiOverrides.surface : {},
+        tokens: (p.userUiOverrides?.tokens && typeof p.userUiOverrides.tokens === "object") ? p.userUiOverrides.tokens : {},
+        customCss: typeof p.userUiOverrides?.customCss === "string" ? p.userUiOverrides.customCss : "",
+      },
+    };
+  } catch {
+    return { activeSkins: [], disabledWidgets: [], safeMode: false, userUiOverrides: { ...EMPTY_USER_UI_OVERRIDES } };
+  }
+}
+
+function saveUiPrefs(prefs: PersistedUiPluginPrefs): void {
+  try {
+    if (typeof window !== "undefined") window.localStorage.setItem(UI_PREFS_STORAGE_KEY, JSON.stringify(prefs));
+  } catch { /* ignore storage quota */ }
+}
+
 export class PluginHost {
   private installed: InstalledPluginRecord[] = [];
   private catalog: OfficialCatalogEntry[] = [];
   private catalogUrl = "";
   private effectiveCatalogUrl = DEFAULT_MARKETPLACE_CATALOG_URL;
   private catalogSource = "offline";
+  private catalogSyncing = false;
   private catalogError: string | null = null;
+  private proxyBase = "";
   private sandboxes = new Map<string, SandboxInstance>();
   private sandboxSources = new Map<string, string>();
+  private skinCssCache = new Map<string, string>();
+  private uiPrefs: PersistedUiPluginPrefs = loadUiPrefs();
   private revisionSeq = 0;
   private listeners = new Set<() => void>();
+  private remoteSyncPromise: Promise<PluginHostSnapshot> | null = null;
+
   private snapshot: PluginHostSnapshot = {
     revision: 0,
     installed: [], catalog: [], catalogUrl: "", effectiveCatalogUrl: DEFAULT_MARKETPLACE_CATALOG_URL,
-    catalogSource: "offline", catalogError: null, eqPresets: [], dspFilters: [], providers: [],
-    commands: [], apps: [], shaderSources: new Map(), enabledCount: 0,
+    catalogSource: "offline", catalogSyncing: false, catalogError: null, proxyBase: "",
+    eqPresets: [], dspFilters: [], providers: [], commands: [], apps: [],
+    uiSkins: [], widgets: [],
+    safeMode: this.uiPrefs.safeMode,
+    userUiOverrides: this.uiPrefs.userUiOverrides,
+    shaderSources: new Map(), enabledCount: 0,
   };
 
   subscribe(fn: () => void): () => void { this.listeners.add(fn); return () => this.listeners.delete(fn); }
   private emit(): void { this.listeners.forEach((fn) => fn()); }
   getSnapshot(): PluginHostSnapshot { return this.snapshot; }
 
-  async refresh(): Promise<PluginHostSnapshot> {
+  /**
+   * Instant local-first boot & refresh (<15ms, zero network wait).
+   * Optionally kicks off a non-blocking background remote catalog sync.
+   */
+  async refreshLocal(opts?: { backgroundSync?: boolean }): Promise<PluginHostSnapshot> {
     if (!PLUGINS_ENABLED) {
       this.dispose();
       this.installed = [];
@@ -69,34 +151,77 @@ export class PluginHost {
       return this.snapshot;
     }
     if (!isTauriRuntime()) {
-      try {
-        const res = await fetch(DEFAULT_MARKETPLACE_CATALOG_URL);
-        if (res.ok) {
-          const json = (await res.json()) as { plugins?: OfficialCatalogEntry[] };
-          this.catalog = Array.isArray(json.plugins) ? json.plugins : [];
-          this.catalogSource = "live"; this.catalogError = null;
-        }
-      } catch (err) {
-        this.catalogSource = "offline";
-        this.catalogError = err instanceof Error ? err.message : String(err);
-      }
       this.rebuildSnapshot();
+      if (opts?.backgroundSync !== false) void this.syncRemoteCatalog(false);
       return this.snapshot;
     }
-    const [installed, catalogRes, catalogUrl] = await Promise.all([
+    const [installed, fastCat, catalogUrl, proxyBase] = await Promise.all([
       invoke<InstalledPluginRecord[]>("list_installed_plugins"),
-      invoke<OfficialCatalogResponse>("get_official_plugin_catalog"),
+      invoke<OfficialCatalogResponse>("get_plugin_catalog_fast"),
       invoke<string>("get_plugin_catalog_url"),
+      this.proxyBase ? Promise.resolve(this.proxyBase) : invoke<string>("get_proxy_base_url").catch(() => ""),
     ]);
     this.installed = installed;
-    this.catalog = catalogRes.entries || [];
-    this.catalogSource = catalogRes.source || "offline";
-    this.effectiveCatalogUrl = catalogRes.catalogUrl || DEFAULT_MARKETPLACE_CATALOG_URL;
-    this.catalogError = catalogRes.error ?? null;
+    this.catalog = fastCat.entries || [];
+    this.catalogSource = fastCat.source || "bundled";
+    this.effectiveCatalogUrl = fastCat.catalogUrl || DEFAULT_MARKETPLACE_CATALOG_URL;
+    this.catalogError = fastCat.error ?? null;
     this.catalogUrl = catalogUrl;
-    await this.syncWorkers();
+    if (proxyBase) this.proxyBase = proxyBase;
+
+    await Promise.all([this.syncWorkers(), this.loadActiveSkinStylesheets()]);
     this.rebuildSnapshot();
+    if (opts?.backgroundSync) void this.syncRemoteCatalog(false);
     return this.snapshot;
+  }
+
+  /**
+   * Non-blocking stale-while-revalidate remote sync with 5-minute ETag cache in Rust.
+   */
+  async syncRemoteCatalog(force = false): Promise<PluginHostSnapshot> {
+    if (!PLUGINS_ENABLED) return this.snapshot;
+    if (this.remoteSyncPromise && !force) return this.remoteSyncPromise;
+    const task = (async () => {
+      this.catalogSyncing = true;
+      this.rebuildSnapshot();
+      try {
+        if (!isTauriRuntime()) {
+          const res = await fetch(DEFAULT_MARKETPLACE_CATALOG_URL);
+          if (res.ok) {
+            const json = (await res.json()) as { plugins?: OfficialCatalogEntry[] };
+            this.catalog = Array.isArray(json.plugins) ? json.plugins : [];
+            this.catalogSource = "live";
+            this.catalogError = null;
+          }
+        } else {
+          const remote = await invoke<OfficialCatalogResponse>("sync_official_plugin_catalog", { force });
+          if (remote.entries.length > 0 || this.catalog.length === 0) {
+            this.catalog = remote.entries;
+          }
+          this.catalogSource = remote.source || this.catalogSource;
+          this.effectiveCatalogUrl = remote.catalogUrl || DEFAULT_MARKETPLACE_CATALOG_URL;
+          this.catalogError = remote.error ?? null;
+        }
+      } catch (err) {
+        if (this.catalog.length === 0) {
+          this.catalogSource = "offline";
+          this.catalogError = err instanceof Error ? err.message : String(err);
+        }
+      } finally {
+        this.catalogSyncing = false;
+        this.remoteSyncPromise = null;
+        this.rebuildSnapshot();
+      }
+      return this.snapshot;
+    })();
+    this.remoteSyncPromise = task;
+    return task;
+  }
+
+  /** Backwards-compatible explicit Refresh (loads local first, then force-syncs remote). */
+  async refresh(): Promise<PluginHostSnapshot> {
+    await this.refreshLocal({ backgroundSync: false });
+    return this.syncRemoteCatalog(true);
   }
 
   private async syncWorkers(): Promise<void> {
@@ -122,6 +247,30 @@ export class PluginHost {
     }
   }
 
+  private async loadActiveSkinStylesheets(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    const validKeys = new Set<string>();
+    const reads: Promise<void>[] = [];
+    for (const p of this.installed) {
+      if (!p.enabled || p.error || !p.approvedPermissions.includes("ui:customize")) continue;
+      for (const skin of p.manifest.contributions.uiSkins || []) {
+        const key = `${p.manifest.id}:${skin.id}`;
+        validKeys.add(key);
+        if (skin.cssFile) {
+          reads.push(
+            invoke<string>("read_plugin_skin_css", { pluginId: p.manifest.id, cssRelPath: skin.cssFile })
+              .then((txt) => { this.skinCssCache.set(key, txt); })
+              .catch(() => { this.skinCssCache.set(key, ""); }),
+          );
+        }
+      }
+    }
+    for (const k of Array.from(this.skinCssCache.keys())) {
+      if (!validKeys.has(k)) this.skinCssCache.delete(k);
+    }
+    if (reads.length) await Promise.all(reads);
+  }
+
   private rebuildSnapshot(): void {
     const enabled = this.installed.filter((p) => p.enabled && !p.error);
     setPluginThemes(enabled.flatMap((p) =>
@@ -131,7 +280,12 @@ export class PluginHost {
     ));
     const shaderSources = new Map<string, string>(), shaderPresets: ShaderPreset[] = [];
     const eqPresets: PluginEqPreset[] = [], dspFilters: PluginDspFilterSpec[] = [];
-    const providers: PluginHostSnapshot["providers"] = [], commands: PluginHostSnapshot["commands"] = [], apps: RegisteredPluginApp[] = [];
+    const providers: PluginHostSnapshot["providers"] = [], commands: PluginHostSnapshot["commands"] = [];
+    const apps: RegisteredPluginApp[] = [];
+    const uiSkins: RegisteredPluginSkin[] = [];
+    const widgets: RegisteredPluginWidget[] = [];
+    const activeSkinSet = new Set(this.uiPrefs.activeSkins);
+    const disabledWidgetSet = new Set(this.uiPrefs.disabledWidgets);
 
     for (const p of enabled) {
       const c = p.manifest.contributions, pid = p.manifest.id, pname = p.manifest.name;
@@ -173,28 +327,145 @@ export class PluginHost {
           if (app.id && app.entryHtml) apps.push({ ...app, pluginId: pid, pluginName: pname, approvedPermissions: p.approvedPermissions });
         }
       }
+      if (perms.has("ui:customize")) {
+        for (const skin of c.uiSkins || []) {
+          if (!skin.id || !skin.name) continue;
+          const key = `${pid}:${skin.id}`;
+          uiSkins.push({
+            ...skin, key, pluginId: pid, pluginName: pname,
+            cssText: this.skinCssCache.get(key) || "",
+            active: activeSkinSet.has(key),
+          });
+        }
+      }
+      if (perms.has("ui:widget")) {
+        for (const w of c.widgets || []) {
+          if (!w.id || !w.entryHtml) continue;
+          const key = `${pid}:${w.id}`;
+          widgets.push({
+            ...w, key, pluginId: pid, pluginName: pname, approvedPermissions: p.approvedPermissions,
+            active: !disabledWidgetSet.has(key) && (w.defaultEnabled !== false),
+          });
+        }
+      }
     }
     setPluginShaderPresets(shaderPresets);
     this.snapshot = {
       revision: ++this.revisionSeq,
       installed: this.installed, catalog: this.catalog, catalogUrl: this.catalogUrl,
-      effectiveCatalogUrl: this.effectiveCatalogUrl, catalogSource: this.catalogSource, catalogError: this.catalogError,
-      eqPresets, dspFilters, providers, commands, apps, shaderSources, enabledCount: enabled.length,
+      effectiveCatalogUrl: this.effectiveCatalogUrl, catalogSource: this.catalogSource,
+      catalogSyncing: this.catalogSyncing, catalogError: this.catalogError, proxyBase: this.proxyBase,
+      eqPresets, dspFilters, providers, commands, apps, uiSkins, widgets,
+      safeMode: this.uiPrefs.safeMode,
+      userUiOverrides: this.uiPrefs.userUiOverrides,
+      shaderSources, enabledCount: enabled.length,
     };
     this.emit();
   }
 
-  private async mutate(cmd: string, args: Record<string, unknown>): Promise<void> {
+  private async mutateLocal(cmd: string, args: Record<string, unknown>): Promise<void> {
     if (!PLUGINS_ENABLED || !isTauriRuntime()) return;
     await invoke(cmd, args);
-    await this.refresh();
+    await this.refreshLocal({ backgroundSync: false });
   }
 
-  installOfficial(pluginId: string, approvedPermissions: string[]) { return this.mutate("install_official_plugin", { pluginId, approvedPermissions }); }
-  installPackageBytes(bytes: Uint8Array, approvedPermissions: string[]) { return this.mutate("install_plugin_package_b64", { dataB64: bytesToB64(bytes), approvedPermissions }); }
-  installFromFolder(folderPath: string, approvedPermissions: string[]) { return this.mutate("install_plugin_from_folder", { folderPath, approvedPermissions }); }
-  updateSettings(pluginId: string, settings: Record<string, unknown>) { return this.mutate("update_plugin_settings", { pluginId, settings }); }
-  setCatalogUrl(url: string) { return this.mutate("set_plugin_catalog_url", { url }); }
+  async installOfficial(pluginId: string, approvedPermissions: string[]): Promise<void> {
+    if (!PLUGINS_ENABLED || !isTauriRuntime()) return;
+    const rec = await invoke<InstalledPluginRecord>("install_official_plugin", { pluginId, approvedPermissions });
+    // Auto-activate the primary UI skin when installing a dedicated UI skin plugin (e.g. Hi-Fi Console)
+    if (rec?.approvedPermissions.includes("ui:customize") && rec.manifest.contributions.uiSkins?.length === 1 && !(rec.manifest.contributions.apps?.length)) {
+      const key = `${rec.manifest.id}:${rec.manifest.contributions.uiSkins[0].id}`;
+      if (!this.uiPrefs.activeSkins.includes(key)) {
+        this.uiPrefs = { ...this.uiPrefs, safeMode: false, activeSkins: [...this.uiPrefs.activeSkins, key] };
+        saveUiPrefs(this.uiPrefs);
+      }
+    }
+    await this.refreshLocal({ backgroundSync: false });
+  }
+
+  installPackageBytes(bytes: Uint8Array, approvedPermissions: string[]) {
+    return this.mutateLocal("install_plugin_package_b64", { dataB64: bytesToB64(bytes), approvedPermissions });
+  }
+  installFromFolder(folderPath: string, approvedPermissions: string[]) {
+    return this.mutateLocal("install_plugin_from_folder", { folderPath, approvedPermissions });
+  }
+  updateSettings(pluginId: string, settings: Record<string, unknown>) {
+    return this.mutateLocal("update_plugin_settings", { pluginId, settings });
+  }
+  async updatePermissions(pluginId: string, approvedPermissions: string[]): Promise<void> {
+    await this.mutateLocal("update_plugin_permissions", { pluginId, approvedPermissions });
+  }
+  async setCatalogUrl(url: string): Promise<void> {
+    await this.mutateLocal("set_plugin_catalog_url", { url });
+    void this.syncRemoteCatalog(true);
+  }
+
+  setSkinActive(skinKey: string, active: boolean): void {
+    const next = new Set(this.uiPrefs.activeSkins);
+    if (active) next.add(skinKey);
+    else next.delete(skinKey);
+    this.uiPrefs = { ...this.uiPrefs, safeMode: active ? false : this.uiPrefs.safeMode, activeSkins: Array.from(next) };
+    saveUiPrefs(this.uiPrefs);
+    this.rebuildSnapshot();
+  }
+
+  setWidgetActive(widgetKey: string, active: boolean): void {
+    const next = new Set(this.uiPrefs.disabledWidgets);
+    if (active) next.delete(widgetKey);
+    else next.add(widgetKey);
+    this.uiPrefs = { ...this.uiPrefs, disabledWidgets: Array.from(next) };
+    saveUiPrefs(this.uiPrefs);
+    this.rebuildSnapshot();
+  }
+
+  setSafeMode(enabled: boolean): void {
+    if (this.uiPrefs.safeMode === enabled) return;
+    this.uiPrefs = { ...this.uiPrefs, safeMode: enabled };
+    saveUiPrefs(this.uiPrefs);
+    this.rebuildSnapshot();
+  }
+
+  updateUserUiOverrides(patch: Partial<UserUiCustomizationState>): void {
+    const cur = this.uiPrefs.userUiOverrides;
+    const next: UserUiCustomizationState = {
+      layout: patch.layout ? { ...cur.layout, ...patch.layout } : cur.layout,
+      typography: patch.typography ? { ...cur.typography, ...patch.typography } : cur.typography,
+      surface: patch.surface ? { ...cur.surface, ...patch.surface } : cur.surface,
+      tokens: patch.tokens ? { ...cur.tokens, ...patch.tokens } : cur.tokens,
+      customCss: typeof patch.customCss === "string" ? patch.customCss : cur.customCss,
+    };
+    this.uiPrefs = { ...this.uiPrefs, safeMode: false, userUiOverrides: next };
+    saveUiPrefs(this.uiPrefs);
+    this.rebuildSnapshot();
+  }
+
+  resetUserUiOverrides(): void {
+    this.uiPrefs = { ...this.uiPrefs, userUiOverrides: { ...EMPTY_USER_UI_OVERRIDES } };
+    saveUiPrefs(this.uiPrefs);
+    this.rebuildSnapshot();
+  }
+
+  previewUrlFor(pluginId: string, relPath?: string | null): string {
+    if (!relPath || !this.proxyBase) return "";
+    return resolvePluginAssetUrl(this.proxyBase, pluginId, relPath, "plugin-preview") || "";
+  }
+
+  assetUrlFor(pluginId: string, relPath?: string | null): string {
+    if (!relPath || !this.proxyBase) return "";
+    return resolvePluginAssetUrl(this.proxyBase, pluginId, relPath, "plugin-app") || "";
+  }
+
+  async pickLocalFolder(title?: string): Promise<string | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke<string | null>("pick_local_folder", { title: title ?? null });
+  }
+
+  async exportSkinPackage(manifestJson: string, cssText: string, suggestedName?: string): Promise<string | null> {
+    if (!PLUGINS_ENABLED || !isTauriRuntime()) throw new Error("Exporting skin packages requires the Cadence desktop app.");
+    return invoke<string | null>("export_plugin_skin_package", {
+      manifestJson, cssText, suggestedName: suggestedName ?? null,
+    });
+  }
 
   async inspectPackageBytes(bytes: Uint8Array): Promise<PluginManifest> {
     if (!PLUGINS_ENABLED) throw new Error("Plugins are temporarily disabled.");
@@ -209,12 +480,17 @@ export class PluginHost {
   async uninstall(pluginId: string): Promise<void> {
     if (!PLUGINS_ENABLED || !isTauriRuntime()) return;
     this.sandboxes.get(pluginId)?.terminate(); this.sandboxes.delete(pluginId); this.sandboxSources.delete(pluginId);
-    await this.mutate("uninstall_plugin", { pluginId });
+    const filteredSkins = this.uiPrefs.activeSkins.filter((k) => !k.startsWith(`${pluginId}:`));
+    if (filteredSkins.length !== this.uiPrefs.activeSkins.length) {
+      this.uiPrefs = { ...this.uiPrefs, activeSkins: filteredSkins };
+      saveUiPrefs(this.uiPrefs);
+    }
+    await this.mutateLocal("uninstall_plugin", { pluginId });
   }
   async setEnabled(pluginId: string, enabled: boolean): Promise<void> {
     if (!PLUGINS_ENABLED || !isTauriRuntime()) return;
     if (!enabled) { this.sandboxes.get(pluginId)?.terminate(); this.sandboxes.delete(pluginId); this.sandboxSources.delete(pluginId); }
-    await this.mutate("set_plugin_enabled", { pluginId, enabled });
+    await this.mutateLocal("set_plugin_enabled", { pluginId, enabled });
   }
   async storageGet(pluginId: string): Promise<Record<string, unknown>> {
     if (!PLUGINS_ENABLED || !isTauriRuntime()) return {};
@@ -229,10 +505,26 @@ export class PluginHost {
     if (!isTauriRuntime()) throw new Error("Plugin network proxy requires the Cadence desktop app.");
     return invoke<PluginHttpResponse>("plugin_http_fetch", { pluginId, request });
   }
-  ensureProxyBase(): Promise<string> { return isTauriRuntime() ? invoke<string>("get_proxy_base_url") : Promise.resolve(""); }
+  async ensureProxyBase(): Promise<string> {
+    if (this.proxyBase) return this.proxyBase;
+    if (!isTauriRuntime()) return "";
+    const base = await invoke<string>("get_proxy_base_url");
+    if (base) {
+      this.proxyBase = base;
+      this.rebuildSnapshot();
+    }
+    return base;
+  }
   scanLocalLibrary(query?: string): Promise<Track[]> {
     if (!PLUGINS_ENABLED) return Promise.resolve([]);
     return isTauriRuntime() ? invoke<Track[]>("scan_local_library_tracks", { query: query?.trim() || null }) : Promise.resolve([]);
+  }
+
+  async testWorkerConnection(pluginId: string, settingsOverride?: Record<string, unknown>): Promise<{ ok: boolean; detail: string }> {
+    const rec = this.installed.find((p) => p.manifest.id === pluginId && p.enabled && !p.error);
+    const box = this.sandboxes.get(pluginId);
+    if (!rec || !box) throw new Error(`Enable '${pluginId}' first before testing connection.`);
+    return box.testConnection(settingsOverride ?? rec.settings);
   }
 
   async searchWorkerProviders(query: string): Promise<Track[]> {

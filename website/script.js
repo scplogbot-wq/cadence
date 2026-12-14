@@ -183,13 +183,48 @@ initShaCopy();
 
 /* ------------------------------------------------------------------ Releases Hub */
 const RELEASES_API = "https://api.github.com/repos/scplogbot-wq/cadence/releases?per_page=30";
-const RELEASES_CACHE_KEY = "cadence_releases_cache_v5";
+const RELEASES_CACHE_KEY = "cadence_releases_cache_v6";
 const RELEASES_CACHE_TTL_MS = 5 * 60 * 1000;
 const LOCAL_ASSET_OVERRIDES = {
-  "v1.3.5::Cadence-1.3.5-Setup.exe": "downloads/Cadence-1.3.5-Setup.exe",
+  "v1.3.6::Cadence-1.3.6-Setup.exe": "downloads/Cadence-1.3.6-Setup.exe",
 };
 
 const FALLBACK_RELEASES = [
+  {
+    tag_name: "v1.3.6",
+    name: "Cadence v1.3.6",
+    published_at: "2026-12-14T09:30:00Z",
+    prerelease: false,
+    html_url: "https://github.com/scplogbot-wq/cadence/releases/tag/v1.3.6",
+    assets: [
+      {
+        name: "Cadence-1.3.6-Setup.exe",
+        size: 6020429,
+        browser_download_url: "https://github.com/scplogbot-wq/cadence/releases/download/v1.3.6/Cadence-1.3.6-Setup.exe",
+      },
+      {
+        name: "cadence.exe",
+        size: 9348608,
+        browser_download_url: "https://github.com/scplogbot-wq/cadence/releases/download/v1.3.6/cadence.exe",
+      },
+    ],
+    body: [
+      "## Cadence v1.3.6 (Plugin Ecosystem v2, Live UI Customization & Real-Life Assets)",
+      "",
+      "### Full UI Editing, Free Customization & Chrome Widgets",
+      "- **UI Customization Engine (`ui:customize` & `ui:widget`):** Plugins and users can now reshape Cadence's layout (sidebar position/mode/width, floating/attached/minimal dock & titlebar, card radii, content max-width), typography, architectural wallpapers, sandboxed chrome widgets, and sanitized custom CSS (strips `@import`, remote URLs, and script vectors while protecting window controls and `Ctrl+Shift+0` Safe Mode recovery).",
+      "- **UI Studio — Live Customizer (`cadence.ui-studio`):** New flagship visual studio for live layout, typography, bundled CC0 architectural wallpapers or local image uploads, live CSS editing with recipes, skin layering, and standalone `.cadence-plugin` skin exporting.",
+      "- **Hi-Fi Studio Console (`cadence.hifi-console-skin`):** New machined brushed-aluminum & anodized-graphite hardware skin paired with a live dual-needle ballistic **Analog VU Meter** transport dock widget.",
+      "",
+      "### Instant Offline-First Plugins & Real-Life Assets Across All 10 Official Plugins",
+      "- **Zero-Lag Loading & Bug Fixes:** Re-enabled the plugin system (`PLUGINS_ENABLED = true`), fixed the broken `/plugin-app/_bridge.js` 404 bridge path across all interactive apps, pre-bundled all 10 SHA-256-verified official plugins inside the Windows installer for instant `<50 ms` offline installs, added LRU keep-alive stage pooling with `visibility` auto-pause, ETag asset caching, native Windows folder browsing, and live Navidrome/Subsonic `Test Connection`.",
+      "- **Overhauled Games & Utilities:** Upgraded **Vinyl Clicker** (walnut/aluminum turntable with live playing Cadence album art on the vinyl center label, articulated chrome tonearm cutout, needle-drop & crackle foley), **Flappy Bird** (4 real CC0 sky panoramas, brushed titanium/brass pipes, 3-frame bird cutout, acoustic foley), **Cadence Chess** (Poly Haven walnut/slate/marble boards, tournament Staunton SVGs, Lichess wooden foley), **YouTube Player**, **Shader & Theme Atelier** (`Velvet Atelier Glass` skin), **Studio EQ Pack**, **Local Library**, and **Subsonic/Navidrome**.",
+      "",
+      "### Windows Checksums (SHA-256)",
+      "- `Cadence-1.3.6-Setup.exe` (`6,020,429` bytes · `5.74 MiB`): `D7C0322B99FE85489827B61A1A5714E56DDC5A26924915823CB45AB4C31E160D`",
+      "- `cadence.exe` (`9,348,608` bytes · `8.92 MiB`): `B435E5EF89D5B49A3D2DD87F18AED076DA4FEAD434B710A55D58AC7E7F742586`",
+    ].join("\n"),
+  },
   {
     tag_name: "v1.3.5",
     name: "Cadence v1.3.5",
