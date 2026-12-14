@@ -270,17 +270,22 @@ pub(crate) fn parse_ug_applicature(tab_view: &Value) -> HashMap<String, Vec<Chor
             let fingers: Vec<u8> = variant.get("fingers").and_then(Value::as_array).filter(|a| a.len() == 6)
                 .map(|a| a.iter().rev().map(|n| n.as_u64().unwrap_or(0).min(4) as u8).collect())
                 .unwrap_or_else(|| vec![0; 6]);
-            let raw_base = variant.get("fret").and_then(Value::as_u64).unwrap_or(0) as u8;
+            let raw_base = variant.get("fret").and_then(Value::as_u64).unwrap_or(0).min(24) as u8;
             let pos_max = frets.iter().copied().filter(|&f| f > 0).max().unwrap_or(0);
-            let pos_min = frets.iter().copied().filter(|&f| f > 0).min().unwrap_or(1);
-            let base_fret = if raw_base > 1 { raw_base } else if pos_max > 4 { pos_min as u8 } else { 1 };
-            if raw_base > 1 && pos_max > 0 && pos_max < raw_base as i8 {
+            let pos_min = frets.iter().copied().filter(|&f| f > 0).min().unwrap_or(0);
+            let base_fret = if raw_base > 1 { raw_base } else if pos_max > 4 { pos_min.max(1) as u8 } else { 1 };
+            // UG encodes barre/capo shapes either as absolute frets (pos_min >= raw_base) or 1-based relative frets (pos_min < raw_base, e.g. [1,3,3,2,1,1] at raw_base=3).
+            let fret_shift = if raw_base > 1 && pos_min > 0 && pos_min < raw_base as i8 {
                 let shift = (raw_base - 1) as i8;
                 for f in &mut frets { if *f > 0 { *f = f.saturating_add(shift); } }
-            }
+                shift as u8
+            } else { 0 };
             let barres = variant.get("listCapos").and_then(Value::as_array).map(|capos| {
                 capos.iter().filter_map(|c| {
-                    let fret = c.get("fret").and_then(Value::as_u64).unwrap_or(0) as u8;
+                    let raw_fret = c.get("fret").and_then(Value::as_u64).unwrap_or(0).min(24) as u8;
+                    let fret = if fret_shift > 0 && raw_fret > 0 && raw_fret <= 5 {
+                        raw_fret.saturating_add(fret_shift)
+                    } else { raw_fret };
                     let s = c.get("startString").and_then(Value::as_u64).unwrap_or(0) as u8;
                     let e = c.get("lastString").and_then(Value::as_u64).unwrap_or(0) as u8;
                     let finger = c.get("finger").and_then(Value::as_u64).unwrap_or(1) as u8;
@@ -491,8 +496,12 @@ pub(crate) fn parse_guitaretab_html(
             for r in GT_ROW_RE.captures_iter(&pre_inner[cursor..whole.start()]) { lines_out.push(conv(&r[1])); }
         }
         let rows: Vec<String> = GT_ROW_RE.captures_iter(&pair[1]).map(|r| conv(&r[1])).collect();
-        if rows.len() >= 2 { lines_out.push(format!("[tab]{}\n{}[/tab]", rows[0], rows[1])); }
-        else if let Some(only) = rows.into_iter().next() { lines_out.push(only); }
+        if rows.len() >= 2 {
+            lines_out.push(format!("[tab]{}\n{}[/tab]", rows[0], rows[1]));
+            for extra in &rows[2..] { lines_out.push(extra.clone()); }
+        } else if let Some(only) = rows.into_iter().next() {
+            lines_out.push(only);
+        }
         cursor = whole.end();
     }
     if cursor < pre_inner.len() {
@@ -520,7 +529,7 @@ async fn fetch_url_text(client: &Client, url: &str) -> Result<String, FetchErr> 
         .header("Accept-Language", "en-US,en;q=0.9")
         .send().await.map_err(|_| FetchErr::Network)?;
     if !resp.status().is_success() { return Err(FetchErr::Http(resp.status().as_u16())); }
-    resp.text().await.map_err(|_| FetchErr::Decode)
+    crate::stream_proxy::read_text_capped(resp, 2 * 1024 * 1024, CHORD_HTTP_TIMEOUT).await.map_err(|_| FetchErr::Decode)
 }
 
 async fn search_ug_candidates(
@@ -637,15 +646,19 @@ pub async fn fetch_chords(
 
     if let Some(url_str) = pref_url {
         let validated = validate_chord_url(url_str)?;
+        let inherited_versions: Vec<ChordChartVersion> = CHORD_CACHE.read().await.iter()
+            .find(|(_, ts, d)| ts.elapsed() < CHORD_CACHE_TTL && d.versions.iter().any(|v| v.url == validated.as_str()))
+            .map(|(_, _, d)| d.versions.clone())
+            .unwrap_or_default();
         let html = fetch_url_text(client, validated.as_str()).await.map_err(|e| match e {
             FetchErr::Http(code) => format!("Chord source returned HTTP {code}."),
             FetchErr::Network | FetchErr::Decode => "Could not load that chord chart version on this network.".into(),
         })?;
         let data = match validated.host_str() {
-            Some("tabs.ultimate-guitar.com") => parse_ug_tab_page(&extract_ug_store_json(&html)?, validated.as_str(), "exact", Vec::new())?,
-            Some("chordseasy.com" | "www.chordseasy.com") => parse_chordseasy_html(&html, &clean_t, raw_a, validated.as_str(), "exact", Vec::new())?,
-            Some("www.gitagram.com" | "gitagram.com") => parse_gitagram_html(&html, &clean_t, raw_a, validated.as_str(), "exact", Vec::new())?,
-            _ => parse_guitaretab_html(&html, &clean_t, &clean_a, validated.as_str(), "exact", Vec::new())?,
+            Some("tabs.ultimate-guitar.com") => parse_ug_tab_page(&extract_ug_store_json(&html)?, validated.as_str(), "exact", inherited_versions)?,
+            Some("chordseasy.com" | "www.chordseasy.com") => parse_chordseasy_html(&html, &clean_t, raw_a, validated.as_str(), "exact", inherited_versions)?,
+            Some("www.gitagram.com" | "gitagram.com") => parse_gitagram_html(&html, &clean_t, raw_a, validated.as_str(), "exact", inherited_versions)?,
+            _ => parse_guitaretab_html(&html, &clean_t, &clean_a, validated.as_str(), "exact", inherited_versions)?,
         };
         store_chord_cache(cache_key, data.clone()).await;
         return Ok(data);

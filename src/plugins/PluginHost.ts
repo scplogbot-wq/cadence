@@ -4,9 +4,10 @@ import type { PluginDspFilterSpec } from "../audio/AudioEngine";
 import type { PluginEqPreset } from "../views/EqualizerView";
 import { setPluginShaderPresets, type ShaderPreset } from "../shaders/presets";
 import { setPluginThemes } from "../themes/themes";
-import type {
-  InstalledPluginRecord, OfficialCatalogEntry, OfficialCatalogResponse, PluginAppContribution,
-  PluginCommandContribution, PluginHttpRequest, PluginHttpResponse, PluginManifest, PluginProviderContribution,
+import {
+  PLUGINS_ENABLED,
+  type InstalledPluginRecord, type OfficialCatalogEntry, type OfficialCatalogResponse, type PluginAppContribution,
+  type PluginCommandContribution, type PluginHttpRequest, type PluginHttpResponse, type PluginManifest, type PluginProviderContribution,
 } from "./types";
 
 type SandboxInstance = InstanceType<typeof import("./PluginWorkerSandbox")["PluginWorkerSandbox"]>;
@@ -16,6 +17,7 @@ export interface RegisteredPluginApp extends PluginAppContribution {
   pluginId: string; pluginName: string; approvedPermissions: string[];
 }
 export interface PluginHostSnapshot {
+  revision: number;
   installed: InstalledPluginRecord[]; catalog: OfficialCatalogEntry[]; catalogUrl: string;
   effectiveCatalogUrl: string; catalogSource: "live" | "cache" | "offline" | string;
   catalogError: string | null; eqPresets: PluginEqPreset[]; dspFilters: PluginDspFilterSpec[];
@@ -23,6 +25,10 @@ export interface PluginHostSnapshot {
   commands: Array<PluginCommandContribution & { pluginId: string; pluginName: string }>;
   apps: RegisteredPluginApp[]; shaderSources: Map<string, string>; enabledCount: number;
 }
+
+const VALID_BIQUAD_TYPES = new Set<string>([
+  "lowpass", "highpass", "bandpass", "lowshelf", "highshelf", "peaking", "notch", "allpass",
+]);
 
 const bytesToB64 = (bytes: Uint8Array) => {
   let bin = "";
@@ -38,8 +44,11 @@ export class PluginHost {
   private catalogSource = "offline";
   private catalogError: string | null = null;
   private sandboxes = new Map<string, SandboxInstance>();
+  private sandboxSources = new Map<string, string>();
+  private revisionSeq = 0;
   private listeners = new Set<() => void>();
   private snapshot: PluginHostSnapshot = {
+    revision: 0,
     installed: [], catalog: [], catalogUrl: "", effectiveCatalogUrl: DEFAULT_MARKETPLACE_CATALOG_URL,
     catalogSource: "offline", catalogError: null, eqPresets: [], dspFilters: [], providers: [],
     commands: [], apps: [], shaderSources: new Map(), enabledCount: 0,
@@ -50,6 +59,15 @@ export class PluginHost {
   getSnapshot(): PluginHostSnapshot { return this.snapshot; }
 
   async refresh(): Promise<PluginHostSnapshot> {
+    if (!PLUGINS_ENABLED) {
+      this.dispose();
+      this.installed = [];
+      this.catalog = [];
+      this.catalogSource = "disabled";
+      this.catalogError = null;
+      this.rebuildSnapshot();
+      return this.snapshot;
+    }
     if (!isTauriRuntime()) {
       try {
         const res = await fetch(DEFAULT_MARKETPLACE_CATALOG_URL);
@@ -82,44 +100,75 @@ export class PluginHost {
   }
 
   private async syncWorkers(): Promise<void> {
-    const active = this.installed.filter((p) => p.enabled && typeof p.entrySource === "string" && p.entrySource.trim().length > 0);
+    const active = this.installed.filter((p) => p.enabled && !p.error && typeof p.entrySource === "string" && p.entrySource.trim().length > 0);
     const activeIds = new Set(active.map((p) => p.manifest.id));
     for (const [id, box] of this.sandboxes) {
-      if (!activeIds.has(id)) { box.terminate(); this.sandboxes.delete(id); }
+      if (!activeIds.has(id)) {
+        box.terminate();
+        this.sandboxes.delete(id);
+        this.sandboxSources.delete(id);
+      }
     }
     if (!active.length) return;
     const { PluginWorkerSandbox } = await import("./PluginWorkerSandbox");
     for (const p of active) {
       const pid = p.manifest.id;
-      if (!this.sandboxes.has(pid)) {
-        this.sandboxes.set(pid, new PluginWorkerSandbox(pid, p.entrySource!, (req) => invoke<PluginHttpResponse>("plugin_http_fetch", { pluginId: pid, request: req })));
+      const src = p.entrySource!;
+      if (!this.sandboxes.has(pid) || this.sandboxSources.get(pid) !== src) {
+        this.sandboxes.get(pid)?.terminate();
+        this.sandboxes.set(pid, new PluginWorkerSandbox(pid, src, (req) => invoke<PluginHttpResponse>("plugin_http_fetch", { pluginId: pid, request: req })));
+        this.sandboxSources.set(pid, src);
       }
     }
   }
 
   private rebuildSnapshot(): void {
     const enabled = this.installed.filter((p) => p.enabled && !p.error);
-    setPluginThemes(enabled.flatMap((p) => (p.manifest.contributions.themes || []).map((t) => ({ ...t, polarity: t.polarity === "light" ? "light" : "dark" }))));
+    setPluginThemes(enabled.flatMap((p) =>
+      p.approvedPermissions.includes("themes")
+        ? (p.manifest.contributions.themes || []).map((t) => ({ ...t, polarity: t.polarity === "light" ? "light" : "dark" }))
+        : [],
+    ));
     const shaderSources = new Map<string, string>(), shaderPresets: ShaderPreset[] = [];
     const eqPresets: PluginEqPreset[] = [], dspFilters: PluginDspFilterSpec[] = [];
     const providers: PluginHostSnapshot["providers"] = [], commands: PluginHostSnapshot["commands"] = [], apps: RegisteredPluginApp[] = [];
 
     for (const p of enabled) {
       const c = p.manifest.contributions, pid = p.manifest.id, pname = p.manifest.name;
-      for (const sh of c.shaders || []) {
-        if (!sh.id || !sh.fragmentSource) continue;
-        shaderSources.set(sh.id, sh.fragmentSource);
-        const cat = (["glass", "organic", "optical", "audio"].includes(sh.category) ? sh.category : "optical") as ShaderPreset["category"];
-        const src = sh.fragmentSource;
-        shaderPresets.push({ id: sh.id, name: sh.name || sh.id, description: `${sh.description || "Plugin shader"} · ${pname}`, category: cat, fillScale: sh.fillScale, loadSource: () => Promise.resolve(src) });
+      const perms = new Set(p.approvedPermissions);
+      if (perms.has("shaders")) {
+        for (const sh of c.shaders || []) {
+          if (!sh.id || !sh.fragmentSource) continue;
+          shaderSources.set(sh.id, sh.fragmentSource);
+          const cat = (["glass", "organic", "optical", "audio"].includes(sh.category) ? sh.category : "optical") as ShaderPreset["category"];
+          const src = sh.fragmentSource;
+          shaderPresets.push({ id: sh.id, name: sh.name || sh.id, description: `${sh.description || "Plugin shader"} · ${pname}`, category: cat, fillScale: sh.fillScale, loadSource: () => Promise.resolve(src) });
+        }
       }
-      for (const eq of c.eqPresets || []) {
-        if (eq.name && Array.isArray(eq.bands) && eq.bands.length === 10) eqPresets.push({ name: eq.name, bands: eq.bands, preampDb: eq.preampDb, pluginName: pname });
+      if (perms.has("eq-presets")) {
+        for (const eq of c.eqPresets || []) {
+          if (eq.name && Array.isArray(eq.bands) && eq.bands.length === 10) eqPresets.push({ name: eq.name, bands: eq.bands, preampDb: eq.preampDb, pluginName: pname });
+        }
       }
-      for (const f of c.audioDsp || []) dspFilters.push({ type: f.filterType, frequency: f.frequency, Q: f.q, gain: f.gain });
-      for (const pr of c.providers || []) providers.push({ ...pr, pluginId: pid, pluginName: pname });
-      for (const cmd of c.commands || []) commands.push({ ...cmd, pluginId: pid, pluginName: pname });
-      if (p.approvedPermissions.includes("ui:app")) {
+      if (perms.has("audio-dsp")) {
+        for (const f of c.audioDsp || []) {
+          if (VALID_BIQUAD_TYPES.has(String(f.filterType)) && Number.isFinite(f.frequency)) {
+            dspFilters.push({
+              type: f.filterType,
+              frequency: f.frequency,
+              Q: typeof f.q === "number" && Number.isFinite(f.q) ? f.q : undefined,
+              gain: typeof f.gain === "number" && Number.isFinite(f.gain) ? f.gain : undefined,
+            });
+          }
+        }
+      }
+      if (perms.has("provider:search")) {
+        for (const pr of c.providers || []) providers.push({ ...pr, pluginId: pid, pluginName: pname });
+      }
+      if (perms.has("commands")) {
+        for (const cmd of c.commands || []) commands.push({ ...cmd, pluginId: pid, pluginName: pname });
+      }
+      if (perms.has("ui:app")) {
         for (const app of c.apps || []) {
           if (app.id && app.entryHtml) apps.push({ ...app, pluginId: pid, pluginName: pname, approvedPermissions: p.approvedPermissions });
         }
@@ -127,6 +176,7 @@ export class PluginHost {
     }
     setPluginShaderPresets(shaderPresets);
     this.snapshot = {
+      revision: ++this.revisionSeq,
       installed: this.installed, catalog: this.catalog, catalogUrl: this.catalogUrl,
       effectiveCatalogUrl: this.effectiveCatalogUrl, catalogSource: this.catalogSource, catalogError: this.catalogError,
       eqPresets, dspFilters, providers, commands, apps, shaderSources, enabledCount: enabled.length,
@@ -135,7 +185,7 @@ export class PluginHost {
   }
 
   private async mutate(cmd: string, args: Record<string, unknown>): Promise<void> {
-    if (!isTauriRuntime()) return;
+    if (!PLUGINS_ENABLED || !isTauriRuntime()) return;
     await invoke(cmd, args);
     await this.refresh();
   }
@@ -147,56 +197,70 @@ export class PluginHost {
   setCatalogUrl(url: string) { return this.mutate("set_plugin_catalog_url", { url }); }
 
   async inspectPackageBytes(bytes: Uint8Array): Promise<PluginManifest> {
+    if (!PLUGINS_ENABLED) throw new Error("Plugins are temporarily disabled.");
     if (!isTauriRuntime()) throw new Error("Plugin inspection requires the Cadence desktop app.");
     return invoke<PluginManifest>("inspect_plugin_package_b64", { dataB64: bytesToB64(bytes) });
   }
   async inspectLocalFolder(folderPath: string): Promise<PluginManifest> {
+    if (!PLUGINS_ENABLED) throw new Error("Plugins are temporarily disabled.");
     if (!isTauriRuntime()) throw new Error("Plugin inspection requires the Cadence desktop app.");
     return invoke<PluginManifest>("inspect_plugin_folder", { folderPath });
   }
   async uninstall(pluginId: string): Promise<void> {
-    if (!isTauriRuntime()) return;
-    this.sandboxes.get(pluginId)?.terminate(); this.sandboxes.delete(pluginId);
+    if (!PLUGINS_ENABLED || !isTauriRuntime()) return;
+    this.sandboxes.get(pluginId)?.terminate(); this.sandboxes.delete(pluginId); this.sandboxSources.delete(pluginId);
     await this.mutate("uninstall_plugin", { pluginId });
   }
   async setEnabled(pluginId: string, enabled: boolean): Promise<void> {
-    if (!isTauriRuntime()) return;
-    if (!enabled) { this.sandboxes.get(pluginId)?.terminate(); this.sandboxes.delete(pluginId); }
+    if (!PLUGINS_ENABLED || !isTauriRuntime()) return;
+    if (!enabled) { this.sandboxes.get(pluginId)?.terminate(); this.sandboxes.delete(pluginId); this.sandboxSources.delete(pluginId); }
     await this.mutate("set_plugin_enabled", { pluginId, enabled });
   }
   async storageGet(pluginId: string): Promise<Record<string, unknown>> {
-    if (!isTauriRuntime()) return {};
+    if (!PLUGINS_ENABLED || !isTauriRuntime()) return {};
     const val = await invoke<unknown>("plugin_storage_get", { pluginId });
     return val && typeof val === "object" ? (val as Record<string, unknown>) : {};
   }
   async storageSet(pluginId: string, data: unknown): Promise<void> {
-    if (isTauriRuntime()) await invoke("plugin_storage_set", { pluginId, data });
+    if (PLUGINS_ENABLED && isTauriRuntime()) await invoke("plugin_storage_set", { pluginId, data });
   }
   async httpFetch(pluginId: string, request: PluginHttpRequest): Promise<PluginHttpResponse> {
+    if (!PLUGINS_ENABLED) throw new Error("Plugins are temporarily disabled.");
     if (!isTauriRuntime()) throw new Error("Plugin network proxy requires the Cadence desktop app.");
     return invoke<PluginHttpResponse>("plugin_http_fetch", { pluginId, request });
   }
   ensureProxyBase(): Promise<string> { return isTauriRuntime() ? invoke<string>("get_proxy_base_url") : Promise.resolve(""); }
   scanLocalLibrary(query?: string): Promise<Track[]> {
+    if (!PLUGINS_ENABLED) return Promise.resolve([]);
     return isTauriRuntime() ? invoke<Track[]>("scan_local_library_tracks", { query: query?.trim() || null }) : Promise.resolve([]);
   }
 
   async searchWorkerProviders(query: string): Promise<Track[]> {
-    if (!query.trim() || !this.sandboxes.size) return [];
-    const tasks = this.installed
-      .filter((p) => p.enabled && this.sandboxes.has(p.manifest.id) && p.approvedPermissions.includes("provider:search"))
-      .map((p) => this.sandboxes.get(p.manifest.id)!.search(query, p.settings).catch(() => [] as Track[]));
-    return tasks.length ? (await Promise.all(tasks)).flat() : [];
+    if (!PLUGINS_ENABLED || !query.trim() || !this.sandboxes.size) return [];
+    const eligible = this.installed.filter((p) => p.enabled && !p.error && this.sandboxes.has(p.manifest.id) && p.approvedPermissions.includes("provider:search"));
+    if (!eligible.length) return [];
+    const needsProxy = eligible.some((p) => p.approvedPermissions.includes("network:local"));
+    const proxyBase = needsProxy ? await this.ensureProxyBase().catch(() => "") : "";
+    const tasks = eligible.map((p) =>
+      this.sandboxes.get(p.manifest.id)!
+        .search(query, p.settings, { allowLocalArtwork: p.approvedPermissions.includes("network:local"), proxyBase })
+        .catch(() => [] as Track[]),
+    );
+    return (await Promise.all(tasks)).flat();
   }
 
   async resolvePluginTrackStream(track: Track): Promise<PlaybackStream> {
+    if (!PLUGINS_ENABLED) throw new Error("Plugins are temporarily disabled.");
     if (!isTauriRuntime()) throw new Error("Plugin playback requires the Cadence desktop app.");
     const idx = track.sourceId.indexOf(":");
     if (idx <= 0) throw new Error("Invalid plugin track source identifier.");
     const pluginId = track.sourceId.slice(0, idx);
-    const rec = this.installed.find((p) => p.manifest.id === pluginId && p.enabled);
+    const rec = this.installed.find((p) => p.manifest.id === pluginId && p.enabled && !p.error);
     const box = this.sandboxes.get(pluginId);
     if (!rec || !box) throw new Error(`Plugin '${pluginId}' is not active.`);
+    if (!rec.approvedPermissions.includes("provider:stream")) {
+      throw new Error(`Plugin '${rec.manifest.name}' lacks 'provider:stream' permission.`);
+    }
     const resolved = await box.resolveStream(track, rec.settings);
     if (!resolved?.url) throw new Error(`Plugin '${rec.manifest.name}' returned no stream URL.`);
     return invoke<PlaybackStream>("register_plugin_stream", {
@@ -205,7 +269,7 @@ export class PluginHost {
     });
   }
 
-  dispose(): void { this.sandboxes.forEach((b) => b.terminate()); this.sandboxes.clear(); }
+  dispose(): void { this.sandboxes.forEach((b) => b.terminate()); this.sandboxes.clear(); this.sandboxSources.clear(); }
 }
 
 export const pluginHost = new PluginHost();

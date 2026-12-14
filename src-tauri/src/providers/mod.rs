@@ -79,26 +79,31 @@ fn is_superseded(generation: Option<u64>) -> bool {
 
 static SEARCH_CACHE: LazyLock<RwLock<HashMap<String, (u64, Vec<Track>)>>> =
     LazyLock::new(|| RwLock::new(HashMap::with_capacity(MAX_SEARCH_CACHE_ENTRIES)));
-static IN_FLIGHT_RESOLVES: LazyLock<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>> =
+static IN_FLIGHT_RESOLVES: LazyLock<std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>> =
     LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
-struct ResolveFlightGuard { key: String, notify: Arc<tokio::sync::Notify> }
+struct ResolveFlightGuard { key: String, done_tx: tokio::sync::watch::Sender<bool> }
 impl Drop for ResolveFlightGuard {
     fn drop(&mut self) {
         if let Ok(mut map) = IN_FLIGHT_RESOLVES.lock() { map.remove(&self.key); }
-        self.notify.notify_waiters();
+        let _ = self.done_tx.send(true);
     }
 }
-enum FlightSlot { Leader(ResolveFlightGuard), Follower(Arc<tokio::sync::Notify>) }
+enum FlightSlot { Leader(ResolveFlightGuard), Follower(tokio::sync::watch::Receiver<bool>) }
 
 fn enter_resolve_flight(key: &str) -> FlightSlot {
     let mut map = IN_FLIGHT_RESOLVES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = map.get(key) {
-        return FlightSlot::Follower(Arc::clone(existing));
+        return FlightSlot::Follower(existing.subscribe());
     }
-    let notify = Arc::new(tokio::sync::Notify::new());
-    map.insert(key.to_string(), Arc::clone(&notify));
-    FlightSlot::Leader(ResolveFlightGuard { key: key.to_string(), notify })
+    let (done_tx, _rx) = tokio::sync::watch::channel(false);
+    map.insert(key.to_string(), done_tx.clone());
+    FlightSlot::Leader(ResolveFlightGuard { key: key.to_string(), done_tx })
+}
+
+async fn wait_flight_done(mut rx: tokio::sync::watch::Receiver<bool>) {
+    if *rx.borrow() { return; }
+    let _ = rx.wait_for(|&done| done).await;
 }
 
 #[cfg(test)]
@@ -111,7 +116,7 @@ pub(crate) async fn test_coalesce_flight_count() -> usize {
         tasks.push(tokio::spawn(async move {
             match enter_resolve_flight(key) {
                 FlightSlot::Leader(_g) => { c.fetch_add(1, Ordering::SeqCst); tokio::time::sleep(Duration::from_millis(45)).await; }
-                FlightSlot::Follower(n) => n.notified().await,
+                FlightSlot::Follower(rx) => wait_flight_done(rx).await,
             }
         }));
     }
@@ -129,11 +134,10 @@ pub(crate) async fn test_cancelled_flight_releases_slot() -> bool {
         tokio::time::sleep(Duration::from_secs(30)).await;
     });
     let _ = rx.await;
-    let FlightSlot::Follower(n) = enter_resolve_flight(key) else { return false; };
-    let fut = n.notified();
+    let FlightSlot::Follower(done_rx) = enter_resolve_flight(key) else { return false; };
     leader.abort();
     let _ = leader.await;
-    tokio::time::timeout(Duration::from_millis(200), fut).await.is_ok()
+    tokio::time::timeout(Duration::from_millis(200), wait_flight_done(done_rx)).await.is_ok()
         && matches!(enter_resolve_flight(key), FlightSlot::Leader(_))
 }
 
@@ -274,7 +278,7 @@ fn score_norm(t_fold: &str, pa_fold: &str, target_duration_ms: u64, cand: &Track
     let (c_title, c_artist) = (ct_n.as_str(), ca_n.as_str());
     let mut score: i32 = 0;
 
-    if !t_fold.is_empty() {
+    if !t_fold.is_empty() && !c_title.is_empty() {
         if c_title == t_fold {
             score += 65;
         } else if c_title.contains(t_fold) || t_fold.contains(c_title) {
@@ -351,13 +355,13 @@ pub fn score_candidate(target_title: &str, target_artist: &str, target_duration_
     score_norm(t_fold.as_str(), pa_fold.as_str(), target_duration_ms, cand)
 }
 
-fn passes_candidate_match(clean_t: &str, pa_fold: &str, primary_raw_len: usize, score: i32, cand: &Track) -> bool {
+pub(crate) fn passes_candidate_match(clean_t: &str, pa_fold: &str, primary_raw_len: usize, score: i32, cand: &Track) -> bool {
     if score < MIN_MATCH_SCORE { return false; }
     let (mut cb1, mut cb2) = ([0u8; 256], [0u8; 256]);
     let ct_n = normalize_alnum_fast(&cand.title, &mut cb1);
     let ca_n = normalize_alnum_fast(strip_channel_suffix_slice(&cand.artist), &mut cb2);
     let (c_title, c_artist) = (ct_n.as_str(), ca_n.as_str());
-    let title_ok = !clean_t.is_empty() && (c_title.contains(clean_t) || clean_t.contains(c_title)
+    let title_ok = !clean_t.is_empty() && !c_title.is_empty() && (c_title.contains(clean_t) || clean_t.contains(c_title)
         || clean_t.split(' ').filter(|w| w.chars().count() >= 3).any(|tw| c_title.split(' ').any(|cw| cw == tw)));
     if !title_ok { return false; }
     if primary_raw_len >= 2 && score < 55 && !pa_fold.is_empty() && !c_artist.contains(pa_fold) && !c_title.contains(pa_fold) {
@@ -398,7 +402,7 @@ pub async fn search_streaming<F>(
 ) -> Result<Vec<Track>, String> where F: FnMut(Vec<Track>) {
     let trimmed = query.trim();
     if trimmed.is_empty() { return Ok(Vec::new()); }
-    if trimmed.len() > 13 && trimmed[..13].eq_ignore_ascii_case("listenbrainz:") {
+    if trimmed.get(..13).map(|p| p.eq_ignore_ascii_case("listenbrainz:")).unwrap_or(false) && trimmed.len() > 13 {
         return listenbrainz::fetch_recent_listens(client, &trimmed[13..], 50).await;
     }
     if spotify::parse_spotify_url(trimmed).is_some() { return Ok(spotify::import_spotify_url(client, trimmed, accounts).await?.tracks); }
@@ -409,7 +413,8 @@ pub async fn search_streaming<F>(
     }
 
     let filter = provider_filter.unwrap_or("all");
-    let cache_key = format!("{filter}|{}|{}", trimmed.to_lowercase(), accounts.disabled_providers.join(","));
+    let has_jamendo = !accounts.jamendo_client_id.trim().is_empty();
+    let cache_key = format!("{filter}|{}|{}|jm:{has_jamendo}", trimmed.to_lowercase(), accounts.disabled_providers.join(","));
     if let Some(cached) = get_cached_search(&cache_key).await { return Ok(cached); }
 
     let result: Result<Vec<Track>, String> = match filter {
@@ -427,7 +432,7 @@ pub async fn search_streaming<F>(
             timeout_search(12, "Jamendo", jamendo::search(client, trimmed, 20, accounts)).await
         }
         _ => {
-            let mut set: tokio::task::JoinSet<(&'static str, Vec<Track>)> = tokio::task::JoinSet::new();
+            let mut set: tokio::task::JoinSet<(&'static str, Option<Vec<Track>>)> = tokio::task::JoinSet::new();
             let q = trimmed.to_string();
             macro_rules! fan {
                 ($id:expr, $ms:expr, |$c:ident, $q:ident, $a:ident| $fut:expr) => {
@@ -436,7 +441,7 @@ pub async fn search_streaming<F>(
                         set.spawn(async move {
                             let _ = &$a;
                             let r = tokio::time::timeout(Duration::from_millis($ms), $fut).await
-                                .ok().and_then(Result::ok).unwrap_or_default();
+                                .ok().and_then(Result::ok);
                             ($id, r)
                         });
                     }
@@ -461,6 +466,7 @@ pub async fn search_streaming<F>(
             };
             let (mut yt, mut sc, mut js, mut au, mut dz, mut jm) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
             let mut sc_done = !is_provider_enabled(accounts, "soundcloud");
+            let mut any_provider_ok = false;
             let mut grace: Option<tokio::time::Instant> = None;
 
             while !set.is_empty() {
@@ -471,7 +477,11 @@ pub async fn search_streaming<F>(
                     }
                 } else { set.join_next().await };
                 let Some(joined) = next else { break; };
-                if let Ok((kind, tracks)) = joined {
+                if let Ok((kind, res_opt)) = joined {
+                    let tracks = match res_opt {
+                        Some(t) => { any_provider_ok = true; t }
+                        None => Vec::new(),
+                    };
                     let added = match kind {
                         "youtube" => {
                             yt = tracks;
@@ -508,7 +518,7 @@ pub async fn search_streaming<F>(
                 }
             }
             let out = merge_search_buckets(trimmed, &[(&yt, 12), (&sc, 10), (&js, 8), (&au, 6), (&dz, 4), (&jm, 2)]);
-            if out.is_empty() {
+            if out.is_empty() && !any_provider_ok {
                 Err("No tracks returned by any enabled provider. Check Sources & Accounts or your connection.".into())
             } else { Ok(out) }
         }
@@ -646,10 +656,13 @@ async fn resolve_via_provider_inner(
             Err(last_err)
         }
         "soundcloud" => {
-            let mut ranked = rank_matching_candidates(soundcloud::search_with_policy(client, &query, 10, accounts, true).await?, track, None);
+            let mut tried = HashSet::new();
+            if track.provider == ProviderKind::Soundcloud { tried.insert(track.source_id.clone()); }
+            let skip_opt = (!tried.is_empty()).then_some(&tried);
+            let mut ranked = rank_matching_candidates(soundcloud::search_with_policy(client, &query, 10, accounts, true).await?, track, skip_opt);
             if ranked.is_empty() {
                 if let Some(ref cq) = clean_q {
-                    if let Ok(c) = soundcloud::search_with_policy(client, cq, 8, accounts, true).await { ranked = rank_matching_candidates(c, track, None); }
+                    if let Ok(c) = soundcloud::search_with_policy(client, cq, 8, accounts, true).await { ranked = rank_matching_candidates(c, track, skip_opt); }
                 }
             }
             for cand in ranked.into_iter().take(3) {
@@ -659,10 +672,13 @@ async fn resolve_via_provider_inner(
             Err("No full SoundCloud stream matched".into())
         }
         "jiosaavn" => {
-            let mut ranked = rank_matching_candidates(jiosaavn::search(client, &query, 6).await?, track, None);
+            let mut tried = HashSet::new();
+            if track.provider == ProviderKind::Jiosaavn { tried.insert(track.source_id.clone()); }
+            let skip_opt = (!tried.is_empty()).then_some(&tried);
+            let mut ranked = rank_matching_candidates(jiosaavn::search(client, &query, 6).await?, track, skip_opt);
             if ranked.is_empty() {
                 if let Some(ref cq) = clean_q {
-                    if let Ok(c) = jiosaavn::search(client, cq, 6).await { ranked = rank_matching_candidates(c, track, None); }
+                    if let Ok(c) = jiosaavn::search(client, cq, 6).await { ranked = rank_matching_candidates(c, track, skip_opt); }
                 }
             }
             for cand in ranked.into_iter().take(2) {
@@ -672,10 +688,13 @@ async fn resolve_via_provider_inner(
             Err("No JioSaavn stream matched".into())
         }
         "audius" => {
-            let mut ranked = rank_matching_candidates(audius::search(client, &query, 6).await?, track, None);
+            let mut tried = HashSet::new();
+            if track.provider == ProviderKind::Audius { tried.insert(track.source_id.clone()); }
+            let skip_opt = (!tried.is_empty()).then_some(&tried);
+            let mut ranked = rank_matching_candidates(audius::search(client, &query, 6).await?, track, skip_opt);
             if ranked.is_empty() {
                 if let Some(ref cq) = clean_q {
-                    if let Ok(c) = audius::search(client, cq, 6).await { ranked = rank_matching_candidates(c, track, None); }
+                    if let Ok(c) = audius::search(client, cq, 6).await { ranked = rank_matching_candidates(c, track, skip_opt); }
                 }
             }
             for cand in ranked.into_iter().take(2) {
@@ -685,12 +704,18 @@ async fn resolve_via_provider_inner(
             Err("No Audius stream matched".into())
         }
         "jamendo" => {
-            let ranked = rank_matching_candidates(jamendo::search(client, &query, 5, accounts).await?, track, None);
+            let mut tried = HashSet::new();
+            if track.provider == ProviderKind::Jamendo { tried.insert(track.source_id.clone()); }
+            let skip_opt = (!tried.is_empty()).then_some(&tried);
+            let ranked = rank_matching_candidates(jamendo::search(client, &query, 5, accounts).await?, track, skip_opt);
             if let Some(best) = ranked.into_iter().next() { return jamendo::resolve_audio_stream(media_client, &best.source_id).await; }
             Err("No Jamendo stream matched".into())
         }
         "archive" => {
-            let ranked = rank_matching_candidates(archive::search(client, &query, 4).await?, track, None);
+            let mut tried = HashSet::new();
+            if track.provider == ProviderKind::Archive { tried.insert(track.source_id.clone()); }
+            let skip_opt = (!tried.is_empty()).then_some(&tried);
+            let ranked = rank_matching_candidates(archive::search(client, &query, 4).await?, track, skip_opt);
             if let Some(best) = ranked.into_iter().next() { return archive::resolve_audio_stream_with_media(client, media_client, &best.source_id).await; }
             Err("No Archive.org stream matched".into())
         }
@@ -756,8 +781,16 @@ async fn resolve_track_stream_internal(
             if is_superseded(generation) { return Err("Playback superseded by newer track".into()); }
             match enter_resolve_flight(&cache_key) {
                 FlightSlot::Leader(g) => break Some(g),
-                FlightSlot::Follower(n) => {
-                    let _ = tokio::time::timeout(Duration::from_secs(5), n.notified()).await;
+                FlightSlot::Follower(rx) => {
+                    if let Some(gen) = generation {
+                        tokio::select! {
+                            biased;
+                            _ = wait_until_gen_changes(gen) => return Err("Playback superseded by newer track".into()),
+                            _ = tokio::time::timeout(Duration::from_secs(5), wait_flight_done(rx)) => {}
+                        }
+                    } else {
+                        let _ = tokio::time::timeout(Duration::from_secs(5), wait_flight_done(rx)).await;
+                    }
                     if is_superseded(generation) { return Err("Playback superseded by newer track".into()); }
                     if let Some(hit) = cache.read().await.get(&cache_key).cloned() {
                         if epoch_now().saturating_sub(hit.cached_at_epoch) < STREAM_TTL_SECS { return Ok(hit); }
@@ -781,6 +814,16 @@ async fn resolve_track_stream_internal(
         return Ok(resolved);
     }
 
+    if track.provider == ProviderKind::Radio {
+        let db = OTHER_PROVIDER_BUDGET.min(rem());
+        if db.is_zero() { return Err("Live radio station timed out".into()); }
+        let stream = tokio::time::timeout(db, resolve_direct(client, media_client, track, accounts))
+            .await
+            .map_err(|_| "Live radio station timed out".to_string())??;
+        insert_stream_cache(cache, cache_key, stream.clone(), now).await;
+        return Ok(stream);
+    }
+
     if should_try_direct_provider(track.provider, accounts) && !is_superseded(generation) {
         let db = match track.provider {
             ProviderKind::Youtube => YT_DIRECT_BUDGET,
@@ -788,7 +831,16 @@ async fn resolve_track_stream_internal(
             _ => OTHER_PROVIDER_BUDGET,
         }.min(rem());
         if !db.is_zero() {
-            if let Ok(Ok(stream)) = tokio::time::timeout(db, resolve_direct(client, media_client, track, accounts)).await {
+            let direct_res = if let Some(gen) = generation {
+                tokio::select! {
+                    biased;
+                    _ = wait_until_gen_changes(gen) => return Err("Playback superseded by newer track".into()),
+                    r = tokio::time::timeout(db, resolve_direct(client, media_client, track, accounts)) => r,
+                }
+            } else {
+                tokio::time::timeout(db, resolve_direct(client, media_client, track, accounts)).await
+            };
+            if let Ok(Ok(stream)) = direct_res {
                 insert_stream_cache(cache, cache_key, stream.clone(), now).await;
                 return Ok(stream);
             }

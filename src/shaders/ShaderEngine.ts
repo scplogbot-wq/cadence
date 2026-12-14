@@ -153,6 +153,9 @@ export class ShaderEngine {
     const blank = new Uint8Array([16, 16, 20, 255]);
     this.artTex = makeTex(gl.RGBA, 1, 1, gl.RGBA, blank);
     this.prevArtTex = makeTex(gl.RGBA, 1, 1, gl.RGBA, blank);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.artTex);
+    gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, this.prevArtTex);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.fftTex);
     this.hasArt = false; this.artMix = 1.0; this.artPresence = 0.0; this.lastArtKey = "";
     this.fftClearedOnGpu = this.colorsUniformDirty = this.dirty = true;
   }
@@ -205,6 +208,7 @@ export class ShaderEngine {
     const old = this.programs.get(id);
     if (old && this.gl) this.gl.deleteProgram(old.program);
     this.programs.delete(id);
+    if (this.boundProgramId === id) this.boundProgramId = "";
   }
 
   syncPluginShaders(sources: Map<string, string>): void {
@@ -282,7 +286,7 @@ export class ShaderEngine {
   }
 
   setActiveShader(id: string): void {
-    const resolved = getAllShaderPresets().some((p) => p.id === id) ? id : SHADER_PRESETS[0].id;
+    const resolved = getAllShaderPresets().some((p) => p.id === id) ? id : "liquid-glass";
     const changed = this.activeId !== resolved;
     this.activeId = resolved;
     this.ensureSourceLoaded(resolved);
@@ -300,12 +304,19 @@ export class ShaderEngine {
       return;
     }
     if ((key && key === this.lastArtKey && this.hasArt) || !this.artTex || !this.prevArtTex) return;
-    [this.artTex, this.prevArtTex] = [this.prevArtTex, this.artTex];
-    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, this.artTex);
+    const nextTex = this.prevArtTex;
+    const oldTex = this.artTex;
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, nextTex);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 1);
     try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source); }
-    catch { gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0); return; }
+    catch {
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+      gl.bindTexture(gl.TEXTURE_2D, oldTex);
+      return;
+    }
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+    this.artTex = nextTex;
+    this.prevArtTex = oldTex;
     gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, this.prevArtTex);
     const hadArt = this.hasArt;
     this.hasArt = true; this.lastArtKey = key; this.artMix = hadArt ? 0.0 : 1.0;
@@ -318,9 +329,15 @@ export class ShaderEngine {
   }
 
   setConfig(opts: { reactivity?: number; speed?: number; calm?: number; paused?: boolean }): void {
-    if (typeof opts.reactivity === "number") this.reactivity = opts.reactivity;
-    if (typeof opts.speed === "number") this.speed = opts.speed;
-    if (typeof opts.calm === "number") this.targetCalm = opts.calm;
+    if (typeof opts.reactivity === "number" && Number.isFinite(opts.reactivity)) {
+      this.reactivity = Math.max(0, Math.min(1.5, opts.reactivity));
+    }
+    if (typeof opts.speed === "number" && Number.isFinite(opts.speed)) {
+      this.speed = Math.max(0.1, Math.min(3.0, opts.speed));
+    }
+    if (typeof opts.calm === "number" && Number.isFinite(opts.calm)) {
+      this.targetCalm = Math.max(0, Math.min(1.0, opts.calm));
+    }
     if (typeof opts.paused === "boolean") this.paused = opts.paused;
     this.dirty = true; this.onDirty?.();
   }
@@ -341,9 +358,11 @@ export class ShaderEngine {
   }
 
   resize(widthCss: number, heightCss: number, scaleFactor = 0.78): void {
-    this.lastResizeArgs = [widthCss, heightCss, scaleFactor];
+    if (!Number.isFinite(widthCss) || !Number.isFinite(heightCss) || widthCss <= 0 || heightCss <= 0) return;
+    const safeScale = Number.isFinite(scaleFactor) && scaleFactor > 0 ? scaleFactor : 0.78;
+    this.lastResizeArgs = [widthCss, heightCss, safeScale];
     if (!this.gl || this.contextLost || this.backbufferSuspended) return;
-    const dpr = Math.min(window.devicePixelRatio || 1, 1.5) * scaleFactor * this.getActiveFillScale() * this.adaptiveScale;
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5) * safeScale * this.getActiveFillScale() * this.adaptiveScale;
     const w = Math.max(2, Math.round(widthCss * dpr)), h = Math.max(2, Math.round(heightCss * dpr));
     if (this.canvas.width !== w || this.canvas.height !== h) {
       this.canvas.width = w; this.canvas.height = h;
@@ -379,7 +398,7 @@ export class ShaderEngine {
     if (!compiled) return;
 
     const dt = Math.min(Math.max(dtSeconds, 0), 0.1);
-    if (!staticMode) this.time += dt * this.speed;
+    if (!staticMode) this.time = (this.time + dt * this.speed) % 43200.0;
     const lerpRate = staticMode ? 1.0 : Math.min(1, dt * 5.0);
     if (transitioning || this.colorsUniformDirty) {
       for (let i = 0; i < 4; i++) {
@@ -457,16 +476,22 @@ export class ShaderEngine {
 
   dispose(): void {
     this.disposed = true;
+    this.onDirty = undefined;
+    this.onContextRestored = undefined;
+    this.fallbackHandler = undefined;
     this.canvas.removeEventListener("webglcontextlost", this.handleContextLost);
     this.canvas.removeEventListener("webglcontextrestored", this.handleContextRestored);
     const gl = this.gl;
-    if (!gl) return;
-    this.programs.forEach((p) => gl.deleteProgram(p.program));
-    this.programs.clear();
-    if (this.fftTex) gl.deleteTexture(this.fftTex);
-    if (this.artTex) gl.deleteTexture(this.artTex);
-    if (this.prevArtTex) gl.deleteTexture(this.prevArtTex);
-    if (this.vao) gl.deleteVertexArray(this.vao);
-    this.gl = null;
+    if (gl) {
+      this.programs.forEach((p) => gl.deleteProgram(p.program));
+      this.programs.clear();
+      if (this.fftTex) gl.deleteTexture(this.fftTex);
+      if (this.artTex) gl.deleteTexture(this.artTex);
+      if (this.prevArtTex) gl.deleteTexture(this.prevArtTex);
+      if (this.vao) gl.deleteVertexArray(this.vao);
+      this.gl = null;
+    }
+    this.canvas.width = 0;
+    this.canvas.height = 0;
   }
 }

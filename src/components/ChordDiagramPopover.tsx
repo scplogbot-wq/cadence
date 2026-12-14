@@ -25,8 +25,10 @@ const FretboardDiagramSvg = memo(function FretboardDiagramSvg({
 }) {
   const pos = frets.filter((f) => f > 0);
   const maxF = pos.length ? Math.max(...pos) : 3, minF = pos.length ? Math.min(...pos) : 1;
-  const baseFret = baseFretOverride > 1 ? baseFretOverride : maxF > 4 ? minF : 1;
-  const top = 22, sy = 20, span = (frets.length - 1) * sx, w = left + span + padR, h = top + 4 * sy + 20;
+  const baseFret = baseFretOverride > 1 ? Math.min(baseFretOverride, minF) : maxF > 4 ? minF : 1;
+  const spanFrets = pos.length ? maxF - baseFret + 1 : 4;
+  const fretCount = Math.max(4, Math.min(6, spanFrets));
+  const top = 22, sy = 20, span = (frets.length - 1) * sx, w = left + span + padR, h = top + fretCount * sy + 20;
 
   return (
     <svg width={w} height={h} viewBox={`0 0 ${w} ${h}`} role="img" aria-label={ariaLabel} className="chord-svg">
@@ -35,18 +37,19 @@ const FretboardDiagramSvg = memo(function FretboardDiagramSvg({
       ) : (
         <line x1={left - 1} y1={top} x2={left + span + 1} y2={top} stroke="var(--ink)" strokeWidth={3} strokeLinecap="round" />
       )}
-      {[0, 1, 2, 3, 4].map((r) => (
+      {Array.from({ length: fretCount + 1 }, (_, r) => (
         <line key={r} x1={left} y1={top + r * sy} x2={left + span} y2={top + r * sy} stroke="var(--ink-muted)" strokeOpacity={0.35} strokeWidth={1} />
       ))}
       {frets.map((_, s) => (
-        <line key={`s-${s}`} x1={left + s * sx} y1={top} x2={left + s * sx} y2={top + 4 * sy}
+        <line key={`s-${s}`} x1={left + s * sx} y1={top} x2={left + s * sx} y2={top + fretCount * sy}
           stroke="var(--ink-muted)" strokeOpacity={0.48} strokeWidth={frets.length === 6 ? (s < 3 ? 1.25 : 0.95) : 1.1} />
       ))}
       {barres.map((b, bi) => {
         const rel = b.fret - baseFret + 1;
-        if (rel < 1 || rel > 4) return null;
+        if (rel < 1 || rel > fretCount) return null;
         const x1 = left + b.fromString * sx, x2 = left + b.toString * sx, cy = top + (rel - 0.5) * sy;
-        return <rect key={`b-${bi}`} x={x1 - 6} y={cy - 6} width={Math.max(12, x2 - x1 + 12)} height={12} rx={6} fill="var(--accent)" fillOpacity={0.85} />;
+        const lo = Math.min(x1, x2);
+        return <rect key={`b-${bi}`} x={lo - 6} y={cy - 6} width={Math.max(12, Math.abs(x2 - x1) + 12)} height={12} rx={6} fill="var(--accent)" fillOpacity={0.85} />;
       })}
       {frets.map((fret, s) => {
         const x = left + s * sx, rel = fret - baseFret + 1, finger = fingers[s] ?? 0;
@@ -54,13 +57,13 @@ const FretboardDiagramSvg = memo(function FretboardDiagramSvg({
           <g key={`d-${s}`}>
             {fret < 0 && <text x={x} y={top - 7} textAnchor="middle" fontSize={11} fontWeight={700} fill="var(--ink-muted)">×</text>}
             {fret === 0 && <circle cx={x} cy={top - 10} r={3.8} fill="none" stroke="var(--ink-muted)" strokeWidth={1.4} />}
-            {fret > 0 && rel >= 1 && rel <= 4 && (
+            {fret > 0 && rel >= 1 && rel <= fretCount && (
               <>
                 <circle cx={x} cy={top + (rel - 0.5) * sy} r={6.4} fill="var(--accent)" />
                 {finger > 0 && <text x={x} y={top + (rel - 0.5) * sy + 3.2} textAnchor="middle" fontSize={8.5} fontWeight={800} fill="var(--accent-ink)" fontFamily="var(--font-mono)">{finger}</text>}
               </>
             )}
-            <text x={x} y={top + 4 * sy + 14} textAnchor="middle" fontSize={9.5} fontWeight={600} fill="var(--ink-muted)" fontFamily="var(--font-mono)">{labels[s]}</text>
+            <text x={x} y={top + fretCount * sy + 14} textAnchor="middle" fontSize={9.5} fontWeight={600} fill="var(--ink-muted)" fontFamily="var(--font-mono)">{labels[s]}</text>
           </g>
         );
       })}
@@ -111,16 +114,20 @@ export const ChordDiagramPopover = memo(function ChordDiagramPopover({
   useEffect(() => {
     const onDown = (e: PointerEvent) => { if (popRef.current && !popRef.current.contains(e.target as Node)) onClose(); };
     const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); onClose(); } };
-    const onScroll = (e: Event) => { if (!popRef.current?.contains(e.target as Node)) onClose(); };
+    const onUserScroll = (e: Event) => { if (!popRef.current?.contains(e.target as Node)) onClose(); };
     window.addEventListener("pointerdown", onDown, true);
     window.addEventListener("keydown", onKey, true);
     window.addEventListener("resize", onClose);
-    window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("wheel", onUserScroll, { capture: true, passive: true });
+    window.addEventListener("touchmove", onUserScroll, { capture: true, passive: true });
+    window.addEventListener("cadence-close-popovers", onClose);
     return () => {
       window.removeEventListener("pointerdown", onDown, true);
       window.removeEventListener("keydown", onKey, true);
       window.removeEventListener("resize", onClose);
-      window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("wheel", onUserScroll, true);
+      window.removeEventListener("touchmove", onUserScroll, true);
+      window.removeEventListener("cadence-close-popovers", onClose);
     };
   }, [onClose]);
 

@@ -39,10 +39,14 @@ export const PluginAppHost = memo(function PluginAppHost({
   latest.current = { isPlaying, currentTrack, onPauseMusic, onPlayYouTubeVideoAudio, onToast };
 
   useEffect(() => {
-    if (proxyBase) { setResolvedProxy(proxyBase); return; }
+    if (proxyBase) { setResolvedProxy(proxyBase); setBootError(null); return; }
     let cancelled = false;
     void pluginHost.ensureProxyBase()
-      .then((b) => { if (!cancelled && b) setResolvedProxy(b); })
+      .then((b) => {
+        if (cancelled) return;
+        if (b) { setResolvedProxy(b); setBootError(null); }
+        else setBootError("Local plugin proxy did not return a valid base URL.");
+      })
       .catch((e) => { if (!cancelled) setBootError(e instanceof Error ? e.message : String(e)); });
     return () => { cancelled = true; };
   }, [proxyBase]);
@@ -73,8 +77,11 @@ export const PluginAppHost = memo(function PluginAppHost({
 
   const postToPlugin = useCallback((payload: Record<string, unknown>) => {
     const win = iframeRef.current?.contentWindow;
-    if (win && iframeOrigin) win.postMessage({ source: "cadence-host", token: sessionToken, ...payload }, iframeOrigin);
-  }, [sessionToken, iframeOrigin]);
+    const targetOrigin = allowEmbed ? iframeOrigin : "*";
+    if (win && iframeOrigin && targetOrigin) {
+      win.postMessage({ source: "cadence-host", token: sessionToken, ...payload }, targetOrigin);
+    }
+  }, [sessionToken, iframeOrigin, allowEmbed]);
 
   useEffect(() => {
     const t = window.setTimeout(() => postToPlugin({ kind: "theme", theme: collectThemeTokens() }), 40);
@@ -92,18 +99,25 @@ export const PluginAppHost = memo(function PluginAppHost({
       });
     };
     push();
+    if (!isPlaying) return;
     const id = window.setInterval(push, 66);
     return () => window.clearInterval(id);
   }, [allowReactive, audio, isPlaying, currentTrack?.id, postToPlugin]);
 
   useEffect(() => {
+    const expectedOrigin = allowEmbed ? iframeOrigin : "null";
     const onMessage = (ev: MessageEvent) => {
       const d = ev.data as { source?: string; token?: string; kind?: string; id?: number; method?: string; params?: Record<string, unknown>; message?: string };
-      if (!iframeOrigin || ev.origin !== iframeOrigin || !d || d.source !== "cadence-plugin-app" || d.token !== sessionToken) return;
+      if (!iframeOrigin || ev.origin !== expectedOrigin || !d || d.source !== "cadence-plugin-app" || d.token !== sessionToken) return;
       if (!iframeRef.current?.contentWindow || ev.source !== iframeRef.current.contentWindow) return;
       if (d.kind === "ready") {
         const tr = latest.current.currentTrack;
-        postToPlugin({ kind: "ready-ack", theme: collectThemeTokens(), proxyBase: resolvedProxy, audio: { playing: latest.current.isPlaying, title: tr?.title || "", artist: tr?.artist || "", album: tr?.album || "", bass: 0, mid: 0, treble: 0, beatPulse: 0 } });
+        postToPlugin({
+          kind: "ready-ack",
+          theme: collectThemeTokens(),
+          proxyBase: allowEmbed ? resolvedProxy : "",
+          audio: { playing: latest.current.isPlaying, title: tr?.title || "", artist: tr?.artist || "", album: tr?.album || "", bass: 0, mid: 0, treble: 0, beatPulse: 0 },
+        });
         return;
       }
       if (d.kind === "toast" && typeof d.message === "string" && d.message.trim()) {
@@ -140,7 +154,7 @@ export const PluginAppHost = memo(function PluginAppHost({
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [sessionToken, iframeOrigin, resolvedProxy, app.pluginId, allowStorage, allowNetwork, allowControl, postToPlugin]);
+  }, [sessionToken, iframeOrigin, allowEmbed, resolvedProxy, app.pluginId, allowStorage, allowNetwork, allowControl, postToPlugin]);
 
   return (
     <div className="plugin-app-stage">

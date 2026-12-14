@@ -26,7 +26,7 @@ const ChordSegmentsRow = memo(function ChordSegmentsRow({
   segments, semitones, preferFlats, hasAnyChord, onClickChord,
 }: {
   segments: ChordLyricSegment[]; semitones: number; preferFlats: boolean;
-  hasAnyChord: boolean; onClickChord: (e: React.MouseEvent<HTMLElement>, sym: string) => void;
+  hasAnyChord: boolean; onClickChord: (e: React.MouseEvent<HTMLElement>, rawSym: string, shownSym: string) => void;
 }) {
   const atoms = useMemo(() => groupSegmentsIntoWords(segments), [segments]);
   if (!hasAnyChord) return <span className="chord-plain-row">{segments.map((s) => s.text).join("")}</span>;
@@ -38,9 +38,9 @@ const ChordSegmentsRow = memo(function ChordSegmentsRow({
             const sym = part.chord ? transposeChord(part.chord, semitones, preferFlats) : undefined;
             return (
               <span key={pi} className="chord-seg">
-                {sym ? (
+                {sym && part.chord ? (
                   <button type="button" className="chord-pill chord-pill--interactive"
-                    onClick={(e) => onClickChord(e, sym)} title={`Inspect & hear ${sym}`}>{sym}</button>
+                    onClick={(e) => onClickChord(e, part.chord!, sym)} title={`Inspect & hear ${sym}`}>{sym}</button>
                 ) : <span className="chord-spacer" aria-hidden="true" />}
                 <span className="chord-lyric-frag">{part.text}</span>
               </span>
@@ -61,7 +61,7 @@ export const ChordLyricsPane = memo(function ChordLyricsPane({
 }: ChordLyricsPaneProps) {
   const [userTranspose, setUserTranspose] = useState(0);
   const [viewOverride, setViewOverride] = useState<"synced" | "sheet" | null>(null);
-  const [popover, setPopover] = useState<{ symbol: string; rect: DOMRect } | null>(null);
+  const [popover, setPopover] = useState<{ rawSymbol: string; rect: DOMRect } | null>(null);
   const popoverRef = useRef(popover); popoverRef.current = popover;
   const [versionOpen, setVersionOpen] = useState(false);
   const [versionPos, setVersionPos] = useState<{ left: number; top: number } | null>(null);
@@ -79,12 +79,18 @@ export const ChordLyricsPane = memo(function ChordLyricsPane({
       if (!versionMenuRef.current?.contains(t) && !versionBtnRef.current?.contains(t)) close();
     };
     const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); } };
-    const onScroll = (e: Event) => { if (!versionMenuRef.current?.contains(e.target as Node)) close(); };
+    const onUserScroll = (e: Event) => { if (!versionMenuRef.current?.contains(e.target as Node)) close(); };
     window.addEventListener("pointerdown", onDown, true); window.addEventListener("keydown", onKey, true);
-    window.addEventListener("resize", close); window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("resize", close);
+    window.addEventListener("wheel", onUserScroll, { capture: true, passive: true });
+    window.addEventListener("touchmove", onUserScroll, { capture: true, passive: true });
+    window.addEventListener("cadence-close-popovers", close);
     return () => {
       window.removeEventListener("pointerdown", onDown, true); window.removeEventListener("keydown", onKey, true);
-      window.removeEventListener("resize", close); window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("resize", close);
+      window.removeEventListener("wheel", onUserScroll, true);
+      window.removeEventListener("touchmove", onUserScroll, true);
+      window.removeEventListener("cadence-close-popovers", close);
     };
   }, [versionOpen]);
 
@@ -98,25 +104,29 @@ export const ChordLyricsPane = memo(function ChordLyricsPane({
 
   const capoShift = chordChart && chordChart.capo > 0 && config.pitchMode === "concert" ? chordChart.capo : 0;
   const totalSemitones = capoShift + userTranspose;
-  const preferFlats = useMemo(() => shouldUseFlatsForKey(chordChart?.key, userTranspose), [chordChart?.key, userTranspose]);
-  const displayKey = useMemo(() => (chordChart?.key ? transposeChord(chordChart.key, userTranspose, preferFlats) : null), [chordChart?.key, userTranspose, preferFlats]);
+  const concertPreferFlats = useMemo(() => shouldUseFlatsForKey(chordChart?.key, userTranspose), [chordChart?.key, userTranspose]);
+  const shapeKeyOffset = chordChart && chordChart.capo > 0 && config.pitchMode === "capo" ? userTranspose - chordChart.capo : userTranspose;
+  const preferFlats = useMemo(() => shouldUseFlatsForKey(chordChart?.key, shapeKeyOffset), [chordChart?.key, shapeKeyOffset]);
+  const displayKey = useMemo(() => (chordChart?.key ? transposeChord(chordChart.key, userTranspose, concertPreferFlats) : null), [chordChart?.key, userTranspose, concertPreferFlats]);
   const uniqueDisplayChords = useMemo(() => {
     if (!parsedSheet) return [];
-    const seen = new Set<string>(), out: string[] = [];
+    const seen = new Set<string>(), out: Array<{ raw: string; shown: string }> = [];
     for (const raw of parsedSheet.uniqueChords) {
-      const t = transposeChord(raw, totalSemitones, preferFlats);
-      if (!seen.has(t)) { seen.add(t); out.push(t); }
+      const shown = transposeChord(raw, totalSemitones, preferFlats);
+      if (!seen.has(shown)) { seen.add(shown); out.push({ raw, shown }); }
     }
     return out;
   }, [parsedSheet, totalSemitones, preferFlats]);
 
-  const handleClickChord = useCallback((e: React.MouseEvent<HTMLElement>, symbol: string) => {
+  const activePopoverSymbol = popover ? transposeChord(popover.rawSymbol, totalSemitones, preferFlats) : null;
+
+  const handleClickChord = useCallback((e: React.MouseEvent<HTMLElement>, rawSymbol: string, shownSymbol: string) => {
     e.stopPropagation();
     const rect = e.currentTarget.getBoundingClientRect();
     setVersionOpen(false);
-    const same = popoverRef.current?.symbol === symbol;
-    setPopover(same ? null : { symbol, rect });
-    if (!same) previewChordAudio(symbol, config.instrument);
+    const same = popoverRef.current?.rawSymbol === rawSymbol;
+    setPopover(same ? null : { rawSymbol, rect });
+    if (!same) previewChordAudio(shownSymbol, config.instrument);
   }, [config.instrument]);
 
   const toggleVersionMenu = () => {
@@ -142,7 +152,7 @@ export const ChordLyricsPane = memo(function ChordLyricsPane({
     <div key={keyPrefix} className="chord-progression-bar stage-interactive">
       {syms.map((raw, bi) => {
         const shown = transposeChord(raw, totalSemitones, preferFlats);
-        return <button key={`${bi}-${shown}`} type="button" className="chord-pill chord-pill--interactive" onClick={(e) => handleClickChord(e, shown)}>{shown}</button>;
+        return <button key={`${bi}-${shown}`} type="button" className="chord-pill chord-pill--interactive" onClick={(e) => handleClickChord(e, raw, shown)}>{shown}</button>;
       })}
     </div>
   );
@@ -205,9 +215,9 @@ export const ChordLyricsPane = memo(function ChordLyricsPane({
 
       {chordChart && config.showChordBar && uniqueDisplayChords.length > 0 && (
         <div className="chord-palette-bar stage-interactive" aria-label="Chords in this song">
-          {uniqueDisplayChords.map((sym) => (
-            <button key={sym} type="button" className={`chord-pill chord-pill--summary ${popover?.symbol === sym ? "chord-pill--selected" : ""}`}
-              onClick={(e) => handleClickChord(e, sym)} title={`View ${sym} diagram & hear chord`}>{sym}</button>
+          {uniqueDisplayChords.map(({ raw, shown }) => (
+            <button key={shown} type="button" className={`chord-pill chord-pill--summary ${activePopoverSymbol === shown ? "chord-pill--selected" : ""}`}
+              onClick={(e) => handleClickChord(e, raw, shown)} title={`View ${shown} diagram & hear chord`}>{shown}</button>
           ))}
         </div>
       )}
@@ -249,7 +259,8 @@ export const ChordLyricsPane = memo(function ChordLyricsPane({
                 )}
                 {row.sectionBefore && <div className="chord-section-tag chord-section-tag--inline">{row.sectionBefore}</div>}
                 {row.chordBarBefore?.length ? renderChordBar(row.chordBarBefore, `bar-${idx}`) : null}
-                <div ref={isActive ? (activeLyricRef as RefObject<HTMLDivElement | null>) : undefined} role="button" tabIndex={0}
+                <div ref={isActive ? (activeLyricRef as RefObject<HTMLDivElement | null>) : undefined} tabIndex={0}
+                  aria-label={`Seek to ${formatClock(row.synced.timeSec, false)}: ${row.synced.text}`}
                   className={isStage ? `stage-lyric-line stage-lyric-line--chords ${depthCls}` : `chord-panel-line ${isActive ? "chord-panel-line--active" : ""}`}
                   onClick={() => onSeek(Math.max(0, row.synced.timeSec - lyricOffsetSec))}
                   onKeyDown={(e) => {
@@ -311,8 +322,8 @@ export const ChordLyricsPane = memo(function ChordLyricsPane({
         <pre className={isStage ? "stage-plain-lyrics" : "chord-plain-fallback"} style={{ marginTop: 14 }}>{lyrics.plainLyrics}</pre>
       )}
 
-      {popover && (
-        <ChordDiagramPopover symbol={popover.symbol} anchorRect={popover.rect} instrument={config.instrument}
+      {popover && activePopoverSymbol && (
+        <ChordDiagramPopover symbol={activePopoverSymbol} anchorRect={popover.rect} instrument={config.instrument}
           preferFlats={preferFlats} chartVoicings={chordChart?.voicings} useChartVoicing={totalSemitones === 0}
           onChangeInstrument={onInstrument} onClose={() => setPopover(null)} />
       )}

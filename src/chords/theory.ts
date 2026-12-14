@@ -10,10 +10,10 @@ const NOTE_TO_PC: Record<string, number> = {
 const FLAT_MAJOR_PCS = new Set([5, 10, 3, 8, 1, 6]);
 const FLAT_MINOR_PCS = new Set([2, 7, 0, 5, 10, 3]);
 const NC_RE = /^N\.?C\.?$/i;
-const CHORD_SPLIT_RE = /^([A-G][#b]?)([^/]*)(?:\/([A-G][#b]?))?$/;
+const CHORD_SPLIT_RE = /^([A-G][#b]?)((?:6\/9|[^/])*)(?:\/([A-G][#b]?))?$/;
 // Strictly LL(1) disjoint-prefix quality regex — zero catastrophic backtracking (O(n) worst-case).
-const QUALITY_TOK_RE = /^(?:m(?:aj|in)?|dim|a(?:ug|dd)|sus|M|Δ|°|ø|\+|-|[#b]\d|\d|\([^()]{1,10}\))+$/;
-const VALID_EXT_RE = /^(?:m(?:aj|in)?|dim|a(?:ug|dd)|sus|M|Δ|°|ø|\+|-)?(?:11|13|[245679])?(?:(?:m(?:aj|in)?|dim|a(?:ug|dd)|sus|[#b+-])?(?:11|13|[245679]))*(?:\([^()]{1,10}\))?$/;
+const QUALITY_TOK_RE = /^(?:6\/9|m(?:aj|in)?|dim|a(?:ug|dd)|sus|M|Δ|°|ø|\+|-|[#b]\d|\d|\([^()]{1,10}\))+$/;
+const VALID_EXT_RE = /^(?:m(?:aj|in)?|dim|a(?:ug|dd)|sus|M|Δ|°|ø|\+|-)?(?:6\/9|11|13|[245679])?(?:(?:m(?:aj|in)?|dim|a(?:ug|dd)|sus|[#b+-])?(?:11|13|[245679]))*\+?(?:\([^()]{1,10}\))?$/;
 
 export interface ParsedChord {
   raw: string;
@@ -82,8 +82,10 @@ export function transposeChord(symbol: string, semitones: number, preferFlats = 
 const EXACT_INTERVALS: Record<string, number[]> = {
   "": [0, 4, 7], M: [0, 4, 7], maj: [0, 4, 7],
   m: [0, 3, 7], min: [0, 3, 7], "-": [0, 3, 7],
-  "7": [0, 4, 7, 10], "5": [0, 7], "6": [0, 4, 7, 9], M6: [0, 4, 7, 9], m6: [0, 3, 7, 9],
-  maj7: [0, 4, 7, 11], M7: [0, 4, 7, 11], "Δ7": [0, 4, 7, 11], "Δ": [0, 4, 7, 11], "m7+": [0, 4, 7, 11],
+  "7": [0, 4, 7, 10], "7+": [0, 4, 8, 10], "5": [0, 7], "6": [0, 4, 7, 9], M6: [0, 4, 7, 9], m6: [0, 3, 7, 9],
+  "6/9": [0, 4, 7, 9, 14], "m6/9": [0, 3, 7, 9, 14],
+  maj7: [0, 4, 7, 11], M7: [0, 4, 7, 11], "Δ7": [0, 4, 7, 11], "Δ": [0, 4, 7, 11],
+  "m7+": [0, 3, 7, 11], mmaj7: [0, 3, 7, 11], "m(maj7)": [0, 3, 7, 11], minmaj7: [0, 3, 7, 11],
   m7: [0, 3, 7, 10], min7: [0, 3, 7, 10], "-7": [0, 3, 7, 10],
   sus2: [0, 2, 7], sus4: [0, 5, 7], sus: [0, 5, 7], "7sus4": [0, 5, 7, 10], "9sus4": [0, 5, 7, 10],
   add9: [0, 4, 7, 14], add2: [0, 4, 7, 14], Madd9: [0, 4, 7, 14], madd9: [0, 3, 7, 14],
@@ -221,8 +223,8 @@ let previewVolume = 0.85;
 let previewMuted = false;
 
 export function setChordPreviewAudioPrefs(volume: number, muted: boolean): void {
-  previewVolume = Math.max(0, Math.min(1, volume));
-  previewMuted = muted;
+  previewVolume = Number.isFinite(volume) ? Math.max(0, Math.min(1, volume)) : 0.85;
+  previewMuted = Boolean(muted);
 }
 
 export function closeChordPreviewAudio(): void {
@@ -235,7 +237,9 @@ export function previewChordAudio(symbol: string, instrument: ChordInstrument): 
   if (typeof window === "undefined" || NC_RE.test(symbol.trim()) || previewMuted || previewVolume <= 0.001) return;
   const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
   if (!AudioCtx) return;
-  if (!previewCtx || previewCtx.state === "closed") previewCtx = new AudioCtx();
+  if (!previewCtx || previewCtx.state === "closed") {
+    try { previewCtx = new AudioCtx(); } catch { return; }
+  }
   const ctx = previewCtx;
   const schedule = () => {
     if (ctx.state === "closed") return;
@@ -257,6 +261,9 @@ export function previewChordAudio(symbol: string, instrument: ChordInstrument): 
       gain.gain.linearRampToValueAtTime(Math.max(0.0002, peakGain), start + 0.014);
       gain.gain.exponentialRampToValueAtTime(0.0001, start + 1.35);
       osc.connect(filter); filter.connect(gain); gain.connect(ctx.destination);
+      osc.onended = () => {
+        try { osc.disconnect(); filter.disconnect(); gain.disconnect(); } catch { /* ignore */ }
+      };
       osc.start(start); osc.stop(start + 1.4);
     });
     if (previewSuspendTimer !== null) window.clearTimeout(previewSuspendTimer);

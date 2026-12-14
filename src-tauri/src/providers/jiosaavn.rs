@@ -12,6 +12,7 @@ const DES_KEY: &[u8; 8] = b"38346591";
 
 pub fn decrypt_media_url(encrypted_b64: &str) -> Result<String, String> {
     let mut raw = STANDARD.decode(encrypted_b64.trim()).map_err(|e| format!("Base64 decode failed: {e}"))?;
+    if raw.is_empty() || raw.len() % 8 != 0 { return Err("Malformed encrypted media URL length".into()); }
     let dec = ecb::Decryptor::<des::Des>::new_from_slice(DES_KEY).map_err(|e| format!("DES init error: {e}"))?;
     let plain = dec.decrypt_padded_mut::<Pkcs7>(&mut raw).map_err(|e| format!("DES decrypt failed: {e}"))?;
     let mut url = String::from_utf8(plain.to_vec()).map_err(|e| format!("UTF-8 decode failed: {e}"))?;
@@ -45,7 +46,9 @@ pub async fn search(client: &Client, query: &str, limit: usize) -> Result<Vec<Tr
             .map(|a| a.iter().filter_map(|x| x.get("name").and_then(Value::as_str)).collect::<Vec<_>>().join(", "))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| item.get("subtitle").and_then(Value::as_str).unwrap_or("JioSaavn").into());
-        let dur_sec = item.pointer("/more_info/duration").and_then(Value::as_str).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        let dur_sec = item.pointer("/more_info/duration")
+            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok())))
+            .unwrap_or(0);
         tracks.push(Track {
             id: format!("js-{sid}"),
             title: decode_html_entities(item.get("title").and_then(Value::as_str).unwrap_or("Unknown")),
@@ -63,7 +66,7 @@ pub async fn search(client: &Client, query: &str, limit: usize) -> Result<Vec<Tr
 }
 
 pub async fn resolve_audio_stream(client: &Client, source_url: &str) -> Result<ResolvedStream, String> {
-    crate::stream_proxy::validate_public_http_url(source_url)?;
+    crate::stream_proxy::validate_public_http_url_dns(source_url).await?;
     let mut cands: Vec<(String, u32, &'static str)> = Vec::with_capacity(3);
     for (u, br, lbl) in [
         (source_url.to_string(), 320_000, "JioSaavn · AAC 320k"),
@@ -73,7 +76,7 @@ pub async fn resolve_audio_stream(client: &Client, source_url: &str) -> Result<R
         if !cands.iter().any(|(x, _, _)| x == &u) { cands.push((u, br, lbl)); }
     }
     for (idx, (url, bitrate, label)) in cands.into_iter().enumerate() {
-        if crate::stream_proxy::validate_public_http_url(&url).is_err() { continue; }
+        if crate::stream_proxy::validate_public_http_url_dns(&url).await.is_err() { continue; }
         let secs = if idx == 0 { 18 } else { 10 };
         if let Ok(resp) = client.get(&url).timeout(Duration::from_secs(secs))
             .header("User-Agent", UA_WEB).header("Range", "bytes=0-1").send().await
@@ -82,7 +85,7 @@ pub async fn resolve_audio_stream(client: &Client, source_url: &str) -> Result<R
             let fu = resp.url().to_string();
             let ct = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
             if (code == 200 || code == 206) && !ct.starts_with("text/") && !ct.starts_with("application/json")
-                && crate::stream_proxy::validate_public_http_url(&fu).is_ok()
+                && crate::stream_proxy::validate_public_http_url_dns(&fu).await.is_ok()
             {
                 if code == 206 { let _ = tokio::time::timeout(Duration::from_secs(5), resp.bytes()).await; }
                 return Ok(ResolvedStream {

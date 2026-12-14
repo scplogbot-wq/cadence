@@ -18,7 +18,9 @@ async fn pick_node(client: &Client) -> String {
         if let Ok(val) = res.json::<Value>().await {
             if let Some(arr) = val.get("data").and_then(Value::as_array) {
                 let hosts: Vec<String> = arr.iter().filter_map(Value::as_str)
-                    .map(|s| s.trim_end_matches('/').to_string()).filter(|s| s.starts_with("http")).take(6).collect();
+                    .map(|s| s.trim().trim_end_matches('/').to_string())
+                    .filter(|s| crate::stream_proxy::validate_public_http_url(s).is_ok())
+                    .take(6).collect();
                 if let Some(first) = hosts.first().cloned() {
                     *NODE_HOSTS.write().await = hosts;
                     return first;
@@ -86,7 +88,8 @@ pub async fn fetch_user_library(client: &Client, raw_handle: &str) -> Result<Aud
     if !resp.status().is_success() { return Err(format!("Audius user '@{handle}' not found.")); }
     let body: Value = resp.json().await.map_err(|e| format!("Audius JSON: {e}"))?;
     let u = body.get("data").ok_or_else(|| "Audius profile missing data".to_string())?;
-    let uid = u.get("id").and_then(Value::as_str).ok_or_else(|| "Audius user ID missing".to_string())?;
+    let uid_raw = u.get("id").and_then(Value::as_str).ok_or_else(|| "Audius user ID missing".to_string())?;
+    let uid = crate::lyrics::percent_encode_path_segment(uid_raw);
     let tracks_p = format!("/v1/users/{uid}/tracks?limit=40&app_name=Cadence");
     let favs_p = format!("/v1/users/{uid}/favorites?limit=40&app_name=Cadence");
     let (tracks_res, favs_res) = tokio::join!(audius_get(client, &tracks_p), audius_get(client, &favs_p));
@@ -103,7 +106,8 @@ pub async fn fetch_user_library(client: &Client, raw_handle: &str) -> Result<Aud
             for chunk in fav_ids.chunks(5) {
                 let mut set = tokio::task::JoinSet::new();
                 for (pos, fid) in chunk.iter().enumerate() {
-                    let (c, path) = (client.clone(), format!("/v1/tracks/{fid}?app_name=Cadence"));
+                    let enc_fid = crate::lyrics::percent_encode_path_segment(fid);
+                    let (c, path) = (client.clone(), format!("/v1/tracks/{enc_fid}?app_name=Cadence"));
                     set.spawn(async move {
                         let tv = audius_get(&c, &path).await.ok()?.json::<Value>().await.ok()?;
                         Some((pos, tv.get("data").and_then(parse_audius_track)?))
@@ -131,19 +135,24 @@ pub async fn resolve_audio_stream(client: &Client, track_id: &str) -> Result<Res
     for _ in 0..2 {
         let node = pick_node(client).await;
         let url = format!("{node}/v1/tracks/{enc_id}/stream?app_name=Cadence");
+        if crate::stream_proxy::validate_public_http_url_dns(&url).await.is_err() {
+            last_err = "Audius node failed DNS safety check".into(); rotate_dead_node(&node).await; continue;
+        }
         match client.get(&url).timeout(Duration::from_secs(18)).header("Range", "bytes=0-1").send().await {
             Ok(probe) if probe.status().is_success() || probe.status().as_u16() == 206 => {
                 let fu = probe.url().to_string();
-                let ct = probe.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
+                let raw_ct = probe.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+                let ct = raw_ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
                 if crate::stream_proxy::validate_public_http_url(&fu).is_err() {
                     last_err = "Audius stream redirected to disallowed host".into(); rotate_dead_node(&node).await; continue;
                 }
                 if ct.starts_with("text/") || ct.starts_with("application/json") {
                     last_err = "Audius node returned non-audio payload".into(); rotate_dead_node(&node).await; continue;
                 }
+                let mime_type = if ct.starts_with("audio/") { ct } else { "audio/mpeg".into() };
                 if probe.status().as_u16() == 206 { let _ = tokio::time::timeout(Duration::from_secs(6), probe.bytes()).await; }
                 return Ok(ResolvedStream {
-                    url: fu, mime_type: "audio/mpeg".into(), bitrate: 320_000, is_hls: false,
+                    url: fu, mime_type, bitrate: 320_000, is_hls: false,
                     quality_label: "Audius · MP3 320k".into(), user_agent: "Cadence/1.0".into(),
                     referer: None, auth_header: None, provider: ProviderKind::Audius,
                     cached_at_epoch: epoch_now(), warmed_head: None,

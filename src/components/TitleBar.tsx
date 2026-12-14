@@ -1,8 +1,9 @@
-import { FormEvent, memo, RefObject, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { FormEvent, memo, RefObject, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ArrowRight, AudioLines, ChevronRight, Command, Layers, Maximize2, Minimize2, Minus, Palette, Search, X } from "lucide-react";
 import { isTauriRuntime, ProviderKind } from "../api/bridge";
+import { PLUGINS_ENABLED } from "../plugins/types";
 import { CadenceSelect, CadenceSwitch } from "./CadenceControls";
 
 interface TitleBarProps {
@@ -10,7 +11,7 @@ interface TitleBarProps {
   onClearSearch: () => void; providerFilter: ProviderKind | "all"; onProviderChange: (next: ProviderKind | "all") => void;
   searchInputRef: RefObject<HTMLInputElement | null>; activeThemeName: string; activeShaderName: string;
   shaderPaused: boolean; onCycleTheme: () => void; onCycleShader: () => void; onToggleShaderPause: () => void;
-  onOpenPalette: () => void; onOpenThemes?: () => void;
+  onOpenPalette: () => void; onOpenThemes?: () => void; hasPluginSearch?: boolean;
 }
 
 const PROVIDERS: ReadonlyArray<{ value: ProviderKind | "all"; label: string }> = [
@@ -18,14 +19,19 @@ const PROVIDERS: ReadonlyArray<{ value: ProviderKind | "all"; label: string }> =
   { value: "soundcloud", label: "SoundCloud" }, { value: "jiosaavn", label: "JioSaavn" },
   { value: "audius", label: "Audius" }, { value: "deezer", label: "Deezer" },
   { value: "radio", label: "Live Radio" }, { value: "jamendo", label: "Jamendo" },
-  { value: "archive", label: "Archive.org" }, { value: "local", label: "Local Files" },
+  { value: "archive", label: "Archive.org" },
+  ...(PLUGINS_ENABLED ? [{ value: "local" as const, label: "Local Files" }] : []),
 ];
 
 export const TitleBar = memo(function TitleBar({
   query, onQueryChange, onSearchSubmit, onClearSearch, providerFilter, onProviderChange,
   searchInputRef, activeThemeName, activeShaderName, shaderPaused,
-  onCycleTheme, onCycleShader, onToggleShaderPause, onOpenPalette, onOpenThemes,
+  onCycleTheme, onCycleShader, onToggleShaderPause, onOpenPalette, onOpenThemes, hasPluginSearch = false,
 }: TitleBarProps) {
+  const providerOptions = useMemo(
+    () => (PLUGINS_ENABLED && hasPluginSearch ? [...PROVIDERS, { value: "plugin" as const, label: "Plugins" }] : PROVIDERS),
+    [hasPluginSearch],
+  );
   const [maximized, setMaximized] = useState(false);
   const [appearanceOpen, setAppearanceOpen] = useState(false);
   const [popoverPos, setPopoverPos] = useState<{ right: number; top: number } | null>(null);
@@ -37,36 +43,51 @@ export const TitleBar = memo(function TitleBar({
     mountedRef.current = true;
     if (!isTauriRuntime()) return () => { mountedRef.current = false; };
     const win = getCurrentWindow();
-    const syncMax = () => { void win.isMaximized().then((m) => { if (mountedRef.current) setMaximized(m); }); };
+    const syncMax = () => { void win.isMaximized().then((m) => { if (mountedRef.current) setMaximized(m); }).catch(() => {}); };
     syncMax();
     let unlisten: (() => void) | undefined;
-    void win.onResized(syncMax).then((fn) => { if (mountedRef.current) unlisten = fn; else fn(); });
+    void win.onResized(syncMax).then((fn) => { if (mountedRef.current) unlisten = fn; else fn(); }).catch(() => {});
     return () => { mountedRef.current = false; unlisten?.(); };
   }, []);
 
   const syncPos = useCallback(() => {
     const r = btnRef.current?.getBoundingClientRect();
-    if (r) setPopoverPos({ right: Math.max(12, window.innerWidth - r.right), top: r.bottom + 8 });
+    if (!r) return;
+    const popW = menuRef.current?.offsetWidth || 268;
+    const popH = menuRef.current?.offsetHeight || 256;
+    const maxRight = Math.max(12, window.innerWidth - popW - 12);
+    const right = Math.max(12, Math.min(maxRight, window.innerWidth - r.right));
+    const top = Math.max(12, Math.min(window.innerHeight - popH - 12, r.bottom + 8));
+    setPopoverPos({ right, top });
   }, []);
 
   useLayoutEffect(() => { if (appearanceOpen) syncPos(); }, [appearanceOpen, syncPos]);
 
   useEffect(() => {
     if (!appearanceOpen) return;
+    const close = () => setAppearanceOpen(false);
     const onDown = (e: PointerEvent) => {
       const t = e.target as Node;
       if (!btnRef.current?.contains(t) && !menuRef.current?.contains(t)) setAppearanceOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); setAppearanceOpen(false); btnRef.current?.focus(); }
+      else if (e.key === "Tab") {
+        window.requestAnimationFrame(() => {
+          const active = document.activeElement;
+          if (active && !menuRef.current?.contains(active) && !btnRef.current?.contains(active)) setAppearanceOpen(false);
+        });
+      }
     };
     window.addEventListener("pointerdown", onDown, true);
     window.addEventListener("keydown", onKey, true);
     window.addEventListener("resize", syncPos);
+    window.addEventListener("cadence-close-popovers", close);
     return () => {
       window.removeEventListener("pointerdown", onDown, true);
       window.removeEventListener("keydown", onKey, true);
       window.removeEventListener("resize", syncPos);
+      window.removeEventListener("cadence-close-popovers", close);
     };
   }, [appearanceOpen, syncPos]);
 
@@ -74,7 +95,7 @@ export const TitleBar = memo(function TitleBar({
   const handleMaximize = () => {
     if (!isTauriRuntime()) return;
     const win = getCurrentWindow();
-    void win.toggleMaximize().then(() => win.isMaximized()).then((m) => { if (mountedRef.current) setMaximized(m); });
+    void win.toggleMaximize().then(() => win.isMaximized()).then((m) => { if (mountedRef.current) setMaximized(m); }).catch(() => {});
   };
 
   return (
@@ -99,7 +120,7 @@ export const TitleBar = memo(function TitleBar({
           </button>
         )}
         <span className="search-capsule__divider" aria-hidden="true" />
-        <CadenceSelect ariaLabel="Filter audio source" variant="inline" align="right" value={providerFilter} options={PROVIDERS} onChange={onProviderChange} />
+        <CadenceSelect ariaLabel="Filter audio source" variant="inline" align="right" value={providerFilter} options={providerOptions} onChange={onProviderChange} />
         <span className="search-capsule__shortcut" aria-hidden="true">Ctrl+K</span>
       </form>
 
@@ -116,13 +137,13 @@ export const TitleBar = memo(function TitleBar({
           aria-label="Open Command Palette" title="Command Palette (Ctrl+P)"><Command size={14} /></button>
         <div className="window-controls">
           <button type="button" className="win-btn" aria-label="Minimize window" title="Minimize"
-            onClick={() => isTauriRuntime() && void getCurrentWindow().minimize()}><Minus size={14} /></button>
+            onClick={() => isTauriRuntime() && void getCurrentWindow().minimize().catch(() => {})}><Minus size={14} /></button>
           <button type="button" className="win-btn" onClick={handleMaximize}
             aria-label={maximized ? "Restore window" : "Maximize window"} title={maximized ? "Restore" : "Maximize"}>
             {maximized ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
           </button>
           <button type="button" className="win-btn win-btn--close" aria-label="Minimize Cadence to system tray"
-            title="Minimize to system tray" onClick={() => isTauriRuntime() && void getCurrentWindow().close()}><X size={14} /></button>
+            title="Minimize to system tray" onClick={() => isTauriRuntime() && void getCurrentWindow().close().catch(() => {})}><X size={14} /></button>
         </div>
       </div>
 

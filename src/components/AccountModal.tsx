@@ -19,7 +19,7 @@ interface AccountModalProps {
   onSyncComplete: (res: SyncResult, silent?: boolean) => void; onStatusChange: (status: AccountStatus, message?: string) => void;
 }
 
-const USERNAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{2,31}$/;
+const USERNAME_RE = /^[a-zA-Z0-9_.-]{3,32}$/;
 const syncModeLabel = (m: AccountSyncMode) => (m === "local" ? "This Device Only" : m === "custom" ? "Custom Server" : "Cadence Cloud");
 const syncModeHint = (m: AccountSyncMode) =>
   m === "local" ? "Encrypted on this PC only. Nothing leaves your device."
@@ -30,9 +30,12 @@ const SyncModeIcon = ({ mode }: { mode: AccountSyncMode }) =>
 
 function evalStrength(pw: string): { score: number; label: string } {
   if (!pw) return { score: 0, label: "" };
-  const len = [...pw].length;
-  if (len < 10) return { score: 1, label: "Too short (min 10 characters)" };
-  const s = 1 + +(len >= 14) + +(/[a-z]/.test(pw) && /[A-Z]/.test(pw)) + +(/\d/.test(pw) || /[^a-zA-Z0-9]/.test(pw));
+  const trimmed = pw.trim();
+  const trimmedLen = [...trimmed].length;
+  if (trimmedLen < 10) return { score: 1, label: "Too short (min 10 characters)" };
+  const policyErr = validateNewPasswordStrength("", pw);
+  if (policyErr) return { score: 1, label: policyErr };
+  const s = 1 + +(trimmedLen >= 14) + +(/[a-z]/.test(trimmed) && /[A-Z]/.test(trimmed)) + +(/\d/.test(trimmed) || /[^a-zA-Z0-9]/.test(trimmed));
   return s <= 2 ? { score: 2, label: "Fair" } : s === 3 ? { score: 3, label: "Strong" } : { score: 4, label: "Excellent" };
 }
 
@@ -118,6 +121,14 @@ export const AccountModal = memo(function AccountModal({
   const dragRef = useRef({ active: false, startY: 0, offset: 0 });
   const velRef = useRef(new VelocityTracker());
   const wasOpenRef = useRef(false);
+  const testReqIdRef = useRef(0);
+  const isWorking = busy || syncing;
+  const isWorkingRef = useRef(isWorking);
+  isWorkingRef.current = isWorking;
+
+  const requestClose = useCallback(() => {
+    if (!isWorkingRef.current) onClose();
+  }, [onClose]);
 
   useEffect(() => {
     const justOpened = open && !wasOpenRef.current;
@@ -134,10 +145,10 @@ export const AccountModal = memo(function AccountModal({
 
   useEffect(() => {
     if (!open) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { e.preventDefault(); onClose(); } };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { e.preventDefault(); requestClose(); } };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+  }, [open, requestClose]);
 
   useEffect(() => () => { dragDriverRef.current?.cancel(); }, []);
 
@@ -166,7 +177,7 @@ export const AccountModal = memo(function AccountModal({
     dragRef.current.active = false;
     try { e.currentTarget.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
     const vy = velRef.current.velocity(), projected = dragRef.current.offset + project(vy, 0.994);
-    if (projected > Math.min(130, (sheetRef.current?.offsetHeight || 420) * 0.28) || vy > 720) {
+    if (!isWorkingRef.current && (projected > Math.min(130, (sheetRef.current?.offsetHeight || 420) * 0.28) || vy > 720)) {
       applyOffset(0); onClose(); return;
     }
     if (!dragDriverRef.current) dragDriverRef.current = createSpringDriver(dragRef.current.offset, SPRING_SETTLE, applyOffset);
@@ -193,7 +204,11 @@ export const AccountModal = memo(function AccountModal({
       const pwErr = validateNewPasswordStrength(usernameTrimmed, password);
       if (pwErr) return setError(pwErr);
       if (password !== confirmPassword) return setError("Passwords do not match.");
-    } else if (password.length < 8) return setError("Password must be at least 8 characters.");
+    } else {
+      const pwLen = [...password].length;
+      if (pwLen < 8) return setError("Password must be at least 8 characters.");
+      if (pwLen > 128) return setError("Password must be 128 characters or fewer.");
+    }
     const cleanUrl = syncMode === "custom" ? sanitizeExternalUrl(customUrlInput, { allowHttpLocal: true }) : null;
     if (syncMode === "custom" && !cleanUrl) {
       setServerExpanded(true);
@@ -242,7 +257,9 @@ export const AccountModal = memo(function AccountModal({
 
   const handleConnectCloud = (e: FormEvent) => {
     e.preventDefault();
-    if (linkPassword.length < 8) return setError("Enter your account password (at least 8 characters).");
+    const lpLen = [...linkPassword].length;
+    if (lpLen < 8) return setError("Enter your account password (at least 8 characters).");
+    if (lpLen > 128) return setError("Password must be 128 characters or fewer.");
     void runBusy(async () => {
       const res = await connectAccountSync(linkPassword);
       setLinkPassword("");
@@ -252,9 +269,22 @@ export const AccountModal = memo(function AccountModal({
   };
 
   const handleTestServer = async () => {
+    const reqId = ++testReqIdRef.current;
     setHealthBusy(true); setHealthCheck(null);
-    try { setHealthCheck(await checkSyncServerHealth(syncMode === "custom" ? customUrlInput.trim() : undefined)); }
-    finally { setHealthBusy(false); }
+    const targetUrl = syncMode === "custom" ? customUrlInput.trim() : undefined;
+    try {
+      const res = await checkSyncServerHealth(targetUrl);
+      if (reqId === testReqIdRef.current) setHealthCheck(res);
+    } catch (err) {
+      if (reqId === testReqIdRef.current) {
+        setHealthCheck({
+          ok: false, storageConfigured: false, zeroKnowledge: true, url: targetUrl ?? "",
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    } finally {
+      if (reqId === testReqIdRef.current) setHealthBusy(false);
+    }
   };
 
   const handleChangePassword = (e: FormEvent) => {
@@ -280,11 +310,10 @@ export const AccountModal = memo(function AccountModal({
   };
 
   if (!open) return null;
-  const isWorking = busy || syncing;
   const initials = (status.username || "G").slice(0, 2).toUpperCase();
 
   return (
-    <div className="account-backdrop" role="dialog" aria-modal="true" aria-labelledby="account-modal-title" onClick={onClose}>
+    <div className="account-backdrop" role="dialog" aria-modal="true" aria-labelledby="account-modal-title" onClick={requestClose}>
       <div ref={sheetRef} className="glass-panel glass-panel--solid account-modal" onClick={(e) => e.stopPropagation()}>
         <div className="account-sheet-grabber" onPointerDown={onGrabDown} onPointerMove={onGrabMove} onPointerUp={onGrabUp} onPointerCancel={onGrabUp} aria-hidden="true">
           <span className="account-sheet-grabber__bar" />
@@ -301,7 +330,7 @@ export const AccountModal = memo(function AccountModal({
               </p>
             </div>
           </div>
-          <button type="button" className="icon-circle" onClick={onClose} aria-label="Close account dialog" style={{ width: 32, height: 32 }}><X size={15} /></button>
+          <button type="button" className="icon-circle" onClick={requestClose} disabled={isWorking} aria-label="Close account dialog" style={{ width: 32, height: 32 }}><X size={15} /></button>
         </header>
 
         <div className="account-modal__body">
@@ -390,7 +419,7 @@ export const AccountModal = memo(function AccountModal({
               </div>
               <div className="account-guest-footer">
                 <span>Prefer not to sign in? Guest Mode stays 100% unlocked offline.</span>
-                <button type="button" className="account-link-btn" onClick={onClose}>Continue as Guest</button>
+                <button type="button" className="account-link-btn" onClick={requestClose} disabled={isWorking}>Continue as Guest</button>
               </div>
             </>
           ) : (
@@ -425,7 +454,7 @@ export const AccountModal = memo(function AccountModal({
                   <p className="account-field__hint">This vault is currently stored locally. Confirm your password once to upload your encrypted vault to {syncModeLabel(status.syncMode)} (merges automatically if @{status.username} already exists on another device).</p>
                   <div className="account-inline-row">
                     <input type="password" className="account-input" value={linkPassword} onChange={(e) => setLinkPassword(e.target.value)} placeholder="Enter your account password" autoComplete="current-password" disabled={isWorking} />
-                    <button type="submit" className="pill-btn pill-btn--accent" disabled={isWorking || linkPassword.length < 8}>Enable Sync</button>
+                    <button type="submit" className="pill-btn pill-btn--accent" disabled={isWorking || [...linkPassword].length < 8}>Enable Sync</button>
                   </div>
                   <button type="button" className="account-link-btn" style={{ alignSelf: "flex-start", paddingLeft: 0 }} disabled={isWorking}
                     onClick={() => void runBusy(async () => { const n = await setSyncConfig("local"); setSyncMode("local"); onStatusChange(n); setInfo("Kept encrypted vault on this device only."); })}>

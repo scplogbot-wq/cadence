@@ -39,13 +39,13 @@ const DIACRITICS_RE = /[\u0300-\u036f]/g;
 
 function normalizeBase(text: string): string {
   const s = NON_ASCII_RE.test(text) ? text.normalize("NFD").replace(DIACRITICS_RE, "") : text;
-  return s.toLowerCase().replace(/['’]/g, "");
+  return s.toLowerCase().replace(/[đð]/g, "d").replace(/['’]/g, "");
 }
 
 function normalizeForMatch(text: string): string[] {
   const withoutParens = text.includes("(") ? text.replace(/\([^)]*\)/g, " ").trim() : text;
   const base = withoutParens.length >= 4 ? withoutParens : text;
-  const cleaned = normalizeBase(base).replace(/[^a-z0-9\u3040-\u9fff\uac00-\ud7af]+/g, " ").trim();
+  const cleaned = normalizeBase(base).replace(/[^\p{L}\p{N}]+/gu, " ").trim();
   return cleaned ? cleaned.split(" ") : [];
 }
 
@@ -54,7 +54,7 @@ function tokenizeSpans(text: string): Array<{ norm: string; start: number; end: 
   const re = /\S+/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(text)) !== null) {
-    spans.push({ norm: normalizeBase(m[0]).replace(/[^a-z0-9\u3040-\u9fff\uac00-\ud7af]/g, ""), start: m.index, end: m.index + m[0].length });
+    spans.push({ norm: normalizeBase(m[0]).replace(/[^\p{L}\p{N}]/gu, ""), start: m.index, end: m.index + m[0].length });
   }
   return spans;
 }
@@ -181,26 +181,30 @@ export function alignChordsToSyncedLyrics(syncedLines: SyncedLyricLine[], sheet:
     };
   }
 
+  const MAX_ALIGN_LINES = 600;
+  const dpN = Math.min(n, MAX_ALIGN_LINES);
+  const dpM = Math.min(m, MAX_ALIGN_LINES);
+
   const vocab = new Map<string, number>();
-  const lrcInt: InternedLine[] = new Array(n);
-  for (let i = 0; i < n; i++) lrcInt[i] = internLine(normalizeForMatch(syncedLines[i].text), vocab);
-  const sheetInt: InternedLine[] = new Array(m);
-  const sheetBonus = new Float32Array(m);
-  for (let j = 0; j < m; j++) {
+  const lrcInt: InternedLine[] = new Array(dpN);
+  for (let i = 0; i < dpN; i++) lrcInt[i] = internLine(normalizeForMatch(syncedLines[i].text), vocab);
+  const sheetInt: InternedLine[] = new Array(dpM);
+  const sheetBonus = new Float32Array(dpM);
+  for (let j = 0; j < dpM; j++) {
     sheetInt[j] = internLine(sheetRows[j].tokens, vocab);
     sheetBonus[j] = sheetRows[j].chords.length > 0 ? 0.08 : 0;
   }
 
   const counts = new Int32Array(vocab.size);
-  const cols = m + 1;
-  const dp = new Float32Array((n + 1) * cols);
-  const trace = new Uint8Array((n + 1) * cols);
+  const cols = dpM + 1;
+  const dp = new Float32Array((dpN + 1) * cols);
+  const trace = new Uint8Array((dpN + 1) * cols);
 
-  for (let i = 1; i <= n; i++) {
+  for (let i = 1; i <= dpN; i++) {
     const a = lrcInt[i - 1];
     const rowOff = i * cols;
     const prevOff = (i - 1) * cols;
-    for (let j = 1; j <= m; j++) {
+    for (let j = 1; j <= dpM; j++) {
       let best = dp[prevOff + j];
       let dir = 1;
       const skipSheet = dp[rowOff + j - 1];
@@ -216,18 +220,18 @@ export function alignChordsToSyncedLyrics(syncedLines: SyncedLyricLine[], sheet:
   }
 
   const matchForLrc = new Int32Array(n).fill(-1);
-  for (let ci = n, cj = m; ci > 0 && cj > 0; ) {
+  for (let ci = dpN, cj = dpM; ci > 0 && cj > 0; ) {
     const d = trace[ci * cols + cj];
     if (d === 3) { matchForLrc[ci - 1] = cj - 1; ci--; cj--; }
     else if (d === 1) ci--;
     else cj--;
   }
 
-  for (let i = 0; i < n; i++) {
+  for (let i = 0; i < dpN; i++) {
     if (matchForLrc[i] !== -1 || lrcInt[i].ids.length < 2) continue;
     let bestJ = -1;
     let bestSim = 0.79;
-    for (let j = 0; j < m; j++) {
+    for (let j = 0; j < dpM; j++) {
       if (sheetRows[j].chords.length === 0) continue;
       const sim = fastDice(lrcInt[i], sheetInt[j], counts, bestSim);
       if (sim > bestSim) { bestSim = sim; bestJ = j; }

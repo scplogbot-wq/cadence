@@ -2,11 +2,11 @@ import { memo, useMemo, useState } from "react";
 import { Activity, Check, Droplets, Gauge, Layers, Moon, Pause, Play, Plus, RotateCcw, Sun, Trash2, Wand2, Waves } from "lucide-react";
 import { AppearanceConfig, BeatMotion, CornerScale, CustomThemePreset, MaterialStyle, PerformanceMode, ShaderConfig, UiDensity } from "../api/bridge";
 import { CadenceSelect, CadenceSlider } from "../components/CadenceControls";
-import { getAllShaderPresets, SHADER_PRESETS } from "../shaders/presets";
-import { CURATED_ACCENT_CHIPS, getAllThemes, measureHexContrast } from "../themes/themes";
+import { getAllShaderPresets } from "../shaders/presets";
+import { buildCustomTheme, CURATED_ACCENT_CHIPS, getAllThemes, measureHexContrast } from "../themes/themes";
 
 interface ThemesShadersViewProps {
-  activeThemeId: string; shader: ShaderConfig; appearance: AppearanceConfig;
+  activeThemeId: string; shader: ShaderConfig; appearance: AppearanceConfig; pluginRevision?: number;
   onSelectTheme: (themeId: string) => void; onChangeShader: (next: ShaderConfig) => void;
   onChangeAppearance: (next: AppearanceConfig) => void;
   onSaveCustomTheme: (preset: CustomThemePreset) => void; onDeleteCustomTheme: (id: string) => void;
@@ -42,24 +42,33 @@ function SegGroup<T extends string>({ value, options, ariaLabel, onChange }: {
   );
 }
 
+const STRICT_COLOR_HEX_RE = /^#[0-9a-f]{6}$/i;
+const safeColorInput = (raw: string, fallback: string) => (STRICT_COLOR_HEX_RE.test(raw) ? raw : fallback);
+
 export const ThemesShadersView = memo(function ThemesShadersView({
-  activeThemeId, shader, appearance, onSelectTheme, onChangeShader, onChangeAppearance, onSaveCustomTheme, onDeleteCustomTheme,
+  activeThemeId, shader, appearance, pluginRevision = 0, onSelectTheme, onChangeShader, onChangeAppearance, onSaveCustomTheme, onDeleteCustomTheme,
 }: ThemesShadersViewProps) {
   const [themeFilter, setThemeFilter] = useState<"all" | "dark" | "light" | "custom">("all");
   const [shaderFilter, setShaderFilter] = useState<"all" | "glass" | "organic" | "optical" | "audio">("all");
   const [builderOpen, setBuilderOpen] = useState(false);
   const [draft, setDraft] = useState({ name: "", polarity: "dark" as "dark" | "light", base: "#0c1420", accent: "#38bdf8", secondary: "#7dd3fc", shader: "liquid-glass" });
 
-  const allThemes = useMemo(() => getAllThemes(appearance.customThemes), [appearance.customThemes]);
+  const allThemes = useMemo(() => getAllThemes(appearance.customThemes), [appearance.customThemes, pluginRevision]);
   const effFilter = themeFilter === "custom" && !appearance.customThemes.length ? "all" : themeFilter;
   const filteredThemes = useMemo(() =>
     effFilter === "all" ? allThemes : effFilter === "custom" ? allThemes.filter((t) => t.custom) : allThemes.filter((t) => t.polarity === effFilter),
   [allThemes, effFilter]);
 
-  const allShaders = getAllShaderPresets();
+  const allShaders = useMemo(() => getAllShaderPresets(), [pluginRevision]);
   const filteredShaders = useMemo(() => (shaderFilter === "all" ? allShaders : allShaders.filter((s) => s.category === shaderFilter)), [shaderFilter, allShaders]);
-  const shaderOpts = useMemo(() => SHADER_PRESETS.map((s) => ({ value: s.id, label: s.name })), []);
-  const draftContrast = useMemo(() => measureHexContrast(draft.accent, draft.polarity === "light" ? "#eef3f7" : draft.base), [draft.accent, draft.base, draft.polarity]);
+  const shaderOpts = useMemo(() => allShaders.map((s) => ({ value: s.id, label: s.name })), [allShaders]);
+  const draftContrast = useMemo(() => {
+    const preview = buildCustomTheme({
+      id: "draft-preview", name: "Draft", polarity: draft.polarity,
+      accent: draft.accent, base: draft.base, secondary: draft.secondary, defaultShader: draft.shader,
+    });
+    return measureHexContrast(draft.accent, preview.tokens.bg);
+  }, [draft.accent, draft.base, draft.polarity, draft.secondary, draft.shader]);
 
   const saveDraft = () => {
     const uid = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function" ? crypto.randomUUID().slice(0, 8) : Math.random().toString(36).slice(2, 10);
@@ -117,7 +126,7 @@ export const ThemesShadersView = memo(function ThemesShadersView({
 
           <div className="studio-grid">
             {[
-              { label: "Glass Frost Blur", aria: "Glass frost blur radius", valText: appearance.material === "solid" ? "Off" : `${Math.min(26, shader.frost)}px`, min: 6, max: 26, step: 2, def: 18, disabled: appearance.material === "solid", val: Math.min(26, shader.frost), fmt: (v: number) => `${v}px`, onChange: (frost: number) => onChangeShader({ ...shader, frost }) },
+              { label: "Glass Frost Blur", aria: "Glass frost blur radius", valText: appearance.material === "solid" ? "Off" : `${Math.min(24, shader.frost)}px`, min: 6, max: 24, step: 2, def: 18, disabled: appearance.material === "solid", val: Math.min(24, shader.frost), fmt: (v: number) => `${v}px`, onChange: (frost: number) => onChangeShader({ ...shader, frost }) },
               { label: "Glass Tint Density", aria: "Glass tint density", valText: `${Math.round(appearance.glassClarity * 100)}%`, min: 25, max: 100, step: 3, def: 54, disabled: appearance.material === "solid", val: Math.round(appearance.glassClarity * 100), fmt: (v: number) => `${v}%`, onChange: (n: number) => onChangeAppearance({ ...appearance, glassClarity: Number((n / 100).toFixed(2)) }) },
               { label: "Specular Rim Sheen", aria: "Specular rim sheen", valText: `${Math.round(appearance.specularSheen * 100)}%`, min: 0, max: 100, step: 5, def: 90, disabled: false, val: Math.round(appearance.specularSheen * 100), fmt: (v: number) => `${v}%`, onChange: (n: number) => onChangeAppearance({ ...appearance, specularSheen: Number((n / 100).toFixed(2)) }) },
             ].map((s) => (
@@ -171,7 +180,7 @@ export const ThemesShadersView = memo(function ThemesShadersView({
                   style={{ background: c.hex }} onClick={() => onChangeAppearance({ ...appearance, customAccent: c.hex })} />
               ))}
               <label className="color-well" title="Pick custom accent color">
-                <input type="color" aria-label="Custom accent color" value={appearance.customAccent || "#38bdf8"}
+                <input type="color" aria-label="Custom accent color" value={safeColorInput(appearance.customAccent, "#38bdf8")}
                   onChange={(e) => onChangeAppearance({ ...appearance, customAccent: e.target.value })} />
                 <span>Custom</span>
               </label>
@@ -202,7 +211,7 @@ export const ThemesShadersView = memo(function ThemesShadersView({
                 {(["dark", "light"] as const).map((pol) => (
                   <button key={pol} type="button" role="radio" aria-checked={draft.polarity === pol}
                     className={`pill-tab ${draft.polarity === pol ? "pill-tab--active" : ""}`}
-                    onClick={() => setDraft((d) => ({ ...d, polarity: pol, base: pol === "dark" ? "#0c1420" : "#edf4f8" }))}>
+                    onClick={() => setDraft((d) => (d.polarity === pol ? d : { ...d, polarity: pol, base: pol === "dark" ? "#0c1420" : "#edf4f8" }))}>
                     <span className="inline-icon-label">{pol === "dark" ? <Moon size={12} aria-hidden="true" /> : <Sun size={12} aria-hidden="true" />} {pol === "dark" ? "Dark" : "Light"}</span>
                   </button>
                 ))}
@@ -238,7 +247,8 @@ export const ThemesShadersView = memo(function ThemesShadersView({
           {filteredThemes.map((theme) => {
             const active = theme.id === activeThemeId;
             return (
-              <div key={theme.id} role="button" tabIndex={0} className={`theme-card ${active ? "theme-card--active" : ""}`}
+              <div key={theme.id} tabIndex={0} aria-label={`Select theme ${theme.name}`}
+                className={`theme-card ${active ? "theme-card--active" : ""}`}
                 onClick={() => onSelectTheme(theme.id)}
                 onKeyDown={(e) => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); e.stopPropagation(); onSelectTheme(theme.id); } }}>
                 <div className="theme-card__top">
@@ -264,7 +274,7 @@ export const ThemesShadersView = memo(function ThemesShadersView({
           <span>Backdrops ({filteredShaders.length})</span>
           <div className="pill-tabs" role="tablist" aria-label="Filter shaders">
             {([
-              ["all", `All (${SHADER_PRESETS.length})`], ["glass", "Liquid Glass"], ["organic", "Organic"], ["optical", "Optical"], ["audio", "FFT Audio"],
+              ["all", `All (${allShaders.length})`], ["glass", "Liquid Glass"], ["organic", "Organic"], ["optical", "Optical"], ["audio", "FFT Audio"],
             ] as const).map(([id, label]) => (
               <button key={id} type="button" role="tab" aria-selected={shaderFilter === id}
                 className={`pill-tab ${shaderFilter === id ? "pill-tab--active" : ""}`} onClick={() => setShaderFilter(id)}>{label}</button>

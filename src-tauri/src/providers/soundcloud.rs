@@ -16,10 +16,20 @@ static ID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"client_id\s*[:=]\
 const SC_CLIENT_ID_TTL_SECS: u64 = 24 * 60 * 60;
 
 fn auth_header(accounts: &LinkedAccounts) -> Option<String> {
-    let tok = accounts.soundcloud_token.trim();
+    let tok: String = accounts.soundcloud_token.trim().chars().filter(|c| c.is_ascii() && !c.is_ascii_control()).collect();
     if tok.is_empty() { return None; }
     let low = tok.to_ascii_lowercase();
-    Some(if low.starts_with("oauth ") || low.starts_with("bearer ") { tok.into() } else { format!("OAuth {tok}") })
+    Some(if low.starts_with("oauth ") || low.starts_with("bearer ") { tok } else { format!("OAuth {tok}") })
+}
+
+fn is_soundcloud_auth_host(url: &str) -> bool {
+    url::Url::parse(url).ok()
+        .filter(|u| u.scheme() == "https")
+        .and_then(|u| u.host_str().map(|h| {
+            let low = h.trim_end_matches('.').to_ascii_lowercase();
+            low == "soundcloud.com" || low.ends_with(".soundcloud.com") || low == "sndcdn.com" || low.ends_with(".sndcdn.com")
+        }))
+        .unwrap_or(false)
 }
 
 fn client_id_cache_path() -> std::path::PathBuf { crate::store::data_dir().join("sc_client_id.txt") }
@@ -46,8 +56,10 @@ pub async fn get_client_id(client: &Client, accounts: &LinkedAccounts, force_ref
         if let Some(id) = CLIENT_ID.read().await.clone() { return Ok(id); }
     }
     let _guard = CLIENT_ID_REFRESH_LOCK.lock().await;
-    if let Some(id) = CLIENT_ID.read().await.clone() {
-        if !force_refresh || epoch_now().saturating_sub(CLIENT_ID_REFRESHED_AT.load(Ordering::SeqCst)) <= 5 {
+    if !force_refresh {
+        if let Some(id) = CLIENT_ID.read().await.clone() { return Ok(id); }
+    } else if let Some(id) = CLIENT_ID.read().await.clone() {
+        if epoch_now().saturating_sub(CLIENT_ID_REFRESHED_AT.load(Ordering::SeqCst)) <= 2 {
             return Ok(id);
         }
     }
@@ -123,11 +135,17 @@ fn parse_track_item(item: &Value) -> Option<Track> {
     })
 }
 
-fn sc_request(client: &Client, url: &str, accounts: &LinkedAccounts) -> reqwest::RequestBuilder {
+fn sc_request_opts(client: &Client, url: &str, accounts: &LinkedAccounts, include_auth: bool) -> reqwest::RequestBuilder {
     let mut req = client.get(url).header("User-Agent", UA_WEB)
         .header("Origin", "https://soundcloud.com").header("Referer", "https://soundcloud.com/").header("Accept", "application/json");
-    if let Some(auth) = auth_header(accounts) { req = req.header("Authorization", auth); }
+    if include_auth && is_soundcloud_auth_host(url) {
+        if let Some(auth) = auth_header(accounts) { req = req.header("Authorization", auth); }
+    }
     req
+}
+
+fn sc_request(client: &Client, url: &str, accounts: &LinkedAccounts) -> reqwest::RequestBuilder {
+    sc_request_opts(client, url, accounts, true)
 }
 
 async fn sc_get_with_refresh<F: Fn(&str) -> String>(client: &Client, accounts: &LinkedAccounts, build_url: F) -> Result<(reqwest::Response, String), String> {
@@ -139,11 +157,25 @@ async fn sc_get_with_refresh<F: Fn(&str) -> String>(client: &Client, accounts: &
         Err(_) => sc_request(client, &url, accounts).timeout(Duration::from_secs(18)).send().await
             .map_err(|e| format!("SoundCloud request failed: {e}"))?,
     };
-    if res.status().as_u16() == 401 && accounts.soundcloud_client_id.trim().is_empty() {
-        let fresh = get_client_id(client, accounts, true).await?;
-        let retry = sc_request(client, &build_url(&fresh), accounts).timeout(Duration::from_secs(18)).send().await
-            .map_err(|e| format!("SoundCloud retry failed: {e}"))?;
-        return Ok((retry, fresh));
+    if res.status().as_u16() == 401 {
+        // If an expired user OAuth token caused 401, retry anonymously before rotating client_id.
+        if auth_header(accounts).is_some() {
+            if let Ok(anon) = sc_request_opts(client, &url, accounts, false).timeout(Duration::from_secs(18)).send().await {
+                if anon.status().is_success() { return Ok((anon, cid)); }
+            }
+        }
+        if accounts.soundcloud_client_id.trim().is_empty() {
+            let fresh = get_client_id(client, accounts, true).await?;
+            let retry_url = build_url(&fresh);
+            let retry = sc_request(client, &retry_url, accounts).timeout(Duration::from_secs(18)).send().await
+                .map_err(|e| format!("SoundCloud retry failed: {e}"))?;
+            if retry.status().as_u16() == 401 && auth_header(accounts).is_some() {
+                if let Ok(anon) = sc_request_opts(client, &retry_url, accounts, false).timeout(Duration::from_secs(18)).send().await {
+                    return Ok((anon, fresh));
+                }
+            }
+            return Ok((retry, fresh));
+        }
     }
     Ok((res, cid))
 }
@@ -183,7 +215,9 @@ pub async fn resolve_audio_stream(client: &Client, source_id: &str, accounts: &L
 }
 
 pub async fn resolve_audio_stream_with_media(client: &Client, media_client: &Client, source_id: &str, accounts: &LinkedAccounts) -> Result<ResolvedStream, String> {
-    let tid = source_id.trim_start_matches("id:").trim_start_matches("sc-");
+    let tid_raw = source_id.trim_start_matches("id:").trim_start_matches("sc-").trim();
+    let tid = crate::lyrics::percent_encode_path_segment(tid_raw);
+    if tid.is_empty() { return Err("Invalid SoundCloud track ID".into()); }
     let (resp, cid) = sc_get_with_refresh(client, accounts, |c| format!("https://api-v2.soundcloud.com/tracks/{tid}?client_id={c}")).await?;
     if !resp.status().is_success() { return Err(format!("SoundCloud track HTTP {}", resp.status().as_u16())); }
     let meta: Value = resp.json().await.map_err(|e| format!("SoundCloud meta JSON: {e}"))?;
@@ -207,26 +241,42 @@ pub async fn resolve_audio_stream_with_media(client: &Client, media_client: &Cli
     let auth_hdr = auth_header(accounts);
     for (prio, is_hls, mime, tr_url) in ranked {
         if prio >= 3 { continue; }
+        if crate::stream_proxy::validate_public_http_url(&tr_url).is_err() { continue; }
         let sep = if tr_url.contains('?') { '&' } else { '?' };
         let mut full = format!("{tr_url}{sep}client_id={cid}");
         if !track_auth.is_empty() { full.push_str(&format!("&track_authorization={}", enc_q(track_auth))); }
-        let Ok(res) = sc_request(client, &full, accounts).timeout(Duration::from_secs(16)).send().await else { continue; };
+        let res = match sc_request(client, &full, accounts).timeout(Duration::from_secs(16)).send().await {
+            Ok(r) if r.status().as_u16() == 401 && auth_hdr.is_some() => {
+                match sc_request_opts(client, &full, accounts, false).timeout(Duration::from_secs(16)).send().await {
+                    Ok(anon) => anon,
+                    Err(_) => continue,
+                }
+            }
+            Ok(r) => r,
+            Err(_) => continue,
+        };
         if !res.status().is_success() { continue; }
         let Ok(body) = res.json::<Value>().await else { continue; };
         let Some(surl) = body.get("url").and_then(Value::as_str) else { continue; };
+        if crate::stream_proxy::validate_public_http_url_dns(surl).await.is_err() { continue; }
 
         if is_hls {
             let Ok(m3u_resp) = media_client.get(surl).timeout(Duration::from_secs(18)).header("User-Agent", UA_WEB).send().await else { continue; };
             if !m3u_resp.status().is_success() { continue; }
-            let Ok(Ok(txt)) = tokio::time::timeout(Duration::from_secs(8), m3u_resp.text()).await else { continue; };
+            let final_m3u_url = m3u_resp.url().to_string();
+            if crate::stream_proxy::validate_public_http_url(&final_m3u_url).is_err() { continue; }
+            let send_auth = url::Url::parse(&final_m3u_url).ok()
+                .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case("soundcloud.com") || h.to_ascii_lowercase().ends_with(".soundcloud.com")))
+                .unwrap_or(false);
+            let Ok(txt) = crate::stream_proxy::read_text_capped(m3u_resp, crate::stream_proxy::MAX_HLS_PLAYLIST_BYTES, Duration::from_secs(8)).await else { continue; };
             if txt.contains("#EXTM3U") && txt.lines().any(|l| { let t = l.trim(); !t.is_empty() && !t.starts_with('#') }) {
                 let aac = mime.contains("mp4");
                 return Ok(ResolvedStream {
-                    url: surl.into(), mime_type: "application/vnd.apple.mpegurl".into(),
+                    url: final_m3u_url, mime_type: "application/vnd.apple.mpegurl".into(),
                     bitrate: if aac { 160_000 } else { 128_000 }, is_hls: true,
                     quality_label: if aac { "SoundCloud · HLS AAC".into() } else { "SoundCloud · HLS MP3".into() },
                     user_agent: UA_WEB.into(), referer: Some("https://soundcloud.com/".into()),
-                    auth_header: auth_hdr, provider: ProviderKind::Soundcloud, cached_at_epoch: epoch_now(), warmed_head: None,
+                    auth_header: if send_auth { auth_hdr } else { None }, provider: ProviderKind::Soundcloud, cached_at_epoch: epoch_now(), warmed_head: None,
                 });
             }
         } else {
@@ -236,12 +286,15 @@ pub async fn resolve_audio_stream_with_media(client: &Client, media_client: &Cli
             {
                 let code = probe.status().as_u16();
                 let fu = probe.url().to_string();
+                let send_auth = url::Url::parse(&fu).ok()
+                    .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case("soundcloud.com") || h.to_ascii_lowercase().ends_with(".soundcloud.com")))
+                    .unwrap_or(false);
                 if (code == 200 || code == 206) && crate::stream_proxy::validate_public_http_url(&fu).is_ok() {
                     if code == 206 { let _ = tokio::time::timeout(Duration::from_secs(6), probe.bytes()).await; }
                     return Ok(ResolvedStream {
                         url: fu, mime_type: "audio/mpeg".into(), bitrate: 128_000, is_hls: false,
                         quality_label: "SoundCloud · MP3 128k".into(), user_agent: UA_WEB.into(),
-                        referer: Some("https://soundcloud.com/".into()), auth_header: auth_hdr,
+                        referer: Some("https://soundcloud.com/".into()), auth_header: if send_auth { auth_hdr } else { None },
                         provider: ProviderKind::Soundcloud, cached_at_epoch: epoch_now(), warmed_head: None,
                     });
                 }
@@ -252,11 +305,17 @@ pub async fn resolve_audio_stream_with_media(client: &Client, media_client: &Cli
 }
 
 async fn hydrate_track_stubs(client: &Client, cid: &str, raw_tracks: &[Value], accounts: &LinkedAccounts) -> Vec<Track> {
-    let (mut hydrated, mut missing) = (Vec::new(), Vec::new());
+    enum Slot { Ready(Track), Stub(u64) }
+    let mut slots = Vec::with_capacity(raw_tracks.len());
+    let mut missing = Vec::new();
     for item in raw_tracks {
-        if let Some(t) = parse_track_item(item) { hydrated.push(t); }
-        else if let Some(id) = item.get("id").and_then(Value::as_u64) { missing.push(id); }
+        if let Some(t) = parse_track_item(item) { slots.push(Slot::Ready(t)); }
+        else if let Some(id) = item.get("id").and_then(Value::as_u64).filter(|&i| i > 0) {
+            slots.push(Slot::Stub(id));
+            missing.push(id);
+        }
     }
+    let mut fetched: std::collections::HashMap<u64, Track> = std::collections::HashMap::new();
     let mut active_cid = cid.to_string();
     for chunk in missing.chunks(45) {
         let csv: String = chunk.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
@@ -266,20 +325,45 @@ async fn hydrate_track_stubs(client: &Client, cid: &str, raw_tracks: &[Value], a
                 if resp.status().as_u16() == 401 && attempt == 0 {
                     if let Ok(fresh) = get_client_id(client, accounts, true).await { active_cid = fresh; continue; }
                 }
-                if let Ok(arr) = resp.json::<Vec<Value>>().await {
-                    hydrated.extend(arr.iter().filter_map(parse_track_item));
+                if resp.status().is_success() {
+                    if let Ok(arr) = resp.json::<Vec<Value>>().await {
+                        for item in &arr {
+                            if let (Some(id), Some(tr)) = (item.get("id").and_then(Value::as_u64), parse_track_item(item)) {
+                                fetched.insert(id, tr);
+                            }
+                        }
+                    }
                 }
             }
             break;
         }
     }
-    hydrated
+    let mut out = Vec::with_capacity(slots.len());
+    for slot in slots {
+        match slot {
+            Slot::Ready(t) => out.push(t),
+            Slot::Stub(id) => if let Some(t) = fetched.remove(&id) { out.push(t); },
+        }
+    }
+    out
 }
 
 pub async fn fetch_user_library(client: &Client, handle_or_url: &str, accounts: &LinkedAccounts) -> Result<SoundCloudLibrary, String> {
     let s = handle_or_url.trim().trim_end_matches('/');
-    let profile_url = if s.starts_with("http://") || s.starts_with("https://") { s.to_string() }
-        else { format!("https://soundcloud.com/{}", s.trim_start_matches('@').trim_start_matches("soundcloud.com/")) };
+    let s_low = s.to_ascii_lowercase();
+    let profile_url = if s_low.starts_with("http://") || s_low.starts_with("https://") {
+        s.to_string()
+    } else {
+        let mut slug = s.trim_start_matches('@');
+        let slug_low = slug.to_ascii_lowercase();
+        for prefix in ["www.soundcloud.com/", "m.soundcloud.com/", "soundcloud.com/"] {
+            if slug_low.starts_with(prefix) {
+                slug = &slug[prefix.len()..];
+                break;
+            }
+        }
+        format!("https://soundcloud.com/{}", slug.trim_start_matches('/'))
+    };
     let enc = enc_q(&profile_url);
     let (resp, cid) = sc_get_with_refresh(client, accounts, |c| format!("https://api-v2.soundcloud.com/resolve?url={enc}&client_id={c}")).await?;
     if !resp.status().is_success() { return Err(format!("SoundCloud user not found (HTTP {})", resp.status().as_u16())); }

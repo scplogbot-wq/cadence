@@ -801,8 +801,8 @@
         {
             let gpu_args = webview_browser_args();
             assert!(gpu_args.contains("--enable-features=NetworkServiceInProcess"));
-            assert!(gpu_args.contains("--renderer-process-limit=1"));
-            assert!(gpu_args.contains("--max-old-space-size=96"));
+            assert!(!gpu_args.contains("--renderer-process-limit=1"));
+            assert!(gpu_args.contains("--max-old-space-size=192"));
             assert!(gpu_args.contains("--media-cache-size=67108864"));
             assert!(!gpu_args.contains("--single-process"));
             assert!(!gpu_args.contains("--in-process-gpu"));
@@ -3739,4 +3739,271 @@
         assert!(plugins::validate_relative_subpath("sub/NUL").is_err());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_phase6_utf8_store_epoch_scoring_and_plugin_validation() {
+        // 1. P-1: UTF-8 multi-byte inputs never panic on prefix slicing
+        assert_eq!(statsfm::normalize_handle("üüüüü"), "üüüüü");
+        assert_eq!(statsfm::normalize_handle("https://stats.fm/user/日本語"), "日本語");
+        assert_eq!(statsfm::normalize_handle("éé/user/test"), "éé");
+        assert!(providers::spotify::parse_spotify_url("spotify:playlist:37i9dQZF1DXcBWIGoYBM5M").is_some());
+
+        // 2. N-8: Empty-alphanumeric candidate title cannot match arbitrary queries
+        let sym_track = Track {
+            id: "sym".into(),
+            title: "!!! --- ???".into(),
+            artist: "Daft Punk".into(),
+            album: String::new(),
+            duration_ms: 200_000,
+            artwork_url: String::new(),
+            provider: ProviderKind::Youtube,
+            source_id: "abc12345678".into(),
+            external_url: String::new(),
+            played_at: None,
+            platform: None,
+        };
+        assert_eq!(
+            providers::score_candidate("Get Lucky", "Other Artist", 0, &sym_track),
+            0,
+            "Punctuation-only candidate title must not receive a bogus substring title score"
+        );
+        let sym_score = providers::score_candidate("Get Lucky", "Daft Punk", 200_000, &sym_track);
+        assert!(
+            !providers::passes_candidate_match("get lucky", "daft punk", 9, sym_score, &sym_track),
+            "Punctuation-only candidate title must never pass candidate match gating"
+        );
+
+        // 3. P-7: Store session_epoch & seq gating + in-memory CRLF secret sanitization
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cadence_phase6_reg_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let store = Store::open_at(tmp_dir.join("state.json"));
+        let epoch1 = store.current_session_epoch();
+        let seq1 = store.next_save_seq();
+        let mut s1 = PersistedState::default();
+        s1.theme_id = "guest-old".into();
+        s1.statsfm_token = "tok1\r\nX-Injected: bad".into();
+        store.save_with_seq_epoch(seq1, epoch1, s1).unwrap();
+        assert!(!store.get().statsfm_token.contains('\r') && !store.get().statsfm_token.contains('\n'));
+
+        // Switch session in memory -> bumps epoch; stale save with epoch1 must be ignored
+        let mut acct_state = PersistedState::default();
+        acct_state.theme_id = "account-fresh".into();
+        store.set_active_in_memory(acct_state);
+        let seq2 = store.next_save_seq();
+        let mut stale = PersistedState::default();
+        stale.theme_id = "stale-overwrite".into();
+        store.save_with_seq_epoch(seq2, epoch1, stale).unwrap();
+        assert_eq!(store.get().theme_id, "account-fresh");
+
+        // 4. H-13 & H-14: Plugin DSP filter validation & standalone manifest entry/apps rejection
+        let pm = PluginManager::open(tmp_dir.clone());
+        let bad_dsp = serde_json::json!({
+            "schemaVersion": 1,
+            "id": "test.bad.dsp",
+            "name": "Bad DSP",
+            "version": "1.0.0",
+            "permissions": ["audio-dsp"],
+            "contributions": {
+                "audioDsp": [{
+                    "id": "b1", "name": "Bad", "filterType": "invalid-filter",
+                    "frequency": 1000.0, "gain": 3.0, "q": 1.0
+                }]
+            }
+        })
+        .to_string();
+        assert!(pm.inspect_package_bytes(bad_dsp.as_bytes()).is_err());
+
+        let standalone_with_app = serde_json::json!({
+            "schemaVersion": 1,
+            "id": "test.standalone.app",
+            "name": "Standalone App",
+            "version": "1.0.0",
+            "permissions": ["ui:app"],
+            "contributions": {
+                "apps": [{ "id": "a", "title": "A", "subtitle": "S", "icon": "x", "entryHtml": "app.html" }]
+            }
+        })
+        .to_string();
+        assert!(pm.inspect_package_bytes(standalone_with_app.as_bytes()).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_phase6_radio_does_not_cascade_and_account_server_switch() {
+        // N-6: Radio track failure must NOT cascade into random YouTube/SoundCloud matches
+        let client = Client::new();
+        let cache = providers::new_stream_cache();
+        let bad_radio = Track {
+            id: "radio:bad".into(),
+            title: "Jazz FM".into(),
+            artist: "Live Radio".into(),
+            album: String::new(),
+            duration_ms: 0,
+            artwork_url: String::new(),
+            provider: ProviderKind::Radio,
+            source_id: "not-a-valid-url".into(),
+            external_url: String::new(),
+            played_at: None,
+            platform: None,
+        };
+        let err = providers::resolve_track_stream(
+            &client,
+            &bad_radio,
+            &cache,
+            &LinkedAccounts::default(),
+            true,
+            None,
+        )
+        .await;
+        assert!(err.is_err(), "Invalid radio stream must fail directly rather than cascading to music providers");
+
+        // N-2: Switching sync server URL clears active bearer session token cleanly
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cadence_acct_switch_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let mgr = account_sync::AccountManager::open(tmp_dir.clone());
+        mgr.set_sync_config(SyncMode::Local, None).unwrap();
+        let _ = mgr
+            .register(&client, "switch_tester", "StrongPass!2026", &PersistedState::default(), false, false, None, None)
+            .await
+            .unwrap();
+        assert!(mgr.is_signed_in());
+        mgr.set_sync_config(SyncMode::Custom, Some("https://sync-a.example.com")).unwrap();
+        assert!(mgr.status().needs_cloud_link);
+        mgr.set_sync_config(SyncMode::Local, None).unwrap();
+        assert_eq!(mgr.status().sync_mode, "local");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_audit_v2_critical_and_high_regressions() {
+        // 1. Plugin feature disabled cleanly in production runtime + proxy blocks plugin/yt-video routes when detached
+        assert!(!plugins::PLUGINS_ENABLED);
+        let client = Client::new();
+        let proxy = StreamProxyHandle::start(client.clone()).await.unwrap();
+        let base = proxy.base_url.clone();
+        let r_bridge = client.get(format!("{base}/plugin-app/_bridge.js")).send().await.unwrap();
+        assert_eq!(r_bridge.status().as_u16(), 404);
+        let r_app = client.get(format!("{base}/plugin-app/test.app/index.html")).send().await.unwrap();
+        assert_eq!(r_app.status().as_u16(), 404);
+        let r_yt = client.get(format!("{base}/yt-video/dQw4w9WgXcQ")).send().await.unwrap();
+        assert_eq!(r_yt.status().as_u16(), 404);
+
+        // 2. C-06 SSRF fail-closed on extended private IPv6 / .home.arpa / unresolvable DNS
+        assert!(stream_proxy::validate_public_http_url("http://[fec0::1]/audio.mp3").is_err());
+        assert!(stream_proxy::validate_public_http_url("http://[64:ff9b:1::1]/audio.mp3").is_err());
+        assert!(stream_proxy::validate_public_http_url("http://nas.home.arpa/audio.mp3").is_err());
+        assert!(stream_proxy::validate_public_http_url_dns("http://cadence-nonexistent-ssrf-check.invalid/test").await.is_err());
+
+        // 3. C-03 & H-03 Byte-safe 24-bit packed LE PCM decoding + 2-tap anti-aliased decimation + empty/unaligned safety
+        let mut ring = [0.0f32; 128];
+        let mut ring_pos = 0usize;
+        // 2 stereo frames of 24-bit LE PCM:
+        // Frame 0: L = +0x400000 (+0.5), R = +0x400000 (+0.5) => mono = +0.5
+        // Frame 1: L = -0x400000 (-0.5), R = -0x400000 (-0.5) => mono = -0.5
+        // 2-tap box average => 0.0 (anti-aliases Nyquist square wave!)
+        let mut raw_buf = vec![0u8; 1]; // offset by 1 byte to guarantee unaligned slice
+        raw_buf.extend_from_slice(&[
+            0x00, 0x00, 0x40, 0x00, 0x00, 0x40, // frame 0: +0.5, +0.5
+            0x00, 0x00, 0xC0, 0x00, 0x00, 0xC0, // frame 1: -0.5, -0.5
+            0x00, 0x00, 0x40, 0x00, 0x00, 0x40, // frame 2: +0.5, +0.5
+            0x00, 0x00, 0x40, 0x00, 0x00, 0x40, // frame 3: +0.5, +0.5
+        ]);
+        win_loopback_fft::decode_pcm_frames_to_mono_ring(
+            &raw_buf[1..], 4, 2, 6, win_loopback_fft::SampleFmt::I24, &mut ring, &mut ring_pos,
+        );
+        assert_eq!(ring_pos, 2);
+        assert!(ring[0].abs() < 1e-4, "Nyquist alternation must be cancelled by 2-tap box filter, got {}", ring[0]);
+        assert!((ring[1] - 0.5).abs() < 1e-4, "24-bit +0.5 sample decoded to {}", ring[1]);
+        // Zero frames must be a safe no-op
+        win_loopback_fft::decode_pcm_frames_to_mono_ring(
+            &[], 0, 2, 6, win_loopback_fft::SampleFmt::I24, &mut ring, &mut ring_pos,
+        );
+        assert_eq!(ring_pos, 2);
+
+        // 4. H-07 Password strength parity: rejects padded short passwords & case-insensitive repeated char
+        assert!(account_crypto::validate_new_password("alice", "   ab     ").is_err());
+        assert!(account_crypto::validate_new_password("alice", "aAaAaAaAaA").is_err());
+        assert!(account_crypto::validate_new_password("alice", "StrongPass!2026").is_ok());
+
+        // 5. H-15 Lyrics CJK char count (not UTF-8 bytes) & strict artistless matching
+        let cjk_items = vec![serde_json::json!({
+            "trackName": "愛のうた",
+            "artistName": "Koda Kumi",
+            "duration": 290.0,
+            "syncedLyrics": "[00:10.00] もし君に"
+        })];
+        assert!(
+            lyrics::select_best_lrclib_candidate(&cjk_items, "愛", "Unrelated Artist", Some(290_000)).is_none(),
+            "Single CJK character (3 UTF-8 bytes) must NOT match unrelated longer song"
+        );
+        let artistless_items = vec![serde_json::json!({
+            "trackName": "Somewhere Over The Rainbow Extended",
+            "artistName": "Other Singer",
+            "syncedLyrics": "[00:10.00] Somewhere over the rainbow"
+        })];
+        assert!(
+            lyrics::select_best_lrclib_candidate(&artistless_items, "Somewhere Over The Rainbow", "Israel Kamakawiwo'ole", None).is_none(),
+            "Distinct title without duration must require exact title when artist mismatches"
+        );
+
+        // 6. H-16 UG applicature barre chord relative-vs-absolute fret shift at raw_base = 3
+        let ug_tab_view = serde_json::json!({
+            "applicature": {
+                "G": [{
+                    "fret": 3,
+                    "frets": [1, 1, 2, 3, 3, 1],
+                    "fingers": [1, 1, 2, 4, 3, 1],
+                    "listCapos": [{ "fret": 1, "startString": 5, "lastString": 0, "finger": 1 }]
+                }]
+            }
+        });
+        let voicings = chords::parse_ug_applicature(&ug_tab_view);
+        let g = &voicings.get("G").unwrap()[0];
+        assert_eq!(g.base_fret, 3);
+        assert_eq!(g.frets, vec![3, 5, 5, 4, 3, 3]);
+        assert_eq!(g.barres[0].fret, 3);
+        assert_eq!(g.barres[0].from_string, 0);
+        assert_eq!(g.barres[0].to_string, 5);
+
+        // 7. C-07 Read-only device key open must not create orphaned .cadence_dk
+        let tmp_dir = std::env::temp_dir().join(format!("cadence_audit_v2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let dec = account_crypto::try_decrypt_secret_field(&tmp_dir, "enc:v1:invalid-payload");
+        assert!(dec.is_err());
+        assert!(!tmp_dir.join(".cadence_dk").exists(), "Failed decrypt must never create orphaned .cadence_dk");
+
+        // 8. H-10 Monotonic CRDT re-add within same millisecond keeps re-added favorite
+        let mgr = account_sync::AccountManager::open(tmp_dir.clone());
+        mgr.set_sync_config(SyncMode::Local, None).unwrap();
+        let _ = mgr
+            .register(&client, "crdt_readd", "StrongPass!2026", &PersistedState::default(), false, false, None, None)
+            .await
+            .unwrap();
+        let fav = Track {
+            id: "yt-readd-1".into(), title: "Track One".into(), artist: "Artist".into(), album: String::new(),
+            duration_ms: 180_000, artwork_url: String::new(), provider: ProviderKind::Youtube,
+            source_id: "dQw4w9WgXcQ".into(), external_url: String::new(), played_at: None, platform: None,
+        };
+        let mut s_add = PersistedState::default();
+        s_add.favorites.push(fav.clone());
+        mgr.record_signed_in_save(&s_add).unwrap();
+        let s_del = PersistedState::default();
+        mgr.record_signed_in_save(&s_del).unwrap();
+        mgr.record_signed_in_save(&s_add).unwrap();
+        let loaded = mgr.hydrate_initial_state(&PersistedState::default());
+        assert_eq!(loaded.favorites.len(), 1);
+        assert_eq!(loaded.favorites[0].id, "yt-readd-1");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }

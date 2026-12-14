@@ -7,6 +7,7 @@ import {
 import type { NavSection } from "../components/SidebarRail";
 import { CadenceSwitch } from "../components/CadenceControls";
 import { previewChordAudio } from "../chords/theory";
+import { PLUGINS_ENABLED } from "../plugins/types";
 
 interface SettingsViewProps {
   lyricsChords: LyricsChordConfig; autoRadio: boolean; performanceMode: AppearanceConfig["performanceMode"];
@@ -64,6 +65,9 @@ export const SettingsView = memo(function SettingsView({
   }, []);
 
   const update = (patch: Partial<LyricsChordConfig>) => onChangeLyricsChords({ ...lyricsChords, ...patch });
+  const safeInstrument: ChordInstrument = lyricsChords.instrument === "piano" || lyricsChords.instrument === "ukulele"
+    ? lyricsChords.instrument : "guitar";
+  const instrumentLabel = `${safeInstrument[0].toUpperCase()}${safeInstrument.slice(1)}`;
 
   return (
     <div className="settings-page">
@@ -91,7 +95,7 @@ export const SettingsView = memo(function SettingsView({
                   {accountStatus.needsCloudLink ? " · Confirm password in Manage Account to enable cross-device sync."
                     : accountStatus.syncServerUrl ? (accountStatus.syncMode === "custom" ? " · Syncing via custom server." : " · Syncing via Cadence Cloud.")
                     : " · Stored encrypted on this device."}</>
-              ) : <>Guest Mode is active offline. Sign in with a username and password to sync favorites, playlists, themes, EQ, and plugins with {accountStatus.encryptionLabel}.</>}
+              ) : <>Guest Mode is active offline. Sign in with a username and password to sync {PLUGINS_ENABLED ? "favorites, playlists, themes, EQ, and plugins" : "favorites, playlists, themes, and EQ"} with {accountStatus.encryptionLabel}.</>}
             </p>
           </div>
         </div>
@@ -131,7 +135,7 @@ export const SettingsView = memo(function SettingsView({
           <div className="settings-preview-meta">
             <span className="chord-section-tag">[Verse 1]</span>
             <span className="settings-preview-hint">
-              {lyricsChords.enabled ? `Active · ${lyricsChords.instrument[0].toUpperCase()}${lyricsChords.instrument.slice(1)} · Click a chord to audition` : "Off · Zero chord requests while disabled"}
+              {lyricsChords.enabled ? `Active · ${instrumentLabel} · Click a chord to audition` : "Off · Zero chord requests while disabled"}
             </span>
           </div>
           {PREVIEW_LINES.map((line, li) => (
@@ -139,8 +143,9 @@ export const SettingsView = memo(function SettingsView({
               {line.map((seg, i) => (
                 <span key={i} className="chord-preview-seg">
                   {seg.chord ? (
-                    <button type="button" className="chord-pill chord-pill--interactive" onClick={() => previewChordAudio(seg.chord!, lyricsChords.instrument)}
-                      title={`Hear ${seg.chord} on ${lyricsChords.instrument}`}>{seg.chord}</button>
+                    <button type="button" className="chord-pill chord-pill--interactive" disabled={!lyricsChords.enabled}
+                      onClick={() => previewChordAudio(seg.chord!, safeInstrument)}
+                      title={lyricsChords.enabled ? `Hear ${seg.chord} on ${safeInstrument}` : "Enable Chord Mode to audition chords"}>{seg.chord}</button>
                   ) : <span className="chord-spacer" aria-hidden="true" />}
                   <span className="chord-preview-text">{seg.text}</span>
                 </span>
@@ -155,7 +160,7 @@ export const SettingsView = memo(function SettingsView({
               <div className="settings-row-label">Default Instrument</div>
               <div className="settings-row-hint">Fingering diagram and chord audition voice shown when clicking a chord</div>
             </div>
-            <RadioPills value={lyricsChords.instrument} options={INSTRUMENTS} ariaLabel="Default chord instrument" onChange={(instrument) => update({ instrument })} />
+            <RadioPills value={safeInstrument} options={INSTRUMENTS} ariaLabel="Default chord instrument" onChange={(instrument) => update({ instrument })} />
           </div>
           <div className="settings-row">
             <div className="settings-row-copy">
@@ -216,7 +221,12 @@ export const SettingsView = memo(function SettingsView({
               <div className="settings-mem-actions">
                 {memStats && <span className={`settings-mem-total mono-num ${memStats.totalPrivateWsMb <= 100 ? "settings-mem-total--ok" : ""}`} title="Total Private Working Set matching Windows Task Manager">{memStats.totalPrivateWsMb.toFixed(1)} MB</span>}
                 <button type="button" className="pill-btn pill-btn--sm" disabled={trimming}
-                  onClick={async () => { setTrimming(true); try { await onTrimMemoryNow(); await refreshStats(); } finally { setTrimming(false); } }}>
+                  onClick={async () => {
+                    setTrimming(true);
+                    try { await onTrimMemoryNow(); await refreshStats(); }
+                    catch (err) { console.error("Trim RAM failed:", err); }
+                    finally { setTrimming(false); }
+                  }}>
                   <RefreshCw size={13} className={trimming ? "spin-icon" : ""} /><span>{trimming ? "Trimming…" : "Trim RAM"}</span>
                 </button>
               </div>

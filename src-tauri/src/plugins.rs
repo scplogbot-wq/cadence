@@ -17,6 +17,7 @@ use crate::providers::epoch_now;
 use crate::store::atomic_replace_file;
 use crate::stream_proxy::{is_private_or_local_host, is_private_or_local_ip, validate_public_http_url, validate_public_http_url_dns};
 
+pub const PLUGINS_ENABLED: bool = false;
 pub const BUILTIN_MARKETPLACE_URL: &str = "https://cadence-self-omega.vercel.app/api/marketplace/v1/catalog";
 
 pub fn default_marketplace_url() -> &'static str {
@@ -49,6 +50,28 @@ const AUDIO_EXTENSIONS: &[(&str, &str)] = &[
     ("mp3", "audio/mpeg"), ("flac", "audio/flac"), ("wav", "audio/wav"), ("ogg", "audio/ogg"),
     ("opus", "audio/ogg"), ("m4a", "audio/mp4"), ("aac", "audio/aac"), ("webm", "audio/webm"),
 ];
+const VALID_DSP_FILTER_TYPES: &[&str] = &[
+    "lowpass", "highpass", "bandpass", "lowshelf", "highshelf", "peaking", "notch", "allpass",
+];
+const MAX_LOCAL_SCAN_DEPTH: usize = 16;
+
+fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
+    let core = raw.trim().trim_start_matches(['v', 'V']).split(['-', '+']).next()?.trim();
+    if core.is_empty() { return None; }
+    let mut parts = core.split('.');
+    let maj = parts.next()?.parse::<u64>().ok()?;
+    let min = parts.next().map(|s| s.parse::<u64>().ok()).unwrap_or(Some(0))?;
+    let pat = parts.next().map(|s| s.parse::<u64>().ok()).unwrap_or(Some(0))?;
+    if parts.next().is_some() { return None; }
+    Some((maj, min, pat))
+}
+
+pub(crate) fn is_newer_semver(installed: &str, candidate: &str) -> bool {
+    match (parse_semver_tuple(installed), parse_semver_tuple(candidate)) {
+        (Some(inst), Some(cand)) => cand > inst,
+        _ => candidate.trim() != installed.trim(),
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -228,6 +251,27 @@ pub fn validate_manifest(m: &PluginManifest) -> Result<(), String> {
     for eq in &m.contributions.eq_presets {
         if eq.name.trim().is_empty() || eq.bands.len() != 10 {
             return Err(format!("EQ preset '{}' must define exactly 10 bands.", eq.name));
+        }
+        if !eq.bands.iter().all(|b| b.is_finite()) || eq.preamp_db.map(|p| !p.is_finite()).unwrap_or(false) {
+            return Err(format!("EQ preset '{}' contains non-finite gain values.", eq.name));
+        }
+    }
+    for f in &m.contributions.audio_dsp {
+        if !VALID_DSP_FILTER_TYPES.contains(&f.filter_type.as_str()) {
+            return Err(format!("Invalid audioDsp filterType: '{}'.", f.filter_type));
+        }
+        if !f.frequency.is_finite() || !(20.0..=20_000.0).contains(&f.frequency) {
+            return Err("audioDsp frequency must be a finite value between 20 and 20000 Hz.".into());
+        }
+        if let Some(q) = f.q {
+            if !q.is_finite() || !(0.1..=24.0).contains(&q) {
+                return Err("audioDsp Q must be a finite value between 0.1 and 24.".into());
+            }
+        }
+        if let Some(g) = f.gain {
+            if !g.is_finite() || !(-18.0..=18.0).contains(&g) {
+                return Err("audioDsp gain must be a finite value between -18 and 18 dB.".into());
+            }
         }
     }
     for sh in &m.contributions.shaders {
@@ -538,7 +582,7 @@ impl PluginManager {
             if manifest.sha256.is_none() { manifest.sha256 = item.get("sha256").and_then(Value::as_str).map(str::to_string); }
             manifest.official = true;
             let (inst, en, inst_v, upd) = match installed.get(&manifest.id) {
-                Some((e, v)) => (true, *e, Some(v.clone()), v.trim() != manifest.version.trim()),
+                Some((e, v)) => (true, *e, Some(v.clone()), is_newer_semver(v, &manifest.version)),
                 None => (false, false, None, false),
             };
             Some(OfficialCatalogEntry {
@@ -610,11 +654,19 @@ impl PluginManager {
         let parsed = self.validate_catalog_endpoint(entry.download_url.as_deref().ok_or("Marketplace entry missing downloadUrl.")?)?;
         let expected_sha = entry.manifest.sha256.as_deref().map(str::trim).filter(|s| s.len() == 64)
             .ok_or_else(|| format!("Marketplace entry '{plugin_id}' is missing a valid SHA-256 checksum."))?;
-        let resp = client.get(parsed.as_str()).timeout(Duration::from_secs(25)).header("User-Agent", "Cadence/1.3")
+        let mut resp = client.get(parsed.as_str()).timeout(Duration::from_secs(25)).header("User-Agent", "Cadence/1.3")
             .send().await.map_err(|e| format!("Failed downloading official plugin package: {e}"))?;
         if !resp.status().is_success() { return Err(format!("Plugin download returned HTTP {}", resp.status().as_u16())); }
-        let bytes = resp.bytes().await.map_err(|e| format!("Failed reading plugin package: {e}"))?;
-        if bytes.len() > MAX_ZIP_TOTAL_BYTES { return Err("Downloaded plugin package exceeds 25 MiB limit.".into()); }
+        if resp.content_length().map(|cl| cl as usize > MAX_ZIP_TOTAL_BYTES).unwrap_or(false) {
+            return Err("Downloaded plugin package exceeds 25 MiB limit.".into());
+        }
+        let mut bytes = Vec::with_capacity(resp.content_length().map(|n| (n as usize).min(MAX_ZIP_TOTAL_BYTES)).unwrap_or(16 * 1024));
+        while let Some(chunk) = resp.chunk().await.map_err(|e| format!("Failed reading plugin package: {e}"))? {
+            if bytes.len().saturating_add(chunk.len()) > MAX_ZIP_TOTAL_BYTES {
+                return Err("Downloaded plugin package exceeds 25 MiB limit.".into());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
         if !sha256_hex(&bytes).eq_ignore_ascii_case(expected_sha) {
             return Err("SHA-256 integrity mismatch for downloaded official plugin package.".into());
         }
@@ -640,12 +692,20 @@ impl PluginManager {
         if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
             let m: PluginManifest = serde_json::from_slice(bytes).map_err(|e| format!("Invalid plugin JSON manifest: {e}"))?;
             validate_manifest(&m)?;
+            if m.entry.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) || !m.contributions.apps.is_empty() {
+                return Err("Scripted or interactive app plugins must be packaged as a .cadence-plugin (.zip) archive or folder.".into());
+            }
             return Ok(m);
         }
         let dir = self.plugins_dir.join(format!(".inspect-{}", random_hex_128()));
         let res = (|| -> Result<PluginManifest, String> {
             extract_zip_package(bytes, &dir)?;
             let m = self.read_manifest_at(&dir)?;
+            if let Some(entry) = m.entry.as_deref().filter(|s| !s.trim().is_empty()) {
+                if !dir.join(validate_relative_subpath(entry)?).is_file() {
+                    return Err(format!("Plugin entry script '{entry}' missing in archive."));
+                }
+            }
             for app in &m.contributions.apps {
                 if !dir.join(validate_relative_subpath(&app.entry_html)?).is_file() {
                     return Err(format!("Plugin app '{}' entryHtml '{}' missing in archive.", app.id, app.entry_html));
@@ -683,6 +743,11 @@ impl PluginManager {
         let prep = (|| -> Result<PluginManifest, String> {
             extract_zip_package(bytes, &stage)?;
             let m = self.read_manifest_at(&stage)?;
+            if let Some(entry) = m.entry.as_deref().filter(|s| !s.trim().is_empty()) {
+                if !stage.join(validate_relative_subpath(entry)?).is_file() {
+                    return Err(format!("Plugin entry script '{entry}' missing in archive."));
+                }
+            }
             for app in &m.contributions.apps {
                 if !stage.join(validate_relative_subpath(&app.entry_html)?).is_file() {
                     return Err(format!("Plugin app '{}' entryHtml '{}' missing in archive.", app.id, app.entry_html));
@@ -695,11 +760,19 @@ impl PluginManager {
             Err(e) => { let _ = fs::remove_dir_all(&stage); return Err(e); }
         };
         let target = self.plugins_dir.join(&m.id);
-        let _ = fs::remove_dir_all(&target);
+        let backup = target.exists().then(|| self.plugins_dir.join(format!(".backup-{}-{}", m.id, random_hex_128())));
+        if let Some(ref bak) = backup {
+            if let Err(e) = fs::rename(&target, bak) {
+                let _ = fs::remove_dir_all(&stage);
+                return Err(format!("Failed preparing plugin update (files may be in use): {e}"));
+            }
+        }
         if let Err(e) = fs::rename(&stage, &target) {
+            if let Some(ref bak) = backup { let _ = fs::rename(bak, &target); }
             let _ = fs::remove_dir_all(&stage);
             return Err(format!("Failed moving plugin into place: {e}"));
         }
+        if let Some(bak) = backup { let _ = fs::remove_dir_all(&bak); }
         self.register_installed_dir(m, source.into(), target, approved_permissions)
     }
 
@@ -942,20 +1015,21 @@ impl PluginManager {
     }
 
     pub fn scan_local_library(&self, query: Option<&str>) -> Result<Vec<Track>, String> {
-        let (folder_raw, recursive) = {
-            let g = self.registry.read().map_err(|_| "Plugin lock poisoned".to_string())?;
-            let meta = g.installed.get("cadence.local-library").ok_or("Local Music Library plugin is not installed.")?;
-            if !meta.enabled { return Ok(Vec::new()); }
-            (
-                meta.settings.get("folderPath").and_then(Value::as_str).unwrap_or("").trim().to_string(),
-                meta.settings.get("recursive").and_then(Value::as_bool).unwrap_or(true),
-            )
+        let (manifest, meta) = match self.load_enabled_plugin("cadence.local-library") {
+            Ok(pair) => pair,
+            Err(e) if e.contains("disabled") => return Ok(Vec::new()),
+            Err(e) => return Err(e),
         };
+        if !Self::has_effective_perm(&manifest, &meta, "local-folders") {
+            return Err("Local Music Library plugin lacks approved 'local-folders' permission.".into());
+        }
+        let folder_raw = meta.settings.get("folderPath").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        let recursive = meta.settings.get("recursive").and_then(Value::as_bool).unwrap_or(true);
         if folder_raw.is_empty() { return Ok(Vec::new()); }
         let root = fs::canonicalize(&folder_raw).map_err(|e| format!("Configured music folder not accessible: {e}"))?;
         if !root.is_dir() { return Err("Configured music folder path is not a directory.".into()); }
         let mut files = Vec::new();
-        collect_audio_files(&root, recursive, &mut files, MAX_LOCAL_SCAN_TRACKS);
+        collect_audio_files(&root, recursive, &mut files, MAX_LOCAL_SCAN_TRACKS, 0);
         let q_low = query.unwrap_or("").trim().to_ascii_lowercase();
         let mut tracks = Vec::with_capacity(files.len().min(256));
         let mut new_index = HashMap::with_capacity(files.len());
@@ -985,6 +1059,10 @@ impl PluginManager {
     }
 
     pub fn resolve_local_track(&self, source_id: &str) -> Result<ResolvedStream, String> {
+        let (manifest, meta) = self.load_enabled_plugin("cadence.local-library")?;
+        if !Self::has_effective_perm(&manifest, &meta, "local-folders") || !Self::has_effective_perm(&manifest, &meta, "provider:stream") {
+            return Err("Local Music Library plugin lacks required folder/stream permissions.".into());
+        }
         let lookup = self.local_track_index.read().ok().and_then(|g| g.get(source_id).cloned());
         let (path, mime) = match lookup {
             Some(pair) => pair,
@@ -1004,17 +1082,21 @@ impl PluginManager {
     }
 }
 
-fn collect_audio_files(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>, max_files: usize) {
-    if out.len() >= max_files { return; }
+fn collect_audio_files(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>, max_files: usize, depth: usize) {
+    if out.len() >= max_files || depth > MAX_LOCAL_SCAN_DEPTH { return; }
     let Ok(entries) = fs::read_dir(dir) else { return; };
     for entry in entries.flatten() {
         if out.len() >= max_files { break; }
+        let Ok(ft) = entry.file_type() else { continue; };
+        if ft.is_symlink() { continue; }
         let p = entry.path();
-        if p.is_dir() {
-            if recursive { collect_audio_files(&p, true, out, max_files); }
-        } else if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
-            let low = ext.to_ascii_lowercase();
-            if AUDIO_EXTENSIONS.iter().any(|(e, _)| *e == low) { out.push(p); }
+        if ft.is_dir() {
+            if recursive && depth < MAX_LOCAL_SCAN_DEPTH { collect_audio_files(&p, true, out, max_files, depth + 1); }
+        } else if ft.is_file() {
+            if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                let low = ext.to_ascii_lowercase();
+                if AUDIO_EXTENSIONS.iter().any(|(e, _)| *e == low) { out.push(p); }
+            }
         }
     }
 }

@@ -8,14 +8,14 @@ import {
   fetchSpotifyUserPlaylists, ImportedPlaylist, LinkedAccounts, openAuthWindow,
   ProviderHealth, SoundCloudLibrary, Track,
 } from "../api/bridge";
-import { sanitizeExternalUrl, sanitizeHandle, sanitizeHeaderToken } from "../utils/sanitize";
+import { sanitizeExternalUrl, sanitizeHandle, sanitizeHeaderToken, sanitizeImportTarget } from "../utils/sanitize";
 import { ArtworkImg } from "../components/ArtworkImg";
 import { CadenceSwitch } from "../components/CadenceControls";
 import { TrackList } from "../components/TrackList";
 import { providerLabel } from "../utils/format";
 
 interface AccountsViewProps {
-  accounts: LinkedAccounts; proxyBase: string; currentTrackId?: string; isPlaying: boolean;
+  accounts: LinkedAccounts; proxyBase?: string; currentTrackId?: string; isPlaying: boolean;
   favoriteIds: Set<string>; onUpdateAccounts: (next: LinkedAccounts) => Promise<void>;
   onImportPlaylistObject: (pl: ImportedPlaylist) => void; onImportUrl: (url: string) => Promise<string | null>;
   onQuickSearch: (query: string) => void; onPlayTrack: (track: Track, index: number, list: Track[]) => void;
@@ -33,7 +33,7 @@ const CASCADE_PROVIDERS = [
 ];
 
 export const AccountsView = memo(function AccountsView({
-  accounts, proxyBase, currentTrackId, isPlaying, favoriteIds, onUpdateAccounts,
+  accounts, currentTrackId, isPlaying, favoriteIds, onUpdateAccounts,
   onImportPlaylistObject, onImportUrl, onQuickSearch, onPlayTrack, onAddToQueue,
   onToggleFavorite, onAddToPlaylist, onToast,
 }: AccountsViewProps) {
@@ -44,6 +44,7 @@ export const AccountsView = memo(function AccountsView({
   const [scError, setScError] = useState<string | null>(null);
   const [scSubTab, setScSubTab] = useState<"likes" | "tracks" | "sets">("likes");
   const [auLib, setAuLib] = useState<AudiusLibrary | null>(null);
+  const [auSubTab, setAuSubTab] = useState<"tracks" | "favorites">("tracks");
   const [auLoading, setAuLoading] = useState(false);
   const [auError, setAuError] = useState<string | null>(null);
   const [spotifyUrl, setSpotifyUrl] = useState("");
@@ -52,13 +53,18 @@ export const AccountsView = memo(function AccountsView({
   const [health, setHealth] = useState<ProviderHealth[]>([]);
   const [healthLoading, setHealthLoading] = useState(false);
 
+  const scReqIdRef = useRef(0);
+  const auReqIdRef = useRef(0);
+  const spReqIdRef = useRef(0);
+  const healthReqIdRef = useRef(0);
+
   const lastJsonRef = useRef(JSON.stringify(accounts));
   useEffect(() => {
     const s = JSON.stringify(accounts);
     if (s !== lastJsonRef.current) { lastJsonRef.current = s; setDraft(accounts); }
   }, [accounts]);
 
-  const listProps = { currentTrackId, isPlaying, favoriteIds, proxyBase, onPlayTrack, onAddToQueue, onToggleFavorite, onAddToPlaylist };
+  const listProps = { currentTrackId, isPlaying, favoriteIds, onPlayTrack, onAddToQueue, onToggleFavorite, onAddToPlaylist };
 
   const sanitizeDraft = (src: LinkedAccounts): LinkedAccounts => ({
     ...src,
@@ -74,59 +80,100 @@ export const AccountsView = memo(function AccountsView({
     listenbrainzUser: sanitizeHandle(src.listenbrainzUser, 120),
   });
 
-  const commit = (next: LinkedAccounts, msg?: string) => {
-    setDraft(next);
-    void onUpdateAccounts(next)
-      .then(() => { if (msg) onToast(msg); })
-      .catch((e) => onToast(e instanceof Error ? e.message : "Failed to save source settings"));
-  };
-
-  const saveDraft = (override?: LinkedAccounts, msg = "Saved source settings") => {
-    const raw = override ?? draft;
-    if (raw.invidiousInstance.trim() && !sanitizeExternalUrl(raw.invidiousInstance, { allowHttp: false })) {
-      return onToast("Invidious instance URL must use https://");
+  const commitPatch = async (patch: Partial<LinkedAccounts>, msg?: string): Promise<boolean> => {
+    if (patch.invidiousInstance !== undefined && patch.invidiousInstance.trim()
+      && !sanitizeExternalUrl(patch.invidiousInstance, { allowHttp: false })) {
+      onToast("Invidious instance URL must use https://");
+      return false;
     }
-    commit(sanitizeDraft(raw), msg);
+    const clean = sanitizeDraft({ ...accounts, ...patch });
+    setDraft((prev) => ({ ...prev, ...patch, ...(patch.invidiousInstance !== undefined ? { invidiousInstance: clean.invidiousInstance } : {}) }));
+    try {
+      await onUpdateAccounts(clean);
+      if (msg) onToast(msg);
+      return true;
+    } catch (e) {
+      onToast(e instanceof Error ? e.message : "Failed to save source settings");
+      return false;
+    }
   };
 
   const runHealthCheck = async () => {
+    const reqId = ++healthReqIdRef.current;
     setHealthLoading(true);
-    try { await onUpdateAccounts(draft); setHealth(await checkProvidersHealth()); }
-    finally { setHealthLoading(false); }
+    try {
+      if (draft.invidiousInstance.trim() && !sanitizeExternalUrl(draft.invidiousInstance, { allowHttp: false })) {
+        onToast("Invidious instance URL must use https://");
+        return;
+      }
+      const clean = sanitizeDraft(draft);
+      setDraft(clean);
+      await onUpdateAccounts(clean);
+      const res = await checkProvidersHealth();
+      if (reqId === healthReqIdRef.current) setHealth(res);
+    } catch (e) {
+      if (reqId === healthReqIdRef.current) onToast(e instanceof Error ? e.message : "Source health check failed");
+    } finally {
+      if (reqId === healthReqIdRef.current) setHealthLoading(false);
+    }
   };
 
   const syncSoundCloud = async (handleRaw: string, nextDraft = draft) => {
-    const handle = handleRaw.trim();
-    if (!handle) return;
+    const handle = sanitizeHandle(handleRaw, 120);
+    if (!handle) {
+      onToast("Enter a valid SoundCloud username or profile URL.");
+      return;
+    }
+    const reqId = ++scReqIdRef.current;
     setScLoading(true); setScError(null);
     try {
-      await onUpdateAccounts(nextDraft);
+      const ok = await commitPatch({
+        soundcloudHandle: handle,
+        soundcloudToken: nextDraft.soundcloudToken,
+        soundcloudClientId: nextDraft.soundcloudClientId,
+      });
+      if (!ok || reqId !== scReqIdRef.current) return;
       const lib = await fetchSoundCloudLibrary(handle);
+      if (reqId !== scReqIdRef.current) return;
       setScLib(lib); onToast(`Linked SoundCloud: ${lib.username}`);
-    } catch (e) { setScError(e instanceof Error ? e.message : String(e)); }
-    finally { setScLoading(false); }
+    } catch (e) {
+      if (reqId === scReqIdRef.current) setScError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (reqId === scReqIdRef.current) setScLoading(false);
+    }
   };
 
   const syncAudius = async (e: FormEvent) => {
     e.preventDefault();
-    const handle = draft.audiusHandle.trim();
-    if (!handle) return;
+    const handle = sanitizeHandle(draft.audiusHandle, 120);
+    if (!handle) {
+      onToast("Enter a valid Audius handle.");
+      return;
+    }
+    const reqId = ++auReqIdRef.current;
     setAuLoading(true); setAuError(null);
     try {
-      await onUpdateAccounts(draft);
+      const ok = await commitPatch({ audiusHandle: handle });
+      if (!ok || reqId !== auReqIdRef.current) return;
       const lib = await fetchAudiusUserLibrary(handle);
-      setAuLib(lib); onToast(`Linked Audius: ${lib.name}`);
-    } catch (err) { setAuError(err instanceof Error ? err.message : String(err)); }
-    finally { setAuLoading(false); }
+      if (reqId !== auReqIdRef.current) return;
+      setAuLib(lib);
+      setAuSubTab(lib.tracks.length > 0 ? "tracks" : "favorites");
+      onToast(`Linked Audius: ${lib.name}`);
+    } catch (err) {
+      if (reqId === auReqIdRef.current) setAuError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (reqId === auReqIdRef.current) setAuLoading(false);
+    }
   };
 
   const openAuth = (svc: "soundcloud" | "spotify" | "youtube" | "jamendo") =>
     void openAuthWindow(svc).catch((e) => onToast(e instanceof Error ? e.message : String(e)));
 
   const importSpotify = async (urlRaw: string, clearInput = false) => {
-    const clean = sanitizeExternalUrl(urlRaw, { allowHttp: true });
+    const clean = sanitizeImportTarget(urlRaw);
     if (!clean || spotifyBusy) {
-      if (clearInput && urlRaw.trim() && !clean) onToast("Enter a valid https:// playlist URL");
+      if (clearInput && urlRaw.trim() && !clean) onToast("Enter a valid https:// Spotify URL or spotify:playlist:/album:/track: URI");
       return;
     }
     setSpotifyBusy(true);
@@ -135,30 +182,45 @@ export const AccountsView = memo(function AccountsView({
   };
 
   const loadMySpotify = async () => {
-    if (!draft.spotifyToken.trim()) return onToast("Paste a Spotify access token first, or import any public Spotify URL above.");
+    const cleanToken = sanitizeHeaderToken(draft.spotifyToken, 4096);
+    if (!cleanToken) return onToast("Paste a Spotify access token first, or import any public Spotify URL above.");
+    const reqId = ++spReqIdRef.current;
     setSpotifyBusy(true);
     try {
-      await onUpdateAccounts(draft);
-      const list = await fetchSpotifyUserPlaylists(draft.spotifyToken);
+      const ok = await commitPatch({ spotifyToken: cleanToken });
+      if (!ok || reqId !== spReqIdRef.current) return;
+      const list = await fetchSpotifyUserPlaylists(cleanToken);
+      if (reqId !== spReqIdRef.current) return;
       setSpotifyPlaylists(list); onToast(`Loaded ${list.length} playlists from your Spotify account`);
-    } catch (e) { onToast(e instanceof Error ? e.message : String(e)); }
-    finally { setSpotifyBusy(false); }
+    } catch (e) {
+      if (reqId === spReqIdRef.current) onToast(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (reqId === spReqIdRef.current) setSpotifyBusy(false);
+    }
   };
 
   const allIds = CASCADE_PROVIDERS.map((p) => p.id);
-  const seenOrder = new Set(draft.providerOrder.map((p) => p.toLowerCase()));
-  const order = draft.providerOrder.length ? [...draft.providerOrder, ...allIds.filter((id) => !seenOrder.has(id))] : allIds;
+  const knownIds = new Set(allIds);
+  const order: string[] = [];
+  const seenOrder = new Set<string>();
+  for (const rawId of draft.providerOrder) {
+    const low = rawId.toLowerCase();
+    if (knownIds.has(low) && !seenOrder.has(low)) { seenOrder.add(low); order.push(low); }
+  }
+  for (const id of allIds) {
+    if (!seenOrder.has(id)) { seenOrder.add(id); order.push(id); }
+  }
 
   const toggleProvider = (id: string) => {
     const low = id.toLowerCase(), dis = new Set(draft.disabledProviders.map((d) => d.toLowerCase()));
     dis.has(low) ? dis.delete(low) : dis.add(low);
-    commit({ ...draft, disabledProviders: [...dis] });
+    void commitPatch({ disabledProviders: [...dis] });
   };
   const moveProvider = (index: number, delta: number) => {
     const target = index + delta;
     if (target < 0 || target >= order.length) return;
     const copy = [...order]; const [item] = copy.splice(index, 1); copy.splice(target, 0, item);
-    commit({ ...draft, providerOrder: copy });
+    void commitPatch({ providerOrder: copy });
   };
 
   return (
@@ -202,7 +264,7 @@ export const AccountsView = memo(function AccountsView({
 
       {tab === "soundcloud" && (
         <div className="view-stack">
-          <form onSubmit={(e) => { e.preventDefault(); void syncSoundCloud(draft.soundcloudHandle); }} className="glass-raised panel-card panel-card--stack">
+          <div className="glass-raised panel-card panel-card--stack">
             <div className="panel-card__head">
               <div>
                 <div className="panel-card__title">SoundCloud Library</div>
@@ -210,25 +272,25 @@ export const AccountsView = memo(function AccountsView({
               </div>
               <button type="button" className="pill-btn pill-btn--ghost pill-btn--sm" onClick={() => openAuth("soundcloud")}><ExternalLink size={13} /><span>Sign In</span></button>
             </div>
-            <div className="pill-input-row">
+            <form onSubmit={(e) => { e.preventDefault(); void syncSoundCloud(draft.soundcloudHandle); }} className="pill-input-row">
               <input type="text" className="cadence-input cadence-input--grow" value={draft.soundcloudHandle}
                 onChange={(e) => setDraft({ ...draft, soundcloudHandle: e.target.value })}
                 placeholder="SoundCloud username or https://soundcloud.com/..." aria-label="SoundCloud handle" />
               <button type="submit" className="pill-btn pill-btn--accent" disabled={scLoading || !draft.soundcloudHandle.trim()}>
                 <Link2 size={14} /><span>{scLoading ? "Loading…" : "Link & Sync"}</span>
               </button>
-              <button type="button" className="pill-btn" onClick={() => { const next = { ...draft, soundcloudHandle: "monstercat" }; setDraft(next); void syncSoundCloud("monstercat", next); }}>
+              <button type="button" className="pill-btn" disabled={scLoading} onClick={() => { const next = { ...draft, soundcloudHandle: "monstercat" }; setDraft(next); void syncSoundCloud("monstercat", next); }}>
                 Preview Monstercat
               </button>
-            </div>
-            <div className="pill-input-row">
+            </form>
+            <form onSubmit={(e) => { e.preventDefault(); void commitPatch({ soundcloudToken: draft.soundcloudToken, soundcloudClientId: draft.soundcloudClientId }, "Saved SoundCloud credentials"); }} className="pill-input-row">
               <input type="password" className="cadence-input cadence-input--grow" value={draft.soundcloudToken}
                 onChange={(e) => setDraft({ ...draft, soundcloudToken: e.target.value })} placeholder="Optional OAuth token (private playlists & Go+)" aria-label="SoundCloud OAuth token" />
               <input type="text" className="cadence-input cadence-input--grow" value={draft.soundcloudClientId}
                 onChange={(e) => setDraft({ ...draft, soundcloudClientId: e.target.value })} placeholder="Optional custom client_id (auto-detected by default)" aria-label="SoundCloud client ID" />
-              <button type="button" className="pill-btn" onClick={() => saveDraft(undefined, "Saved SoundCloud credentials")}><Save size={14} /><span>Save</span></button>
-            </div>
-          </form>
+              <button type="submit" className="pill-btn"><Save size={14} /><span>Save</span></button>
+            </form>
+          </div>
 
           {scError && <div className="empty-capsule empty-capsule--flush"><div className="empty-capsule__title">SoundCloud sync error</div><div className="empty-capsule__hint">{scError}</div></div>}
 
@@ -256,7 +318,14 @@ export const AccountsView = memo(function AccountsView({
                 <div className="card-grid">
                   {scLib.playlists.map((pl, idx) => (
                     <div key={`${pl.name}-${idx}`} className="media-card">
-                      <div className="media-card__art" onClick={() => pl.tracks.length && onPlayTrack(pl.tracks[0], 0, pl.tracks)}>
+                      <div className="media-card__art" role={pl.tracks.length ? "button" : undefined} tabIndex={pl.tracks.length ? 0 : -1}
+                        aria-label={pl.tracks.length ? `Play ${pl.name}` : undefined}
+                        onClick={() => pl.tracks.length && onPlayTrack(pl.tracks[0], 0, pl.tracks)}
+                        onKeyDown={(e) => {
+                          if (pl.tracks.length && (e.key === "Enter" || e.key === " ")) {
+                            e.preventDefault(); e.stopPropagation(); onPlayTrack(pl.tracks[0], 0, pl.tracks);
+                          }
+                        }}>
                         <ArtworkImg rawUrl={pl.artworkUrl} size="card" alt={pl.name} fallback={<Radio size={32} />} />
                         <span className="media-card__play" aria-hidden="true"><Play size={16} fill="currentColor" /></span>
                       </div>
@@ -302,7 +371,7 @@ export const AccountsView = memo(function AccountsView({
             <div className="pill-input-row">
               <input type="password" className="cadence-input cadence-input--grow" value={draft.spotifyToken} onChange={(e) => setDraft({ ...draft, spotifyToken: e.target.value })}
                 placeholder="Paste Spotify OAuth access token (stored locally)" aria-label="Spotify OAuth token" />
-              <button type="button" className="pill-btn" onClick={() => saveDraft(undefined, "Saved Spotify token")}><Save size={14} /><span>Save</span></button>
+              <button type="button" className="pill-btn" onClick={() => void commitPatch({ spotifyToken: draft.spotifyToken }, "Saved Spotify token")}><Save size={14} /><span>Save</span></button>
               <button type="button" className="pill-btn pill-btn--accent" onClick={() => void loadMySpotify()} disabled={spotifyBusy}>
                 <RefreshCw size={14} className={spotifyBusy ? "spin-icon" : ""} /><span>Load Playlists</span>
               </button>
@@ -339,13 +408,13 @@ export const AccountsView = memo(function AccountsView({
               <div className="settings-row-label">Auto-Radio</div>
               <div className="settings-row-hint">Automatically queue related tracks when the queue finishes</div>
             </div>
-            <CadenceSwitch size="sm" checked={draft.autoRadio} ariaLabel="Enable Auto-Radio" onChange={(autoRadio) => commit({ ...draft, autoRadio })} />
+            <CadenceSwitch size="sm" checked={draft.autoRadio} ariaLabel="Enable Auto-Radio" onChange={(autoRadio) => void commitPatch({ autoRadio })} />
           </div>
           <input type="password" className="cadence-input" value={draft.youtubeCookie} onChange={(e) => setDraft({ ...draft, youtubeCookie: e.target.value })} placeholder="Optional YouTube Cookie header" aria-label="YouTube Cookie header" />
           <input type="password" className="cadence-input" value={draft.youtubePoToken} onChange={(e) => setDraft({ ...draft, youtubePoToken: e.target.value })} placeholder="Optional YouTube PO Token (unlocks 160k adaptive Opus)" aria-label="YouTube PO Token" />
           <input type="text" className="cadence-input" value={draft.invidiousInstance} onChange={(e) => setDraft({ ...draft, invidiousInstance: e.target.value })} placeholder="Optional custom Invidious URL (e.g., https://invidious.example.com)" aria-label="Custom Invidious instance URL" />
           <div className="panel-card__footer">
-            <button type="button" className="pill-btn pill-btn--accent" onClick={() => saveDraft(undefined, "Saved YouTube Music settings")}><Save size={14} /><span>Save Settings</span></button>
+            <button type="button" className="pill-btn pill-btn--accent" onClick={() => void commitPatch({ youtubeCookie: draft.youtubeCookie, youtubePoToken: draft.youtubePoToken, invidiousInstance: draft.invidiousInstance }, "Saved YouTube Music settings")}><Save size={14} /><span>Save Settings</span></button>
           </div>
         </div>
       )}
@@ -389,8 +458,19 @@ export const AccountsView = memo(function AccountsView({
             {auError && <div className="inline-error-text">{auError}</div>}
             {auLib && (
               <div className="view-stack">
-                <div className="panel-card__title">{auLib.name} (@{auLib.handle}) · {auLib.tracks.length} tracks · {auLib.favorites.length} favorites</div>
-                <TrackList tracks={auLib.tracks.length ? auLib.tracks : auLib.favorites} {...listProps} />
+                <div className="panel-card__head">
+                  <div className="panel-card__title">{auLib.name} (@{auLib.handle})</div>
+                  <div className="pill-tabs" role="tablist" aria-label="Audius library sections">
+                    <button type="button" role="tab" aria-selected={auSubTab === "tracks"}
+                      className={`pill-tab ${auSubTab === "tracks" ? "pill-tab--active" : ""}`}
+                      onClick={() => setAuSubTab("tracks")}>Tracks ({auLib.tracks.length})</button>
+                    <button type="button" role="tab" aria-selected={auSubTab === "favorites"}
+                      className={`pill-tab ${auSubTab === "favorites" ? "pill-tab--active" : ""}`}
+                      onClick={() => setAuSubTab("favorites")}>Favorites ({auLib.favorites.length})</button>
+                  </div>
+                </div>
+                <TrackList tracks={auSubTab === "tracks" ? auLib.tracks : auLib.favorites} {...listProps}
+                  emptyTitle={auSubTab === "tracks" ? "No Audius uploads found" : "No public Audius favorites found"} />
               </div>
             )}
           </form>
@@ -405,10 +485,11 @@ export const AccountsView = memo(function AccountsView({
             <div className="pill-input-row">
               <input type="text" className="cadence-input cadence-input--grow" value={draft.listenbrainzUser} onChange={(e) => setDraft({ ...draft, listenbrainzUser: e.target.value })}
                 placeholder="ListenBrainz username (e.g., rob)" aria-label="ListenBrainz username" />
-              <button type="button" className="pill-btn" onClick={() => {
-                saveDraft(undefined, "Saved Jamendo & ListenBrainz settings");
-                if (draft.listenbrainzUser.trim()) onQuickSearch(`listenbrainz:${draft.listenbrainzUser.trim()}`);
-              }}><Play size={14} /><span>Load Feed</span></button>
+              <button type="button" className="pill-btn" onClick={() => void (async () => {
+                const cleanUser = sanitizeHandle(draft.listenbrainzUser, 120);
+                const ok = await commitPatch({ jamendoClientId: draft.jamendoClientId, listenbrainzUser: cleanUser }, "Saved Jamendo & ListenBrainz settings");
+                if (ok && cleanUser) onQuickSearch(`listenbrainz:${cleanUser}`);
+              })()}><Play size={14} /><span>Load Feed</span></button>
             </div>
           </div>
         </div>

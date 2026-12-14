@@ -179,22 +179,44 @@ const PREVIEW_CHARTS: Track[] = [
 ];
 
 let cachedProxyBase = "";
+let proxyBasePromise: Promise<string> | null = null;
 export async function getProxyBaseUrl(): Promise<string> {
   if (cachedProxyBase || !isTauriRuntime()) return cachedProxyBase;
-  return (cachedProxyBase = await invoke<string>("get_proxy_base_url"));
+  if (!proxyBasePromise) {
+    proxyBasePromise = invoke<string>("get_proxy_base_url")
+      .then((u) => { cachedProxyBase = u; return u; })
+      .catch((err) => { proxyBasePromise = null; throw err; });
+  }
+  return proxyBasePromise;
 }
+
+const SAFE_RASTER_DATA_IMAGE_RE = /^data:image\/(?:png|jpe?g|webp|gif|avif|bmp);/i;
+
+const isSafeArtworkScheme = (u: string) =>
+  u.startsWith("https://") || u.startsWith("http://") || SAFE_RASTER_DATA_IMAGE_RE.test(u);
 
 const normalizeHttp = (raw: string) => {
   const t = raw.trim();
-  return t.startsWith("//") ? `https:${t}` : t.startsWith("http://") ? t.replace("http://", "https://") : t;
+  if (t.startsWith("//")) return `https:${t}`;
+  if (t.startsWith("http://")) {
+    try {
+      const h = new URL(t).hostname.toLowerCase();
+      if (h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]") return t;
+    } catch { /* fall through */ }
+    return t.replace("http://", "https://");
+  }
+  return t;
 };
 
 export function resolveArtworkUrl(rawUrl: string, _proxyBase = "", size: ArtworkSize = "thumb"): string {
   if (!rawUrl) return "";
   const trimmed = rawUrl.trim();
   if (!trimmed || trimmed.includes("default_avatar")) return "";
-  if (trimmed.startsWith("data:")) return trimmed;
+  if (trimmed.toLowerCase().startsWith("data:")) {
+    return SAFE_RASTER_DATA_IMAGE_RE.test(trimmed) ? trimmed : "";
+  }
   const url = normalizeHttp(trimmed);
+  if (!isSafeArtworkScheme(url)) return "";
   if (url.includes("googleusercontent.com") || url.includes("yt3.ggpht.com")) {
     const dim = size === "stage" ? "=w544-h544-l90-rj" : size === "card" ? "=w240-h240-l80-rj" : "=w96-h96-l75-rj";
     return /=w\d+-h\d+[^&\s]*/.test(url) ? url.replace(/=w\d+-h\d+[^&\s]*/, dim) : url;
@@ -216,10 +238,15 @@ export function resolveArtworkFallbackUrl(failedUrl: string, originalRaw: string
   if (failedUrl.includes("sndcdn.com") && /-t\d+x\d+/i.test(failedUrl)) return failedUrl.replace(/-t\d+x\d+/i, "-large");
   if (failedUrl.includes("ab67616d00004851")) return failedUrl.replace("ab67616d00004851", "ab67616d00001e02");
   if (failedUrl.includes("ab67616d00001e02")) return failedUrl.replace("ab67616d00001e02", "ab67616d0000b273");
-  if (failedUrl.includes("150x150") && originalRaw.includes("480x480")) return originalRaw;
-  if (originalRaw && !originalRaw.includes("default_avatar")) {
-    const normalized = normalizeHttp(originalRaw);
-    if (normalized && normalized !== failedUrl) return normalized;
+  const trimmedOrig = originalRaw.trim();
+  if (trimmedOrig && !trimmedOrig.includes("default_avatar")) {
+    const normalized = normalizeHttp(trimmedOrig);
+    if (failedUrl.includes("150x150") && normalized.includes("480x480") && isSafeArtworkScheme(normalized)) return normalized;
+    if (normalized && normalized !== failedUrl && isSafeArtworkScheme(normalized)) return normalized;
+    // Allow fallback to original HTTP favicon/radio art if opportunistic HTTPS upgrade failed
+    if (failedUrl.startsWith("https://") && trimmedOrig.startsWith("http://") && trimmedOrig !== failedUrl) {
+      return trimmedOrig;
+    }
   }
   return "";
 }
@@ -231,15 +258,102 @@ export function resolveCorsArtworkUrl(rawUrl: string, proxyBase: string): string
     ? direct : `${proxyBase}/artwork?url=${encodeURIComponent(direct)}`;
 }
 
+const finiteOr = (v: unknown, fallback: number, min: number, max: number) =>
+  typeof v === "number" && Number.isFinite(v) ? Math.max(min, Math.min(max, v)) : fallback;
+
 function mergePersisted(src: Partial<PersistedState>): PersistedState {
-  const appearance = { ...DEFAULT_APPEARANCE, ...(src.appearance ?? {}) };
-  appearance.performanceMode = normalizePerformanceMode(appearance.performanceMode);
+  const rawApp = (src.appearance && typeof src.appearance === "object" ? src.appearance : {}) as Partial<AppearanceConfig>;
+  const appearance: AppearanceConfig = {
+    ...DEFAULT_APPEARANCE,
+    ...rawApp,
+    material: (["liquid-glass", "frosted", "crystal", "smoked", "solid"] as const).includes(rawApp.material as MaterialStyle)
+      ? (rawApp.material as MaterialStyle) : DEFAULT_APPEARANCE.material,
+    cornerScale: (["soft", "apple", "pill"] as const).includes(rawApp.cornerScale as CornerScale)
+      ? (rawApp.cornerScale as CornerScale) : DEFAULT_APPEARANCE.cornerScale,
+    density: rawApp.density === "compact" ? "compact" : "comfortable",
+    performanceMode: normalizePerformanceMode(rawApp.performanceMode),
+    beatMotion: (["off", "subtle", "pulse", "bounce"] as const).includes(rawApp.beatMotion as BeatMotion)
+      ? (rawApp.beatMotion as BeatMotion) : DEFAULT_APPEARANCE.beatMotion,
+    glassClarity: finiteOr(rawApp.glassClarity, DEFAULT_APPEARANCE.glassClarity, 0, 1),
+    specularSheen: finiteOr(rawApp.specularSheen, DEFAULT_APPEARANCE.specularSheen, 0, 1.5),
+    customAccent: typeof rawApp.customAccent === "string" ? rawApp.customAccent : "",
+    customThemes: Array.isArray(rawApp.customThemes) ? rawApp.customThemes : [],
+  };
+
+  const rawShader = (src.shader && typeof src.shader === "object" ? src.shader : {}) as Partial<ShaderConfig>;
+  const shader: ShaderConfig = {
+    ...DEFAULT_PERSISTED_STATE.shader,
+    ...rawShader,
+    id: typeof rawShader.id === "string" && rawShader.id.trim() ? rawShader.id : DEFAULT_PERSISTED_STATE.shader.id,
+    reactivity: finiteOr(rawShader.reactivity, DEFAULT_PERSISTED_STATE.shader.reactivity, 0, 1.5),
+    speed: finiteOr(rawShader.speed, DEFAULT_PERSISTED_STATE.shader.speed, 0.1, 3.0),
+    frost: finiteOr(rawShader.frost, DEFAULT_PERSISTED_STATE.shader.frost, 0, 48),
+    calm: finiteOr(rawShader.calm, DEFAULT_PERSISTED_STATE.shader.calm, 0, 1),
+    paused: Boolean(rawShader.paused),
+  };
+
+  const rawEq = (src.eq && typeof src.eq === "object" ? src.eq : {}) as Partial<EqConfig>;
+  const bandsSrc = Array.isArray(rawEq.bands) && rawEq.bands.length === 10 ? rawEq.bands : DEFAULT_PERSISTED_STATE.eq.bands;
+  const eq: EqConfig = {
+    ...DEFAULT_PERSISTED_STATE.eq,
+    ...rawEq,
+    preset: typeof rawEq.preset === "string" && rawEq.preset ? rawEq.preset : "Flat",
+    bands: bandsSrc.map((b) => finiteOr(b, 0, -12, 12)),
+    enabled: typeof rawEq.enabled === "boolean" ? rawEq.enabled : DEFAULT_PERSISTED_STATE.eq.enabled,
+    limiter: typeof rawEq.limiter === "boolean" ? rawEq.limiter : DEFAULT_PERSISTED_STATE.eq.limiter,
+    spatialWidth: finiteOr(rawEq.spatialWidth, 0, 0, 1),
+    playbackRate: finiteOr(rawEq.playbackRate, 1.0, 0.5, 2.0),
+    preservesPitch: typeof rawEq.preservesPitch === "boolean" ? rawEq.preservesPitch : true,
+    crossfadeSec: finiteOr(rawEq.crossfadeSec, 0, 0, 12),
+    preampDb: finiteOr(rawEq.preampDb, 0, -12, 12),
+    autoHeadroom: typeof rawEq.autoHeadroom === "boolean" ? rawEq.autoHeadroom : true,
+  };
+
+  const rawLc = (src.lyricsChords && typeof src.lyricsChords === "object" ? src.lyricsChords : {}) as Partial<LyricsChordConfig>;
+  const lyricsChords: LyricsChordConfig = {
+    ...DEFAULT_LYRICS_CHORDS,
+    ...rawLc,
+    enabled: Boolean(rawLc.enabled),
+    instrument: (rawLc.instrument === "guitar" || rawLc.instrument === "piano" || rawLc.instrument === "ukulele")
+      ? rawLc.instrument : DEFAULT_LYRICS_CHORDS.instrument,
+    pitchMode: rawLc.pitchMode === "concert" ? "concert" : "capo",
+    showChordBar: typeof rawLc.showChordBar === "boolean" ? rawLc.showChordBar : DEFAULT_LYRICS_CHORDS.showChordBar,
+    viewPreference: rawLc.viewPreference === "sheet" ? "sheet" : "auto",
+    lookaheadClarity: typeof rawLc.lookaheadClarity === "boolean" ? rawLc.lookaheadClarity : DEFAULT_LYRICS_CHORDS.lookaheadClarity,
+  };
+
+  const rawAcc = (src.accounts && typeof src.accounts === "object" ? src.accounts : {}) as Partial<LinkedAccounts>;
+  const accounts: LinkedAccounts = {
+    ...DEFAULT_LINKED_ACCOUNTS,
+    ...rawAcc,
+    providerOrder: Array.isArray(rawAcc.providerOrder) && rawAcc.providerOrder.length > 0
+      ? rawAcc.providerOrder.filter((p): p is string => typeof p === "string")
+      : DEFAULT_LINKED_ACCOUNTS.providerOrder,
+    disabledProviders: Array.isArray(rawAcc.disabledProviders)
+      ? rawAcc.disabledProviders.filter((p): p is string => typeof p === "string")
+      : [],
+    autoRadio: typeof rawAcc.autoRadio === "boolean" ? rawAcc.autoRadio : true,
+  };
+
   return {
-    ...DEFAULT_PERSISTED_STATE, ...src, appearance,
-    shader: { ...DEFAULT_PERSISTED_STATE.shader, ...(src.shader ?? {}) },
-    eq: { ...DEFAULT_PERSISTED_STATE.eq, ...(src.eq ?? {}) },
-    lyricsChords: { ...DEFAULT_LYRICS_CHORDS, ...(src.lyricsChords ?? {}) },
-    accounts: { ...DEFAULT_LINKED_ACCOUNTS, ...(src.accounts ?? {}) },
+    ...DEFAULT_PERSISTED_STATE,
+    ...src,
+    themeId: typeof src.themeId === "string" && src.themeId.trim() ? src.themeId : DEFAULT_PERSISTED_STATE.themeId,
+    volume: finiteOr(src.volume, DEFAULT_PERSISTED_STATE.volume, 0, 1),
+    muted: Boolean(src.muted),
+    shuffle: Boolean(src.shuffle),
+    repeat: src.repeat === "all" || src.repeat === "one" ? src.repeat : "off",
+    statsfmHandle: typeof src.statsfmHandle === "string" ? src.statsfmHandle : "",
+    statsfmToken: typeof src.statsfmToken === "string" ? src.statsfmToken : "",
+    favorites: Array.isArray(src.favorites) ? src.favorites : [],
+    playlists: Array.isArray(src.playlists) ? src.playlists : [],
+    recentSearches: Array.isArray(src.recentSearches) ? src.recentSearches.filter((s): s is string => typeof s === "string") : [],
+    plugins: Array.isArray(src.plugins) ? src.plugins : [],
+    appearance,
+    shader,
+    eq,
+    lyricsChords,
+    accounts,
   };
 }
 
@@ -254,7 +368,7 @@ export async function loadPersistedState(): Promise<PersistedState> {
   return mergePersisted(await invoke<PersistedState>("get_persisted_state"));
 }
 
-export async function savePersistedState(state: PersistedState): Promise<void> {
+export async function savePersistedState(state: PersistedState, expectedSignedIn?: boolean): Promise<void> {
   if (!isTauriRuntime()) {
     try {
       const sanitized: PersistedState = {
@@ -265,7 +379,7 @@ export async function savePersistedState(state: PersistedState): Promise<void> {
     } catch { /* quota */ }
     return;
   }
-  await invoke("save_persisted_state", { state });
+  await invoke("save_persisted_state", { state, expectedSignedIn: expectedSignedIn ?? null });
 }
 
 const DESKTOP_ACC_ERR = "Encrypted Cadence accounts require the native desktop or mobile app.";
@@ -399,39 +513,52 @@ export const checkSyncServerHealth = (url?: string) =>
     ? invoke<SyncServerHealth>("check_sync_server_health", { url: trimOrNull(url) })
     : Promise.resolve({ ok: false, storageConfigured: false, zeroKnowledge: true, url: url?.trim() ?? "", message: "Sync health check requires the native desktop or mobile app." });
 
+const normalizeAuthResponse = (res: AccountAuthResponse): AccountAuthResponse => ({
+  ...res,
+  state: mergePersisted(res.state ?? {}),
+});
+const normalizeSyncResult = (res: SyncResult): SyncResult => ({
+  ...res,
+  state: res.state ? mergePersisted(res.state) : null,
+});
+
 export async function connectAccountSync(password: string): Promise<AccountAuthResponse> {
   if (!isTauriRuntime()) throw new Error(DESKTOP_ACC_ERR);
-  return invoke<AccountAuthResponse>("connect_account_sync", { password });
+  return normalizeAuthResponse(await invoke<AccountAuthResponse>("connect_account_sync", { password }));
 }
 export async function registerAccount(p: {
   username: string; password: string; includeGuestData: boolean; rememberDevice: boolean;
   syncMode?: AccountSyncMode; syncServerUrl?: string;
 }): Promise<AccountAuthResponse> {
   if (!isTauriRuntime()) throw new Error(DESKTOP_ACC_ERR);
-  return invoke<AccountAuthResponse>("register_account", {
+  return normalizeAuthResponse(await invoke<AccountAuthResponse>("register_account", {
     username: p.username, password: p.password, includeGuestData: p.includeGuestData,
     rememberDevice: p.rememberDevice, syncMode: p.syncMode ?? null, syncServerUrl: trimOrNull(p.syncServerUrl),
-  });
+  }));
 }
 export async function signInAccount(p: {
   username: string; password: string; mergeGuestData: boolean; rememberDevice: boolean;
   syncMode?: AccountSyncMode; syncServerUrl?: string;
 }): Promise<AccountAuthResponse> {
   if (!isTauriRuntime()) throw new Error(DESKTOP_ACC_ERR);
-  return invoke<AccountAuthResponse>("sign_in_account", {
+  return normalizeAuthResponse(await invoke<AccountAuthResponse>("sign_in_account", {
     username: p.username, password: p.password, mergeGuestData: p.mergeGuestData,
     rememberDevice: p.rememberDevice, syncMode: p.syncMode ?? null, syncServerUrl: trimOrNull(p.syncServerUrl),
-  });
+  }));
 }
-export const signOutAccount = () =>
-  isTauriRuntime() ? invoke<AccountAuthResponse>("sign_out_account") : Promise.resolve({ status: { ...DEFAULT_ACCOUNT_STATUS }, state: { ...DEFAULT_PERSISTED_STATE } });
-export const syncAccountNow = () =>
-  isTauriRuntime() ? invoke<SyncResult>("sync_account_now") : Promise.resolve({ status: { ...DEFAULT_ACCOUNT_STATUS }, state: null, changed: false });
+export const signOutAccount = async (): Promise<AccountAuthResponse> =>
+  isTauriRuntime()
+    ? normalizeAuthResponse(await invoke<AccountAuthResponse>("sign_out_account"))
+    : { status: { ...DEFAULT_ACCOUNT_STATUS }, state: { ...DEFAULT_PERSISTED_STATE } };
+export const syncAccountNow = async (): Promise<SyncResult> =>
+  isTauriRuntime()
+    ? normalizeSyncResult(await invoke<SyncResult>("sync_account_now"))
+    : { status: { ...DEFAULT_ACCOUNT_STATUS }, state: null, changed: false };
 export async function changeAccountPassword(currentPassword: string, newPassword: string): Promise<AccountStatus> {
   if (!isTauriRuntime()) throw new Error(DESKTOP_ACC_ERR);
   return invoke<AccountStatus>("change_account_password", { currentPassword, newPassword });
 }
 export async function deleteAccount(password: string): Promise<AccountAuthResponse> {
   if (!isTauriRuntime()) throw new Error(DESKTOP_ACC_ERR);
-  return invoke<AccountAuthResponse>("delete_account", { password });
+  return normalizeAuthResponse(await invoke<AccountAuthResponse>("delete_account", { password }));
 }

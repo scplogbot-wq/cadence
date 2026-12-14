@@ -34,7 +34,7 @@ void main() {
   vec3 bg = mix(uColor0, uColor1, exp(-r * 1.55) * 0.82);
   vec2 starCell = floor(vUv * vec2(84.0, 48.0));
   float starSeed = hash21(starCell);
-  float star = step(0.992, starSeed) * (0.35 + 0.65 * sin(t * 2.5 + starSeed * 62.0)) * (0.55 + uTreble * react * 0.8);
+  float star = step(0.992, starSeed) * max(0.0, 0.35 + 0.65 * sin(t * 2.5 + starSeed * 62.0)) * (0.55 + uTreble * react * 0.8);
   bg += uColor3 * star * smoothstep(rs * 1.3, rs * 2.6, r) * (uPolarity > 0.5 ? 0.25 : 0.75);
   vec3 warmCore = mix(uColor2, uColor3, 0.58 + 0.22 * doppler);
   vec3 col = bg * horizonMask;

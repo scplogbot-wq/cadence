@@ -3,6 +3,7 @@ import { AlertTriangle, AudioLines, Gauge, KeyRound, Puzzle, Radio, RefreshCw, R
 import { EqConfig } from "../api/bridge";
 import { computePreampGainDb, DspMode, EQ_FREQUENCIES, EQ_PRESETS } from "../audio/AudioEngine";
 import { CadenceSlider, CadenceSwitch } from "../components/CadenceControls";
+import { PLUGINS_ENABLED } from "../plugins/types";
 
 export interface PluginEqPreset { name: string; bands: number[]; preampDb?: number; pluginName?: string; }
 
@@ -43,7 +44,7 @@ export const EqualizerView = memo(function EqualizerView({
     const draw = () => {
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const w = canvas.clientWidth || 720, h = canvas.clientHeight || 132;
-      canvas.width = w * dpr; canvas.height = h * dpr;
+      canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, w, h);
       if (themeRef.current.key !== themeKey) {
@@ -59,10 +60,13 @@ export const EqualizerView = memo(function EqualizerView({
         ctx.beginPath(); ctx.moveTo(20, y); ctx.lineTo(w - 20, y); ctx.stroke();
       }
       ctx.setLineDash([]); ctx.globalAlpha = 1;
-      const pts = EQ_FREQUENCIES.map((_, i) => ({
-        x: 28 + (i / (EQ_FREQUENCIES.length - 1)) * (w - 56),
-        y: h / 2 - ((eq.enabled ? (eq.bands[i] ?? 0) : 0) / 12) * (h * 0.38),
-      }));
+      const pts = EQ_FREQUENCIES.map((_, i) => {
+        const clampedDb = Math.max(-12, Math.min(12, Number.isFinite(eq.bands[i]) ? eq.bands[i] : 0));
+        return {
+          x: 28 + (i / (EQ_FREQUENCIES.length - 1)) * (w - 56),
+          y: h / 2 - ((eq.enabled ? clampedDb : 0) / 12) * (h * 0.38),
+        };
+      });
       ctx.beginPath(); ctx.moveTo(pts[0].x, pts[0].y);
       for (let i = 0; i < pts.length - 1; i++) ctx.quadraticCurveTo(pts[i].x, pts[i].y, (pts[i].x + pts[i + 1].x) / 2, (pts[i].y + pts[i + 1].y) / 2);
       ctx.lineTo(pts[pts.length - 1].x, pts[pts.length - 1].y);
@@ -80,6 +84,14 @@ export const EqualizerView = memo(function EqualizerView({
     return () => ro?.disconnect();
   }, [eq, themeKey]);
 
+  const cancelPendingDrag = () => {
+    if (dragRafRef.current !== null) {
+      cancelAnimationFrame(dragRafRef.current);
+      dragRafRef.current = null;
+    }
+    pendingDragRef.current = null;
+  };
+
   const updateBand = (index: number, db: number) => {
     if (!Number.isFinite(db)) return;
     const cur = eqRef.current, rounded = Math.round(Math.max(-12, Math.min(12, db)) * 2) / 2;
@@ -88,8 +100,18 @@ export const EqualizerView = memo(function EqualizerView({
   };
 
   const applyPreset = (name: string, customBands?: number[], customPreampDb?: number) => {
+    cancelPendingDrag();
+    const cur = eqRef.current;
     const vals = customBands ?? EQ_PRESETS[name];
-    if (vals) onChangeEq({ ...eq, enabled: true, preset: name, bands: EQ_FREQUENCIES.map((_, i) => vals[i] ?? 0), preampDb: typeof customPreampDb === "number" ? customPreampDb : (eq.preampDb ?? 0) });
+    if (vals) {
+      onChangeRef.current({
+        ...cur,
+        enabled: true,
+        preset: name,
+        bands: EQ_FREQUENCIES.map((_, i) => Math.max(-12, Math.min(12, Number.isFinite(vals[i]) ? vals[i] : 0))),
+        preampDb: typeof customPreampDb === "number" && Number.isFinite(customPreampDb) ? customPreampDb : name === "Flat" ? 0 : (cur.preampDb ?? 0),
+      });
+    }
   };
 
   const onFader = (index: number, el: HTMLDivElement, clientY: number, immediate = false) => {
@@ -120,11 +142,11 @@ export const EqualizerView = memo(function EqualizerView({
         </div>
         <div className="view-header__actions">
           <button type="button" className={`pill-btn pill-btn--sm ${eq.enabled && !isEmbed && !isErr ? "pill-btn--accent" : ""}`}
-            onClick={() => onChangeEq({ ...eq, enabled: !eq.enabled })}>
-            <Sliders size={13} /><span>{isEmbed ? "Embed Mode · No Web EQ" : isErr ? "DSP Inactive" : eq.enabled ? "EQ Active" : "EQ Off"}</span>
+            onClick={() => { cancelPendingDrag(); onChangeEq({ ...eqRef.current, enabled: !eqRef.current.enabled }); }}>
+            <Sliders size={13} /><span>{isEmbed ? (eq.enabled ? "Embed · EQ Armed" : "Embed · EQ Off") : isErr ? "DSP Inactive" : eq.enabled ? "EQ Active" : "EQ Off"}</span>
           </button>
           <button type="button" className="pill-btn pill-btn--sm"
-            onClick={() => onChangeEq({ ...eq, enabled: true, preset: "Flat", bands: [...EQ_PRESETS.Flat], preampDb: 0 })}>
+            onClick={() => { cancelPendingDrag(); onChangeEq({ ...eqRef.current, enabled: true, preset: "Flat", bands: [...EQ_PRESETS.Flat], preampDb: 0 }); }}>
             <RotateCcw size={13} /><span>Reset Flat</span>
           </button>
         </div>
@@ -139,7 +161,7 @@ export const EqualizerView = memo(function EqualizerView({
                 {isEmbed ? `YouTube Embed active${activeTrackTitle ? ` for "${activeTrackTitle}"` : ""} — Web Audio EQ cannot modify cross-origin embeds` : "Web Audio DSP could not attach to this stream"}
               </div>
               <div className="status-banner__detail">
-                {dspNote || "Switch to a direct audio source, configure a YouTube/Invidious session in Sources, or play local audio via the Local Library plugin."}
+                {dspNote || "Switch to a direct audio source or configure a YouTube/Invidious session in Sources."}
               </div>
             </div>
           </div>
@@ -147,7 +169,7 @@ export const EqualizerView = memo(function EqualizerView({
             <div className="status-banner__actions">
               {onFindAlternateSource && <button type="button" className="pill-btn pill-btn--accent pill-btn--sm" onClick={onFindAlternateSource}><RefreshCw size={12} /><span>Try Direct Source</span></button>}
               {onOpenAccounts && <button type="button" className="pill-btn pill-btn--sm" onClick={onOpenAccounts}><KeyRound size={12} /><span>Link YouTube / Invidious</span></button>}
-              {onOpenPlugins && <button type="button" className="pill-btn pill-btn--sm" onClick={onOpenPlugins}><Puzzle size={12} /><span>Local Library</span></button>}
+              {PLUGINS_ENABLED && onOpenPlugins && <button type="button" className="pill-btn pill-btn--sm" onClick={onOpenPlugins}><Puzzle size={12} /><span>Local Library</span></button>}
             </div>
           )}
         </div>
@@ -157,7 +179,7 @@ export const EqualizerView = memo(function EqualizerView({
         {Object.keys(EQ_PRESETS).map((name) => (
           <button key={name} type="button" className={`pill-btn pill-btn--sm ${eq.preset === name ? "pill-btn--accent" : ""}`} onClick={() => applyPreset(name)}>{name}</button>
         ))}
-        {extraPresets.map((p) => (
+        {PLUGINS_ENABLED && extraPresets.map((p) => (
           <button key={`plugin:${p.pluginName ?? ""}:${p.name}`} type="button" className={`pill-btn pill-btn--sm ${eq.preset === p.name ? "pill-btn--accent" : ""}`}
             title={p.pluginName ? `Provided by ${p.pluginName}` : undefined} onClick={() => applyPreset(p.name, p.bands, p.preampDb)}>
             <Puzzle size={12} /><span>{p.name}</span>
@@ -169,9 +191,16 @@ export const EqualizerView = memo(function EqualizerView({
         <canvas ref={canvasRef} className="eq-curve-canvas" aria-label="Frequency response curve" />
         <div className="eq-sliders-grid">
           {EQ_FREQUENCIES.map((hz, i) => {
-            const val = eq.bands[i] ?? 0, pct = ((val + 12) / 24) * 100;
+            const rawVal = eq.bands[i] ?? 0;
+            const val = Math.max(-12, Math.min(12, Number.isFinite(rawVal) ? rawVal : 0));
+            const pct = ((val + 12) / 24) * 100;
             const release = (e: React.PointerEvent<HTMLDivElement>) => {
-              if (draggingBandRef.current === i) draggingBandRef.current = null;
+              if (draggingBandRef.current === i) {
+                draggingBandRef.current = null;
+                const pending = pendingDragRef.current;
+                cancelPendingDrag();
+                if (pending && pending.index === i) updateBand(pending.index, pending.db);
+              }
               if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
             };
             return (

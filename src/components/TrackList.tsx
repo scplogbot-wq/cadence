@@ -28,7 +28,11 @@ export function useVirtualWindow(
       raf = 0;
       if (remeasure || !measured) {
         const sample = container.querySelector(".track-row") as HTMLElement | null;
-        if (sample && sample.offsetHeight >= 36) { strideRef.current = sample.offsetHeight + 4; measured = true; }
+        if (sample && sample.offsetHeight >= 36) {
+          const gap = parseFloat(getComputedStyle(container).rowGap) || 3;
+          strideRef.current = sample.offsetHeight + gap;
+          measured = true;
+        }
       }
       const stride = strideRef.current;
       const top = Math.max(0, scroller.getBoundingClientRect().top - container.getBoundingClientRect().top);
@@ -42,7 +46,7 @@ export function useVirtualWindow(
     update(true);
     scroller.addEventListener("scroll", onScroll, { passive: true });
     const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(onResize) : null;
-    ro?.observe(scroller); ro?.observe(container);
+    ro?.observe(scroller);
     return () => { scroller.removeEventListener("scroll", onScroll); ro?.disconnect(); if (raf) cancelAnimationFrame(raf); };
   }, [active, count, containerRef]);
 
@@ -104,7 +108,7 @@ const TrackRow = memo(function TrackRow({
 });
 
 interface TrackListProps {
-  tracks: Track[]; currentTrackId?: string; isPlaying?: boolean; favoriteIds: Set<string>; proxyBase: string;
+  tracks: Track[]; currentTrackId?: string; isPlaying?: boolean; favoriteIds: Set<string>; proxyBase?: string;
   onPlayTrack: (track: Track, index: number, list: Track[]) => void; onAddToQueue: (track: Track) => void;
   onToggleFavorite: (track: Track) => void; onAddToPlaylist?: (track: Track) => void;
   onRemoveTrack?: (track: Track, index: number) => void; emptyTitle?: string; emptyHint?: string;

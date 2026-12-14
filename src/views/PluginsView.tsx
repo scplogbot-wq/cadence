@@ -1,4 +1,4 @@
-import { memo, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle, CheckCircle2, Cloud, CloudOff, Download, FolderOpen, Gamepad2, Globe,
   HardDrive, Palette, Play, Power, Puzzle, RefreshCw, ShieldCheck, Sliders, Trash2, Upload, X,
@@ -60,10 +60,33 @@ export const PluginsView = memo(function PluginsView({
   const [drafts, setDrafts] = useState<Record<string, Record<string, unknown>>>({});
   const fileRef = useRef<HTMLInputElement | null>(null);
 
+  useEffect(() => { setCatalogUrlDraft(snapshot.catalogUrl); }, [snapshot.catalogUrl]);
+
+  useEffect(() => {
+    if (!consent) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); setConsent(null); }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [consent]);
+
+  const installedById = useMemo(() => new Map(snapshot.installed.map((r) => [r.manifest.id, r])), [snapshot.installed]);
   const filteredCatalog = useMemo(() => (category === "all" ? snapshot.catalog : snapshot.catalog.filter((c) => c.manifest.category === category)), [snapshot.catalog, category]);
-  const getDraft = (r: InstalledPluginRecord) => drafts[r.manifest.id] ?? r.settings;
+  const buildMergedSettings = (r: InstalledPluginRecord, overrides?: Record<string, unknown>) => {
+    const base: Record<string, unknown> = {};
+    for (const f of r.manifest.settingsSchema) base[f.key] = f.default;
+    return { ...base, ...r.settings, ...(overrides ?? {}) };
+  };
+  const getDraft = (r: InstalledPluginRecord) => drafts[r.manifest.id] ?? buildMergedSettings(r);
   const setDraftField = (r: InstalledPluginRecord, key: string, val: unknown) =>
-    setDrafts((p) => ({ ...p, [r.manifest.id]: { ...(p[r.manifest.id] ?? r.settings), [key]: val } }));
+    setDrafts((p) => ({ ...p, [r.manifest.id]: { ...(p[r.manifest.id] ?? buildMergedSettings(r)), [key]: val } }));
+  const clearDraft = (id: string) => setDrafts((p) => {
+    if (!(id in p)) return p;
+    const next = { ...p };
+    delete next[id];
+    return next;
+  });
 
   const run = async (id: string, fn: () => Promise<void>, okMsg?: string) => {
     setBusyId(id); setError(null); setNotice(null);
@@ -112,7 +135,9 @@ export const PluginsView = memo(function PluginsView({
     finally { setScanningLocal(false); }
   };
 
-  const localLibInstalled = snapshot.installed.some((p) => p.manifest.id === "cadence.local-library" && p.enabled);
+  const localLibInstalled = snapshot.installed.some(
+    (p) => p.manifest.id === "cadence.local-library" && p.enabled && p.approvedPermissions.includes("local-folders"),
+  );
 
   return (
     <div className="view-stack">
@@ -172,6 +197,8 @@ export const PluginsView = memo(function PluginsView({
             <div className="plugin-grid">
               {filteredCatalog.map((entry) => {
                 const m = entry.manifest, busy = busyId === m.id, app = m.contributions.apps?.[0];
+                const installedRec = installedById.get(m.id);
+                const canOpenApp = Boolean(app && entry.enabled && installedRec?.approvedPermissions.includes("ui:app"));
                 const runtime = app ? "In-App Sandbox" : m.entry ? "Sandboxed Worker" : "Zero-JS Pack";
                 const sz = fmtBytes(entry.packageSize), dls = entry.downloads ?? 0;
                 return (
@@ -188,7 +215,7 @@ export const PluginsView = memo(function PluginsView({
                     <div className="plugin-card__actions">
                       {entry.installed ? (
                         <>
-                          {app && entry.enabled && <button type="button" className="pill-btn pill-btn--accent pill-btn--sm" onClick={() => onLaunchApp(m.id, app.id)}><Play size={12} fill="currentColor" /><span>Open {app.title}</span></button>}
+                          {canOpenApp && app && <button type="button" className="pill-btn pill-btn--accent pill-btn--sm" onClick={() => onLaunchApp(m.id, app.id)}><Play size={12} fill="currentColor" /><span>Open {app.title}</span></button>}
                           {entry.updateAvailable && <button type="button" className="pill-btn pill-btn--accent pill-btn--sm" disabled={busy} onClick={() => requestOfficial(entry)}><Download size={12} /><span>{busy ? "Updating…" : `Update v${m.version}`}</span></button>}
                           <button type="button" className="pill-btn pill-btn--sm" onClick={() => setTab("installed")}><CheckCircle2 size={12} /><span>{entry.enabled ? "Installed" : "Disabled"}</span></button>
                         </>
@@ -229,7 +256,7 @@ export const PluginsView = memo(function PluginsView({
                     {rec.error && <div className="inline-error-text">Error: {rec.error}</div>}
                   </div>
                   <div className="plugin-card__actions">
-                    {rec.enabled && (m.contributions.apps || []).map((app) => (
+                    {rec.enabled && rec.approvedPermissions.includes("ui:app") && (m.contributions.apps || []).map((app) => (
                       <button key={app.id} type="button" className="pill-btn pill-btn--accent pill-btn--sm" onClick={() => onLaunchApp(m.id, app.id)}><Play size={12} fill="currentColor" /><span>Open {app.title}</span></button>
                     ))}
                     <button type="button" className={`pill-btn pill-btn--sm ${rec.enabled ? "pill-btn--accent" : ""}`} disabled={busy}
@@ -237,7 +264,7 @@ export const PluginsView = memo(function PluginsView({
                       <Power size={12} /><span>{rec.enabled ? "Enabled" : "Disabled"}</span>
                     </button>
                     <button type="button" className="pill-btn pill-btn--ghost pill-btn--sm" disabled={busy} aria-label={`Uninstall ${m.name}`}
-                      onClick={() => void run(m.id, () => onUninstall(m.id), `Uninstalled ${m.name}`)}><Trash2 size={12} /><span>Remove</span></button>
+                      onClick={() => void run(m.id, async () => { await onUninstall(m.id); clearDraft(m.id); }, `Uninstalled ${m.name}`)}><Trash2 size={12} /><span>Remove</span></button>
                   </div>
                 </div>
                 {m.settingsSchema.length > 0 && (
@@ -260,8 +287,8 @@ export const PluginsView = memo(function PluginsView({
                     })}
                     <div className="plugin-card__actions">
                       <button type="button" className="pill-btn pill-btn--accent pill-btn--sm" disabled={busy}
-                        onClick={() => void run(m.id, () => onUpdateSettings(m.id, draft), `Saved settings for ${m.name}`)}>Save Settings</button>
-                      {m.id === "cadence.local-library" && rec.enabled && (
+                        onClick={() => void run(m.id, async () => { await onUpdateSettings(m.id, buildMergedSettings(rec, draft)); clearDraft(m.id); }, `Saved settings for ${m.name}`)}>Save Settings</button>
+                      {m.id === "cadence.local-library" && rec.enabled && rec.approvedPermissions.includes("local-folders") && (
                         <button type="button" className="pill-btn pill-btn--sm" disabled={scanningLocal} onClick={() => void scanLocal()}>
                           <RefreshCw size={12} className={scanningLocal ? "spin-icon" : ""} /><span>{scanningLocal ? "Scanning…" : "Scan Folder"}</span>
                         </button>

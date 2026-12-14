@@ -183,13 +183,47 @@ initShaCopy();
 
 /* ------------------------------------------------------------------ Releases Hub */
 const RELEASES_API = "https://api.github.com/repos/scplogbot-wq/cadence/releases?per_page=30";
-const RELEASES_CACHE_KEY = "cadence_releases_cache_v4";
+const RELEASES_CACHE_KEY = "cadence_releases_cache_v5";
 const RELEASES_CACHE_TTL_MS = 5 * 60 * 1000;
 const LOCAL_ASSET_OVERRIDES = {
-  "v1.3.4::Cadence-1.3.4-Setup.exe": "downloads/Cadence-1.3.4-Setup.exe",
+  "v1.3.5::Cadence-1.3.5-Setup.exe": "downloads/Cadence-1.3.5-Setup.exe",
 };
 
 const FALLBACK_RELEASES = [
+  {
+    tag_name: "v1.3.5",
+    name: "Cadence v1.3.5",
+    published_at: "2026-12-14T04:04:00Z",
+    prerelease: false,
+    html_url: "https://github.com/scplogbot-wq/cadence/releases/tag/v1.3.5",
+    assets: [
+      {
+        name: "Cadence-1.3.5-Setup.exe",
+        size: 4696601,
+        browser_download_url: "https://github.com/scplogbot-wq/cadence/releases/download/v1.3.5/Cadence-1.3.5-Setup.exe",
+      },
+      {
+        name: "cadence.exe",
+        size: 9093632,
+        browser_download_url: "https://github.com/scplogbot-wq/cadence/releases/download/v1.3.5/cadence.exe",
+      },
+    ],
+    body: [
+      "## Cadence v1.3.5 (Full-Stack Security, Stability & Concurrency Audit Release)",
+      "",
+      "### 76 Verified Audit Fixes Across Rust, WebGL2, Web Audio & React UI",
+      "- **Rust Backend, Proxy & Sync Hardening:** Added an async auth-transition lock preventing concurrent login/logout races, eliminated WebView2 suspend/resume state races via an explicit atomic state machine, raised V8 heap limits while restoring full Chromium renderer isolation, hardened SSRF/proxy header validation & error sanitization, fixed HTTP Range/HLS proxy edge cases, and tightened DPAPI/Argon2id/atomic file persistence.",
+      "- **Web Audio DSP & Playback Reliability:** Eliminated overlapping HLS/audio teardown races, fixed preamp/headroom gain transitions and compressor stability, hardened seek/queue transition cancellation, and prevented stale async track/lyrics/chords callbacks from overwriting active playback state.",
+      "- **WebGL2 Shader Engine & UI Polish:** Hardened all 16 GLSL ES 3.00 shaders against division-by-zero/NaN artifacts, improved WebGL context loss/restore recovery and idle frame gating, and fixed React state leaks, keyboard focus traps, virtual/list edge cases, and theme/CSS contrast glitches.",
+      "",
+      "### Temporary Plugin System Pause",
+      "- **Plugins Temporarily Disabled:** Disabled the Plugin Manager, Marketplace UI, worker sandbox boot, and backend plugin routes behind a single reversible flag (`PLUGINS_ENABLED = false`) while the plugin runtime undergoes stabilization.",
+      "",
+      "### Windows Checksums (SHA-256)",
+      "- `Cadence-1.3.5-Setup.exe` (`4,696,601` bytes · `4.48 MiB`): `C7A178F3335C4D37618057ED72F20B06B7AC6362D113474EE1C1D82B24A95EA9`",
+      "- `cadence.exe` (`9,093,632` bytes · `8.67 MiB`): `416F75203C17FE363ADD163D4D5ADE9B747488C1EDF51366C865490A946DD4A4`",
+    ].join("\n"),
+  },
   {
     tag_name: "v1.3.4",
     name: "Cadence v1.3.4",

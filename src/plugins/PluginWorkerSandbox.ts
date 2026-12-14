@@ -85,6 +85,7 @@ export class PluginWorkerSandbox {
     };
     worker.onerror = (ev) => this.rejectAll(new Error(ev.message || "Plugin worker runtime error"));
     this.readyPromise = this.call("init", {}, 6000).then(() => undefined);
+    this.readyPromise.catch(() => {});
   }
 
   private call<T>(method: string, params: unknown, timeoutMs = 15_000): Promise<T> {
@@ -100,21 +101,37 @@ export class PluginWorkerSandbox {
     });
   }
 
-  async search(query: string, settings: Record<string, unknown>): Promise<Track[]> {
+  async search(query: string, settings: Record<string, unknown>, opts?: { allowLocalArtwork?: boolean; proxyBase?: string }): Promise<Track[]> {
     await this.readyPromise;
     const raw = await this.call<Track[]>("search", { query, settings });
     if (!Array.isArray(raw)) return [];
-    return raw.slice(0, 50).map((t) => ({
-      id: sanitizeSingleLine(String(t.id || `plugin:${this.pluginId}:${Math.random().toString(36).slice(2)}`), 160),
-      title: sanitizeSingleLine(String(t.title || "Untitled"), 240) || "Untitled",
-      artist: sanitizeSingleLine(String(t.artist || "Unknown Artist"), 240) || "Unknown Artist",
-      album: sanitizeSingleLine(String(t.album || ""), 240),
-      durationMs: Math.max(0, Number(t.durationMs) || 0),
-      artworkUrl: typeof t.artworkUrl === "string" ? sanitizeSafeImageUrl(t.artworkUrl) : "",
-      provider: "plugin",
-      sourceId: sanitizeSingleLine(String(t.sourceId || ""), 240),
-      externalUrl: typeof t.externalUrl === "string" ? sanitizeExternalUrl(t.externalUrl, { allowHttp: false }) ?? "" : "",
-    }));
+    const prefix = `${this.pluginId}:`;
+    const proxyClean = (opts?.proxyBase || "").replace(/\/+$/, "");
+    return raw.slice(0, 50).map((t) => {
+      let artworkUrl = "";
+      if (typeof t.artworkUrl === "string" && t.artworkUrl.trim()) {
+        const httpsUrl = sanitizeSafeImageUrl(t.artworkUrl);
+        if (httpsUrl) {
+          artworkUrl = httpsUrl;
+        } else if (opts?.allowLocalArtwork && proxyClean) {
+          const httpUrl = sanitizeExternalUrl(t.artworkUrl, { allowHttp: true, maxLen: 2048 });
+          if (httpUrl) artworkUrl = `${proxyClean}/artwork?url=${encodeURIComponent(httpUrl)}`;
+        }
+      }
+      const rawSid = sanitizeSingleLine(String(t.sourceId || ""), 240);
+      const sourceId = rawSid ? (rawSid.startsWith(prefix) ? rawSid : `${prefix}${rawSid}`) : "";
+      return {
+        id: sanitizeSingleLine(String(t.id || `plugin:${this.pluginId}:${Math.random().toString(36).slice(2)}`), 160),
+        title: sanitizeSingleLine(String(t.title || "Untitled"), 240) || "Untitled",
+        artist: sanitizeSingleLine(String(t.artist || "Unknown Artist"), 240) || "Unknown Artist",
+        album: sanitizeSingleLine(String(t.album || ""), 240),
+        durationMs: Math.max(0, Number(t.durationMs) || 0),
+        artworkUrl,
+        provider: "plugin",
+        sourceId,
+        externalUrl: typeof t.externalUrl === "string" ? sanitizeExternalUrl(t.externalUrl, { allowHttp: false }) ?? "" : "",
+      };
+    });
   }
 
   async resolveStream(track: Track, settings: Record<string, unknown>): Promise<PluginResolvedStream> {

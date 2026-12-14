@@ -1,6 +1,8 @@
 import type { CustomThemePreset } from "../api/bridge";
 import type { PluginDspFilterSpec } from "../audio/AudioEngine";
 
+export const PLUGINS_ENABLED = false;
+
 export interface PluginThemeContribution extends CustomThemePreset {}
 export interface PluginShaderContribution {
   id: string; name: string; description: string;
@@ -52,7 +54,7 @@ export const PERMISSION_DESCRIPTIONS: Record<string, { label: string; detail: st
   "provider:search": { label: "Music Search", detail: "Return playable tracks inside Search" },
   "provider:stream": { label: "Audio Streaming", detail: "Resolve direct audio streams through Cadence's proxy" },
   "provider:lyrics": { label: "Lyrics", detail: "Provide synced or plain lyrics" },
-  commands: { label: "Command Palette", detail: "Add actions to Ctrl+K Command Palette" },
+  commands: { label: "Command Palette", detail: "Add actions to Ctrl+P Command Palette" },
   "ui:app": { label: "In-App Stage", detail: "Run an isolated interactive app or game inside Cadence" },
   "ui:embed-video": { label: "Video Embed", detail: "Embed YouTube video playback inside the plugin stage", sensitive: true },
   "audio:control": { label: "Playback Control", detail: "Pause Cadence music or send a track into Cadence's audio queue", sensitive: true },

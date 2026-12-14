@@ -551,7 +551,13 @@ export function createSyncHandler(opts: SyncHandlerOptions): (req: Request) => P
       const ip = extractClientIp(req);
 
       if (req.method === "GET" && (path === "/v1/health" || path === "/health")) {
-        return jsonResp(200, { ok: true, version: 1, zeroKnowledge: true });
+        return jsonResp(200, {
+          ok: true,
+          version: 1,
+          zeroKnowledge: true,
+          storageConfigured: true,
+          pepperConfigured: !requireStrongPepper || pepper.trim().length >= 32,
+        });
       }
 
       if (requireStrongPepper && pepper.trim().length < 32) {

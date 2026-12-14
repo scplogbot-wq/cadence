@@ -43,4 +43,11 @@ describe("AudioEngine preamp & auto-headroom DSP math", () => {
     assert.equal(PERMISSION_DESCRIPTIONS["network:local"].sensitive, true);
     assert.equal(PERMISSION_DESCRIPTIONS["local-folders"].sensitive, true);
   });
+
+  it("handles NaN/Infinity bands and preamp gracefully without producing NaN", () => {
+    const weird = [Number.NaN, Number.POSITIVE_INFINITY, -Infinity, 4, 0, 0, 0, 0, 0, 0];
+    const gain = computePreampGainDb(true, weird, Number.NaN, true);
+    assert.ok(Number.isFinite(gain), `Expected finite preamp gain, got ${gain}`);
+    assert.ok(Number.isFinite(dbToLinear(gain)));
+  });
 });

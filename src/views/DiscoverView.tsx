@@ -12,7 +12,7 @@ interface DiscoverViewProps {
   charts: Track[]; chartsLoading: boolean; ytShelves: FeedShelf[]; audiusTrending: Track[];
   audiusLoading?: boolean; radioStations: Track[]; radioLoading?: boolean;
   providerFilter: ProviderKind | "all"; currentTrackId?: string; isPlaying: boolean;
-  favoriteIds: Set<string>; proxyBase: string; recentSearches?: string[];
+  favoriteIds: Set<string>; proxyBase?: string; recentSearches?: string[];
   onClearRecentSearches?: () => void; feedTab?: DiscoverFeedTab; onSelectFeedTab?: (tab: DiscoverFeedTab) => void;
   onQuickSearch: (query: string, provider?: ProviderKind | "all") => void; onClearSearch: () => void;
   onPlayTrack: (track: Track, index: number, list: Track[]) => void; onAddToQueue: (track: Track) => void;
@@ -38,7 +38,7 @@ const SkeletonRows = ({ n = 6 }: { n?: number }) => (
 export const DiscoverView = memo(function DiscoverView({
   searchQuery, searchResults, searchLoading, searchError, charts, chartsLoading, ytShelves,
   audiusTrending, audiusLoading = false, radioStations, radioLoading = false, providerFilter,
-  currentTrackId, isPlaying, favoriteIds, proxyBase, recentSearches = [], onClearRecentSearches,
+  currentTrackId, isPlaying, favoriteIds, recentSearches = [], onClearRecentSearches,
   feedTab: controlledTab, onSelectFeedTab, onQuickSearch, onClearSearch, onPlayTrack,
   onAddToQueue, onToggleFavorite, onAddToPlaylist, onRefreshCharts,
 }: DiscoverViewProps) {
@@ -49,7 +49,8 @@ export const DiscoverView = memo(function DiscoverView({
   const homeCharts = useMemo(() => (showAllCharts ? charts : charts.slice(0, 12)), [charts, showAllCharts]);
   const homeShelves = useMemo(() => ytShelves.map((shelf) => ({ shelf, preview: shelf.tracks.slice(0, 6) })), [ytShelves]);
   const switchTab = (next: DiscoverFeedTab) => { if (controlledTab === undefined) setLocalTab(next); onSelectFeedTab?.(next); };
-  const listProps = { currentTrackId, isPlaying, favoriteIds, proxyBase, onPlayTrack, onAddToQueue, onToggleFavorite, onAddToPlaylist };
+  const anyRefreshing = chartsLoading || audiusLoading || radioLoading;
+  const listProps = { currentTrackId, isPlaying, favoriteIds, onPlayTrack, onAddToQueue, onToggleFavorite, onAddToPlaylist };
 
   const tabs: Array<[DiscoverFeedTab, string]> = [
     ["home", "Quick Picks & Charts"],
@@ -80,7 +81,7 @@ export const DiscoverView = memo(function DiscoverView({
               <Play size={14} fill="currentColor" /><span>Play Results</span>
             </button>
           )}
-          <button type="button" className="pill-btn pill-btn--sm" onClick={onRefreshCharts} aria-label="Refresh Discover feeds"><RefreshCw size={13} /><span>Refresh</span></button>
+          <button type="button" className="pill-btn pill-btn--sm" onClick={onRefreshCharts} disabled={anyRefreshing} aria-label="Refresh Discover feeds"><RefreshCw size={13} className={anyRefreshing ? "spin-icon" : ""} /><span>Refresh</span></button>
         </div>
       </div>
 
@@ -116,7 +117,7 @@ export const DiscoverView = memo(function DiscoverView({
             <div className="empty-capsule">
               <div className="empty-capsule__title">Lookup hit a snag</div>
               <div className="empty-capsule__hint">{searchError}</div>
-              <button type="button" className="pill-btn pill-btn--accent pill-btn--sm" onClick={() => onQuickSearch(searchQuery)}>Retry Search</button>
+              <button type="button" className="pill-btn pill-btn--accent pill-btn--sm" onClick={() => onQuickSearch(searchQuery, providerFilter)}>Retry Search</button>
             </div>
           ) : (
             <TrackList tracks={searchResults} {...listProps} emptyTitle="No matching tracks found"
@@ -141,7 +142,7 @@ export const DiscoverView = memo(function DiscoverView({
 
       {feedTab === "home" ? (
         <div>
-          {chartsLoading ? <SkeletonRows /> : (
+          {chartsLoading && charts.length === 0 && ytShelves.length === 0 ? <SkeletonRows /> : (
             <>
               {charts.length > 0 && (
                 <section className="view-section">
@@ -173,7 +174,7 @@ export const DiscoverView = memo(function DiscoverView({
                       </button>
                     )}
                   </div>
-                  <TrackList tracks={preview} {...listProps} />
+                  <TrackList tracks={preview} {...listProps} onPlayTrack={(track, idx) => onPlayTrack(track, idx, shelf.tracks)} />
                 </section>
               ))}
               <section className="view-section">
@@ -185,7 +186,7 @@ export const DiscoverView = memo(function DiscoverView({
                     </button>
                   )}
                 </div>
-                <TrackList tracks={homeCharts} {...listProps} emptyTitle="Global charts unavailable" emptyHint="Check your connection or press Refresh above." />
+                <TrackList tracks={homeCharts} {...listProps} onPlayTrack={(track, idx) => onPlayTrack(track, idx, charts)} emptyTitle="Global charts unavailable" emptyHint="Check your connection or press Refresh above." />
               </section>
             </>
           )}

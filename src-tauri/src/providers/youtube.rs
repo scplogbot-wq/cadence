@@ -98,14 +98,22 @@ pub(crate) fn is_dynamic_radio_playlist(list_id: &str) -> bool {
     list_id.starts_with("RD") && !list_id.starts_with("RDCLAK5uy_") && !list_id.starts_with("OLAK5uy_")
 }
 
+const MAX_JSON_WALK_DEPTH: usize = 64;
+
 fn collect_renderers<'a>(val: &'a Value, key: &str, out: &mut Vec<&'a Value>) {
-    match val {
-        Value::Object(map) => {
-            if let Some(found) = map.get(key) { out.push(found); }
-            for v in map.values() { collect_renderers(v, key, out); }
+    let mut stack = vec![(val, 0usize)];
+    while let Some((node, depth)) = stack.pop() {
+        if depth >= MAX_JSON_WALK_DEPTH { continue; }
+        match node {
+            Value::Object(map) => {
+                if let Some(found) = map.get(key) { out.push(found); }
+                for v in map.values() { stack.push((v, depth + 1)); }
+            }
+            Value::Array(arr) => {
+                for v in arr.iter().rev() { stack.push((v, depth + 1)); }
+            }
+            _ => {}
         }
-        Value::Array(arr) => for v in arr { collect_renderers(v, key, out); },
-        _ => {}
     }
 }
 
@@ -146,14 +154,21 @@ const SEARCH_SPAM_TERMS: &[&str] = &[
 ];
 
 fn extract_music_video_type(val: &Value) -> Option<&str> {
-    match val {
-        Value::Object(map) => {
-            if let Some(s) = map.get("musicVideoType").and_then(Value::as_str) { return Some(s); }
-            map.values().find_map(extract_music_video_type)
+    let mut stack = vec![(val, 0usize)];
+    while let Some((node, depth)) = stack.pop() {
+        if depth >= MAX_JSON_WALK_DEPTH { continue; }
+        match node {
+            Value::Object(map) => {
+                if let Some(s) = map.get("musicVideoType").and_then(Value::as_str) { return Some(s); }
+                for v in map.values() { stack.push((v, depth + 1)); }
+            }
+            Value::Array(arr) => {
+                for v in arr.iter().rev() { stack.push((v, depth + 1)); }
+            }
+            _ => {}
         }
-        Value::Array(arr) => arr.iter().find_map(extract_music_video_type),
-        _ => None,
     }
+    None
 }
 
 fn is_view_or_meta_count(seg: &str) -> bool {
@@ -475,15 +490,40 @@ async fn fetch_playlist_with_title(client: &Client, list_id: &str, limit: usize)
 }
 
 pub async fn fetch_single_video_meta(client: &Client, video_id: &str) -> Result<Track, String> {
-    let payload = json!({ "videoId": video_id, "context": yt_client_ctx("IOS", "20.10.4") });
-    let body = post_yt_json(client, YT_PLAYER_ENDPOINT, None, UA_IOS, 14, &payload, "YouTube meta").await?;
-    let vd = body.get("videoDetails").ok_or_else(|| "Missing videoDetails".to_string())?;
-    let title = vd.get("title").and_then(Value::as_str).unwrap_or("Unknown").to_string();
-    let artist = crate::lyrics::strip_artist_channel_suffix(vd.get("author").and_then(Value::as_str).unwrap_or("YouTube"));
-    let dur_ms = vd.get("lengthSeconds").and_then(Value::as_str).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0).saturating_mul(1000);
-    let art = vd.pointer("/thumbnail/thumbnails").and_then(Value::as_array).and_then(|a| a.last())
-        .and_then(|t| t.get("url")).and_then(Value::as_str).unwrap_or("").to_string();
-    Ok(yt_track(video_id.into(), title, artist, String::new(), dur_ms, art, false))
+    let parse_player = |body: &Value| -> Option<Track> {
+        let vd = body.get("videoDetails")?;
+        let title = vd.get("title").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?.to_string();
+        let artist = crate::lyrics::strip_artist_channel_suffix(vd.get("author").and_then(Value::as_str).unwrap_or("YouTube"));
+        let dur_ms = vd.get("lengthSeconds").and_then(Value::as_str).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0).saturating_mul(1000);
+        let art = vd.pointer("/thumbnail/thumbnails").and_then(Value::as_array).and_then(|a| a.last())
+            .and_then(|t| t.get("url")).and_then(Value::as_str).unwrap_or("").to_string();
+        Some(yt_track(video_id.into(), title, artist, String::new(), dur_ms, art, false))
+    };
+
+    for (cname, cver, ua) in [
+        ("IOS", "20.10.4", UA_IOS),
+        ("ANDROID", "20.10.38", UA_ANDROID),
+        ("WEB", "2.20250101.00.00", UA_WEB),
+    ] {
+        let payload = json!({ "videoId": video_id, "context": yt_client_ctx(cname, cver) });
+        if let Ok(body) = post_yt_json(client, YT_PLAYER_ENDPOINT, None, ua, 10, &payload, "YouTube meta").await {
+            if let Some(track) = parse_player(&body) { return Ok(track); }
+        }
+    }
+
+    // Resilient oEmbed fallback when Innertube player endpoints are throttled or updated
+    let oembed_url = format!("https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={video_id}&format=json");
+    let resp = client.get(&oembed_url).timeout(Duration::from_secs(10)).header("User-Agent", UA_WEB)
+        .send().await.map_err(|e| format!("YouTube metadata lookup failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("YouTube video metadata unavailable (HTTP {})", resp.status().as_u16()));
+    }
+    let o: Value = resp.json().await.map_err(|e| format!("YouTube oEmbed JSON error: {e}"))?;
+    let title = o.get("title").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+        .ok_or_else(|| "Missing title in YouTube metadata".to_string())?.to_string();
+    let artist = crate::lyrics::strip_artist_channel_suffix(o.get("author_name").and_then(Value::as_str).unwrap_or("YouTube"));
+    let art = o.get("thumbnail_url").and_then(Value::as_str).unwrap_or("").to_string();
+    Ok(yt_track(video_id.into(), title, artist, String::new(), 0, art, false))
 }
 
 enum AndroidPlayerErr { HardUnplayable(String), Retryable(String) }
@@ -532,7 +572,7 @@ pub(crate) async fn probe_and_warm_open_range(
         }
     }
     if buf.is_empty() { return None; }
-    let head = std::str::from_utf8(&buf[..buf.len().min(64)]).unwrap_or("").trim_start().to_ascii_lowercase();
+    let head = String::from_utf8_lossy(&buf[..buf.len().min(256)]).trim_start().to_ascii_lowercase();
     if head.starts_with("<!doctype") || head.starts_with("<html") { return None; }
     let final_total = total_len.or((code == 200 && hit_eof).then_some(buf.len() as u64));
 
@@ -581,11 +621,11 @@ async fn try_android_player_at(
         "contentCheckOk": true, "racyCheckOk": true
     });
     let po = accounts.youtube_po_token.trim();
-    let ck = accounts.youtube_cookie.trim();
+    let ck: String = accounts.youtube_cookie.trim().chars().filter(|c| c.is_ascii() && !c.is_ascii_control()).collect();
     let has_auth = !po.is_empty() || !ck.is_empty();
     if !po.is_empty() { payload["serviceIntegrityDimensions"] = json!({ "poToken": po }); }
     let mut req = client.post(endpoint).timeout(Duration::from_secs(18)).header("User-Agent", UA_ANDROID);
-    if !ck.is_empty() { req = req.header("Cookie", ck); }
+    if !ck.is_empty() { req = req.header("Cookie", ck.as_str()); }
     let resp = req.json(&payload).send().await.map_err(|e| AndroidPlayerErr::Retryable(format!("YouTube ANDROID request failed: {e}")))?;
     if !resp.status().is_success() { return Err(AndroidPlayerErr::Retryable(format!("YouTube ANDROID HTTP {}", resp.status().as_u16()))); }
     let body: Value = resp.json().await.map_err(|e| AndroidPlayerErr::Retryable(format!("YouTube ANDROID JSON invalid: {e}")))?;
@@ -634,10 +674,12 @@ async fn try_android_player_at(
 }
 
 async fn try_custom_invidious(client: &Client, media_client: &Client, video_id: &str, base: &str) -> Result<ResolvedStream, String> {
+    let vid = video_id.trim();
+    if !VIDEO_ID_RE.is_match(vid) { return Err("Invalid YouTube video ID".into()); }
     let clean = base.trim().trim_end_matches('/');
     if clean.is_empty() { return Err("No Invidious instance configured".into()); }
-    validate_public_http_url(clean)?;
-    let res = client.get(format!("{clean}/api/v1/videos/{video_id}?local=true")).timeout(Duration::from_secs(8))
+    crate::stream_proxy::validate_public_http_url_dns(clean).await?;
+    let res = client.get(format!("{clean}/api/v1/videos/{vid}?local=true")).timeout(Duration::from_secs(8))
         .header("User-Agent", UA_WEB).send().await.map_err(|e| format!("Invidious error: {e}"))?;
     if !res.status().is_success() { return Err(format!("Invidious HTTP {}", res.status().as_u16())); }
     let body: Value = res.json().await.map_err(|e| format!("Invidious JSON: {e}"))?;
@@ -648,7 +690,7 @@ async fn try_custom_invidious(client: &Client, media_client: &Client, video_id: 
         if !typ.starts_with("audio/") && !typ.starts_with("video/mp4") { continue; }
         let Some(raw) = fmt.get("url").and_then(Value::as_str) else { continue; };
         let full = if raw.starts_with('/') { format!("{clean}{raw}") } else { raw.to_string() };
-        if validate_public_http_url(&full).is_err() { continue; }
+        if crate::stream_proxy::validate_public_http_url_dns(&full).await.is_err() { continue; }
         let mime = typ.split(';').next().unwrap_or("audio/mp4").trim().to_string();
         if let Some((fu, wh)) = probe_and_warm_open_range(media_client, &full, UA_WEB, &mime, Duration::from_secs(16)).await {
             return Ok(yt_resolved(fu, mime, 160_000, "YouTube · Invidious".into(), UA_WEB, wh));

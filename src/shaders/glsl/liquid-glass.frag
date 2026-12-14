@@ -47,7 +47,7 @@ void main() {
   vec3 lightDir2 = normalize(vec3(-0.6, -0.35, 0.65));
   float spec1 = pow(max(dot(n, lightDir1), 1e-4), 26.0);
   float spec2 = pow(max(dot(n, lightDir2), 1e-4), 14.0);
-  float lensMask = smoothstep(0.32, -0.18, h0);
+  float lensMask = 1.0 - smoothstep(-0.18, 0.32, h0);
   vec3 col = mix(base, refracted, lensMask * (0.62 + uEnergy * react * 0.25));
   float rimGlow = fresnel * (0.58 + uBass * react * 0.45);
   col = mix(col, uColor2, clamp(rimGlow * 0.55, 0.0, 0.75));

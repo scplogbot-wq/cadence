@@ -29,8 +29,21 @@ export function CommandPalette({ open, onClose, actions }: CommandPaletteProps) 
 
   useEffect(() => setSelected(0), [query]);
   useEffect(() => {
-    if (open) (listRef.current?.children[selected] as HTMLElement | undefined)?.scrollIntoView({ block: "nearest" });
-  }, [open, selected, filtered.length]);
+    setSelected((prev) => Math.min(prev, Math.max(0, filtered.length - 1)));
+  }, [filtered.length]);
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); onClose(); }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [open, onClose]);
+
+  const safeSelected = Math.min(selected, Math.max(0, filtered.length - 1));
+  useEffect(() => {
+    if (open) (listRef.current?.children[safeSelected] as HTMLElement | undefined)?.scrollIntoView({ block: "nearest" });
+  }, [open, safeSelected, filtered.length]);
 
   if (!open) return null;
   const execute = (a?: PaletteAction) => { if (a) { onClose(); a.run(); } };
@@ -44,7 +57,7 @@ export function CommandPalette({ open, onClose, actions }: CommandPaletteProps) 
             onKeyDown={(e) => {
               if (e.key === "ArrowDown") { e.preventDefault(); if (filtered.length) setSelected((i) => Math.min(filtered.length - 1, i + 1)); }
               else if (e.key === "ArrowUp") { e.preventDefault(); setSelected((i) => Math.max(0, i - 1)); }
-              else if (e.key === "Enter") { e.preventDefault(); execute(filtered[selected]); }
+              else if (e.key === "Enter") { e.preventDefault(); execute(filtered[safeSelected]); }
               else if (e.key === "Escape") { e.preventDefault(); onClose(); }
             }}
             placeholder="Jump to theme, shader, sleep timer, tempo, or view..." aria-label="Command palette search" />
@@ -55,7 +68,7 @@ export function CommandPalette({ open, onClose, actions }: CommandPaletteProps) 
           {filtered.length === 0 ? (
             <div className="palette-empty">No matching commands for &ldquo;{query}&rdquo;</div>
           ) : filtered.map((item, idx) => {
-            const active = idx === selected;
+            const active = idx === safeSelected;
             return (
               <button key={item.id} type="button" className={`palette-item ${active ? "palette-item--active" : ""}`}
                 onMouseEnter={() => setSelected(idx)} onClick={() => execute(item)}>

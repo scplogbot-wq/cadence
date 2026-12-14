@@ -12,9 +12,11 @@ const RADIO_HOSTS: &[&str] = &[
 ];
 
 fn parse_station(item: &Value) -> Option<Track> {
-    let uuid = item.get("stationuuid").and_then(Value::as_str)?;
+    let uuid = item.get("stationuuid").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
     let name = item.get("name").and_then(Value::as_str)?.trim().to_string();
-    let url = item.get("url_resolved").and_then(Value::as_str).filter(|s| s.starts_with("http"))?.to_string();
+    if name.is_empty() { return None; }
+    let url = item.get("url_resolved").and_then(Value::as_str)
+        .filter(|s| (s.starts_with("http://") || s.starts_with("https://")) && crate::stream_proxy::validate_public_http_url(s).is_ok())?.to_string();
     let tags = item.get("tags").and_then(Value::as_str).unwrap_or("Live Radio")
         .split(',').take(3).map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
     let country = item.get("country").and_then(Value::as_str).unwrap_or("");
@@ -25,7 +27,7 @@ fn parse_station(item: &Value) -> Option<Track> {
         artist: if tags.is_empty() { "24/7 Live Radio".into() } else { tags },
         album: if country.is_empty() { format!("{codec} {bitrate}k Live") } else { format!("{country} · {codec} {bitrate}k") },
         duration_ms: 0,
-        artwork_url: item.get("favicon").and_then(Value::as_str).filter(|s| s.starts_with("http")).unwrap_or("").into(),
+        artwork_url: item.get("favicon").and_then(Value::as_str).filter(|s| s.starts_with("http://") || s.starts_with("https://")).unwrap_or("").into(),
         provider: ProviderKind::Radio, source_id: url.clone(), external_url: url,
         played_at: None, platform: Some("LIVE".into()),
     })
@@ -66,7 +68,7 @@ pub async fn fetch_featured_stations(client: &Client, limit: usize) -> Result<Ve
 }
 
 pub async fn resolve_audio_stream(client: &Client, stream_url: &str) -> Result<ResolvedStream, String> {
-    crate::stream_proxy::validate_public_http_url(stream_url)?;
+    crate::stream_proxy::validate_public_http_url_dns(stream_url).await?;
     let resp = match client.head(stream_url).timeout(Duration::from_secs(5)).header("User-Agent", "Cadence/1.0").send().await {
         Ok(r) if r.status().is_success() => r,
         _ => client.get(stream_url).timeout(Duration::from_secs(8)).header("User-Agent", "Cadence/1.0")
@@ -75,7 +77,7 @@ pub async fn resolve_audio_stream(client: &Client, stream_url: &str) -> Result<R
     let code = resp.status().as_u16();
     if !resp.status().is_success() && code != 206 { return Err(format!("Radio station HTTP {code}")); }
     let mut final_url = resp.url().to_string();
-    crate::stream_proxy::validate_public_http_url(&final_url)?;
+    crate::stream_proxy::validate_public_http_url_dns(&final_url).await?;
     let mut ct = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("audio/mpeg")
         .split(';').next().unwrap_or("audio/mpeg").trim().to_string();
     let ct_low = ct.to_ascii_lowercase();
@@ -85,18 +87,30 @@ pub async fn resolve_audio_stream(client: &Client, stream_url: &str) -> Result<R
     let url_low = final_url.to_ascii_lowercase();
     let is_plain_m3u = (url_low.ends_with(".m3u") || ct_low == "audio/x-mpegurl")
         && !url_low.contains(".m3u8") && !ct_low.contains("vnd.apple.mpegurl");
+    let is_pls = url_low.ends_with(".pls") || ct_low == "audio/x-scpls";
     drop(resp);
 
-    if is_plain_m3u {
+    if is_plain_m3u || is_pls {
         if let Ok(r) = client.get(&final_url).timeout(Duration::from_secs(6)).header("User-Agent", "Cadence/1.0").send().await {
-            if let Ok(body) = r.text().await {
-                if !body.contains("#EXT-X-") {
-                    if let Some(target) = body.lines().map(str::trim)
-                        .find(|l| !l.is_empty() && !l.starts_with('#') && (l.starts_with("http://") || l.starts_with("https://")))
-                    {
-                        if crate::stream_proxy::validate_public_http_url(target).is_ok() {
-                            final_url = target.into();
-                            ct = "audio/mpeg".into();
+            if r.status().is_success() {
+                if let Ok(body) = crate::stream_proxy::read_text_capped(r, 64 * 1024, Duration::from_secs(5)).await {
+                    if !body.contains("#EXT-X-") {
+                        let target = if is_pls {
+                            body.lines().map(str::trim).find_map(|l| {
+                                let low = l.to_ascii_lowercase();
+                                if low.starts_with("file") {
+                                    l.split_once('=').map(|(_, v)| v.trim()).filter(|v| v.starts_with("http://") || v.starts_with("https://"))
+                                } else { None }
+                            })
+                        } else {
+                            body.lines().map(str::trim)
+                                .find(|l| !l.is_empty() && !l.starts_with('#') && (l.starts_with("http://") || l.starts_with("https://")))
+                        };
+                        if let Some(target) = target {
+                            if crate::stream_proxy::validate_public_http_url_dns(target).await.is_ok() {
+                                final_url = target.into();
+                                ct = "audio/mpeg".into();
+                            }
                         }
                     }
                 }
@@ -104,7 +118,6 @@ pub async fn resolve_audio_stream(client: &Client, stream_url: &str) -> Result<R
         }
     }
     let is_hls = ct.to_ascii_lowercase().contains("vnd.apple.mpegurl")
-        || stream_url.to_ascii_lowercase().contains(".m3u8")
         || final_url.to_ascii_lowercase().contains(".m3u8");
     Ok(ResolvedStream {
         url: final_url, mime_type: ct, bitrate: 128_000, is_hls,

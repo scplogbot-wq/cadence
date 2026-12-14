@@ -1,31 +1,134 @@
 //! Optional read-only Windows WASAPI loopback FFT streamer for YouTube Embed playback.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use tauri::{AppHandle, Emitter};
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SampleFmt { F32, I16, I24, I32 }
+
+#[cfg(any(target_os = "windows", test))]
+impl SampleFmt {
+    #[inline]
+    pub(crate) fn bytes_per_sample(self) -> usize {
+        match self {
+            SampleFmt::I16 => 2,
+            SampleFmt::I24 => 3,
+            SampleFmt::F32 | SampleFmt::I32 => 4,
+        }
+    }
+}
+
+/// Byte-safe PCM decoder with 2-tap anti-aliasing box filter prior to 2x decimation.
+/// Eliminates unaligned raw-pointer casts and supports 16/24/32-bit PCM & 32-bit float DACs.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn decode_pcm_frames_to_mono_ring(
+    bytes: &[u8], frames: usize, channels: usize, block_align: usize,
+    fmt: SampleFmt, ring: &mut [f32; 128], ring_pos: &mut usize,
+) {
+    let bps = fmt.bytes_per_sample();
+    let ch = channels.max(1);
+    let stride = block_align.max(ch.saturating_mul(bps));
+    if frames == 0 || stride < ch.saturating_mul(bps) { return; }
+    let max_frames = (bytes.len() / stride).min(frames);
+    let read_sample = |off: usize| -> f32 {
+        match fmt {
+            SampleFmt::F32 => {
+                let v = f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+                if v.is_finite() { v } else { 0.0 }
+            }
+            SampleFmt::I16 => i16::from_le_bytes([bytes[off], bytes[off + 1]]) as f32 / 32_768.0,
+            SampleFmt::I24 => {
+                // Sign-extend 24-bit signed little-endian integer into i32
+                let raw = ((bytes[off] as i32) << 8)
+                    | ((bytes[off + 1] as i32) << 16)
+                    | ((bytes[off + 2] as i32) << 24);
+                (raw >> 8) as f32 / 8_388_608.0
+            }
+            SampleFmt::I32 => i32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]) as f32 / 2_147_483_648.0,
+        }
+    };
+    let read_frame_mono = |frame_idx: usize| -> f32 {
+        let base = frame_idx * stride;
+        if ch >= 2 {
+            (read_sample(base) + read_sample(base + bps)) * 0.5
+        } else {
+            read_sample(base)
+        }
+    };
+    let mut f = 0usize;
+    while f < max_frames {
+        let s0 = read_frame_mono(f);
+        let sample = if f + 1 < max_frames { (s0 + read_frame_mono(f + 1)) * 0.5 } else { s0 };
+        ring[*ring_pos] = if sample.is_finite() { sample } else { 0.0 };
+        *ring_pos = (*ring_pos + 1) & 127;
+        f += 2;
+    }
+}
 
 pub struct WinLoopbackFftController {
     running: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+    toggle_lock: Mutex<()>,
 }
 
 impl WinLoopbackFftController {
-    pub fn new() -> Self { Self { running: Arc::new(AtomicBool::new(false)) } }
+    pub fn new() -> Self {
+        Self {
+            running: Arc::new(AtomicBool::new(false)),
+            generation: Arc::new(AtomicU64::new(0)),
+            worker: Mutex::new(None),
+            toggle_lock: Mutex::new(()),
+        }
+    }
 
     pub fn set_active(&self, active: bool, app: AppHandle) {
-        if !active { self.running.store(false, Ordering::SeqCst); return; }
-        if self.running.swap(true, Ordering::SeqCst) { return; }
+        let _guard = self.toggle_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !active {
+            self.generation.fetch_add(1, Ordering::SeqCst);
+            let was_running = self.running.swap(false, Ordering::SeqCst);
+            if was_running {
+                let _ = app.emit("cadence://embed-fft", &[0u8; 64][..]);
+            }
+            return;
+        }
+        if self.running.load(Ordering::SeqCst) { return; }
+        // Join any exiting capture thread before starting a new WASAPI session (prevents concurrent capture overlap).
+        if let Some(prev) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = prev.join();
+        }
+        let my_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.running.store(true, Ordering::SeqCst);
         #[cfg(target_os = "windows")]
         {
             let flag = Arc::clone(&self.running);
-            let _ = std::thread::Builder::new().name("cadence-wasapi-fft".into()).spawn(move || run_wasapi_loopback(flag, app));
+            let gen_arc = Arc::clone(&self.generation);
+            match std::thread::Builder::new()
+                .name("cadence-wasapi-fft".into())
+                .spawn(move || run_wasapi_loopback(flag, gen_arc, my_gen, app))
+            {
+                Ok(handle) => {
+                    *self.worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+                }
+                Err(_) => {
+                    if self.generation.load(Ordering::SeqCst) == my_gen {
+                        self.running.store(false, Ordering::SeqCst);
+                    }
+                }
+            }
         }
         #[cfg(not(target_os = "windows"))]
-        { let _ = app; self.running.store(false, Ordering::SeqCst); }
+        {
+            let _ = (app, my_gen);
+            self.running.store(false, Ordering::SeqCst);
+        }
     }
 }
 
 #[cfg(target_os = "windows")]
-fn run_wasapi_loopback(running: Arc<AtomicBool>, app: AppHandle) {
+fn run_wasapi_loopback(running: Arc<AtomicBool>, generation: Arc<AtomicU64>, my_gen: u64, app: AppHandle) {
     use std::ffi::c_void;
     use std::ptr;
     use std::time::{Duration, Instant};
@@ -33,6 +136,15 @@ fn run_wasapi_loopback(running: Arc<AtomicBool>, app: AppHandle) {
     use windows_sys::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
     };
+
+    const AUDCLNT_E_DEVICE_INVALIDATED: i32 = 0x8889_0004_u32 as i32;
+    const AUDCLNT_E_ENDPOINT_CREATE_FAILED: i32 = 0x8889_000F_u32 as i32;
+    const AUDCLNT_E_SERVICE_NOT_RUNNING: i32 = 0x8889_0010_u32 as i32;
+    let is_recoverable_hr = |hr: i32| matches!(
+        hr,
+        AUDCLNT_E_DEVICE_INVALIDATED | AUDCLNT_E_ENDPOINT_CREATE_FAILED | AUDCLNT_E_SERVICE_NOT_RUNNING
+    );
+    let is_active = || running.load(Ordering::Relaxed) && generation.load(Ordering::SeqCst) == my_gen;
 
     const CLSID_MM_DEVICE_ENUMERATOR: GUID = GUID::from_u128(0xbcde0395_e52f_467c_8e3d_c4579291692e);
     const IID_IMM_DEVICE_ENUMERATOR: GUID = GUID::from_u128(0xa95664d2_9614_4f35_a746_de8db63617e6);
@@ -100,113 +212,156 @@ fn run_wasapi_loopback(running: Arc<AtomicBool>, app: AppHandle) {
         fn drop(&mut self) { if self.0 { unsafe { CoUninitialize(); } } }
     }
 
-    #[derive(Clone, Copy)]
-    enum SampleFmt { F32, I16, I32 }
-
     unsafe {
         let _com = ComGuard(CoInitializeEx(ptr::null(), COINIT_MULTITHREADED as u32) >= 0);
-        let mut raw_enum = ptr::null_mut();
-        if CoCreateInstance(&CLSID_MM_DEVICE_ENUMERATOR as *const GUID as *const _, ptr::null_mut(), CLSCTX_ALL, &IID_IMM_DEVICE_ENUMERATOR as *const GUID as *const _, &mut raw_enum) < 0 || raw_enum.is_null() {
-            running.store(false, Ordering::SeqCst); return;
-        }
-        let enumerator = ComPtr(raw_enum);
-        let mut raw_dev = ptr::null_mut();
-        if ((**(enumerator.0 as *const *const EnumVtbl)).get_default)(enumerator.0, 0, 0, &mut raw_dev) < 0 || raw_dev.is_null() {
-            running.store(false, Ordering::SeqCst); return;
-        }
-        drop(enumerator);
-        let device = ComPtr(raw_dev);
-        let mut raw_ac = ptr::null_mut();
-        if ((**(device.0 as *const *const DevVtbl)).activate)(device.0, &IID_IAUDIO_CLIENT, CLSCTX_ALL, ptr::null_mut(), &mut raw_ac) < 0 || raw_ac.is_null() {
-            running.store(false, Ordering::SeqCst); return;
-        }
-        drop(device);
-        let audio_client = ComPtr(raw_ac);
-        let ac_vtbl = *(audio_client.0 as *const *const ClientVtbl);
-        let mut mix_fmt: *mut WaveFormatEx = ptr::null_mut();
-        if ((*ac_vtbl).get_mix)(audio_client.0, &mut mix_fmt) < 0 || mix_fmt.is_null() {
-            running.store(false, Ordering::SeqCst); return;
-        }
-        let (fmt_tag, channels, bits, cb_size) = ((*mix_fmt).w_format_tag, ((*mix_fmt).n_channels as usize).max(1), (*mix_fmt).w_bits_per_sample, (*mix_fmt).cb_size);
-        // Inspect WAVEFORMATEXTENSIBLE SubFormat GUID so 32-bit integer PCM is never misread as f32
-        let sample_fmt = match (fmt_tag, bits) {
-            (3, 32) => Some(SampleFmt::F32),
-            (1, 16) => Some(SampleFmt::I16),
-            (1, 32) => Some(SampleFmt::I32),
-            (0xfffe, 32) if cb_size >= 22 => {
-                let sub = (*(mix_fmt as *const WaveFormatExtensible)).sub_format;
-                if sub == SUBFORMAT_IEEE_FLOAT { Some(SampleFmt::F32) }
-                else if sub == SUBFORMAT_PCM { Some(SampleFmt::I32) }
-                else { None }
-            }
-            (0xfffe, 16) if cb_size >= 22 => {
-                if (*(mix_fmt as *const WaveFormatExtensible)).sub_format == SUBFORMAT_PCM { Some(SampleFmt::I16) } else { None }
-            }
-            _ => None,
-        };
-        let hr_init = ((*ac_vtbl).init)(audio_client.0, 0, 0x0002_0000, 1_000_000, 0, mix_fmt, ptr::null());
-        CoTaskMemFree(mix_fmt as *const c_void);
-        let Some(sample_fmt) = sample_fmt.filter(|_| hr_init >= 0) else {
-            running.store(false, Ordering::SeqCst); return;
-        };
-        let mut raw_cap = ptr::null_mut();
-        if ((*ac_vtbl).get_svc)(audio_client.0, &IID_IAUDIO_CAPTURE_CLIENT, &mut raw_cap) < 0 || raw_cap.is_null() {
-            running.store(false, Ordering::SeqCst); return;
-        }
-        let capture = ComPtr(raw_cap);
-        if ((*ac_vtbl).start)(audio_client.0) < 0 { running.store(false, Ordering::SeqCst); return; }
-
-        let cap_vtbl = *(capture.0 as *const *const CapVtbl);
+        let mut init_failures = 0u32;
         let (mut ring, mut ring_pos, mut smoothed, mut last_emit) = ([0.0f32; 128], 0usize, [0.0f32; 64], Instant::now());
-        while running.load(Ordering::Relaxed) {
-            let mut pkt_len = 0u32;
-            if ((*cap_vtbl).next_pkt)(capture.0, &mut pkt_len) < 0 { break; }
-            while pkt_len > 0 && running.load(Ordering::Relaxed) {
-                let (mut data_ptr, mut frames, mut flags, mut dev_pos, mut qpc_pos) = (ptr::null(), 0u32, 0u32, 0u64, 0u64);
-                if ((*cap_vtbl).get_buf)(capture.0, &mut data_ptr, &mut frames, &mut flags, &mut dev_pos, &mut qpc_pos) < 0 { break; }
-                let nf = frames as usize;
-                if (flags & 0x2) != 0 || data_ptr.is_null() {
-                    for _ in 0..nf.min(128) { ring[ring_pos] = 0.0; ring_pos = (ring_pos + 1) & 127; }
-                } else {
-                    match sample_fmt {
-                        SampleFmt::F32 => {
-                            let s = std::slice::from_raw_parts(data_ptr as *const f32, nf * channels);
-                            for f in (0..nf).step_by(2) {
-                                let b = f * channels;
-                                let v = if channels >= 2 { (s[b] + s[b + 1]) * 0.5 } else { s[b] };
-                                ring[ring_pos] = if v.is_finite() { v } else { 0.0 };
-                                ring_pos = (ring_pos + 1) & 127;
-                            }
-                        }
-                        SampleFmt::I16 => {
-                            let s = std::slice::from_raw_parts(data_ptr as *const i16, nf * channels);
-                            for f in (0..nf).step_by(2) {
-                                let b = f * channels;
-                                ring[ring_pos] = if channels >= 2 { (s[b] as f32 + s[b + 1] as f32) / 65536.0 } else { s[b] as f32 / 32768.0 };
-                                ring_pos = (ring_pos + 1) & 127;
-                            }
-                        }
-                        SampleFmt::I32 => {
-                            let s = std::slice::from_raw_parts(data_ptr as *const i32, nf * channels);
-                            for f in (0..nf).step_by(2) {
-                                let b = f * channels;
-                                ring[ring_pos] = if channels >= 2 { (s[b] as f32 + s[b + 1] as f32) / 4_294_967_296.0 } else { s[b] as f32 / 2_147_483_648.0 };
-                                ring_pos = (ring_pos + 1) & 127;
-                            }
+
+        while is_active() {
+            let mut raw_enum = ptr::null_mut();
+            if CoCreateInstance(&CLSID_MM_DEVICE_ENUMERATOR as *const GUID as *const _, ptr::null_mut(), CLSCTX_ALL, &IID_IMM_DEVICE_ENUMERATOR as *const GUID as *const _, &mut raw_enum) < 0 || raw_enum.is_null() {
+                break;
+            }
+            let enumerator = ComPtr(raw_enum);
+            let mut raw_dev = ptr::null_mut();
+            if ((**(enumerator.0 as *const *const EnumVtbl)).get_default)(enumerator.0, 0, 0, &mut raw_dev) < 0 || raw_dev.is_null() {
+                init_failures += 1;
+                if init_failures >= 5 { break; }
+                std::thread::sleep(Duration::from_millis(350));
+                continue;
+            }
+            drop(enumerator);
+            let device = ComPtr(raw_dev);
+            let mut raw_ac = ptr::null_mut();
+            if ((**(device.0 as *const *const DevVtbl)).activate)(device.0, &IID_IAUDIO_CLIENT, CLSCTX_ALL, ptr::null_mut(), &mut raw_ac) < 0 || raw_ac.is_null() {
+                init_failures += 1;
+                if init_failures >= 5 { break; }
+                std::thread::sleep(Duration::from_millis(350));
+                continue;
+            }
+            drop(device);
+            let audio_client = ComPtr(raw_ac);
+            let ac_vtbl = *(audio_client.0 as *const *const ClientVtbl);
+            let mut mix_fmt: *mut WaveFormatEx = ptr::null_mut();
+            if ((*ac_vtbl).get_mix)(audio_client.0, &mut mix_fmt) < 0 || mix_fmt.is_null() {
+                init_failures += 1;
+                if init_failures >= 5 { break; }
+                std::thread::sleep(Duration::from_millis(350));
+                continue;
+            }
+            let (fmt_tag, channels, bits, block_align, cb_size) = (
+                (*mix_fmt).w_format_tag,
+                ((*mix_fmt).n_channels as usize).max(1),
+                (*mix_fmt).w_bits_per_sample,
+                (*mix_fmt).n_block_align as usize,
+                (*mix_fmt).cb_size,
+            );
+            // Inspect WAVEFORMATEXTENSIBLE SubFormat GUID so 24/32-bit integer PCM is never misread as f32
+            let sample_fmt = match (fmt_tag, bits) {
+                (3, 32) => Some(SampleFmt::F32),
+                (1, 16) => Some(SampleFmt::I16),
+                (1, 24) => Some(SampleFmt::I24),
+                (1, 32) => Some(SampleFmt::I32),
+                (0xfffe, 32) if cb_size >= 22 => {
+                    let sub = (*(mix_fmt as *const WaveFormatExtensible)).sub_format;
+                    if sub == SUBFORMAT_IEEE_FLOAT { Some(SampleFmt::F32) }
+                    else if sub == SUBFORMAT_PCM { Some(SampleFmt::I32) }
+                    else { None }
+                }
+                (0xfffe, 24) if cb_size >= 22 => {
+                    if (*(mix_fmt as *const WaveFormatExtensible)).sub_format == SUBFORMAT_PCM { Some(SampleFmt::I24) } else { None }
+                }
+                (0xfffe, 16) if cb_size >= 22 => {
+                    if (*(mix_fmt as *const WaveFormatExtensible)).sub_format == SUBFORMAT_PCM { Some(SampleFmt::I16) } else { None }
+                }
+                _ => None,
+            };
+            let hr_init = ((*ac_vtbl).init)(audio_client.0, 0, 0x0002_0000, 1_000_000, 0, mix_fmt, ptr::null());
+            CoTaskMemFree(mix_fmt as *const c_void);
+            let Some(sample_fmt) = sample_fmt.filter(|_| hr_init >= 0) else {
+                init_failures += 1;
+                if init_failures >= 5 { break; }
+                std::thread::sleep(Duration::from_millis(350));
+                continue;
+            };
+            let mut raw_cap = ptr::null_mut();
+            if ((*ac_vtbl).get_svc)(audio_client.0, &IID_IAUDIO_CAPTURE_CLIENT, &mut raw_cap) < 0 || raw_cap.is_null() {
+                init_failures += 1;
+                if init_failures >= 5 { break; }
+                std::thread::sleep(Duration::from_millis(350));
+                continue;
+            }
+            let capture = ComPtr(raw_cap);
+            if ((*ac_vtbl).start)(audio_client.0) < 0 {
+                init_failures += 1;
+                if init_failures >= 5 { break; }
+                std::thread::sleep(Duration::from_millis(350));
+                continue;
+            }
+
+            init_failures = 0;
+            let cap_vtbl = *(capture.0 as *const *const CapVtbl);
+            let mut last_packet_at = Instant::now();
+            let mut should_reopen = false;
+
+            while is_active() {
+                let mut pkt_len = 0u32;
+                let hr_next = ((*cap_vtbl).next_pkt)(capture.0, &mut pkt_len);
+                if hr_next < 0 {
+                    should_reopen = is_recoverable_hr(hr_next);
+                    break;
+                }
+                let mut got_audio = false;
+                while pkt_len > 0 && is_active() {
+                    let (mut data_ptr, mut frames, mut flags, mut dev_pos, mut qpc_pos) = (ptr::null(), 0u32, 0u32, 0u64, 0u64);
+                    let hr_buf = ((*cap_vtbl).get_buf)(capture.0, &mut data_ptr, &mut frames, &mut flags, &mut dev_pos, &mut qpc_pos);
+                    if hr_buf < 0 {
+                        should_reopen = is_recoverable_hr(hr_buf);
+                        break;
+                    }
+                    got_audio = true;
+                    let nf = frames as usize;
+                    if (flags & 0x2) != 0 || data_ptr.is_null() || nf == 0 {
+                        for _ in 0..(nf / 2).max(usize::from(nf > 0)).min(128) { ring[ring_pos] = 0.0; ring_pos = (ring_pos + 1) & 127; }
+                    } else {
+                        let eff_align = block_align.max(channels.saturating_mul(sample_fmt.bytes_per_sample()));
+                        if let Some(byte_len) = nf.checked_mul(eff_align) {
+                            let raw_bytes = std::slice::from_raw_parts(data_ptr, byte_len);
+                            decode_pcm_frames_to_mono_ring(raw_bytes, nf, channels, eff_align, sample_fmt, &mut ring, &mut ring_pos);
                         }
                     }
+                    let _ = ((*cap_vtbl).rel_buf)(capture.0, frames);
+                    let hr_more = ((*cap_vtbl).next_pkt)(capture.0, &mut pkt_len);
+                    if hr_more < 0 {
+                        should_reopen = is_recoverable_hr(hr_more);
+                        break;
+                    }
                 }
-                let _ = ((*cap_vtbl).rel_buf)(capture.0, frames);
-                if ((*cap_vtbl).next_pkt)(capture.0, &mut pkt_len) < 0 { break; }
+                if should_reopen { break; }
+                if got_audio {
+                    last_packet_at = Instant::now();
+                } else if last_packet_at.elapsed() >= Duration::from_millis(80) {
+                    // Silence / paused audio: decay ring to zero so FFT bins never freeze non-zero
+                    ring.fill(0.0);
+                }
+                if last_emit.elapsed() >= Duration::from_millis(42) {
+                    last_emit = Instant::now();
+                    let bins = compute_64_bins(&ring, ring_pos, &mut smoothed);
+                    let _ = app.emit("cadence://embed-fft", &bins[..]);
+                }
+                std::thread::sleep(Duration::from_millis(16));
             }
-            if last_emit.elapsed() >= Duration::from_millis(42) {
-                last_emit = Instant::now();
-                let bins = compute_64_bins(&ring, ring_pos, &mut smoothed);
-                let _ = app.emit("cadence://embed-fft", &bins[..]);
-            }
-            std::thread::sleep(Duration::from_millis(16));
+            let _ = ((*ac_vtbl).stop)(audio_client.0);
+            if !should_reopen { break; }
+            init_failures += 1;
+            if init_failures >= 5 { break; }
+            ring.fill(0.0);
+            std::thread::sleep(Duration::from_millis(350));
         }
-        let _ = ((*ac_vtbl).stop)(audio_client.0);
+        if generation.load(Ordering::SeqCst) == my_gen {
+            running.store(false, Ordering::SeqCst);
+            let _ = app.emit("cadence://embed-fft", &[0u8; 64][..]);
+        }
     }
 }
 

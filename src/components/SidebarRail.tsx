@@ -2,6 +2,7 @@ import { memo } from "react";
 import { Activity, Compass, Link2, ListMusic, ListOrdered, Palette, Puzzle, Settings, ShieldCheck, Sliders, User } from "lucide-react";
 import { AccountStatus, describeAccountSyncState, StatsFmProfile, Track } from "../api/bridge";
 import type { RegisteredPluginApp } from "../plugins/PluginHost";
+import { PLUGINS_ENABLED } from "../plugins/types";
 import { ArtworkImg } from "./ArtworkImg";
 import { renderPluginAppIcon } from "../plugins/icons";
 
@@ -12,7 +13,7 @@ interface SidebarRailProps {
   linkedAccountsCount: number; pluginsCount?: number; pluginApps?: RegisteredPluginApp[];
   activePluginAppKey?: string | null; onLaunchPluginApp?: (pluginId: string, appId: string) => void;
   statsfmProfile: StatsFmProfile | null; statsfmCurrent: Track | null; linkedHandle: string;
-  proxyBase: string; accountStatus: AccountStatus; accountSyncing: boolean; onOpenAccount: () => void;
+  accountStatus: AccountStatus; accountSyncing: boolean; onOpenAccount: () => void;
 }
 
 export const SidebarRail = memo(function SidebarRail({
@@ -35,7 +36,7 @@ export const SidebarRail = memo(function SidebarRail({
     { label: "Studio", items: [
       { id: "equalizer", label: "Equalizer", icon: Sliders },
       { id: "themes", label: "Themes & Shaders", icon: Palette },
-      { id: "plugins", label: "Plugins", icon: Puzzle, badge: pluginsCount || undefined },
+      ...(PLUGINS_ENABLED ? [{ id: "plugins" as NavSection, label: "Plugins", icon: Puzzle, badge: pluginsCount || undefined }] : []),
       { id: "settings", label: "Settings", icon: Settings },
     ]},
   ];
@@ -60,7 +61,7 @@ export const SidebarRail = memo(function SidebarRail({
             })}
           </div>
         ))}
-        {pluginApps.length > 0 && onLaunchPluginApp && (
+        {PLUGINS_ENABLED && pluginApps.length > 0 && onLaunchPluginApp && (
           <div className="nav-group sidebar-plugin-apps" aria-label="Installed Plugin Apps">
             <div className="nav-group__label">Apps</div>
             {pluginApps.map((app) => {

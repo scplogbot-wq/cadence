@@ -21,11 +21,12 @@ import { NavSection, SidebarRail } from "./components/SidebarRail";
 import { TitleBar } from "./components/TitleBar";
 import { TransportDock } from "./components/TransportDock";
 import { pluginHost } from "./plugins/PluginHost";
+import { PLUGINS_ENABLED } from "./plugins/types";
 import { getAllShaderPresets, SHADER_PRESETS } from "./shaders/presets";
 import type { ShaderEngine } from "./shaders/ShaderEngine";
 import {
   applyAccentOverride, applyThemeCssVars, clearChameleonCache, extractAlbumTheme,
-  getAllThemes, getThemeById, readBootSnapshot, saveBootSnapshot, ThemeWorld,
+  getAllThemes, getThemeById, loadCorsImageWithTimeout, readBootSnapshot, saveBootSnapshot, ThemeWorld,
 } from "./themes/themes";
 import { formatClock, providerLabel } from "./utils/format";
 import { DiscoverFeedTab, DiscoverView } from "./views/DiscoverView";
@@ -295,6 +296,9 @@ export default function App() {
   const accountSyncInFlightRef = useRef(false);
   const lastAutoSyncMsRef = useRef(0);
   const syncDebounceTimerRef = useRef<number | null>(null);
+  const saveDebounceTimerRef = useRef<number | null>(null);
+  const dirtyLocalStateRef = useRef(false);
+  const quittingRef = useRef(false);
   const lastRemoteSyncStateRef = useRef<PersistedState | null>(null);
 
   const [proxyBase, setProxyBase] = useState("");
@@ -373,6 +377,8 @@ export default function App() {
   const [sleepRemainingSec, setSleepRemainingSec] = useState<number | null>(null);
   const prefetchedTrackIdRef = useRef<string | null>(null);
   const nextShuffleIdxRef = useRef(-1);
+  const shufflePlayedRef = useRef<Set<string>>(new Set());
+  const shuffleHistoryRef = useRef<number[]>([]);
   const stageVisualTickRef = useRef<((frame: AudioAnalysisFrame) => void) | null>(null);
   const wakeShaderLoopRef = useRef<(() => void) | null>(null);
   const prevStageOpenForResizeRef = useRef(false);
@@ -380,7 +386,9 @@ export default function App() {
   const toastTimer = useRef<number | null>(null);
   const toastHoverRef = useRef(false);
   const activeResolvedProviderRef = useRef("");
-  const midSongRecoveryRef = useRef<{ trackId: string; failedProviders: string[] }>({ trackId: "", failedProviders: [] });
+  const midSongRecoveryRef = useRef<{ trackId: string; failedProviders: string[]; attempts: number }>({
+    trackId: "", failedProviders: [], attempts: 0,
+  });
   const playRequestIdRef = useRef(0);
   const resolvingIdRef = useRef<string | null>(null);
   const resolvingStartedAtRef = useRef(0);
@@ -493,7 +501,7 @@ export default function App() {
     return state.appearance.customAccent && !stageUsesCover
       ? applyAccentOverride(base, state.appearance.customAccent)
       : base;
-  }, [state.themeId, stageOpen, stageMatchCover, stageBackdropMode, chameleonTheme, state.appearance.customThemes, state.appearance.customAccent, pluginSnap.enabledCount]);
+  }, [state.themeId, stageOpen, stageMatchCover, stageBackdropMode, chameleonTheme, state.appearance.customThemes, state.appearance.customAccent, pluginSnap.revision]);
   const activeThemeRef = useRef(activeTheme);
   activeThemeRef.current = activeTheme;
 
@@ -558,6 +566,16 @@ export default function App() {
     accountSyncInFlightRef.current = true;
     setAccountSyncing(true);
     try {
+      if (dirtyLocalStateRef.current && hydratedRef.current) {
+        if (saveDebounceTimerRef.current !== null) {
+          window.clearTimeout(saveDebounceTimerRef.current);
+          saveDebounceTimerRef.current = null;
+        }
+        dirtyLocalStateRef.current = false;
+        const cur = stateRef.current;
+        saveBootSnapshot(cur.themeId, cur.shader, cur.appearance);
+        await savePersistedState(cur, accountStatusRef.current.signedIn).catch(() => {});
+      }
       const res = await syncAccountNow();
       lastAutoSyncMsRef.current = Date.now();
       applySyncResult(res, silent);
@@ -687,54 +705,76 @@ export default function App() {
 
   // 1b. Defer stats.fm hydration until idle (2.5s) or immediately when stats.fm tab opens
   useEffect(() => {
-    const handleKey = state.statsfmHandle ? `${state.statsfmHandle}::${state.statsfmToken}` : "";
+    const handleKey = state.statsfmHandle ? `${state.statsfmHandle}::${state.statsfmToken}::${statsRange}` : "";
     if (!hydrated || !handleKey || (statsFetchedHandleRef.current === handleKey && statsDashboard)) return;
     let cancelled = false;
+    let settled = false;
     const runFetch = () => {
       if (cancelled || (statsFetchedHandleRef.current === handleKey && statsDashboard)) return;
       statsFetchedHandleRef.current = handleKey;
       setStatsLoading(true);
       fetchStatsFmDashboard(state.statsfmHandle, statsRange, state.statsfmToken)
         .then((dash) => {
+          settled = true;
           if (cancelled) return;
           setStatsDashboard(dash);
           setCachedStatsProfile({ handle: state.statsfmHandle, profile: dash.profile });
           saveCachedStatsFmProfile(state.statsfmHandle, dash.profile);
         })
         .catch((err) => {
+          settled = true;
           if (statsFetchedHandleRef.current === handleKey) statsFetchedHandleRef.current = "";
           if (!cancelled) setStatsError(err instanceof Error ? err.message : String(err));
         })
-        .finally(() => { if (!cancelled) setStatsLoading(false); });
+        .finally(() => { setStatsLoading(false); });
+    };
+    const cleanup = () => {
+      cancelled = true;
+      if (!settled) {
+        if (statsFetchedHandleRef.current === handleKey) statsFetchedHandleRef.current = "";
+        setStatsLoading(false);
+      }
     };
     if (activeNav === "statsfm") {
       runFetch();
-      return () => { cancelled = true; };
+      return cleanup;
     }
     const id = window.setTimeout(runFetch, 2500);
-    return () => { cancelled = true; window.clearTimeout(id); };
+    return () => { window.clearTimeout(id); cleanup(); };
   }, [hydrated, state.statsfmHandle, state.statsfmToken, statsRange, activeNav, statsDashboard]);
 
   // 2. Debounced persistence write + encrypted cloud sync + unload flush
   useEffect(() => {
     if (!hydrated) return;
+    if (lastRemoteSyncStateRef.current === state) {
+      lastRemoteSyncStateRef.current = null;
+      dirtyLocalStateRef.current = false;
+      return;
+    }
+    dirtyLocalStateRef.current = true;
     const id = window.setTimeout(() => {
+      saveDebounceTimerRef.current = null;
+      dirtyLocalStateRef.current = false;
       saveBootSnapshot(state.themeId, state.shader, state.appearance);
-      void savePersistedState(state).then(() => {
-        if (lastRemoteSyncStateRef.current === state) {
-          lastRemoteSyncStateRef.current = null;
-          return;
-        }
-        if (canCloudSync(accountStatusRef.current)) {
-          if (syncDebounceTimerRef.current !== null) window.clearTimeout(syncDebounceTimerRef.current);
-          syncDebounceTimerRef.current = window.setTimeout(() => {
-            syncDebounceTimerRef.current = null;
-            void runAccountSync(true);
-          }, 2500);
-        }
-      });
+      void savePersistedState(state, accountStatusRef.current.signedIn)
+        .then(() => {
+          if (canCloudSync(accountStatusRef.current)) {
+            if (syncDebounceTimerRef.current !== null) window.clearTimeout(syncDebounceTimerRef.current);
+            syncDebounceTimerRef.current = window.setTimeout(() => {
+              syncDebounceTimerRef.current = null;
+              void runAccountSync(true);
+            }, 2500);
+          }
+        })
+        .catch((err) => {
+          console.error("Failed to save persisted state:", err);
+        });
     }, 800);
-    return () => window.clearTimeout(id);
+    saveDebounceTimerRef.current = id;
+    return () => {
+      window.clearTimeout(id);
+      if (saveDebounceTimerRef.current === id) saveDebounceTimerRef.current = null;
+    };
   }, [state, hydrated, runAccountSync]);
 
   useEffect(() => {
@@ -743,16 +783,25 @@ export default function App() {
         window.clearTimeout(syncDebounceTimerRef.current);
         syncDebounceTimerRef.current = null;
       }
+      if (saveDebounceTimerRef.current !== null) {
+        window.clearTimeout(saveDebounceTimerRef.current);
+        saveDebounceTimerRef.current = null;
+      }
       closeChordPreviewAudio();
       audio.stop();
       if (hydratedRef.current) {
         const cur = stateRef.current;
+        dirtyLocalStateRef.current = false;
         saveBootSnapshot(cur.themeId, cur.shader, cur.appearance);
-        void savePersistedState(cur);
+        void savePersistedState(cur, accountStatusRef.current.signedIn).catch(() => {});
       }
     };
     window.addEventListener("beforeunload", handleUnload);
-    return () => window.removeEventListener("beforeunload", handleUnload);
+    return () => {
+      window.removeEventListener("beforeunload", handleUnload);
+      closeChordPreviewAudio();
+      audio.dispose();
+    };
   }, [audio]);
 
   // 3. Apply Theme CSS vars + Shader palette + Stage unmount timer
@@ -808,37 +857,44 @@ export default function App() {
       }
       if (cancelled) return;
       const url = resolveCorsArtworkUrl(resolveArtworkUrl(currentTrack.artworkUrl, "", "thumb") || currentTrack.artworkUrl, base);
+      if (!url) {
+        if (!cancelled) {
+          shaderEngineRef.current?.setArtworkSource(null);
+          if (needChameleon) setChameleonTheme(null);
+        }
+        return;
+      }
 
-      if (needArtTex && url && shaderEngineRef.current) {
-        try {
-          const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-            const el = new Image();
-            el.crossOrigin = "anonymous";
-            el.onload = () => resolve(el);
-            el.onerror = () => reject(new Error("art texture load failed"));
-            el.src = url;
-          });
-          if (!cancelled && shaderEngineRef.current) {
-            const scratch = document.createElement("canvas");
-            scratch.width = 64;
-            scratch.height = 64;
+      let sharedImg: HTMLImageElement | null = null;
+      try {
+        sharedImg = await loadCorsImageWithTimeout(url, 10000);
+        if (cancelled) return;
+        if (needArtTex && shaderEngineRef.current) {
+          const scratch = document.createElement("canvas");
+          scratch.width = 64;
+          scratch.height = 64;
+          try {
             const ctx = scratch.getContext("2d");
             if (ctx) {
-              ctx.drawImage(img, 0, 0, 64, 64);
+              ctx.drawImage(sharedImg, 0, 0, 64, 64);
               shaderEngineRef.current.setArtworkSource(scratch, url);
             }
+          } finally {
             scratch.width = 0;
             scratch.height = 0;
           }
-          img.src = "";
-        } catch {
-          if (!cancelled) shaderEngineRef.current?.setArtworkSource(null);
         }
-      }
-
-      if (needChameleon && !cancelled) {
-        const derived = await extractAlbumTheme(url, getThemeById("obsidian-ember"));
-        if (!cancelled) setChameleonTheme(derived);
+        if (needChameleon && !cancelled) {
+          const derived = await extractAlbumTheme(url, getThemeById("obsidian-ember"), sharedImg);
+          if (!cancelled) setChameleonTheme(derived);
+        }
+      } catch {
+        if (!cancelled) {
+          if (needArtTex) shaderEngineRef.current?.setArtworkSource(null);
+          if (needChameleon) setChameleonTheme(null);
+        }
+      } finally {
+        if (sharedImg) sharedImg.src = "";
       }
     })();
     return () => { cancelled = true; };
@@ -911,8 +967,9 @@ export default function App() {
         closeChordPreviewAudio();
         if (hydratedRef.current) {
           const cur = stateRef.current;
+          dirtyLocalStateRef.current = false;
           saveBootSnapshot(cur.themeId, cur.shader, cur.appearance);
-          void savePersistedState(cur);
+          void savePersistedState(cur, accountStatusRef.current.signedIn).catch(() => {});
         }
         gpuTimer = window.setTimeout(() => {
           gpuTimer = 0;
@@ -929,7 +986,7 @@ export default function App() {
         }, 45_000);
       } else {
         void trimRuntimeMemory(false, !audio.isPlaying(), false);
-        audio.setVisualsActive(!shaderPausedRef.current || stageOpenRef.current);
+        audio.setVisualsActive(!shaderPausedRef.current || stageOpenRef.current || pluginNeedsAudioRef.current);
         if (canCloudSync(accountStatusRef.current) && Date.now() - lastAutoSyncMsRef.current >= 60_000) {
           void runAccountSyncRef.current(true);
         }
@@ -945,6 +1002,7 @@ export default function App() {
 
   // 5d. Plugin Host bootstrap, DSP/shader sync & Windows Embed WASAPI FFT tap
   useEffect(() => {
+    if (!PLUGINS_ENABLED) return;
     const unsub = pluginHost.subscribe(() => {
       setPluginSnap(pluginHost.getSnapshot());
       searchCacheRef.current.clear();
@@ -954,18 +1012,33 @@ export default function App() {
   }, []);
 
   const resolvedPluginApp = useMemo(
-    () => activePluginApp ? (pluginSnap.apps.find((a) => a.pluginId === activePluginApp.pluginId && a.id === activePluginApp.appId) ?? null) : null,
+    () => PLUGINS_ENABLED && activePluginApp ? (pluginSnap.apps.find((a) => a.pluginId === activePluginApp.pluginId && a.id === activePluginApp.appId) ?? null) : null,
     [activePluginApp, pluginSnap.apps],
   );
+  const pluginNeedsAudio = PLUGINS_ENABLED && activeNav === "plugin-app" && Boolean(resolvedPluginApp?.approvedPermissions.includes("audio:reactive"));
+  const pluginNeedsAudioRef = useRef(pluginNeedsAudio);
+  pluginNeedsAudioRef.current = pluginNeedsAudio;
 
   useEffect(() => {
+    if (!PLUGINS_ENABLED) {
+      if (activeNav === "plugins" || activeNav === "plugin-app") {
+        setActiveNav("discover");
+        setActivePluginApp(null);
+      }
+      if (providerFilter === "local" || providerFilter === "plugin") {
+        providerFilterRef.current = "all";
+        setProviderFilter("all");
+      }
+      return;
+    }
     if (activeNav === "plugin-app" && !resolvedPluginApp) {
       setActiveNav("plugins");
       setActivePluginApp(null);
     }
-  }, [activeNav, resolvedPluginApp]);
+  }, [activeNav, resolvedPluginApp, providerFilter]);
 
   const handleLaunchPluginApp = useCallback((pluginId: string, appId: string) => {
+    if (!PLUGINS_ENABLED) return;
     setActivePluginApp({ pluginId, appId });
     setActiveNav("plugin-app");
     if (!proxyBase && isTauriRuntime()) {
@@ -974,20 +1047,27 @@ export default function App() {
   }, [proxyBase]);
 
   useEffect(() => {
+    if (!PLUGINS_ENABLED) return;
     audio.setPluginDspChain(pluginSnap.dspFilters);
     shaderEngineRef.current?.syncPluginShaders(pluginSnap.shaderSources);
   }, [audio, pluginSnap.dspFilters, pluginSnap.shaderSources, shaderReadySeq]);
 
   useEffect(() => {
+    if (paletteOpen || accountModalOpen || sourcePickerOpen) {
+      window.dispatchEvent(new Event("cadence-close-popovers"));
+    }
+  }, [paletteOpen, accountModalOpen, sourcePickerOpen]);
+
+  useEffect(() => {
     if (!isTauriRuntime()) return;
-    const wantEmbedFft = audioSnap.dspMode === "embed-unavailable" && audioSnap.playing && (!state.shader.paused || stageOpen);
+    const wantEmbedFft = audioSnap.dspMode === "embed-unavailable" && audioSnap.playing && (!state.shader.paused || stageOpen || pluginNeedsAudio);
     void invoke("set_embed_fft_active", { active: wantEmbedFft }).catch(() => {});
     if (!wantEmbedFft) return;
     const unbind = bindTauriEvent<number[]>("cadence://embed-fft", (payload) => {
       if (Array.isArray(payload)) audio.feedExternalFft(payload);
     });
     return () => { unbind(); void invoke("set_embed_fft_active", { active: false }).catch(() => {}); };
-  }, [audio, audioSnap.dspMode, audioSnap.playing, state.shader.paused, stageOpen]);
+  }, [audio, audioSnap.dspMode, audioSnap.playing, state.shader.paused, stageOpen, pluginNeedsAudio]);
 
   // 6. Hardware WebGL2 Shader Scheduler + Unified Stage 60fps Ticker
   useEffect(() => {
@@ -1241,7 +1321,7 @@ export default function App() {
         else if (!windowFocused || document.hidden) resetBeatVars();
       });
 
-      audio.setVisualsActive(!document.hidden && (!curShader.paused || stageOpenRef.current));
+      audio.setVisualsActive(!document.hidden && (!curShader.paused || stageOpenRef.current || pluginNeedsAudioRef.current));
       setShaderReadySeq((s) => s + 1);
       wakeLoop();
 
@@ -1258,6 +1338,8 @@ export default function App() {
         engine.dispose();
         if (shaderEngineRef.current === engine) shaderEngineRef.current = null;
       };
+    }).catch(() => {
+      if (!disposed) setShaderUnsupported(true);
     });
 
     return () => { disposed = true; cleanupInner?.(); cleanupInner = null; };
@@ -1288,7 +1370,7 @@ export default function App() {
 
   useEffect(() => {
     const engine = shaderEngineRef.current;
-    audio.setVisualsActive(!document.hidden && (!state.shader.paused || stageOpen));
+    audio.setVisualsActive(!document.hidden && (!state.shader.paused || stageOpen || pluginNeedsAudio));
     if (!engine) return;
     engine.setActiveShader(stageOpen && stageBackdropMode === "album-mesh" ? "album-mesh" : state.shader.id);
     engine.setConfig({
@@ -1303,7 +1385,7 @@ export default function App() {
       return () => window.clearTimeout(id);
     }
     engine.resize(window.innerWidth, window.innerHeight, targetScale);
-  }, [audio, shaderReadySeq, state.shader, state.appearance.performanceMode, stageOpen, stageBackdropMode]);
+  }, [audio, shaderReadySeq, state.shader, state.appearance.performanceMode, stageOpen, stageBackdropMode, pluginNeedsAudio, pluginSnap.shaderSources]);
 
   // 7. Audio discrete snapshots, gapless prefetch & sleep timer
   useEffect(() => audio.subscribe(() => setAudioSnap(audio.getSnapshot())), [audio]);
@@ -1315,10 +1397,19 @@ export default function App() {
 
     let nextIdx = -1;
     if (state.shuffle && queue.length > 1) {
-      let pick = Math.floor(Math.random() * queue.length);
-      if (pick === queueIndex) pick = (queueIndex + 1) % queue.length;
-      nextShuffleIdxRef.current = pick;
-      nextIdx = pick;
+      const unplayed: number[] = [];
+      for (let i = 0; i < queue.length; i++) {
+        if (i !== queueIndex && !shufflePlayedRef.current.has(queue[i].id)) unplayed.push(i);
+      }
+      if (unplayed.length > 0) {
+        nextIdx = unplayed[Math.floor(Math.random() * unplayed.length)];
+        nextShuffleIdxRef.current = nextIdx;
+      } else if (state.repeat === "all") {
+        let pick = Math.floor(Math.random() * queue.length);
+        if (pick === queueIndex) pick = (queueIndex + 1) % queue.length;
+        nextShuffleIdxRef.current = pick;
+        nextIdx = pick;
+      }
     } else if (queueIndex + 1 < queue.length) nextIdx = queueIndex + 1;
     else if (state.repeat === "all" && queue.length > 1) nextIdx = 0;
     if (nextIdx < 0) return;
@@ -1369,18 +1460,34 @@ export default function App() {
     forceRefresh = false,
     preferredProvider?: string,
     resumeAtSec = 0,
+    opts?: { isRecoveryAttempt?: boolean; preserveShuffle?: boolean },
   ) => {
     const list = listOverride ?? queueRef.current;
     if (index < 0 || index >= list.length) return;
     const target = list[index];
+    if (!PLUGINS_ENABLED && (target.provider === "plugin" || target.provider === "local")) {
+      showToast("Plugins and local library tracks are temporarily disabled.");
+      return;
+    }
     const reqId = ++playRequestIdRef.current;
-    if (resumeAtSec <= 0) midSongRecoveryRef.current = { trackId: target.id, failedProviders: [] };
+    const isRecovery = Boolean(opts?.isRecoveryAttempt);
+    if (!isRecovery) {
+      midSongRecoveryRef.current = { trackId: target.id, failedProviders: [], attempts: 0 };
+    }
 
     const prevTrack = getActiveTrack();
     if (prevTrack && prevTrack.id !== target.id) {
       setHistory((prev) => [prevTrack, ...prev.filter((t) => t.id !== prevTrack.id)].slice(0, 40));
     }
-    if (listOverride) { queueRef.current = listOverride; setQueue(listOverride); }
+    if (listOverride) {
+      queueRef.current = listOverride;
+      setQueue(listOverride);
+      if (!opts?.preserveShuffle) {
+        shufflePlayedRef.current.clear();
+        shuffleHistoryRef.current = [];
+      }
+    }
+    shufflePlayedRef.current.add(target.id);
     queueIndexRef.current = index; setQueueIndex(index);
     resolvingIdRef.current = target.id; resolvingStartedAtRef.current = Date.now();
     setResolvingId(target.id); setActiveQualityLabel("");
@@ -1401,7 +1508,7 @@ export default function App() {
       let stream;
       try {
         stream = await withTimeout(
-          target.provider === "plugin" ? pluginHost.resolvePluginTrackStream(target) : resolveTrackStream(target, refresh, prov),
+          target.provider === "plugin" && !prov ? pluginHost.resolvePluginTrackStream(target) : resolveTrackStream(target, refresh, prov),
           95_000,
           "Stream resolution timed out after 95s",
         );
@@ -1409,13 +1516,14 @@ export default function App() {
         return { ok: false, stage: "resolve", error: err instanceof Error ? err.message : String(err) };
       }
       if (reqId !== playRequestIdRef.current) return { ok: true };
-      activeResolvedProviderRef.current = stream.resolvedProvider.toLowerCase();
+      const effectiveProv = stream.isEmbed ? "youtube_embed" : stream.resolvedProvider.toLowerCase();
+      activeResolvedProviderRef.current = effectiveProv;
       setActiveQualityLabel(stream.qualityLabel || providerLabel(stream.resolvedProvider));
       try {
         await audio.playStream(stream.proxyUrl, stream.isHls, resumeAtSec, Boolean(stream.isEmbed));
         return { ok: true };
       } catch (err) {
-        return { ok: false, stage: "play", resolvedProvider: stream.resolvedProvider, error: err instanceof Error ? err.message : String(err) };
+        return { ok: false, stage: "play", resolvedProvider: effectiveProv, error: err instanceof Error ? err.message : String(err) };
       }
     };
 
@@ -1424,11 +1532,16 @@ export default function App() {
     if (first.ok) { clearResolving(); return; }
 
     let lastErr = first.error;
-    if (!preferredProvider && target.provider !== "radio" && first.stage === "play") {
-      const failedProv = first.resolvedProvider?.toLowerCase();
+    const isMidSongRecovery = isRecovery && midSongRecoveryRef.current.trackId === target.id;
+    if (target.provider !== "radio" && ((!preferredProvider && first.stage === "play") || isMidSongRecovery)) {
+      const tried = new Set<string>(isMidSongRecovery ? midSongRecoveryRef.current.failedProviders : []);
+      if (preferredProvider) tried.add(preferredProvider.toLowerCase());
+      if (first.resolvedProvider) tried.add(first.resolvedProvider.toLowerCase());
       for (const prov of getEnabledProviders(stateRef.current.accounts, true)) {
         if (reqId !== playRequestIdRef.current) return;
-        if (prov === failedProv) continue;
+        if (tried.has(prov)) continue;
+        tried.add(prov);
+        if (isMidSongRecovery) midSongRecoveryRef.current.failedProviders = Array.from(tried);
         const retry = await tryStream(prov, true);
         if (reqId !== playRequestIdRef.current) return;
         if (retry.ok) { clearResolving(); return; }
@@ -1491,13 +1604,32 @@ export default function App() {
       return;
     }
     if (curState.shuffle && curQueue.length > 1) {
+      if (curTrack) shufflePlayedRef.current.add(curTrack.id);
+      const unplayed: number[] = [];
+      for (let i = 0; i < curQueue.length; i++) {
+        if (i !== curIdx && !shufflePlayedRef.current.has(curQueue[i].id)) unplayed.push(i);
+      }
       let nextIdx = nextShuffleIdxRef.current;
-      if (nextIdx < 0 || nextIdx >= curQueue.length || nextIdx === curIdx) {
-        nextIdx = Math.floor(Math.random() * curQueue.length);
-        if (nextIdx === curIdx) nextIdx = (curIdx + 1) % curQueue.length;
+      if (unplayed.length > 0) {
+        if (!unplayed.includes(nextIdx)) {
+          nextIdx = unplayed[Math.floor(Math.random() * unplayed.length)];
+        }
+        nextShuffleIdxRef.current = -1;
+        if (curIdx >= 0) shuffleHistoryRef.current = [...shuffleHistoryRef.current.slice(-39), curIdx];
+        void playFromQueueIndex(nextIdx);
+        return;
       }
       nextShuffleIdxRef.current = -1;
-      void playFromQueueIndex(nextIdx);
+      if (curState.repeat === "all") {
+        shufflePlayedRef.current.clear();
+        if (curTrack) shufflePlayedRef.current.add(curTrack.id);
+        let pick = Math.floor(Math.random() * curQueue.length);
+        if (pick === curIdx) pick = (curIdx + 1) % curQueue.length;
+        if (curIdx >= 0) shuffleHistoryRef.current = [...shuffleHistoryRef.current.slice(-39), curIdx];
+        void playFromQueueIndex(pick);
+        return;
+      }
+      if (curState.accounts.autoRadio && curTrack) void appendAutoRadioTracks(curTrack, true);
       return;
     }
     if (curIdx + 1 < curQueue.length) void playFromQueueIndex(curIdx + 1);
@@ -1507,13 +1639,20 @@ export default function App() {
 
   const handleNext = useCallback(() => advanceQueue(false), [advanceQueue]);
   const handleTrackEnded = useCallback(() => {
-    midSongRecoveryRef.current = { trackId: "", failedProviders: [] };
+    midSongRecoveryRef.current = { trackId: "", failedProviders: [], attempts: 0 };
     advanceQueue(true);
   }, [advanceQueue]);
 
   const handlePrev = useCallback(() => {
     if (audio.getCurrentTime() > 4) { audio.seek(0); return; }
     const curIdx = queueIndexRef.current;
+    if (stateRef.current.shuffle && shuffleHistoryRef.current.length > 0) {
+      const prevIdx = shuffleHistoryRef.current.pop()!;
+      if (prevIdx >= 0 && prevIdx < queueRef.current.length && prevIdx !== curIdx) {
+        void playFromQueueIndex(prevIdx);
+        return;
+      }
+    }
     if (curIdx > 0) void playFromQueueIndex(curIdx - 1);
     else if (queueRef.current.length > 0 && stateRef.current.repeat === "all") void playFromQueueIndex(queueRef.current.length - 1);
     else if (curIdx === 0) audio.seek(0);
@@ -1523,11 +1662,11 @@ export default function App() {
     const curTrack = getActiveTrack();
     const curIdx = queueIndexRef.current;
     if (resolvingIdRef.current !== null) {
-      if (Date.now() - resolvingStartedAtRef.current > 3_000 && curTrack) {
-        playRequestIdRef.current += 1; resolvingIdRef.current = null; resolvingStartedAtRef.current = 0;
-        setResolvingId(null); audio.abortActiveLoad();
-        void playFromQueueIndex(curIdx, undefined, true);
-      }
+      playRequestIdRef.current += 1;
+      resolvingIdRef.current = null;
+      resolvingStartedAtRef.current = 0;
+      setResolvingId(null);
+      audio.abortActiveLoad(true);
       return;
     }
     const snap = audio.getSnapshot();
@@ -1545,20 +1684,22 @@ export default function App() {
       const curTrack = getActiveTrack();
       if (curTrack && resolvingIdRef.current === null) {
         const rec = midSongRecoveryRef.current;
-        const failed = rec.trackId === curTrack.id ? [...rec.failedProviders] : [];
+        const sameTrack = rec.trackId === curTrack.id;
+        const failed = sameTrack ? [...rec.failedProviders] : [];
+        const attempts = sameTrack ? rec.attempts : 0;
         const currentProv = activeResolvedProviderRef.current;
         if (currentProv && !failed.includes(currentProv)) failed.push(currentProv);
         if (curTrack.provider === "radio") {
-          if (failed.length <= 1) {
-            midSongRecoveryRef.current = { trackId: curTrack.id, failedProviders: ["radio", "radio-retry"] };
-            void playFromQueueIndex(idx, undefined, true, undefined, 0);
+          if (attempts < 1) {
+            midSongRecoveryRef.current = { trackId: curTrack.id, failedProviders: ["radio"], attempts: attempts + 1 };
+            void playFromQueueIndex(idx, undefined, true, undefined, 0, { isRecoveryAttempt: true });
             return;
           }
-        } else if (failed.length <= 3) {
+        } else if (attempts < 3) {
           const nextProv = getEnabledProviders(stateRef.current.accounts, true).find((p) => !failed.includes(p));
           if (nextProv) {
-            midSongRecoveryRef.current = { trackId: curTrack.id, failedProviders: [...failed, nextProv] };
-            void playFromQueueIndex(idx, undefined, true, nextProv, audio.getCurrentTime());
+            midSongRecoveryRef.current = { trackId: curTrack.id, failedProviders: [...failed, nextProv], attempts: attempts + 1 };
+            void playFromQueueIndex(idx, undefined, true, nextProv, audio.getCurrentTime(), { isRecoveryAttempt: true });
             return;
           }
         }
@@ -1575,21 +1716,26 @@ export default function App() {
   }, [audio, handleTrackEnded, handleTogglePlay, handleNext, handlePrev, playFromQueueIndex, showToast]);
 
   const handleGracefulQuit = useCallback(() => {
+    if (quittingRef.current) return;
+    quittingRef.current = true;
+    closeChordPreviewAudio();
+    audio.stop();
     void (async () => {
       try {
         if (hydratedRef.current) {
           const cur = stateRef.current;
+          dirtyLocalStateRef.current = false;
           saveBootSnapshot(cur.themeId, cur.shader, cur.appearance);
-          await savePersistedState(cur);
+          await savePersistedState(cur, accountStatusRef.current.signedIn).catch(() => {});
         }
         if (canCloudSync(accountStatusRef.current)) {
           await withTimeout(syncAccountNow(), 2500, "sync flush timed out").catch(() => {});
         }
       } finally {
-        await quitApp();
+        await quitApp().catch(() => { quittingRef.current = false; });
       }
     })();
-  }, []);
+  }, [audio]);
 
   const trayHandlersRef = useRef({ togglePlay: handleTogglePlay, next: handleNext, prev: handlePrev, quit: handleGracefulQuit });
   trayHandlersRef.current = { togglePlay: handleTogglePlay, next: handleNext, prev: handlePrev, quit: handleGracefulQuit };
@@ -1656,9 +1802,10 @@ export default function App() {
     if (searchDebounceRef.current !== null) { window.clearTimeout(searchDebounceRef.current); searchDebounceRef.current = null; }
     const q = rawQuery.trim();
     if (!q) { handleClearSearch(); return; }
-    const effFilter = filterOverride ?? providerFilterRef.current;
+    const rawFilter = filterOverride ?? providerFilterRef.current;
+    const effFilter: ProviderKind | "all" = !PLUGINS_ENABLED && (rawFilter === "local" || rawFilter === "plugin") ? "all" : rawFilter;
     const reqId = ++searchReqIdRef.current;
-    if (filterOverride) { providerFilterRef.current = filterOverride; setProviderFilter(filterOverride); }
+    if (filterOverride) { providerFilterRef.current = effFilter; setProviderFilter(effFilter); }
     if (!keepInput) {
       setSearchQuery(q);
       if (q.length >= 2 && q.length <= 120) {
@@ -1678,7 +1825,7 @@ export default function App() {
     try {
       const [baseRows, workerRows] = await Promise.all([
         effFilter === "plugin" ? Promise.resolve([] as Track[]) : searchTracks(q, effFilter, reqId),
-        effFilter === "all" || effFilter === "plugin" ? pluginHost.searchWorkerProviders(q) : Promise.resolve([] as Track[]),
+        PLUGINS_ENABLED && (effFilter === "all" || effFilter === "plugin") ? pluginHost.searchWorkerProviders(q) : Promise.resolve([] as Track[]),
       ]);
       const rows = workerRows.length > 0 ? [...workerRows, ...baseRows] : baseRows;
       if (reqId === searchReqIdRef.current) {
@@ -1709,18 +1856,23 @@ export default function App() {
 
   const loadStatsFm = useCallback(async (handle: string, token: string, nextRange: StatsRange) => {
     const reqId = ++statsReqIdRef.current;
+    statsFetchedHandleRef.current = `${handle}::${token}::${nextRange}`;
     setStatsLoading(true); setStatsError(null);
     try {
       const dash = await fetchStatsFmDashboard(handle, nextRange, token);
       if (reqId !== statsReqIdRef.current) return;
       setStatsDashboard(dash);
       const resolvedHandle = dash.profile.customId || handle;
+      statsFetchedHandleRef.current = `${resolvedHandle}::${token}::${nextRange}`;
       setCachedStatsProfile({ handle: resolvedHandle, profile: dash.profile });
       saveCachedStatsFmProfile(resolvedHandle, dash.profile);
       setState((prev) => ({ ...prev, statsfmHandle: resolvedHandle, statsfmToken: token }));
       showToast(`Linked stats.fm: ${dash.profile.displayName}`);
     } catch (err) {
-      if (reqId === statsReqIdRef.current) setStatsError(err instanceof Error ? err.message : String(err));
+      if (reqId === statsReqIdRef.current) {
+        statsFetchedHandleRef.current = "";
+        setStatsError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
       if (reqId === statsReqIdRef.current) setStatsLoading(false);
     }
@@ -1732,37 +1884,49 @@ export default function App() {
     searchCacheRef.current.clear();
     const next: PersistedState = { ...stateRef.current, accounts: nextAccounts };
     stateRef.current = next; setState(next);
-    await savePersistedState(next);
+    dirtyLocalStateRef.current = false;
+    await savePersistedState(next, accountStatusRef.current.signedIn);
   }, []);
 
   const handleToggleFavorite = useCallback((track: Track) => {
-    let wasRemoved = false;
-    setState((prev) => {
-      wasRemoved = prev.favorites.some((f) => f.id === track.id);
-      const next = { ...prev, favorites: wasRemoved ? prev.favorites.filter((f) => f.id !== track.id) : [track, ...prev.favorites.filter((f) => f.id !== track.id)] };
-      stateRef.current = next;
-      return next;
-    });
+    const prev = stateRef.current;
+    const wasRemoved = prev.favorites.some((f) => f.id === track.id);
+    const next: PersistedState = {
+      ...prev,
+      favorites: wasRemoved
+        ? prev.favorites.filter((f) => f.id !== track.id)
+        : [track, ...prev.favorites.filter((f) => f.id !== track.id)],
+    };
+    stateRef.current = next;
+    setState(next);
     showToast(wasRemoved ? `Removed "${track.title}" from Favorites` : `Saved "${track.title}" to Favorites`);
   }, [showToast]);
 
   const handleAddToPlaylist = useCallback((track: Track) => {
-    let toastMsg = `Added "${track.title}" to Saved Mix`;
-    setState((prev) => {
-      if (prev.playlists.length === 0) {
-        const next = { ...prev, playlists: [{ id: nextPlaylistId(), name: "Saved Mix", createdAt: new Date().toISOString(), updatedAtMs: Date.now(), tracks: [track] }] };
-        stateRef.current = next;
-        return next;
-      }
-      const first = prev.playlists[0];
-      if (first.tracks.some((t) => t.id === track.id)) { toastMsg = `Already in "${first.name}"`; return prev; }
-      toastMsg = `Added "${track.title}" to ${first.name}`;
-      const nowMs = Date.now();
-      const next = { ...prev, playlists: prev.playlists.map((pl) => pl.id === first.id ? { ...pl, updatedAtMs: nowMs, tracks: [...pl.tracks, track] } : pl) };
+    const prev = stateRef.current;
+    if (prev.playlists.length === 0) {
+      const next: PersistedState = {
+        ...prev,
+        playlists: [{ id: nextPlaylistId(), name: "Saved Mix", createdAt: new Date().toISOString(), updatedAtMs: Date.now(), tracks: [track] }],
+      };
       stateRef.current = next;
-      return next;
-    });
-    showToast(toastMsg);
+      setState(next);
+      showToast(`Added "${track.title}" to Saved Mix`);
+      return;
+    }
+    const first = prev.playlists[0];
+    if (first.tracks.some((t) => t.id === track.id)) {
+      showToast(`Already in "${first.name}"`);
+      return;
+    }
+    const nowMs = Date.now();
+    const next: PersistedState = {
+      ...prev,
+      playlists: prev.playlists.map((pl) => pl.id === first.id ? { ...pl, updatedAtMs: nowMs, tracks: [...pl.tracks, track] } : pl),
+    };
+    stateRef.current = next;
+    setState(next);
+    showToast(`Added "${track.title}" to ${first.name}`);
   }, [nextPlaylistId, showToast]);
 
   const handleSelectTheme = useCallback((themeId: string) => {
@@ -1780,7 +1944,7 @@ export default function App() {
     const cur = stateRef.current;
     const pool = getAllThemes(cur.appearance.customThemes);
     const next = pool[(pool.findIndex((t) => t.id === cur.themeId) + 1) % pool.length];
-    setState((prev) => ({ ...prev, themeId: next.id }));
+    setState((prev) => ({ ...prev, themeId: next.id, appearance: { ...prev.appearance, customAccent: "" } }));
     showToast(`Theme: ${next.name}`);
   }, [showToast]);
 
@@ -1803,7 +1967,13 @@ export default function App() {
     audio.setVolume(nextVolume, nextMuted);
     setState((prev) => ({ ...prev, volume: nextVolume, muted: nextMuted }));
   }, [audio]);
-  const handleToggleShuffle = useCallback(() => setState((prev) => ({ ...prev, shuffle: !prev.shuffle })), []);
+  const handleToggleShuffle = useCallback(() => {
+    shufflePlayedRef.current.clear();
+    shuffleHistoryRef.current = [];
+    const cur = getActiveTrack();
+    if (cur) shufflePlayedRef.current.add(cur.id);
+    setState((prev) => ({ ...prev, shuffle: !prev.shuffle }));
+  }, []);
   const handleCycleRepeat = useCallback(() => setState((prev) => ({ ...prev, repeat: prev.repeat === "off" ? "all" : prev.repeat === "all" ? "one" : "off" })), []);
   const handleToggleCurrentFavorite = useCallback(() => { if (currentTrack) handleToggleFavorite(currentTrack); }, [currentTrack, handleToggleFavorite]);
   const handleOpenStage = useCallback(() => { setStageMounted(true); setStageOpen(true); }, []);
@@ -1854,15 +2024,22 @@ export default function App() {
     const [item] = copy.splice(from, 1);
     copy.splice(to, 0, item);
     queueRef.current = copy; setQueue(copy);
-    const curIdx = queueIndexRef.current;
-    const nextIdx = curIdx === from ? to : from < curIdx && to >= curIdx ? curIdx - 1 : from > curIdx && to <= curIdx ? curIdx + 1 : curIdx;
+    const remap = (idx: number) =>
+      idx === from ? to : from < idx && to >= idx ? idx - 1 : from > idx && to <= idx ? idx + 1 : idx;
+    const nextIdx = remap(queueIndexRef.current);
     queueIndexRef.current = nextIdx; setQueueIndex(nextIdx);
+    shuffleHistoryRef.current = shuffleHistoryRef.current.map(remap);
   }, []);
   const handleRemoveQueueItem = useCallback((idx: number) => {
     const curQ = queueRef.current;
     if (idx < 0 || idx >= curQ.length) return;
+    const removed = curQ[idx];
     const next = curQ.filter((_, i) => i !== idx);
     queueRef.current = next; setQueue(next);
+    shuffleHistoryRef.current = shuffleHistoryRef.current
+      .filter((i) => i !== idx)
+      .map((i) => (i > idx ? i - 1 : i));
+    if (removed) shufflePlayedRef.current.delete(removed.id);
     const curIdx = queueIndexRef.current;
     if (idx < curIdx) {
       const nextIdx = Math.max(0, curIdx - 1);
@@ -1875,6 +2052,8 @@ export default function App() {
   }, [audio]);
   const handleClearQueue = useCallback(() => {
     playRequestIdRef.current += 1; resolvingIdRef.current = null; setResolvingId(null); setActiveQualityLabel(""); audio.stop();
+    shuffleHistoryRef.current = [];
+    shufflePlayedRef.current.clear();
     queueRef.current = []; queueIndexRef.current = -1; setQueue([]); setQueueIndex(-1);
   }, [audio]);
   const handlePlayHistoryTrack = useCallback((t: Track) => handlePlayTrack(t, 0, [t, ...queueRef.current.filter((x) => x.id !== t.id)]), [handlePlayTrack]);
@@ -1887,7 +2066,11 @@ export default function App() {
   const handleSaveCustomTheme = useCallback((preset: CustomThemePreset) => {
     setState((prev) => ({
       ...prev, themeId: preset.id, shader: { ...prev.shader, id: preset.defaultShader || prev.shader.id },
-      appearance: { ...prev.appearance, customAccent: "", customThemes: [preset, ...prev.appearance.customThemes] },
+      appearance: {
+        ...prev.appearance,
+        customAccent: "",
+        customThemes: [preset, ...prev.appearance.customThemes.filter((t) => t.id !== preset.id)],
+      },
     }));
     showToast(`Saved custom theme "${preset.name}"`);
   }, [showToast]);
@@ -1953,8 +2136,14 @@ export default function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && !e.altKey) {
         const lk = e.key.toLowerCase();
-        if (lk === "p") { e.preventDefault(); setPaletteOpen((v) => !v); return; }
-        if (lk === "k") { e.preventDefault(); searchInputRef.current?.focus(); searchInputRef.current?.select(); return; }
+        if (lk === "p") {
+          if (accountModalOpen || sourcePickerOpen || stageOpen) return;
+          e.preventDefault(); setPaletteOpen((v) => !v); return;
+        }
+        if (lk === "k") {
+          if (accountModalOpen || paletteOpen || sourcePickerOpen || stageOpen) return;
+          e.preventDefault(); searchInputRef.current?.focus(); searchInputRef.current?.select(); return;
+        }
       }
       const targetEl = e.target as HTMLElement | null;
       const tag = targetEl?.tagName;
@@ -1972,7 +2161,7 @@ export default function App() {
       if (accountModalOpen || paletteOpen || sourcePickerOpen || activeNav === "plugin-app" || e.ctrlKey || e.metaKey || e.altKey) return;
 
       const lower = e.key.toLowerCase();
-      if (e.key === "/") { e.preventDefault(); searchInputRef.current?.focus(); }
+      if (e.key === "/") { if (stageOpen) return; e.preventDefault(); searchInputRef.current?.focus(); }
       else if (e.code === "Space") {
         if (e.repeat) return;
         if (targetEl?.closest("button, a[href], summary, [role='button'], [role='tab'], [role='switch'], [role='checkbox'], [role='radio'], [role='menuitem'], [role='option']") && keyboardNavRef.current) return;
@@ -1985,7 +2174,8 @@ export default function App() {
         if (e.key === "ArrowRight") audio.seek(audio.getCurrentTime() + 5);
         else if (e.key === "ArrowLeft") audio.seek(Math.max(0, audio.getCurrentTime() - 5));
         else {
-          const nextVol = e.key === "ArrowUp" ? Math.min(1, stateRef.current.volume + 0.05) : Math.max(0, stateRef.current.volume - 0.05);
+          const rawVol = e.key === "ArrowUp" ? stateRef.current.volume + 0.05 : stateRef.current.volume - 0.05;
+          const nextVol = Math.round(Math.max(0, Math.min(1, rawVol)) * 100) / 100;
           audio.setVolume(nextVol, false);
           setState((prev) => ({ ...prev, volume: nextVol, muted: false }));
         }
@@ -2061,21 +2251,23 @@ export default function App() {
         id: `shader-${sh.id}`, label: `Shader: ${sh.name}`, category: "Shader", hint: sh.description,
         run: () => { setState((prev) => ({ ...prev, shader: { ...prev.shader, id: sh.id, paused: false } })); showToast(`Shader: ${sh.name}`); },
       })),
-      { id: "nav-plugins", label: "Open Official Plugins & Extensions", category: "Plugins", hint: `${pluginSnap.enabledCount} enabled · Browse official catalog or import`, run: () => setActiveNav("plugins") },
-      ...pluginSnap.apps.map((app) => ({
-        id: `plugin-app-${app.pluginId}-${app.id}`, label: `Launch ${app.title}`, category: "Plugins",
-        hint: app.subtitle || app.pluginName, run: () => handleLaunchPluginApp(app.pluginId, app.id),
-      })),
-      ...pluginSnap.commands.map((cmd) => ({
-        id: `plugin-cmd-${cmd.pluginId}-${cmd.id}`, label: cmd.title, category: "Plugins", hint: cmd.hint || cmd.pluginName,
-        run: () => {
-          const matchingApp = pluginSnap.apps.find((a) => a.pluginId === cmd.pluginId);
-          if (matchingApp) handleLaunchPluginApp(matchingApp.pluginId, matchingApp.id);
-          else if (cmd.pluginId === "cadence.local-library" && cmd.id === "rescan") {
-            void pluginHost.scanLocalLibrary().then((tracks) => showToast(`Local Library: indexed ${tracks.length} tracks`)).catch((e) => showToast(e instanceof Error ? e.message : String(e)));
-          } else setActiveNav("plugins");
-        },
-      })),
+      ...(PLUGINS_ENABLED ? [
+        { id: "nav-plugins", label: "Open Official Plugins & Extensions", category: "Plugins", hint: `${pluginSnap.enabledCount} enabled · Browse official catalog or import`, run: () => setActiveNav("plugins") },
+        ...pluginSnap.apps.map((app) => ({
+          id: `plugin-app-${app.pluginId}-${app.id}`, label: `Launch ${app.title}`, category: "Plugins",
+          hint: app.subtitle || app.pluginName, run: () => handleLaunchPluginApp(app.pluginId, app.id),
+        })),
+        ...pluginSnap.commands
+          .filter((cmd) => !pluginSnap.apps.some((a) => a.pluginId === cmd.pluginId))
+          .map((cmd) => ({
+            id: `plugin-cmd-${cmd.pluginId}-${cmd.id}`, label: cmd.title, category: "Plugins", hint: cmd.hint || cmd.pluginName,
+            run: () => {
+              if (cmd.pluginId === "cadence.local-library" && cmd.id === "rescan") {
+                void pluginHost.scanLocalLibrary().then((tracks) => showToast(`Local Library: indexed ${tracks.length} tracks`)).catch((e) => showToast(e instanceof Error ? e.message : String(e)));
+              } else setActiveNav("plugins");
+            },
+          })),
+      ] : []),
       { id: "app-quit", label: "Quit Cadence", category: "App", hint: "Exit completely from system tray", run: handleGracefulQuit },
     ];
   }, [paletteOpen, accountStatus, state.appearance.customThemes, pluginSnap.enabledCount, pluginSnap.commands, pluginSnap.apps, pluginSnap.shaderSources, handleLaunchPluginApp, handleSelectTheme, audio, handleOpenAccount, handleSignOutFromSettings, runAccountSync, handleOpenStage, handleChangeLyricsChords, setSleepTimerMinutes, showToast, handleGracefulQuit]);
@@ -2088,7 +2280,7 @@ export default function App() {
       {Array.from({ length: 4 }).map((_, i) => <div key={i} className="skeleton-row" />)}
     </div>
   );
-  const themeKey = `${activeTheme.id}:${state.appearance.customAccent}`;
+  const themeKey = `${activeTheme.id}:${activeTheme.polarity}:${activeTheme.tokens.accent}:${activeTheme.tokens.bg}:${state.appearance.customAccent}`;
 
   return (
     <div ref={shellRef} className={stageOpen ? "app-shell app-shell--stage-open" : "app-shell"}>
@@ -2102,17 +2294,18 @@ export default function App() {
         providerFilter={providerFilter} onProviderChange={handleProviderChange} searchInputRef={searchInputRef}
         activeThemeName={activeTheme.name} activeShaderName={activeShaderPreset.name} shaderPaused={state.shader.paused}
         onCycleTheme={cycleTheme} onCycleShader={cycleShader} onToggleShaderPause={handleToggleShaderPause}
-        onOpenPalette={handleOpenPalette} onOpenThemes={handleOpenThemes}
+        onOpenPalette={handleOpenPalette} onOpenThemes={handleOpenThemes} hasPluginSearch={PLUGINS_ENABLED && pluginSnap.providers.length > 0}
       />
 
       <div className="workspace-body">
         <SidebarRail
           active={activeNav} onSelect={setActiveNav} queueCount={queue.length} favoritesCount={state.favorites.length}
-          linkedAccountsCount={linkedAccountsCount} pluginsCount={pluginSnap.enabledCount} pluginApps={pluginSnap.apps}
-          activePluginAppKey={activePluginApp ? `${activePluginApp.pluginId}:${activePluginApp.appId}` : null}
+          linkedAccountsCount={linkedAccountsCount} pluginsCount={PLUGINS_ENABLED ? pluginSnap.enabledCount : 0}
+          pluginApps={PLUGINS_ENABLED ? pluginSnap.apps : []}
+          activePluginAppKey={PLUGINS_ENABLED && activePluginApp ? `${activePluginApp.pluginId}:${activePluginApp.appId}` : null}
           onLaunchPluginApp={handleLaunchPluginApp}
           statsfmProfile={statsDashboard?.profile ?? (cachedStatsProfile && cachedStatsProfile.handle === state.statsfmHandle ? cachedStatsProfile.profile : null)}
-          statsfmCurrent={statsDashboard?.currentlyPlaying ?? null} linkedHandle={state.statsfmHandle} proxyBase={proxyBase}
+          statsfmCurrent={statsDashboard?.currentlyPlaying ?? null} linkedHandle={state.statsfmHandle}
           accountStatus={accountStatus} accountSyncing={accountSyncing} onOpenAccount={handleOpenAccount}
         />
 
@@ -2154,15 +2347,15 @@ export default function App() {
               {activeNav === "playlists" && (
                 <PlaylistsView
                   favorites={state.favorites} playlists={state.playlists} currentTrackId={currentTrack?.id} isPlaying={audioSnap.playing}
-                  favoriteIds={favoriteIds} proxyBase={proxyBase} onCreatePlaylist={handleCreatePlaylist} onDeletePlaylist={handleDeletePlaylist}
+                  favoriteIds={favoriteIds} onCreatePlaylist={handleCreatePlaylist} onDeletePlaylist={handleDeletePlaylist}
                   onImportPlaylistUrl={handleImportPlaylistUrl} onRemoveFromPlaylist={handleRemoveFromPlaylist} onPlayTrack={handlePlayTrack}
-                  onAddToQueue={handleAddToQueue} onToggleFavorite={handleToggleFavorite}
+                  onAddToQueue={handleAddToQueue} onToggleFavorite={handleToggleFavorite} onAddToPlaylist={handleAddToPlaylist}
                 />
               )}
 
               {activeNav === "queue" && (
                 <QueueView
-                  audio={audio} queue={queue} currentIndex={queueIndex} currentTrack={currentTrack} history={history} proxyBase={proxyBase}
+                  audio={audio} queue={queue} currentIndex={queueIndex} currentTrack={currentTrack} history={history}
                   autoRadio={state.accounts.autoRadio} autoRadioLoading={autoRadioLoading} lyrics={lyrics} lyricsLoading={lyricsLoading}
                   lyricsError={lyricsError} lyricsChords={state.lyricsChords} chordChart={chordChart} chordLoading={chordLoading}
                   chordError={chordError} onToggleAutoRadio={handleToggleAutoRadio} onLoadUpNextNow={handleLoadUpNextNow}
@@ -2176,13 +2369,13 @@ export default function App() {
               {activeNav === "equalizer" && (
                 <EqualizerView
                   eq={state.eq} themeKey={themeKey} dspMode={audioSnap.dspMode} dspNote={audioSnap.dspNote}
-                  activeTrackTitle={currentTrack?.title ?? ""} extraPresets={pluginSnap.eqPresets} onChangeEq={handleChangeEq}
+                  activeTrackTitle={currentTrack?.title ?? ""} extraPresets={PLUGINS_ENABLED ? pluginSnap.eqPresets : []} onChangeEq={handleChangeEq}
                   onFindAlternateSource={currentTrack ? () => void handleOpenSourcePicker() : undefined}
-                  onOpenAccounts={() => setActiveNav("accounts")} onOpenPlugins={() => setActiveNav("plugins")}
+                  onOpenAccounts={() => setActiveNav("accounts")} onOpenPlugins={PLUGINS_ENABLED ? () => setActiveNav("plugins") : undefined}
                 />
               )}
 
-              {activeNav === "plugins" && (
+              {PLUGINS_ENABLED && activeNav === "plugins" && (
                 <PluginsView
                   snapshot={pluginSnap}
                   onInstallOfficial={(id, perms) => pluginHost.installOfficial(id, perms)}
@@ -2199,7 +2392,7 @@ export default function App() {
                 />
               )}
 
-              {activeNav === "plugin-app" && resolvedPluginApp && (
+              {PLUGINS_ENABLED && activeNav === "plugin-app" && resolvedPluginApp && (
                 <PluginAppHost
                   app={resolvedPluginApp} proxyBase={proxyBase} themeKey={themeKey} audio={audio}
                   isPlaying={audioSnap.playing} currentTrack={currentTrack} onPauseMusic={() => audio.pause()}
@@ -2218,7 +2411,7 @@ export default function App() {
 
               {activeNav === "themes" && (
                 <ThemesShadersView
-                  activeThemeId={state.themeId} shader={state.shader} appearance={state.appearance}
+                  activeThemeId={state.themeId} shader={state.shader} appearance={state.appearance} pluginRevision={pluginSnap.revision}
                   onSelectTheme={handleSelectTheme} onChangeShader={handleChangeShader} onChangeAppearance={handleChangeAppearance}
                   onSaveCustomTheme={handleSaveCustomTheme} onDeleteCustomTheme={handleDeleteCustomTheme}
                 />
@@ -2287,6 +2480,7 @@ export default function App() {
             onSetStageBackdropMode={handleSetStageBackdropMode} onToggleStageMatchCover={handleToggleStageMatchCover}
             onRetryLyrics={handleRetryLyrics} onChangeLyricsChords={handleChangeLyricsChords}
             onSelectChordVersion={handleSelectChordVersion} onSearchCustomChordChart={handleSearchCustomChordChart}
+            modalOpen={paletteOpen || sourcePickerOpen || accountModalOpen}
           />
         </Suspense>
       )}
@@ -2342,7 +2536,7 @@ export default function App() {
                       if (curIdx < 0 || curIdx >= curQueue.length) return;
                       const replaced = curQueue.map((t, idx) => (idx === curIdx ? cand : t));
                       const resumeSec = cand.provider === "radio" ? 0 : audio.getCurrentTime();
-                      void playFromQueueIndex(curIdx, replaced, true, undefined, resumeSec);
+                      void playFromQueueIndex(curIdx, replaced, true, undefined, resumeSec, { preserveShuffle: true });
                     }}
                   >
                     <div className="track-primary">

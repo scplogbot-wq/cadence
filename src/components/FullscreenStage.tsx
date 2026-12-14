@@ -12,7 +12,7 @@ import {
   createSpringDriver, project, rubberband, SPRING_GESTURE, SPRING_SETTLE,
   SpringConfig, SpringDriverHandle, VelocityTracker,
 } from "../motion/spring";
-import { findActiveLyricIndex, formatClock, parseSyncedLyrics, providerLabel } from "../utils/format";
+import { findActiveLyricIndex, formatClock, parseSyncedLyrics, providerLabel, readSavedLyricOffset, writeSavedLyricOffset } from "../utils/format";
 
 export type StageMode = "lyrics" | "sing" | "queue" | "cinema";
 export type StageBackdropMode = "album-mesh" | "shader";
@@ -35,34 +35,14 @@ interface FullscreenStageProps {
   onToggleShaderPause: () => void; onSetStageBackdropMode: (mode: StageBackdropMode) => void;
   onToggleStageMatchCover: () => void; onRetryLyrics?: () => void;
   onChangeLyricsChords: (next: LyricsChordConfig) => void; onSelectChordVersion: (url: string) => void;
-  onSearchCustomChordChart: (query: string) => void;
+  onSearchCustomChordChart: (query: string) => void; modalOpen?: boolean;
 }
 
-const LYRIC_OFFSET_KEY = "cadence.lyric.offsets.v1";
 const SPRING_LYRIC_SCROLL: SpringConfig = { dampingRatio: 0.95, response: 0.46 };
 const STAGE_Q_STRIDE = 58, STAGE_Q_OVERSCAN = 6;
 const pctX = (el: HTMLElement, x: number) => { const r = el.getBoundingClientRect(); return r.width > 0 ? Math.min(1, Math.max(0, (x - r.left) / r.width)) : 0; };
-
-function readOffset(id?: string): number {
-  if (!id) return 0;
-  try {
-    const v = (JSON.parse(window.localStorage.getItem(LYRIC_OFFSET_KEY) || "{}") as Record<string, number>)[id];
-    return typeof v === "number" && Number.isFinite(v) ? Math.max(-2.5, Math.min(2.5, v)) : 0;
-  } catch { return 0; }
-}
-function writeOffset(id: string | undefined, sec: number): void {
-  if (!id) return;
-  try {
-    const map: Record<string, number> = JSON.parse(window.localStorage.getItem(LYRIC_OFFSET_KEY) || "{}");
-    delete map[id];
-    if (Math.abs(sec) >= 0.01) {
-      map[id] = Number(sec.toFixed(2));
-      const keys = Object.keys(map);
-      while (keys.length > 64) delete map[keys.shift()!];
-    }
-    window.localStorage.setItem(LYRIC_OFFSET_KEY, JSON.stringify(map));
-  } catch { /* quota */ }
-}
+const readOffset = readSavedLyricOffset;
+const writeOffset = writeSavedLyricOffset;
 
 const STAGE_TABS: Array<{ id: StageMode; title: string; aria: string; icon: typeof AlignLeft; size: number }> = [
   { id: "lyrics", title: "Synced Lyrics Split (L)", aria: "Lyrics Split", icon: AlignLeft, size: 15 },
@@ -81,7 +61,7 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
     onToggleMute, onToggleShuffle, onCycleRepeat, onToggleFavorite, onOpenSources, onPlayQueueIndex,
     onToggleAutoRadio, onCycleSleepTimer, onCycleTheme, onCycleShader, onToggleShaderPause,
     onSetStageBackdropMode, onToggleStageMatchCover, onRetryLyrics, onChangeLyricsChords,
-    onSelectChordVersion, onSearchCustomChordChart,
+    onSelectChordVersion, onSearchCustomChordChart, modalOpen = false,
   } = p;
 
   const sheetRef = useRef<HTMLDivElement | null>(null);
@@ -116,6 +96,7 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
   const progScrollUntilRef = useRef(0);
   const timersRef = useRef<{ resume: number | null; idle: number | null; copied: number | null }>({ resume: null, idle: null, copied: null });
   const manualModeRef = useRef(false);
+  const swipeClosingRef = useRef(false);
 
   const [rendered, setRendered] = useState(open);
   const [stageMode, setStageMode] = useState<StageMode>("lyrics");
@@ -148,12 +129,28 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
     if (lyricsScrollRef.current) { progScrollUntilRef.current = performance.now() + 250; lyricsScrollRef.current.scrollTop = 0; }
   }, [currentTrack?.id]);
 
+  useEffect(() => {
+    const onOffsetEvt = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ trackId?: string; sec?: number }>).detail;
+      if (detail?.trackId && detail.trackId === currentTrack?.id && typeof detail.sec === "number" && Number.isFinite(detail.sec)) {
+        setLyricOffsetSec(detail.sec);
+      }
+    };
+    const onClosePopovers = () => setAmbienceOpen(false);
+    window.addEventListener("cadence-lyric-offset", onOffsetEvt);
+    window.addEventListener("cadence-close-popovers", onClosePopovers);
+    return () => {
+      window.removeEventListener("cadence-lyric-offset", onOffsetEvt);
+      window.removeEventListener("cadence-close-popovers", onClosePopovers);
+    };
+  }, [currentTrack?.id]);
+
   useEffect(() => { if (!open) manualModeRef.current = false; }, [open]);
 
   useEffect(() => {
     if (!open || lyricsLoading || manualModeRef.current) return;
     const hasPlain = Boolean(lyrics?.plainLyrics?.trim());
-    if (syncedLines.length > 0 || (hasPlain && !lyrics?.instrumental) || (lyricsChords.enabled && (chordChart || chordLoading))) {
+    if (syncedLines.length > 0 || (hasPlain && !lyrics?.instrumental) || lyricsChords.enabled) {
       setStageMode((m) => (m === "cinema" ? "lyrics" : m));
     } else if (lyricsSettled && !lyricsError && (!hasPlain || lyrics?.instrumental)) {
       setStageMode((m) => (m === "lyrics" || m === "sing" ? "cinema" : m));
@@ -185,7 +182,9 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
     const onScroll = () => { if (!raf) raf = requestAnimationFrame(update); };
     update();
     scroller.addEventListener("scroll", onScroll, { passive: true });
-    return () => { scroller.removeEventListener("scroll", onScroll); if (raf) cancelAnimationFrame(raf); };
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(onScroll) : null;
+    ro?.observe(scroller);
+    return () => { scroller.removeEventListener("scroll", onScroll); ro?.disconnect(); if (raf) cancelAnimationFrame(raf); };
   }, [rendered, stageMode, queue.length]);
 
   const paintProgress = useCallback((timeSec: number, pctOverride: number | null) => {
@@ -252,7 +251,7 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
     return audio.subscribeTime(sync);
   }, [audio, rendered, stageMode, syncedLines, lyricOffsetSec, totalSec, currentTrack?.id, paintProgress, paintWords]);
 
-  useEffect(() => { if (rendered && isLyricsVisible && activeLyricIdx >= 0) paintWords(audio.getCurrentTime()); }, [audio, rendered, isLyricsVisible, activeLyricIdx, paintWords]);
+  useEffect(() => { if (rendered && isLyricsVisible && activeLyricIdx >= 0) paintWords(audio.getCurrentTime()); }, [audio, rendered, isLyricsVisible, activeLyricIdx, lyricOffsetSec, paintWords]);
 
   useEffect(() => {
     if (volDragRef.current) return;
@@ -288,7 +287,12 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
   }, []);
 
   useEffect(() => {
-    if (!rendered) { sheetDriverRef.current?.cancel(); sheetDriverRef.current = null; return; }
+    if (!rendered) {
+      swipeClosingRef.current = false;
+      sheetDriverRef.current?.cancel();
+      sheetDriverRef.current = null;
+      return;
+    }
     const h = window.innerHeight || 820;
     viewportHRef.current = h;
     if (!sheetDriverRef.current) {
@@ -298,8 +302,12 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
       sheetDriverRef.current = createSpringDriver(startY, SPRING_SETTLE, paintSheet);
     }
     let raf = 0;
-    if (open) raf = requestAnimationFrame(() => { raf = 0; sheetDriverRef.current?.setTarget(0); });
-    else sheetDriverRef.current?.setTarget(viewportHRef.current);
+    if (open) {
+      swipeClosingRef.current = false;
+      raf = requestAnimationFrame(() => { raf = 0; sheetDriverRef.current?.setTarget(0); });
+    } else if (!swipeClosingRef.current) {
+      sheetDriverRef.current?.setTarget(viewportHRef.current);
+    }
     return () => { if (raf) cancelAnimationFrame(raf); };
   }, [rendered, open, paintSheet]);
 
@@ -383,7 +391,7 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
       }
     });
     return () => { vizRo?.disconnect(); registerVisualTick(null); };
-  }, [audio, rendered, playing, showHairlineViz, zenMode, registerVisualTick, paintProgress, paintWords]);
+  }, [audio, rendered, playing, stageMode, showHairlineViz, zenMode, registerVisualTick, paintProgress, paintWords]);
 
   const wakeChrome = useCallback(() => {
     setChromeIdle(false);
@@ -401,7 +409,7 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
   }, [rendered, playing, ambienceOpen, wakeChrome]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || modalOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       const el = e.target as HTMLElement | null;
@@ -422,7 +430,7 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [open, ambienceOpen, selectMode, nudgeOffset, wakeChrome, lyricsChords, onChangeLyricsChords]);
+  }, [open, modalOpen, ambienceOpen, selectMode, nudgeOffset, wakeChrome, lyricsChords, onChangeLyricsChords]);
 
   if (!rendered) return null;
 
@@ -486,6 +494,7 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
         if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
         const vy = trackerRef.current.velocity(), h = (viewportHRef.current = window.innerHeight || 820);
         if (currentOffsetY.current + project(vy, 0.996) > h * 0.28) {
+          swipeClosingRef.current = true;
           sheetDriverRef.current?.cancel();
           sheetDriverRef.current = createSpringDriver(currentOffsetY.current, SPRING_GESTURE, paintSheet);
           sheetDriverRef.current.setTarget(h, vy);

@@ -5,14 +5,20 @@ use hkdf::Hkdf;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::fs::{self, OpenOptions};
+use std::fs;
+#[cfg(not(all(target_os = "windows", feature = "win-dpapi")))]
+use std::fs::OpenOptions;
+#[cfg(not(all(target_os = "windows", feature = "win-dpapi")))]
 use std::io::Write;
 use std::path::Path;
+#[cfg(not(all(target_os = "windows", feature = "win-dpapi")))]
 use std::sync::{LazyLock, Mutex};
 use zeroize::{Zeroize, Zeroizing};
 
+#[cfg(not(all(target_os = "windows", feature = "win-dpapi")))]
 use crate::store::atomic_replace_file;
 
+#[cfg(not(all(target_os = "windows", feature = "win-dpapi")))]
 static DEVICE_KEY_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 pub const DEFAULT_ARGON2_MEM_KIB: u32 = 49_152;
@@ -67,11 +73,13 @@ pub fn validate_password(password: &str) -> Result<(), String> {
 
 pub fn validate_new_password(username_norm: &str, password: &str) -> Result<(), String> {
     let len = password.chars().count();
-    if len < 10 { return Err("Password must be at least 10 characters long.".into()); }
     if len > 128 { return Err("Password must be 128 characters or fewer.".into()); }
     let trimmed = password.trim();
     if trimmed.is_empty() {
         return Err("Password cannot be whitespace only.".into());
+    }
+    if trimmed.chars().count() < 10 {
+        return Err("Password must be at least 10 non-whitespace characters long.".into());
     }
     let lower = trimmed.to_ascii_lowercase();
     if !username_norm.is_empty() && lower == username_norm {
@@ -180,7 +188,8 @@ fn dpapi_op(input: &[u8], protect: bool) -> Result<Vec<u8>, String> {
     use windows_sys::Win32::Security::Cryptography::{
         CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
-    let in_blob = CRYPT_INTEGER_BLOB { cbData: input.len() as u32, pbData: input.as_ptr() as *mut u8 };
+    let cb_data = u32::try_from(input.len()).map_err(|_| "Secret exceeds DPAPI size limit".to_string())?;
+    let in_blob = CRYPT_INTEGER_BLOB { cbData: cb_data, pbData: input.as_ptr() as *mut u8 };
     let entropy = CRYPT_INTEGER_BLOB { cbData: DPAPI_ENTROPY.len() as u32, pbData: DPAPI_ENTROPY.as_ptr() as *mut u8 };
     let mut out_blob = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
     let ok = unsafe {
@@ -212,18 +221,21 @@ fn dpapi_op(input: &[u8], protect: bool) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn load_or_create_device_key(data_dir: &Path) -> Result<Zeroizing<[u8; 32]>, String> {
+fn load_device_key_readonly(data_dir: &Path) -> Result<Zeroizing<[u8; 32]>, String> {
     let key_path = data_dir.join(DEVICE_KEY_FILE);
-    let read_key = || -> Option<Zeroizing<[u8; 32]>> {
-        let raw = fs::read(&key_path).ok()?;
-        if raw.len() != 32 { return None; }
-        let mut key = Zeroizing::new([0u8; 32]);
-        key.copy_from_slice(&raw);
-        Some(key)
-    };
-    if let Some(k) = read_key() { return Ok(k); }
+    let raw = fs::read(&key_path).map_err(|_| "Device key missing".to_string())?;
+    if raw.len() != 32 { return Err("Corrupt device key".into()); }
+    let mut key = Zeroizing::new([0u8; 32]);
+    key.copy_from_slice(&raw);
+    Ok(key)
+}
+
+#[cfg(not(all(target_os = "windows", feature = "win-dpapi")))]
+fn load_or_create_device_key(data_dir: &Path) -> Result<Zeroizing<[u8; 32]>, String> {
+    if let Ok(k) = load_device_key_readonly(data_dir) { return Ok(k); }
     let _guard = DEVICE_KEY_LOCK.lock().map_err(|_| "Device key lock poisoned".to_string())?;
-    if let Some(k) = read_key() { return Ok(k); }
+    if let Ok(k) = load_device_key_readonly(data_dir) { return Ok(k); }
+    let key_path = data_dir.join(DEVICE_KEY_FILE);
     fs::create_dir_all(data_dir).map_err(|e| format!("Failed creating data dir: {e}"))?;
     let mut key = Zeroizing::new([0u8; 32]);
     OsRng.fill_bytes(&mut *key);
@@ -258,7 +270,7 @@ fn dkey_seal(data_dir: &Path, plaintext: &[u8]) -> Result<Vec<u8>, String> {
 
 fn dkey_open(data_dir: &Path, payload: &[u8]) -> Result<Vec<u8>, String> {
     if payload.len() < 28 { return Err("Corrupt device-sealed payload".into()); }
-    let key = load_or_create_device_key(data_dir)?;
+    let key = load_device_key_readonly(data_dir)?;
     let cipher = Aes256Gcm::new_from_slice(&*key).map_err(|_| "Device cipher init failed".to_string())?;
     let (nonce, ct) = payload.split_at(12);
     cipher.decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad: DEVICE_AAD })
@@ -300,10 +312,15 @@ pub fn encrypt_secret_field(data_dir: &Path, plain: &str) -> String {
     try_encrypt_secret_field(data_dir, plain).unwrap_or_default()
 }
 
-pub fn decrypt_secret_field(data_dir: &Path, stored: &str) -> String {
+pub fn try_decrypt_secret_field(data_dir: &Path, stored: &str) -> Result<String, String> {
     let Some(encoded) = stored.strip_prefix(SECRET_FIELD_PREFIX) else {
-        return stored.to_string();
+        return Ok(stored.to_string());
     };
-    let Ok(blob) = b64url_decode(encoded) else { return String::new(); };
-    open_device_secret(data_dir, &blob).ok().and_then(|b| String::from_utf8(b).ok()).unwrap_or_default()
+    let blob = b64url_decode(encoded)?;
+    let bytes = open_device_secret(data_dir, &blob)?;
+    String::from_utf8(bytes).map_err(|_| "Decrypted secret is not valid UTF-8".into())
+}
+
+pub fn decrypt_secret_field(data_dir: &Path, stored: &str) -> String {
+    try_decrypt_secret_field(data_dir, stored).unwrap_or_default()
 }

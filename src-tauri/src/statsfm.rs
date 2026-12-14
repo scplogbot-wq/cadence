@@ -12,9 +12,9 @@ pub fn normalize_handle(raw: &str) -> String {
     let mut s = raw.trim().trim_end_matches('/');
     let low = s.to_ascii_lowercase();
     if let Some(pos) = low.find("stats.fm/") {
-        s = &s[pos + "stats.fm/".len()..];
+        if let Some(rest) = s.get(pos + "stats.fm/".len()..) { s = rest; }
     }
-    if s.len() >= 5 && s[..5].eq_ignore_ascii_case("user/") {
+    if s.get(..5).map(|p| p.eq_ignore_ascii_case("user/")).unwrap_or(false) {
         s = &s[5..];
     }
     for sep in ['?', '#', '/'] {
@@ -28,9 +28,9 @@ async fn api_get_timeout(client: &Client, path: &str, token: Option<&str>, secs:
         .timeout(std::time::Duration::from_secs(secs))
         .header(header::ACCEPT, "application/json")
         .header(header::USER_AGENT, "Cadence/1.0");
-    if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) {
-        let bearer = if tok.len() >= 7 && tok[..7].eq_ignore_ascii_case("bearer ") {
-            tok.to_string()
+    if let Some(tok) = token.map(|s| s.trim().chars().filter(|c| c.is_ascii() && !c.is_ascii_control()).collect::<String>()).filter(|s| !s.is_empty()) {
+        let bearer = if tok.get(..7).map(|p| p.eq_ignore_ascii_case("bearer ")).unwrap_or(false) {
+            tok
         } else {
             format!("Bearer {tok}")
         };
@@ -51,6 +51,7 @@ async fn api_get(client: &Client, path: &str, token: Option<&str>) -> Result<Val
 
 fn parse_track_node(node: &Value, id_prefix: &str, played_at: Option<String>, platform: Option<String>) -> Track {
     let id_num = node.get("id").and_then(Value::as_u64).unwrap_or(0);
+    let title: String = node.get("name").and_then(Value::as_str).unwrap_or("Unknown").into();
     let artists = node.get("artists").and_then(Value::as_array)
         .map(|a| a.iter().filter_map(|x| x.get("name").and_then(Value::as_str)).collect::<Vec<_>>().join(", "))
         .filter(|s| !s.is_empty())
@@ -59,9 +60,24 @@ fn parse_track_node(node: &Value, id_prefix: &str, played_at: Option<String>, pl
     let artwork_url = first_album.and_then(|a| a.get("image")).and_then(Value::as_str)
         .or_else(|| node.pointer("/artists/0/image").and_then(Value::as_str))
         .unwrap_or("").to_string();
+    let base_key = if id_num > 0 {
+        id_num.to_string()
+    } else {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in artists.bytes().map(|c| c.to_ascii_lowercase()).chain(std::iter::once(0))
+            .chain(title.bytes().map(|c| c.to_ascii_lowercase()))
+        {
+            h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+        }
+        format!("h{h:012x}")
+    };
+    let track_id = match played_at.as_deref().filter(|s| !s.is_empty()) {
+        Some(ts) => format!("{id_prefix}-{base_key}-{ts}"),
+        None => format!("{id_prefix}-{base_key}"),
+    };
     Track {
-        id: format!("{id_prefix}-{id_num}"),
-        title: node.get("name").and_then(Value::as_str).unwrap_or("Unknown").into(),
+        id: track_id,
+        title,
         artist: artists,
         album: first_album.and_then(|a| a.get("name")).and_then(Value::as_str).unwrap_or("").into(),
         duration_ms: node.get("durationMs").and_then(Value::as_u64).unwrap_or(0),
@@ -75,10 +91,11 @@ fn parse_track_node(node: &Value, id_prefix: &str, played_at: Option<String>, pl
 }
 
 pub async fn fetch_global_charts(client: &Client, limit: usize) -> Result<Vec<Track>, String> {
-    let val = api_get(client, &format!("/charts/top/tracks?limit={limit}"), None).await.map_err(|(_, m)| m)?;
+    let clamped = limit.clamp(1, 100);
+    let val = api_get(client, &format!("/charts/top/tracks?limit={clamped}"), None).await.map_err(|(_, m)| m)?;
     Ok(val.get("items").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[])
         .iter().filter_map(|r| r.get("track").map(|t| parse_track_node(t, "sfm-chart", None, None)))
-        .take(limit).collect())
+        .take(clamped).collect())
 }
 
 fn items_arr(res: &Result<Value, (u16, String)>) -> &[Value] {
@@ -123,7 +140,7 @@ pub async fn fetch_dashboard(client: &Client, raw_handle: &str, range: &str, tok
         api_get(client, &p_tal, token),
     );
 
-    let mut warnings = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
     let currently_playing = cur_res.ok().and_then(|v| {
         v.pointer("/item/track").map(|t| {
             parse_track_node(t, "sfm-live", None, v.pointer("/item/platform").and_then(Value::as_str).map(String::from))
@@ -136,12 +153,24 @@ pub async fn fetch_dashboard(client: &Client, raw_handle: &str, range: &str, tok
             let duration_ms = it.get("durationMs").and_then(Value::as_u64).unwrap_or(0);
             StatsFmSummary { count, duration_ms, avg_track_ms: if count > 0 { duration_ms / count } else { 0 }, range: vr.into(), privacy_restricted: false }
         }
+        Err((401, _)) => {
+            warnings.push("Your stats.fm private token was rejected or expired (HTTP 401)".into());
+            StatsFmSummary { count: 0, duration_ms: 0, avg_track_ms: 0, range: vr.into(), privacy_restricted: true }
+        }
         Err((403, _)) => {
             warnings.push("Stream stats are private on this stats.fm profile".into());
             StatsFmSummary { count: 0, duration_ms: 0, avg_track_ms: 0, range: vr.into(), privacy_restricted: true }
         }
         Err(_) => StatsFmSummary { count: 0, duration_ms: 0, avg_track_ms: 0, range: vr.into(), privacy_restricted: false },
     };
+    let had_401 = matches!(stats_res, Err((401, _)))
+        || matches!(recent_res, Err((401, _)))
+        || matches!(tt_res, Err((401, _)))
+        || matches!(ta_res, Err((401, _)))
+        || matches!(tal_res, Err((401, _)));
+    if had_401 && !warnings.iter().any(|w| w.contains("401")) {
+        warnings.push("Your stats.fm private token was rejected or expired (HTTP 401)".into());
+    }
     if matches!(recent_res, Err((403, _))) { warnings.push("Recent streams are set to private".into()); }
     if matches!(tt_res, Err((403, _))) { warnings.push("Top tracks are set to private".into()); }
 

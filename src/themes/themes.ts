@@ -17,11 +17,15 @@ export interface ThemeWorld {
   };
 }
 
+const STRICT_HEX_RE = /^#?([0-9a-f]{3}|[0-9a-f]{6})$/i;
+
 export function hexToRgb255(hex: string): [number, number, number] {
-  const c = hex.trim().replace("#", "");
-  const full = c.length === 3 ? c[0] + c[0] + c[1] + c[1] + c[2] + c[2] : c.padEnd(6, "0").slice(0, 6);
+  const m = STRICT_HEX_RE.exec(hex.trim());
+  if (!m) return [20, 20, 22];
+  const c = m[1];
+  const full = c.length === 3 ? c[0] + c[0] + c[1] + c[1] + c[2] + c[2] : c;
   const n = parseInt(full, 16);
-  return Number.isNaN(n) ? [20, 20, 22] : [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
 }
 const hexToRgb01 = (hex: string): RgbTriple => { const [r, g, b] = hexToRgb255(hex); return [r / 255, g / 255, b / 255]; };
 const rgbToHex = (r: number, g: number, b: number) =>
@@ -110,7 +114,7 @@ export function buildCustomTheme(preset: CustomThemePreset): ThemeWorld {
     : [Math.max(226, Math.round(234 + (rawBase[0] - 128) * 0.16)), Math.max(226, Math.round(234 + (rawBase[1] - 128) * 0.16)), Math.max(228, Math.round(236 + (rawBase[2] - 128) * 0.16))];
   const [ar, ag, ab] = clampAccentForPolarity(hexToRgb255(preset.accent || "#38bdf8"), bgRgb, polarity);
   const accentHex = rgbToHex(ar, ag, ab);
-  const accentInk = relativeLuminance(ar, ag, ab) > 0.42 ? "#101216" : "#f8fafc";
+  const accentInk = relativeLuminance(ar, ag, ab) > 0.186 ? "#101216" : "#f8fafc";
   const secRgb = hexToRgb255(preset.secondary || accentHex);
   const bgHex = rgbToHex(...bgRgb);
   const isLight = polarity === "light";
@@ -162,7 +166,7 @@ export function applyAccentOverride(theme: ThemeWorld, customAccentHex: string):
       ...theme.tokens, accent,
       accentSoft: `rgba(${ar}, ${ag}, ${ab}, ${light ? 0.13 : 0.17})`,
       surfaceActive: `rgba(${ar}, ${ag}, ${ab}, ${light ? 0.14 : 0.19})`,
-      accentInk: relativeLuminance(ar, ag, ab) > 0.42 ? "#101216" : "#f8fafc",
+      accentInk: relativeLuminance(ar, ag, ab) > 0.186 ? "#101216" : "#f8fafc",
       selectionBg: `rgba(${ar}, ${ag}, ${ab}, ${light ? 0.22 : 0.30})`,
     },
   };
@@ -219,7 +223,7 @@ export function applyThemeCssVars(theme: ThemeWorld, appearance: AppearanceConfi
     const a = mat === "solid" ? 0.98 : Math.max(floor, Math.min(ceil, ch[3] + clarityOffset + matDelta));
     return `rgba(${Math.round(ch[0])}, ${Math.round(ch[1])}, ${Math.round(ch[2])}, ${a.toFixed(3)})`;
   };
-  const safeFrost = mat === "solid" ? 0 : Math.max(6, Math.min(26, Math.round(frostPx)));
+  const safeFrost = mat === "solid" ? 0 : Math.max(6, Math.min(24, Math.round(frostPx)));
   const sat = mat === "crystal" ? "210%" : mat === "liquid-glass" ? (isLight ? "185%" : "198%") : mat === "smoked" ? "150%" : "175%";
   const bright = mat === "liquid-glass" ? (isLight ? "1.03" : "1.05") : mat === "crystal" ? (isLight ? "1.04" : "1.08") : "1.0";
   const rimScale = 0.35 + sheen * 0.65;
@@ -286,24 +290,53 @@ const chameleonCache = new Map<string, ThemeWorld>();
 let scratchCanvas: HTMLCanvasElement | null = null;
 export function clearChameleonCache(): void { chameleonCache.clear(); scratchCanvas = null; }
 
-export async function extractAlbumTheme(artworkUrl: string, fallback: ThemeWorld): Promise<ThemeWorld> {
+export function loadCorsImageWithTimeout(url: string, timeoutMs = 10000): Promise<HTMLImageElement> {
+  return new Promise<HTMLImageElement>((resolve, reject) => {
+    const el = new Image();
+    let settled = false;
+    const timer = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      el.onload = null;
+      el.onerror = null;
+      el.src = "";
+      reject(new Error("artwork load timed out"));
+    }, timeoutMs);
+    el.crossOrigin = "anonymous";
+    el.onload = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      resolve(el);
+    };
+    el.onerror = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      reject(new Error("artwork load failed"));
+    };
+    el.src = url;
+  });
+}
+
+export async function extractAlbumTheme(
+  artworkUrl: string,
+  fallback: ThemeWorld,
+  preloadedImg?: HTMLImageElement | null,
+): Promise<ThemeWorld> {
   if (!artworkUrl) return fallback;
   const cached = chameleonCache.get(artworkUrl);
   if (cached) { chameleonCache.delete(artworkUrl); chameleonCache.set(artworkUrl, cached); return cached; }
+  let ownedImg: HTMLImageElement | null = null;
+  const canvas = scratchCanvas ?? (scratchCanvas = document.createElement("canvas"));
   try {
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const el = new Image();
-      el.crossOrigin = "anonymous"; el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error("artwork load failed")); el.src = artworkUrl;
-    });
+    const img = preloadedImg ?? (ownedImg = await loadCorsImageWithTimeout(artworkUrl, 10000));
     const size = 48;
-    const canvas = scratchCanvas ?? (scratchCanvas = document.createElement("canvas"));
     canvas.width = canvas.height = size;
     const ctx = canvas.getContext("2d", { willReadFrequently: true });
-    if (!ctx) { canvas.width = canvas.height = 0; img.src = ""; return fallback; }
+    if (!ctx) return fallback;
     ctx.drawImage(img, 0, 0, size, size);
     const data = ctx.getImageData(0, 0, size, size).data;
-    canvas.width = canvas.height = 0; img.src = "";
 
     const buckets = new Map<number, { r: number; g: number; b: number; n: number; s: number }>();
     for (let i = 0; i < data.length; i += 4) {
@@ -347,7 +380,7 @@ export async function extractAlbumTheme(artworkUrl: string, fallback: ThemeWorld
         surfaceInteractive: `rgba(${bgRgb[0] + 34}, ${bgRgb[1] + 34}, ${bgRgb[2] + 42}, 0.88)`,
         surfaceActive: `rgba(${ar}, ${ag}, ${ab}, 0.19)`, ink: "#f4f6f9", inkMuted: "#b6becb",
         accent: accentHex, accentSoft: `rgba(${ar}, ${ag}, ${ab}, 0.18)`,
-        accentInk: relativeLuminance(ar, ag, ab) > 0.42 ? "#101216" : "#f8fafc",
+        accentInk: relativeLuminance(ar, ag, ab) > 0.186 ? "#101216" : "#f8fafc",
         specular: "rgba(255, 255, 255, 0.15)", borderSoft: "rgba(255, 255, 255, 0.10)",
         shadowSm: "0 6px 20px rgba(0, 0, 0, 0.42)", shadowLg: "0 22px 56px rgba(0, 0, 0, 0.62)",
         selectionBg: `rgba(${ar}, ${ag}, ${ab}, 0.30)`, selectionInk: "#ffffff",
@@ -360,4 +393,8 @@ export async function extractAlbumTheme(artworkUrl: string, fallback: ThemeWorld
     chameleonCache.set(artworkUrl, derived);
     return derived;
   } catch { return fallback; }
+  finally {
+    canvas.width = canvas.height = 0;
+    if (ownedImg) ownedImg.src = "";
+  }
 }

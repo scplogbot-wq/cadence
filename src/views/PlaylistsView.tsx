@@ -1,27 +1,58 @@
-import { FormEvent, memo, useCallback, useState } from "react";
+import { FormEvent, memo, useCallback, useEffect, useRef, useState } from "react";
 import { Download, Heart, ListMusic, Play, Plus, Trash2 } from "lucide-react";
 import { Playlist, Track } from "../api/bridge";
 import { TrackList } from "../components/TrackList";
-import { sanitizeExternalUrl, sanitizeSingleLine } from "../utils/sanitize";
+import { sanitizeImportTarget, sanitizeSingleLine } from "../utils/sanitize";
 
 interface PlaylistsViewProps {
   favorites: Track[]; playlists: Playlist[]; currentTrackId?: string; isPlaying: boolean;
-  favoriteIds: Set<string>; proxyBase: string; onCreatePlaylist: (name: string) => string;
+  favoriteIds: Set<string>; proxyBase?: string; onCreatePlaylist: (name: string) => string;
   onDeletePlaylist: (id: string) => void; onImportPlaylistUrl: (urlOrId: string) => Promise<string | null>;
   onRemoveFromPlaylist: (playlistId: string, trackIndex: number) => void;
   onPlayTrack: (track: Track, index: number, list: Track[]) => void;
   onAddToQueue: (track: Track) => void; onToggleFavorite: (track: Track) => void;
+  onAddToPlaylist?: (track: Track) => void;
 }
 
 export const PlaylistsView = memo(function PlaylistsView({
-  favorites, playlists, currentTrackId, isPlaying, favoriteIds, proxyBase,
+  favorites, playlists, currentTrackId, isPlaying, favoriteIds,
   onCreatePlaylist, onDeletePlaylist, onImportPlaylistUrl, onRemoveFromPlaylist,
-  onPlayTrack, onAddToQueue, onToggleFavorite,
+  onPlayTrack, onAddToQueue, onToggleFavorite, onAddToPlaylist,
 }: PlaylistsViewProps) {
   const [selectedId, setSelectedId] = useState("favorites");
   const [newName, setNewName] = useState("");
   const [importUrl, setImportUrl] = useState("");
+  const [importError, setImportError] = useState<string | null>(null);
   const [importing, setImporting] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const confirmTimerRef = useRef<number | null>(null);
+
+  useEffect(() => () => {
+    if (confirmTimerRef.current !== null) window.clearTimeout(confirmTimerRef.current);
+  }, []);
+
+  const clearDeleteConfirm = useCallback(() => {
+    if (confirmTimerRef.current !== null) {
+      window.clearTimeout(confirmTimerRef.current);
+      confirmTimerRef.current = null;
+    }
+    setConfirmDeleteId(null);
+  }, []);
+
+  const requestDeletePlaylist = useCallback((pl: Playlist) => {
+    if (pl.tracks.length === 0 || confirmDeleteId === pl.id) {
+      clearDeleteConfirm();
+      onDeletePlaylist(pl.id);
+      setSelectedId("favorites");
+      return;
+    }
+    clearDeleteConfirm();
+    setConfirmDeleteId(pl.id);
+    confirmTimerRef.current = window.setTimeout(() => {
+      confirmTimerRef.current = null;
+      setConfirmDeleteId(null);
+    }, 3000);
+  }, [clearDeleteConfirm, confirmDeleteId, onDeletePlaylist]);
 
   const activePlaylist = playlists.find((p) => p.id === selectedId);
   const effectiveId = selectedId === "favorites" || activePlaylist ? selectedId : "favorites";
@@ -42,12 +73,20 @@ export const PlaylistsView = memo(function PlaylistsView({
 
   const handleImport = async (e: FormEvent) => {
     e.preventDefault();
-    const clean = sanitizeExternalUrl(importUrl, { allowHttp: true });
-    if (!clean || importing) return;
+    if (importing) return;
+    const clean = sanitizeImportTarget(importUrl);
+    if (!clean) {
+      setImportError("Paste a valid https:// playlist link or spotify:playlist:/album:/track: URI.");
+      return;
+    }
+    setImportError(null);
     setImporting(true);
     try {
       const id = await onImportPlaylistUrl(clean);
-      if (id) { setSelectedId(id); setImportUrl(""); }
+      if (id) { setSelectedId(id); setImportUrl(""); setImportError(null); }
+      else setImportError("Could not import that playlist — verify the link is public and try again.");
+    } catch (err) {
+      setImportError(err instanceof Error ? err.message : String(err));
     } finally { setImporting(false); }
   };
 
@@ -69,12 +108,14 @@ export const PlaylistsView = memo(function PlaylistsView({
 
       <div className="glass-raised panel-card panel-card--stack">
         <form onSubmit={handleImport} className="pill-input-row">
-          <input type="text" className="cadence-input cadence-input--grow" value={importUrl} onChange={(e) => setImportUrl(e.target.value)}
-            placeholder="Paste a Spotify, YouTube Music, SoundCloud, or Deezer playlist link..." aria-label="Universal playlist URL" />
+          <input type="text" className="cadence-input cadence-input--grow" value={importUrl}
+            onChange={(e) => { setImportUrl(e.target.value); if (importError) setImportError(null); }}
+            placeholder="Paste a Spotify, YouTube Music, SoundCloud, or Deezer playlist link or spotify: URI..." aria-label="Universal playlist URL" />
           <button type="submit" className="pill-btn pill-btn--accent" disabled={importing || !importUrl.trim()}>
             <Download size={14} /><span>{importing ? "Importing…" : "Import Playlist"}</span>
           </button>
         </form>
+        {importError && <div className="inline-error-text" role="alert">{importError}</div>}
         <div className="playlists-create-bar">
           <span className="field-hint">Supports Spotify playlists &amp; albums, YouTube Music playlists, SoundCloud sets, and Deezer links.</span>
           <form onSubmit={handleCreate} className="pill-input-row playlists-create-form">
@@ -86,25 +127,34 @@ export const PlaylistsView = memo(function PlaylistsView({
       </div>
 
       <div className="collection-pills-row">
-        <button type="button" className={`pill-btn pill-btn--sm ${effectiveId === "favorites" ? "pill-btn--accent" : ""}`} onClick={() => setSelectedId("favorites")}>
+        <button type="button" className={`pill-btn pill-btn--sm ${effectiveId === "favorites" ? "pill-btn--accent" : ""}`} onClick={() => { clearDeleteConfirm(); setSelectedId("favorites"); }}>
           <Heart size={13} fill={effectiveId === "favorites" ? "currentColor" : "none"} /><span>Favorites ({favorites.length})</span>
         </button>
         {playlists.map((pl) => (
           <div key={pl.id} className="collection-pill-group">
-            <button type="button" className={`pill-btn pill-btn--sm ${effectiveId === pl.id ? "pill-btn--accent" : ""}`} onClick={() => setSelectedId(pl.id)}>
+            <button type="button" className={`pill-btn pill-btn--sm ${effectiveId === pl.id ? "pill-btn--accent" : ""}`} onClick={() => { clearDeleteConfirm(); setSelectedId(pl.id); }}>
               <ListMusic size={13} /><span>{pl.name} ({pl.tracks.length})</span>
               {pl.source && <span className="collection-source-tag">{pl.source}</span>}
             </button>
             {effectiveId === pl.id && (
-              <button type="button" className="icon-circle icon-circle--sm" aria-label={`Delete playlist ${pl.name}`} title="Delete playlist"
-                onClick={() => { onDeletePlaylist(pl.id); setSelectedId("favorites"); }}><Trash2 size={14} /></button>
+              confirmDeleteId === pl.id ? (
+                <button type="button" className="pill-btn pill-btn--sm" aria-label={`Confirm deleting playlist ${pl.name}`}
+                  style={{ color: "var(--danger-ink)", borderColor: "var(--danger)" }}
+                  onClick={() => requestDeletePlaylist(pl)}>
+                  <Trash2 size={13} /><span>Confirm?</span>
+                </button>
+              ) : (
+                <button type="button" className="icon-circle icon-circle--sm" aria-label={`Delete playlist ${pl.name}`} title="Delete playlist"
+                  onClick={() => requestDeletePlaylist(pl)}><Trash2 size={14} /></button>
+              )
             )}
           </div>
         ))}
       </div>
 
       <TrackList tracks={shownTracks} currentTrackId={currentTrackId} isPlaying={isPlaying} favoriteIds={favoriteIds}
-        proxyBase={proxyBase} onPlayTrack={onPlayTrack} onAddToQueue={onAddToQueue} onToggleFavorite={onToggleFavorite}
+        onPlayTrack={onPlayTrack} onAddToQueue={onAddToQueue} onToggleFavorite={onToggleFavorite}
+        onAddToPlaylist={effectiveId === "favorites" ? onAddToPlaylist : undefined}
         onRemoveTrack={activePlaylistId ? onRemoveTrack : undefined}
         emptyTitle={effectiveId === "favorites" ? "No favorites saved yet" : "This playlist is empty"}
         emptyHint="Paste a playlist link above, or favorite any track from Discover." />

@@ -23,9 +23,14 @@ pub(crate) fn unix_secs_to_iso8601(secs: i64) -> String {
 }
 
 pub async fn fetch_recent_listens(client: &Client, username: &str, count: usize) -> Result<Vec<Track>, String> {
-    let user = username.trim();
+    let raw_u = username.trim();
+    let stripped = if raw_u.get(..13).map(|p| p.eq_ignore_ascii_case("listenbrainz:")).unwrap_or(false) {
+        &raw_u[13..]
+    } else { raw_u };
+    let user = stripped.trim().trim_start_matches('@');
     if user.is_empty() { return Err("ListenBrainz username is empty.".into()); }
-    let url = format!("{BASE_URL}/user/{}/listens?count={count}", crate::lyrics::percent_encode_path_segment(user));
+    let clamped_count = count.clamp(1, 100);
+    let url = format!("{BASE_URL}/user/{}/listens?count={clamped_count}", crate::lyrics::percent_encode_path_segment(user));
     let resp = client.get(&url).timeout(std::time::Duration::from_secs(14))
         .header("User-Agent", "Cadence/1.0 (ListenBrainz reader)")
         .header("Accept", "application/json")
@@ -47,17 +52,24 @@ pub async fn fetch_recent_listens(client: &Client, username: &str, count: usize)
         {
             h = (h ^ b as u64).wrapping_mul(0x100000001b3);
         }
+        let listened_at = item.get("listened_at").and_then(Value::as_i64);
+        let id = match listened_at {
+            Some(ts) => format!("lb-{user}-{h:016x}-{ts}"),
+            None => format!("lb-{user}-{h:016x}"),
+        };
         Track {
-            id: format!("lb-{user}-{h:016x}"),
+            id,
             source_id: format!("{title} {artist}"),
             title,
             artist,
             album: meta.get("release_name").and_then(Value::as_str).unwrap_or("").into(),
-            duration_ms: extra.get("duration_ms").and_then(Value::as_u64).unwrap_or(0),
+            duration_ms: extra.get("duration_ms").and_then(Value::as_u64)
+                .or_else(|| extra.get("duration").and_then(Value::as_u64).map(|s| s.saturating_mul(1000)))
+                .unwrap_or(0),
             artwork_url: String::new(),
             provider: ProviderKind::ListenBrainz,
             external_url: String::new(),
-            played_at: item.get("listened_at").and_then(Value::as_i64).map(unix_secs_to_iso8601),
+            played_at: listened_at.map(unix_secs_to_iso8601),
             platform: extra.get("music_service").and_then(Value::as_str).map(String::from),
         }
     }).collect())

@@ -259,7 +259,7 @@ async function main() {
   const leanMatch = libRs.match(/const\s+WEBVIEW_ARGS_LEAN_GPU:\s*&str\s*=\s*(?:r#"(.*?)"#|"([^"]+)")/);
   assert.ok(leanMatch, "Missing WEBVIEW_ARGS_LEAN_GPU in lib.rs");
   const leanArgs = leanMatch[1] ?? leanMatch[2];
-  assert.ok(leanArgs.includes("--renderer-process-limit=1") && leanArgs.includes("--js-flags="), "Lean GPU/RAM WebView2 flags missing");
+  assert.ok(leanArgs.includes("--disk-cache-size=") && leanArgs.includes("--js-flags="), "Lean GPU/RAM WebView2 flags missing");
   assert.ok(libRs.includes("SetAreDevToolsEnabled") && libRs.includes("on_navigation(is_allowed_main_navigation)"), "WebView2 lockdown guards missing");
   for (const forbidden of [
     "msSmartScreenProtection",

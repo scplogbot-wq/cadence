@@ -36,16 +36,23 @@ function isSectionHeader(trimmed: string): string | null {
   return null;
 }
 
-export function extractTaggedChordLine(rawLine: string): { chords: ChordAnchor[]; isPureChordLine: boolean; strippedText: string } {
+export function extractTaggedChordLine(rawLine: string): { chords: ChordAnchor[]; inlineChords: ChordAnchor[]; isPureChordLine: boolean; strippedText: string; inlineLyric: string } {
   const chords: ChordAnchor[] = [];
+  const inlineChords: ChordAnchor[] = [];
   let stripped = "";
+  let inlineLyric = "";
   let nonChordChars = 0;
   for (let i = 0; i < rawLine.length; ) {
     if (rawLine.startsWith("[ch]", i)) {
       const end = rawLine.indexOf("[/ch]", i + 4);
       if (end !== -1) {
         const sym = rawLine.slice(i + 4, end).trim();
-        if (sym && isValidChordSymbol(sym)) chords.push({ symbol: sym, col: stripped.length });
+        if (sym && isValidChordSymbol(sym)) {
+          chords.push({ symbol: sym, col: stripped.length });
+          inlineChords.push({ symbol: sym, col: inlineLyric.length });
+        } else {
+          inlineLyric += sym;
+        }
         stripped += sym;
         i = end + 5;
         continue;
@@ -53,9 +60,10 @@ export function extractTaggedChordLine(rawLine: string): { chords: ChordAnchor[]
     }
     const ch = rawLine[i++];
     stripped += ch;
+    inlineLyric += ch;
     if (!/[\s|()xX0-9*.,:\/\-]/.test(ch)) nonChordChars += 1;
   }
-  return { chords, isPureChordLine: chords.length > 0 && nonChordChars === 0, strippedText: stripped };
+  return { chords, inlineChords, isPureChordLine: chords.length > 0 && nonChordChars === 0, strippedText: stripped, inlineLyric };
 }
 
 function extractPlainChordLine(rawLine: string): ChordAnchor[] | null {
@@ -142,6 +150,7 @@ function parseChordProLine(rawLine: string): { lyric: string; chords: ChordAncho
     if (part.startsWith("[") && part.endsWith("]")) {
       const sym = part.slice(1, -1).trim();
       if (isValidChordSymbol(sym)) chords.push({ symbol: sym, col: lyric.length });
+      else lyric += part;
     } else { lyric += part; }
   }
   return chords.length > 0 ? { lyric, chords, segments: splitLyricByChords(lyric, chords) } : null;
@@ -210,7 +219,11 @@ export function parseChordSheet(rawContent: string): ParsedChordSheet {
       }
       if (tagged.chords.length > 0) {
         seenBody = true; recordChords(tagged.chords);
-        lines.push({ kind: "chords-only", lyric: tagged.strippedText.trim(), chords: tagged.chords, segments: tagged.chords.map((c) => ({ chord: c.symbol, text: "" })) });
+        if (tagged.inlineLyric.trim()) {
+          lines.push({ kind: "lyric", lyric: tagged.inlineLyric, chords: tagged.inlineChords, segments: splitLyricByChords(tagged.inlineLyric, tagged.inlineChords) });
+        } else {
+          lines.push({ kind: "chords-only", lyric: tagged.strippedText.trim(), chords: tagged.chords, segments: tagged.chords.map((c) => ({ chord: c.symbol, text: "" })) });
+        }
         continue;
       }
     }

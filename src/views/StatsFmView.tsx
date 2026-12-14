@@ -11,7 +11,7 @@ export type StatsRange = "today" | "weeks" | "months" | "lifetime";
 interface StatsFmViewProps {
   linkedHandle: string; linkedToken: string; range: StatsRange; dashboard: StatsFmDashboard | null;
   loading: boolean; error: string | null; currentTrackId?: string; isPlaying: boolean;
-  favoriteIds: Set<string>; proxyBase: string; onLinkAccount: (handle: string, token: string) => void;
+  favoriteIds: Set<string>; proxyBase?: string; onLinkAccount: (handle: string, token: string) => void;
   onUnlinkAccount: () => void; onRangeChange: (next: StatsRange) => void; onRefresh: () => void;
   onPlayTrack: (track: Track, index: number, list: Track[]) => void; onAddToQueue: (track: Track) => void;
   onToggleFavorite: (track: Track) => void; onAddToPlaylist: (track: Track) => void;
@@ -25,7 +25,7 @@ const RANGES: Array<{ id: StatsRange; label: string }> = [
 
 export const StatsFmView = memo(function StatsFmView({
   linkedHandle, linkedToken, range, dashboard, loading, error, currentTrackId, isPlaying,
-  favoriteIds, proxyBase, onLinkAccount, onUnlinkAccount, onRangeChange, onRefresh,
+  favoriteIds, onLinkAccount, onUnlinkAccount, onRangeChange, onRefresh,
   onPlayTrack, onAddToQueue, onToggleFavorite, onAddToPlaylist, onSearchArtistOrAlbum, onToast,
 }: StatsFmViewProps) {
   const [handleInput, setHandleInput] = useState(linkedHandle);
@@ -39,12 +39,16 @@ export const StatsFmView = memo(function StatsFmView({
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     const clean = sanitizeHandle(handleInput, 100);
-    if (clean) onLinkAccount(clean, sanitizeHeaderToken(tokenInput, 4096));
+    if (!clean) {
+      onToast?.("Enter a valid stats.fm username, @handle, or profile URL.");
+      return;
+    }
+    onLinkAccount(clean, sanitizeHeaderToken(tokenInput, 4096));
   };
 
   const topTracks = useMemo(() => dashboard?.topTracks.map((t) => t.track) ?? [], [dashboard]);
   const recentTracks = useMemo(() => dashboard?.recent.map((r) => r.track) ?? [], [dashboard]);
-  const listProps = { currentTrackId, isPlaying, favoriteIds, proxyBase, onPlayTrack, onAddToQueue, onToggleFavorite, onAddToPlaylist };
+  const listProps = { currentTrackId, isPlaying, favoriteIds, onPlayTrack, onAddToQueue, onToggleFavorite, onAddToPlaylist };
 
   return (
     <div className="view-stack">
@@ -73,7 +77,7 @@ export const StatsFmView = memo(function StatsFmView({
           <button type="button" className="pill-btn" onClick={() => setShowToken((v) => !v)}>
             <KeyRound size={14} /><span>{showToken ? "Hide Token" : "Private Token"}</span>
           </button>
-          <button type="button" className="pill-btn pill-btn--ghost" title="Open stats.fm sign-in window"
+          <button type="button" className="pill-btn pill-btn--ghost" title="Open stats.fm sign-in page in your browser"
             onClick={() => void openStatsFmAuthWindow().catch((err) => onToast?.(err instanceof Error ? err.message : String(err)))}>
             <ExternalLink size={14} /><span>Sign In</span>
           </button>
@@ -150,7 +154,7 @@ export const StatsFmView = memo(function StatsFmView({
             {[
               [dashboard.summary.privacyRestricted ? "Private" : dashboard.summary.count.toLocaleString(), `Streams (${RANGES.find((r) => r.id === range)?.label ?? range})`],
               [dashboard.summary.privacyRestricted ? "—" : formatHoursTotal(dashboard.summary.durationMs), "Listening Time"],
-              [dashboard.summary.avgTrackMs > 0 ? formatClock(dashboard.summary.avgTrackMs, true) : "—", "Average Track Length"],
+              [dashboard.summary.privacyRestricted || dashboard.summary.avgTrackMs <= 0 ? "—" : formatClock(dashboard.summary.avgTrackMs, true), "Average Track Length"],
             ].map(([val, lbl]) => (
               <div key={lbl} className="stat-capsule"><div className="stat-capsule__value mono-num">{val}</div><div className="stat-capsule__label">{lbl}</div></div>
             ))}
@@ -181,8 +185,8 @@ export const StatsFmView = memo(function StatsFmView({
             <div className="empty-capsule"><div className="empty-capsule__title">No top artists visible for this window</div><div className="empty-capsule__hint">Try switching to Lifetime or adding a private stats.fm token.</div></div>
           ) : (
             <div className="card-grid">
-              {dashboard.topArtists.map((art) => (
-                <div key={`${art.position}-${art.name}`} role="button" tabIndex={0} className="media-card" onClick={() => onSearchArtistOrAlbum(art.name)}
+              {dashboard.topArtists.map((art, idx) => (
+                <div key={`${art.position}-${art.name}-${idx}`} role="button" tabIndex={0} className="media-card" onClick={() => onSearchArtistOrAlbum(art.name)}
                   onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); onSearchArtistOrAlbum(art.name); } }}>
                   <div className="media-card__art media-card__art--round"><ArtworkImg rawUrl={art.image} size="card" alt={art.name} fallback={<User size={34} />} /></div>
                   <div className="media-card__title">#{art.position} · {art.name}</div>
@@ -196,10 +200,10 @@ export const StatsFmView = memo(function StatsFmView({
             <div className="empty-capsule"><div className="empty-capsule__title">No top albums visible for this window</div><div className="empty-capsule__hint">Try switching to Lifetime or adding a private stats.fm token.</div></div>
           ) : (
             <div className="card-grid">
-              {dashboard.topAlbums.map((alb) => {
+              {dashboard.topAlbums.map((alb, idx) => {
                 const q = `${alb.name} ${alb.artist}`.trim();
                 return (
-                  <div key={`${alb.position}-${alb.name}`} role="button" tabIndex={0} className="media-card" onClick={() => onSearchArtistOrAlbum(q)}
+                  <div key={`${alb.position}-${alb.artist}-${alb.name}-${idx}`} role="button" tabIndex={0} className="media-card" onClick={() => onSearchArtistOrAlbum(q)}
                     onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); onSearchArtistOrAlbum(q); } }}>
                     <div className="media-card__art"><ArtworkImg rawUrl={alb.image} size="card" alt={alb.name} fallback={<Disc3 size={34} />} /><span className="media-card__rank mono-num">#{alb.position}</span></div>
                     <div className="media-card__title">{alb.name}</div>

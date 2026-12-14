@@ -5,11 +5,11 @@ import { AudioEngine } from "../audio/AudioEngine";
 import { ArtworkImg } from "../components/ArtworkImg";
 import { ChordLyricsPane } from "../components/ChordLyricsPane";
 import { useVirtualWindow } from "../components/TrackList";
-import { findActiveLyricIndex, formatClock, parseSyncedLyrics, providerLabel } from "../utils/format";
+import { findActiveLyricIndex, formatClock, parseSyncedLyrics, providerLabel, readSavedLyricOffset } from "../utils/format";
 
 interface QueueViewProps {
   audio: AudioEngine; queue: Track[]; currentIndex: number; currentTrack: Track | null; history: Track[];
-  proxyBase: string; autoRadio: boolean; autoRadioLoading: boolean; lyrics: LyricsData | null;
+  proxyBase?: string; autoRadio: boolean; autoRadioLoading: boolean; lyrics: LyricsData | null;
   lyricsLoading: boolean; lyricsError?: string | null; lyricsChords: LyricsChordConfig;
   chordChart: ChordChartData | null; chordLoading: boolean; chordError: string | null;
   onToggleAutoRadio: () => void; onLoadUpNextNow: () => void; onSeek: (seconds: number) => void;
@@ -28,15 +28,52 @@ export const QueueView = memo(function QueueView({
 }: QueueViewProps) {
   const [tab, setTab] = useState<"upnext" | "lyrics" | "history">("upnext");
   const [activeLyricIdx, setActiveLyricIdx] = useState(-1);
+  const [lyricOffsetSec, setLyricOffsetSec] = useState(() => readSavedLyricOffset(currentTrack?.id));
   const activeLyricRef = useRef<HTMLElement | null>(null);
   const lyricsPanelRef = useRef<HTMLDivElement | null>(null);
   const userScrolledUntil = useRef(0);
   const progScrollUntil = useRef(0);
   const queueListRef = useRef<HTMLDivElement | null>(null);
+  const pendingReorderFocusRef = useRef<{ idx: number; dir: "up" | "down" } | null>(null);
   const qWin = useVirtualWindow(queueListRef, tab === "upnext" ? queue.length : 0);
   const syncedLines = useMemo(() => parseSyncedLyrics(lyrics?.syncedLyrics), [lyrics?.syncedLyrics]);
+  const queueKeys = useMemo(() => {
+    const counts = new Map<string, number>();
+    return queue.map((t) => {
+      const n = (counts.get(t.id) ?? 0) + 1;
+      counts.set(t.id, n);
+      return `${t.id}#${n}`;
+    });
+  }, [queue]);
 
-  useEffect(() => { userScrolledUntil.current = 0; }, [currentTrack?.id]);
+  useEffect(() => {
+    const pending = pendingReorderFocusRef.current;
+    if (!pending) return;
+    pendingReorderFocusRef.current = null;
+    const container = queueListRef.current;
+    if (!container) return;
+    const prefer = container.querySelector<HTMLButtonElement>(`button[data-q-move="${pending.idx}:${pending.dir}"]`);
+    const fallbackDir = pending.dir === "up" ? "down" : "up";
+    const target = (prefer && !prefer.disabled ? prefer : null)
+      ?? container.querySelector<HTMLButtonElement>(`button[data-q-move="${pending.idx}:${fallbackDir}"]`);
+    target?.focus();
+  }, [queue]);
+
+  useEffect(() => {
+    userScrolledUntil.current = 0;
+    setLyricOffsetSec(readSavedLyricOffset(currentTrack?.id));
+  }, [currentTrack?.id]);
+
+  useEffect(() => {
+    const onOffset = (e: Event) => {
+      const detail = (e as CustomEvent<{ trackId?: string; sec?: number }>).detail;
+      if (!detail || detail.trackId === currentTrack?.id) {
+        setLyricOffsetSec(typeof detail?.sec === "number" ? detail.sec : readSavedLyricOffset(currentTrack?.id));
+      }
+    };
+    window.addEventListener("cadence-lyric-offset", onOffset);
+    return () => window.removeEventListener("cadence-lyric-offset", onOffset);
+  }, [currentTrack?.id]);
 
   useEffect(() => {
     if (tab !== "lyrics") return;
@@ -53,12 +90,12 @@ export const QueueView = memo(function QueueView({
   useEffect(() => {
     if (tab !== "lyrics") return;
     const sync = () => {
-      const next = syncedLines.length ? findActiveLyricIndex(syncedLines, audio.getCurrentTime()) : -1;
+      const next = syncedLines.length ? findActiveLyricIndex(syncedLines, audio.getCurrentTime(), lyricOffsetSec) : -1;
       setActiveLyricIdx((p) => (p === next ? p : next));
     };
     sync();
     return audio.subscribeTime(sync);
-  }, [audio, tab, syncedLines]);
+  }, [audio, tab, syncedLines, lyricOffsetSec]);
 
   useEffect(() => {
     if (tab !== "lyrics" || activeLyricIdx < 0 || performance.now() < userScrolledUntil.current || !activeLyricRef.current) return;
@@ -110,7 +147,7 @@ export const QueueView = memo(function QueueView({
           {visibleQueue.map((track, off) => {
             const idx = qWin.start + off, isCur = idx === currentIndex;
             return (
-              <div key={`${track.id}-q-${idx}`} role="listitem" tabIndex={0} className={`track-row ${isCur ? "track-row--active" : ""}`}
+              <div key={queueKeys[idx]} role="listitem" tabIndex={0} className={`track-row ${isCur ? "track-row--active" : ""}`}
                 onClick={() => onPlayQueueIndex(idx)}
                 onKeyDown={(e) => { if (e.target === e.currentTarget && e.key === "Enter") { e.preventDefault(); e.stopPropagation(); onPlayQueueIndex(idx); } }}>
                 <div className="track-index">{String(idx + 1).padStart(2, "0")}</div>
@@ -122,8 +159,10 @@ export const QueueView = memo(function QueueView({
                   <span className="mono-num track-duration">{track.durationMs > 0 ? formatClock(track.durationMs, true) : "—"}</span>
                 </div>
                 <div className="track-actions" onClick={(e) => e.stopPropagation()}>
-                  <button type="button" className="icon-circle icon-circle--sm track-action-reveal" disabled={idx === 0} onClick={() => onMoveQueueItem(idx, idx - 1)} aria-label="Move up" title="Move up"><ArrowUp size={13} /></button>
-                  <button type="button" className="icon-circle icon-circle--sm track-action-reveal" disabled={idx === queue.length - 1} onClick={() => onMoveQueueItem(idx, idx + 1)} aria-label="Move down" title="Move down"><ArrowDown size={13} /></button>
+                  <button type="button" data-q-move={`${idx}:up`} className="icon-circle icon-circle--sm track-action-reveal" disabled={idx === 0}
+                    onClick={() => { pendingReorderFocusRef.current = { idx: idx - 1, dir: "up" }; onMoveQueueItem(idx, idx - 1); }} aria-label="Move up" title="Move up"><ArrowUp size={13} /></button>
+                  <button type="button" data-q-move={`${idx}:down`} className="icon-circle icon-circle--sm track-action-reveal" disabled={idx === queue.length - 1}
+                    onClick={() => { pendingReorderFocusRef.current = { idx: idx + 1, dir: "down" }; onMoveQueueItem(idx, idx + 1); }} aria-label="Move down" title="Move down"><ArrowDown size={13} /></button>
                   <button type="button" className="icon-circle icon-circle--sm track-action-reveal" onClick={() => onRemoveQueueItem(idx)} aria-label="Remove from queue" title="Remove from queue"><Trash2 size={13} /></button>
                 </div>
               </div>
@@ -136,16 +175,18 @@ export const QueueView = memo(function QueueView({
         <div ref={lyricsPanelRef} className="glass-raised lyrics-panel">
           <div className="queue-lyrics-bar">
             <div className="queue-lyrics-bar__track">{currentTrack ? `${currentTrack.title} — ${currentTrack.artist}` : "Play any song to load lyrics and chords"}</div>
-            <button type="button" className={`pill-btn pill-btn--sm ${lyricsChords.enabled ? "pill-btn--accent" : ""}`}
+            <button type="button" className={`pill-btn pill-btn--sm ${lyricsChords.enabled && currentTrack?.provider !== "radio" ? "pill-btn--accent" : ""}`}
+              disabled={currentTrack?.provider === "radio"}
+              title={currentTrack?.provider === "radio" ? "Chord Mode unavailable for live radio" : "Toggle Chord Mode in Lyrics"}
               onClick={() => onChangeLyricsChords({ ...lyricsChords, enabled: !lyricsChords.enabled })}>
-              <Guitar size={13} /><span>Chord Mode {lyricsChords.enabled ? "On" : "Off"}</span>
+              <Guitar size={13} /><span>Chord Mode {lyricsChords.enabled && currentTrack?.provider !== "radio" ? "On" : "Off"}</span>
             </button>
           </div>
           {lyricsChords.enabled && currentTrack && currentTrack.provider !== "radio" ? (
             <ChordLyricsPane variant="panel" trackId={currentTrack.id} trackTitle={currentTrack.title} trackArtist={currentTrack.artist}
               config={lyricsChords} chordChart={chordChart} chordLoading={chordLoading} chordError={chordError}
               lyrics={lyrics} lyricsLoading={lyricsLoading} syncedLines={syncedLines} activeLyricIdx={activeLyricIdx}
-              activeLyricRef={activeLyricRef} onSeek={onSeek} onChangeConfig={onChangeLyricsChords}
+              lyricOffsetSec={lyricOffsetSec} activeLyricRef={activeLyricRef} onSeek={onSeek} onChangeConfig={onChangeLyricsChords}
               onSelectVersion={onSelectChordVersion} onSearchCustomChart={onSearchCustomChordChart} />
           ) : lyricsLoading ? (
             <div className="chord-skeleton" aria-label="Loading lyrics">
@@ -158,7 +199,7 @@ export const QueueView = memo(function QueueView({
               {syncedLines.map((line, i) => (
                 <button key={`${line.timeSec}-${i}`} ref={i === activeLyricIdx ? (activeLyricRef as RefObject<HTMLButtonElement | null>) : undefined}
                   type="button" className={`queue-lyric-line ${i === activeLyricIdx ? "queue-lyric-line--active" : ""}`}
-                  onClick={() => onSeek(line.timeSec)}>{line.text}</button>
+                  onClick={() => onSeek(Math.max(0, line.timeSec - lyricOffsetSec))}>{line.text}</button>
               ))}
             </div>
           ) : lyrics?.plainLyrics ? (

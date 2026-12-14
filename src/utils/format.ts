@@ -92,19 +92,52 @@ function buildEstimatedWords(tokens: string[], startSec: number, endSec: number)
 function parseEnhancedWords(rawBody: string, lineStartSec: number): SyncedLyricWord[] | null {
   if (!rawBody.includes("<")) return null;
   ENHANCED_WORD_RE.lastIndex = 0;
-  const rawWords: Array<{ text: string; startSec: number }> = [];
+  const segments: Array<{ timeSec: number; words: string[] }> = [];
+  let firstTagStart = -1;
   let m: RegExpExecArray | null;
   while ((m = ENHANCED_WORD_RE.exec(rawBody)) !== null) {
-    const t = parseLrcTimestamp(m[1], m[2], m[3]);
+    if (firstTagStart < 0) firstTagStart = m.index;
+    const t = Math.max(lineStartSec, parseLrcTimestamp(m[1], m[2], m[3]));
     const piece = m[4].trim();
-    if (!piece) continue;
-    const split = piece.split(/\s+/);
-    for (let idx = 0; idx < split.length; idx++) {
-      if (split[idx]) rawWords.push({ text: split[idx], startSec: Math.max(lineStartSec, t + idx * 0.16) });
+    const words = piece ? piece.split(/\s+/).filter(Boolean) : [];
+    segments.push({ timeSec: t, words });
+  }
+  const rawWords: Array<{ text: string; startSec: number }> = [];
+  if (firstTagStart > 0) {
+    const leading = rawBody.slice(0, firstTagStart).trim();
+    if (leading) {
+      const leadSplit = leading.split(/\s+/).filter(Boolean);
+      const firstTaggedTime = segments.length > 0 ? segments[0].timeSec : lineStartSec + leadSplit.length * 0.25;
+      const leadSpan = Math.max(0.05, firstTaggedTime - lineStartSec);
+      const step = leadSpan / Math.max(1, leadSplit.length);
+      for (let idx = 0; idx < leadSplit.length; idx++) {
+        rawWords.push({ text: leadSplit[idx], startSec: lineStartSec + idx * step });
+      }
+    }
+  }
+  for (let sIdx = 0; sIdx < segments.length; sIdx++) {
+    const seg = segments[sIdx];
+    if (seg.words.length === 0) continue;
+    let nextTagTime = Number.POSITIVE_INFINITY;
+    for (let k = sIdx + 1; k < segments.length; k++) {
+      if (segments[k].timeSec > seg.timeSec) {
+        nextTagTime = segments[k].timeSec;
+        break;
+      }
+    }
+    const prevStart = rawWords.length > 0 ? rawWords[rawWords.length - 1].startSec : lineStartSec;
+    const baseStart = Math.max(lineStartSec, seg.timeSec, prevStart);
+    const maxEnd = Number.isFinite(nextTagTime) ? Math.max(baseStart, nextTagTime - 0.01) : Number.POSITIVE_INFINITY;
+    const avail = maxEnd - baseStart;
+    const step = Number.isFinite(avail) && seg.words.length > 1
+      ? Math.min(0.16, Math.max(0, avail / seg.words.length))
+      : 0.16;
+    for (let idx = 0; idx < seg.words.length; idx++) {
+      const startSec = Math.min(maxEnd, baseStart + idx * step);
+      rawWords.push({ text: seg.words[idx], startSec });
     }
   }
   if (rawWords.length === 0) return null;
-  rawWords.sort((a, b) => a.startSec - b.startSec);
   return rawWords.map((w, i) => ({
     text: w.text, startSec: w.startSec,
     endSec: i + 1 < rawWords.length ? Math.max(w.startSec + 0.08, rawWords[i + 1].startSec) : w.startSec + 0.45,
@@ -161,4 +194,44 @@ export function findActiveLyricIndex(lines: SyncedLyricLine[], timeSec: number, 
     else hi = mid - 1;
   }
   return ans;
+}
+
+export const LYRIC_OFFSET_STORAGE_KEY = "cadence.lyric.offsets.v1";
+
+function parseLyricOffsetMap(raw: string | null): Record<string, number> {
+  const safe: Record<string, number> = Object.create(null);
+  if (!raw) return safe;
+  const parsed: unknown = JSON.parse(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return safe;
+  for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+    if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+    if (typeof v === "number" && Number.isFinite(v)) safe[k] = v;
+  }
+  return safe;
+}
+
+export function readSavedLyricOffset(trackId?: string): number {
+  if (!trackId || typeof window === "undefined") return 0;
+  try {
+    const map = parseLyricOffsetMap(window.localStorage.getItem(LYRIC_OFFSET_STORAGE_KEY));
+    if (!Object.prototype.hasOwnProperty.call(map, trackId)) return 0;
+    const v = map[trackId];
+    return typeof v === "number" && Number.isFinite(v) ? Math.max(-2.5, Math.min(2.5, v)) : 0;
+  } catch { return 0; }
+}
+
+export function writeSavedLyricOffset(trackId: string | undefined, sec: number): void {
+  if (!trackId || trackId === "__proto__" || trackId === "constructor" || trackId === "prototype" || typeof window === "undefined") return;
+  try {
+    const map = parseLyricOffsetMap(window.localStorage.getItem(LYRIC_OFFSET_STORAGE_KEY));
+    delete map[trackId];
+    const clamped = Number.isFinite(sec) ? Math.max(-2.5, Math.min(2.5, sec)) : 0;
+    if (Math.abs(clamped) >= 0.01) {
+      map[trackId] = Number(clamped.toFixed(2));
+      const keys = Object.keys(map);
+      while (keys.length > 64) delete map[keys.shift()!];
+    }
+    window.localStorage.setItem(LYRIC_OFFSET_STORAGE_KEY, JSON.stringify(map));
+    window.dispatchEvent(new CustomEvent("cadence-lyric-offset", { detail: { trackId, sec: Math.abs(clamped) >= 0.01 ? Number(clamped.toFixed(2)) : 0 } }));
+  } catch { /* quota */ }
 }

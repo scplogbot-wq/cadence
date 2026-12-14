@@ -9,8 +9,8 @@ float bokehDisc(vec2 p, vec2 center, float radius, float softness) {
   float d2 = dot(dp, dp);
   if (d2 >= outer * outer) return 0.0;
   float d = sqrt(d2);
-  float fill = smoothstep(outer, radius - softness, d);
-  float rim = smoothstep(radius + softness * 0.5, radius, d)
+  float fill = 1.0 - smoothstep(radius - softness, outer, d);
+  float rim = (1.0 - smoothstep(radius, radius + softness * 0.5, d))
             * smoothstep(radius - softness * 1.4, radius - softness * 0.2, d);
   return fill * 0.55 + rim * 0.65;
 }

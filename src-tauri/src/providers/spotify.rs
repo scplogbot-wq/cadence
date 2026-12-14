@@ -24,7 +24,8 @@ fn clean_artist_subtitle(raw: &str) -> String {
 }
 
 fn bearer_hdr(token: &str) -> String {
-    if token.len() >= 7 && token[..7].eq_ignore_ascii_case("bearer ") { token.to_string() } else { format!("Bearer {token}") }
+    let clean: String = token.trim().chars().filter(|c| c.is_ascii() && !c.is_ascii_control()).collect();
+    if clean.get(..7).map(|p| p.eq_ignore_ascii_case("bearer ")).unwrap_or(false) { clean } else { format!("Bearer {clean}") }
 }
 
 async fn spotify_api_get(client: &Client, url: &str, bearer: &str) -> Result<Value, String> {
@@ -81,6 +82,7 @@ async fn import_via_api_token(client: &Client, kind: &str, id: &str, token: &str
     let mut pages = 0usize;
     while let Some(page) = page_opt.take() {
         for row in page.get("items").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]) {
+            if tracks.len() >= max_tracks { break; }
             let tr = if is_pl { row.get("track") } else { Some(row) };
             if let Some(mut t) = tr.and_then(|v| parse_api_track(v, if is_pl { "" } else { &art }, tracks.len())) {
                 if !is_pl && t.album.is_empty() { t.album = name.clone(); }
@@ -134,8 +136,13 @@ pub async fn import_spotify_url(client: &Client, raw_url: &str, accounts: &Linke
             let artist = clean_artist_subtitle(item.get("subtitle").and_then(Value::as_str).unwrap_or("Unknown artist"));
             let uri = item.get("uri").and_then(Value::as_str).unwrap_or("");
             let tid = uri.rsplit(':').next().unwrap_or("");
+            let track_id = if !tid.is_empty() && uri.contains("track") {
+                format!("sp-{tid}")
+            } else {
+                format!("sp-{id}-{idx}")
+            };
             tracks.push(Track {
-                id: format!("sp-{}-{idx}", if tid.is_empty() { id.as_str() } else { tid }),
+                id: track_id,
                 source_id: format!("{title} {artist}"), title, artist,
                 album: if kind == "album" { name.clone() } else { String::new() },
                 duration_ms: item.get("duration").and_then(Value::as_u64).unwrap_or(0),
@@ -154,11 +161,33 @@ pub async fn fetch_user_playlists(client: &Client, token: &str) -> Result<Vec<Im
     if clean.is_empty() { return Err("Paste a Spotify access token to load your personal Spotify playlists.".into()); }
     let body = spotify_api_get(client, "https://api.spotify.com/v1/me/playlists?limit=25", &bearer_hdr(clean)).await
         .map_err(|e| if e.contains("HTTP") { format!("Spotify rejected the token ({e}). Refresh your Spotify token.") } else { e })?;
+    let pids: Vec<String> = body.get("items").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[])
+        .iter().take(12).filter_map(|pl| pl.get("id").and_then(Value::as_str).map(String::from)).collect();
     let mut out = Vec::new();
-    for pl in body.get("items").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]).iter().take(12) {
-        if let Some(pid) = pl.get("id").and_then(Value::as_str) {
-            if let Ok(imp) = import_via_api_token(client, "playlist", pid, clean).await { out.push(imp); }
+    let mut auth_err: Option<String> = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+    for chunk in pids.chunks(4) {
+        if tokio::time::Instant::now() >= deadline { break; }
+        let mut set = tokio::task::JoinSet::new();
+        for (pos, pid) in chunk.iter().enumerate() {
+            let (c, p, t) = (client.clone(), pid.clone(), clean.to_string());
+            set.spawn(async move { (pos, import_via_api_token(&c, "playlist", &p, &t).await) });
         }
+        let mut batch = Vec::new();
+        while let Ok(Some(joined)) = tokio::time::timeout_at(deadline, set.join_next()).await {
+            if let Ok((pos, res)) = joined {
+                match res {
+                    Ok(imp) => batch.push((pos, imp)),
+                    Err(e) if e.contains("HTTP 401") || e.contains("HTTP 403") => { if auth_err.is_none() { auth_err = Some(e); } }
+                    Err(_) => {}
+                }
+            }
+        }
+        batch.sort_by_key(|(p, _)| *p);
+        out.extend(batch.into_iter().map(|(_, imp)| imp));
+    }
+    if out.is_empty() {
+        if let Some(err) = auth_err { return Err(format!("Spotify rejected playlist access ({err}). Refresh your token.")); }
     }
     Ok(out)
 }

@@ -18,7 +18,7 @@ void main() {
   vec3 col = mix(uColor0, uColor1, smoothstep(-0.5, 0.5, vUv.y - 0.1 * sin(vUv.x * 2.5 + t)));
   col = mix(col, uColor2, clamp(gA * (0.65 + uEnergy * react * 0.4), 0.0, 0.92));
   col = mix(col, uColor3, clamp(gB * (0.45 + uMid * react * 0.35), 0.0, 0.85));
-  float grain = (hash21(gl_FragCoord.xy * 0.5 + floor(uTime * 18.0)) - 0.5) * (0.045 + uTreble * react * 0.025);
+  float grain = (hash21(gl_FragCoord.xy * 0.5 + floor(mod(uTime, 600.0) * 18.0)) - 0.5) * (0.045 + uTreble * react * 0.025);
   col += grain * (uPolarity > 0.5 ? 0.55 : 0.85);
   float readMask = mix(0.0, 0.48, uCalm);
   col = mix(col, uColor0, readMask);

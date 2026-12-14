@@ -3,7 +3,8 @@ import { createPortal } from "react-dom";
 import { Check, ChevronDown } from "lucide-react";
 
 function snapToStep(raw: number, min: number, max: number, step: number): number {
-  const clamped = Math.min(max, Math.max(min, raw));
+  const clamped = Math.min(max, Math.max(min, Number.isFinite(raw) ? raw : min));
+  if (!Number.isFinite(step) || step <= 0) return clamped;
   const bounded = Math.min(max, Math.max(min, Math.round((clamped - min) / step) * step + min));
   const dot = String(step).indexOf(".");
   const prec = dot === -1 ? 0 : String(step).length - dot - 1;
@@ -93,28 +94,32 @@ export function CadenceSelect<T extends string = string>({
     const r = triggerRef.current?.getBoundingClientRect();
     if (!r) return;
     const minWidth = Math.max(r.width, variant === "inline" ? 176 : 196);
-    const estH = Math.min(280, options.length * 36 + 16);
+    const hasHints = options.some((o) => Boolean(o.hint));
+    const estH = Math.min(280, options.length * (hasHints ? 50 : 36) + 16);
     const upward = window.innerHeight - r.bottom - 12 < estH && r.top > estH + 12;
     const left = Math.max(10, Math.min(window.innerWidth - minWidth - 10, align === "right" ? r.right - minWidth : r.left));
     setPos({ left, top: upward ? Math.max(10, r.top - estH - 6) : r.bottom + 6, minWidth, upward });
-  }, [align, options.length, variant]);
+  }, [align, options, variant]);
 
   useLayoutEffect(() => { if (open) { setActiveIdx(selectedIndex); computePos(); } }, [open, selectedIndex, computePos]);
 
   useEffect(() => {
     if (!open) return;
+    const close = () => setOpen(false);
     const onDown = (e: PointerEvent) => {
       const t = e.target as Node;
       if (!triggerRef.current?.contains(t) && !menuRef.current?.contains(t)) setOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); setOpen(false); triggerRef.current?.focus(); }
-      else if (e.key === "ArrowDown") { e.preventDefault(); setActiveIdx((i) => (i + 1) % options.length); }
-      else if (e.key === "ArrowUp") { e.preventDefault(); setActiveIdx((i) => (i - 1 + options.length) % options.length); }
-      else if (e.key === "Home") { e.preventDefault(); setActiveIdx(0); }
-      else if (e.key === "End") { e.preventDefault(); setActiveIdx(options.length - 1); }
+      else if (e.key === "Tab") { setOpen(false); }
+      else if (options.length === 0) return;
+      else if (e.key === "ArrowDown") { e.preventDefault(); e.stopPropagation(); setActiveIdx((i) => (i + 1) % options.length); }
+      else if (e.key === "ArrowUp") { e.preventDefault(); e.stopPropagation(); setActiveIdx((i) => (i - 1 + options.length) % options.length); }
+      else if (e.key === "Home") { e.preventDefault(); e.stopPropagation(); setActiveIdx(0); }
+      else if (e.key === "End") { e.preventDefault(); e.stopPropagation(); setActiveIdx(options.length - 1); }
       else if (e.key === "Enter" || e.key === " ") {
-        e.preventDefault();
+        e.preventDefault(); e.stopPropagation();
         const picked = options[activeIdx];
         if (picked) { onChange(picked.value); setOpen(false); triggerRef.current?.focus(); }
       }
@@ -126,11 +131,13 @@ export function CadenceSelect<T extends string = string>({
     window.addEventListener("keydown", onKey, true);
     window.addEventListener("resize", onViewport);
     window.addEventListener("scroll", onViewport, true);
+    window.addEventListener("cadence-close-popovers", close);
     return () => {
       window.removeEventListener("pointerdown", onDown, true);
       window.removeEventListener("keydown", onKey, true);
       window.removeEventListener("resize", onViewport);
       window.removeEventListener("scroll", onViewport, true);
+      window.removeEventListener("cadence-close-popovers", close);
     };
   }, [open, options, activeIdx, onChange]);
 
@@ -140,7 +147,11 @@ export function CadenceSelect<T extends string = string>({
         aria-haspopup="listbox" aria-controls={open ? listboxId : undefined}
         className={`cadence-select cadence-select--${variant} ${open ? "cadence-select--open" : ""} ${className}`.trim()}
         onClick={() => setOpen((v) => !v)}
-        onKeyDown={(e) => { if (!open && (e.key === "ArrowDown" || e.key === "ArrowUp")) { e.preventDefault(); setOpen(true); } }}>
+        onKeyDown={(e) => {
+          if (!open && (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === " ")) {
+            e.preventDefault(); e.stopPropagation(); setOpen(true);
+          }
+        }}>
         <span className="cadence-select__label">{current?.label ?? ""}</span>
         <ChevronDown size={13} className="cadence-select__chevron" aria-hidden="true" />
       </button>

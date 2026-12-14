@@ -12,7 +12,7 @@ import { formatClock, providerLabel } from "../utils/format";
 interface TransportDockProps {
   audio: AudioEngine; currentTrack: Track | null; activeQualityLabel: string;
   playing: boolean; buffering: boolean; duration: number; volume: number; muted: boolean;
-  shuffle: boolean; repeat: "off" | "all" | "one"; isFavorite: boolean; proxyBase: string;
+  shuffle: boolean; repeat: "off" | "all" | "one"; isFavorite: boolean; proxyBase?: string;
   onTogglePlay: () => void; onNext: () => void; onPrev: () => void;
   onSeek: (seconds: number) => void; onVolumeChange: (val: number) => void;
   onToggleMute: () => void; onToggleShuffle: () => void; onCycleRepeat: () => void;
@@ -158,14 +158,16 @@ export const TransportDock = memo(function TransportDock({
             }}
             onPointerUp={(e) => {
               if (!scrubRef.current || dragPctRef.current === null) return;
+              const rect = scrubRef.current.getBoundingClientRect();
+              const inside = e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom;
               const pct = pctX(scrubRef.current, e.clientX);
               dragPctRef.current = null; setScrubDragging(false);
-              if (!hoverScrubRef.current) paintTip(null);
+              if (!inside) { hoverScrubRef.current = false; paintTip(null); }
               onSeek(pct * totalSec); paintProgress(pct * totalSec, null, true);
               if (scrubRef.current.hasPointerCapture(e.pointerId)) scrubRef.current.releasePointerCapture(e.pointerId);
             }}
             onPointerCancel={(e) => {
-              dragPctRef.current = null; setScrubDragging(false); paintTip(null); paintProgress(audio.getCurrentTime(), null, true);
+              dragPctRef.current = null; hoverScrubRef.current = false; setScrubDragging(false); paintTip(null); paintProgress(audio.getCurrentTime(), null, true);
               if (scrubRef.current?.hasPointerCapture(e.pointerId)) scrubRef.current.releasePointerCapture(e.pointerId);
             }}
             onPointerLeave={() => { hoverScrubRef.current = false; if (dragPctRef.current === null) paintTip(null); }}

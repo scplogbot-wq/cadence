@@ -11,11 +11,21 @@ void main() {
   float r = length(p);
   float theta = r > 1e-5 ? atan(p.y, p.x) : 0.0;
   float fftAngle = texture(uFftTex, vec2(abs(theta) * 0.31830989, 0.5)).r;
-  float nMode = 3.0 + floor(uMid * react * 3.0);
-  float mMode = 5.0 + floor(uBass * react * 3.0);
+  float nVal = 3.0 + uMid * react * 3.0;
+  float mVal = 5.0 + uBass * react * 3.0;
+  float n0 = floor(nVal), m0 = floor(mVal);
+  float nf = smoothstep(0.15, 0.85, fract(nVal));
+  float mf = smoothstep(0.15, 0.85, fract(mVal));
   float rScaled = r * 6.5;
-  float chladni = cos(nMode * theta + t * 0.6) * sin(mMode * rScaled - t * 1.4)
-                - sin(mMode * theta - t * 0.5) * cos(nMode * rScaled + t);
+  float c00 = cos(n0 * theta + t * 0.6) * sin(m0 * rScaled - t * 1.4)
+            - sin(m0 * theta - t * 0.5) * cos(n0 * rScaled + t);
+  float c10 = cos((n0 + 1.0) * theta + t * 0.6) * sin(m0 * rScaled - t * 1.4)
+            - sin(m0 * theta - t * 0.5) * cos((n0 + 1.0) * rScaled + t);
+  float c01 = cos(n0 * theta + t * 0.6) * sin((m0 + 1.0) * rScaled - t * 1.4)
+            - sin((m0 + 1.0) * theta - t * 0.5) * cos(n0 * rScaled + t);
+  float c11 = cos((n0 + 1.0) * theta + t * 0.6) * sin((m0 + 1.0) * rScaled - t * 1.4)
+            - sin((m0 + 1.0) * theta - t * 0.5) * cos((n0 + 1.0) * rScaled + t);
+  float chladni = mix(mix(c00, c10, nf), mix(c01, c11, nf), mf);
   float nodalLines = exp(-abs(chladni) * (8.5 - uEnergy * react * 3.5));
   float haloD = (r - (0.36 + fftAngle * react * 0.12 + uBeatPulse * react * 0.04)) * 9.0;
   float haloRing = exp(-(haloD * haloD));

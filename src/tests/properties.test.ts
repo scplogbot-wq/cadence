@@ -25,6 +25,7 @@ import {
   sanitizeSingleLine,
   validateNewPasswordStrength,
 } from "../utils/sanitize.ts";
+import { PLUGINS_ENABLED } from "../plugins/types.ts";
 
 /** Deterministic SplitMix32 PRNG for reproducible property tests. */
 class Rng {
@@ -273,9 +274,15 @@ describe("Cadence Frontend Shrinking Property Tests (Every Bug Family + TS-CE1..
     assert.notEqual(validateNewPasswordStrength("alice", "🎵🎶🎸🎹🥁"), null);
     // 10 distinct astral/BMP code points passes
     assert.equal(validateNewPasswordStrength("alice", "🎵🎶🎸🎹🥁A1!xZ"), null);
-    // TS-CE11: whitespace-only rejected
+    // TS-CE11: whitespace-only & whitespace-padded short / case-insensitive repeat rejected (H-07)
     assert.notEqual(validateNewPasswordStrength("alice", " \t \t \t \t \t "), null);
     assert.notEqual(validateNewPasswordStrength("alice", "          "), null);
+    assert.notEqual(validateNewPasswordStrength("alice", "   ab     "), null);
+    assert.notEqual(validateNewPasswordStrength("alice", "aAaAaAaAaA"), null);
+    // H-04: non-ASCII smart quotes stripped from HTTP header tokens
+    assert.equal(sanitizeHeaderToken("tok\u201Cen\u201D\r\n"), "token");
+    // Phase 1: plugins disabled cleanly
+    assert.equal(PLUGINS_ENABLED, false);
 
     // URL credential & dangerous scheme rejection
     for (const bad of [

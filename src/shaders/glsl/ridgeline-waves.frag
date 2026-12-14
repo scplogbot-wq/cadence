@@ -17,6 +17,7 @@ void main() {
   float mouseTilt = (uMouse.y - 0.5) * 0.03;
   float invLineWidth = 1.0 / (0.0038 + uBeatPulse * react * 0.0018);
   float strokeCalm = mix(0.95, 0.38, uCalm);
+  float polScale = uPolarity > 0.5 ? 0.55 : 1.0;
   float wx1 = uv.x * 11.0 + t * 1.3;
   float wx2 = uv.x * 23.0 - t * 1.9;
   const int ROWS = 16;
@@ -28,12 +29,14 @@ void main() {
     float wave = sin(wx1 + fi * 0.65) * 0.015 + cos(wx2 + fi) * 0.008;
     float lift = (fftSample * fftScale + wave * waveBass) * envelope;
     float yLine = rowY + lift + mouseTilt * (1.0 - normRow);
-    float under = smoothstep(yLine + 0.003, yLine - 0.012, uv.y);
+    float under = 1.0 - smoothstep(yLine - 0.012, yLine + 0.003, uv.y);
     col = mix(col, ridgeFill, under * 0.85);
     float dyNorm = (uv.y - yLine) * invLineWidth;
     float stroke = exp(-(dyNorm * dyNorm));
     vec3 lineHue = mix(uColor2, uColor3, normRow * 0.7 + fftSample * 0.4);
-    col += lineHue * stroke * strokeCalm;
+    col = uPolarity > 0.5
+      ? mix(col, lineHue, clamp(stroke * strokeCalm * polScale, 0.0, 0.88))
+      : col + lineHue * stroke * strokeCalm;
   }
   float readMask = mix(0.0, 0.50, uCalm);
   col = mix(col, uColor0, readMask);

@@ -17,12 +17,12 @@ mod tests;
 
 use reqwest::Client;
 use std::collections::HashMap;
-use std::sync::{atomic::{AtomicBool, AtomicU64, Ordering}, Arc};
+use std::sync::{atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering}, Arc};
 use std::time::Duration;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, State, WindowEvent};
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, RwLock as AsyncRwLock};
 
 use crate::account_sync::{AccountManager, SyncMode};
 use crate::models::{
@@ -44,14 +44,17 @@ static ALLOW_EXIT: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "windows")]
 static TRIM_GENERATION: AtomicU64 = AtomicU64::new(0);
 #[cfg(target_os = "windows")]
-static WEBVIEW_SUSPENDED: AtomicBool = AtomicBool::new(false);
+static SUSPEND_GENERATION: AtomicU64 = AtomicU64::new(0);
+// 0 = Active, 1 = Suspending, 2 = Suspended
+#[cfg(target_os = "windows")]
+static WEBVIEW_SUSPEND_STATE: AtomicU8 = AtomicU8::new(0);
 #[cfg(target_os = "windows")]
 static WEBVIEW_LOW_MEM: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "windows")]
 static MEMORY_PRIORITY_LOWERED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_os = "windows")]
-const WEBVIEW_ARGS_LEAN_GPU: &str = r#"--enable-features=NetworkServiceInProcess --disable-features=msWebOOUI,msPdfOOUI,msEdgeShoppingAssistant,msEdgeCollections,msEdgeWorkspaces,msEdgeSidebarV2,msEdgeDiscover,msEdgeMiniMenu,InterestFeedContentSuggestions,PasswordManager,Translate,MediaRouter,OptimizationHints,AutofillServerCommunication,BackForwardCache,Prerender2,SpareRendererForSitePerProcess,OptimizationGuideModelDownloading,OptimizationGuideOnDeviceModel,AudioServiceOutOfProcess,MetricsReporting,WebRtcHideLocalIpsWithMdns,Spellcheck,CanvasOopRasterization --disable-breakpad --disable-crash-reporter --renderer-process-limit=1 --disable-gpu-shader-disk-cache --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-extensions --disable-speech-api --disable-notifications --disable-logging --no-pings --disable-default-apps --disable-spell-checking --disable-metrics --disable-metrics-reporting --disable-hang-monitor --disk-cache-size=4194304 --media-cache-size=67108864 --js-flags="--max-old-space-size=96 --max-semi-space-size=2 --optimize-for-size --memory-reducer""#;
+const WEBVIEW_ARGS_LEAN_GPU: &str = r#"--enable-features=NetworkServiceInProcess --disable-features=msWebOOUI,msPdfOOUI,msEdgeShoppingAssistant,msEdgeCollections,msEdgeWorkspaces,msEdgeSidebarV2,msEdgeDiscover,msEdgeMiniMenu,InterestFeedContentSuggestions,PasswordManager,Translate,MediaRouter,OptimizationHints,AutofillServerCommunication,BackForwardCache,Prerender2,SpareRendererForSitePerProcess,OptimizationGuideModelDownloading,OptimizationGuideOnDeviceModel,AudioServiceOutOfProcess,MetricsReporting,WebRtcHideLocalIpsWithMdns,Spellcheck,CanvasOopRasterization --disable-breakpad --disable-crash-reporter --disable-gpu-shader-disk-cache --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-extensions --disable-speech-api --disable-notifications --disable-logging --no-pings --disable-default-apps --disable-spell-checking --disable-metrics --disable-metrics-reporting --disable-hang-monitor --disk-cache-size=4194304 --media-cache-size=67108864 --js-flags="--max-old-space-size=192 --max-semi-space-size=4 --optimize-for-size --memory-reducer""#;
 
 #[cfg(target_os = "windows")]
 fn webview_browser_args() -> String { WEBVIEW_ARGS_LEAN_GPU.to_string() }
@@ -66,6 +69,7 @@ pub struct AppRuntime {
     pub cache: StreamCache,
     pub proxy: OnceCell<StreamProxyHandle>,
     pub is_paused: AtomicBool,
+    pub auth_transition: AsyncRwLock<()>,
 }
 
 impl AppRuntime {
@@ -79,6 +83,7 @@ impl AppRuntime {
             .build().expect("API HTTP client init");
         let mut sb = Client::builder()
             .connect_timeout(Duration::from_secs(20))
+            .read_timeout(Duration::from_secs(20))
             .redirect(stream_proxy::build_public_redirect_policy(8))
             .tcp_nodelay(true).tcp_keepalive(Duration::from_secs(30))
             .pool_max_idle_per_host(6).pool_idle_timeout(Duration::from_secs(90));
@@ -99,21 +104,25 @@ impl AppRuntime {
             client, stream_client, store, accounts, plugins,
             loopback_fft: WinLoopbackFftController::new(),
             cache: new_stream_cache(), proxy: OnceCell::new(), is_paused: AtomicBool::new(true),
+            auth_transition: AsyncRwLock::new(()),
         }
     }
 
     /// Initializes loopback proxy once and wires plugin manager + allowed hosts inside `get_or_try_init`
-    /// (eliminating per-call disk manifest reads and write locks on every playback/artwork request).
+    /// only when plugins are enabled.
     async fn get_proxy(&self) -> Result<&StreamProxyHandle, String> {
         self.proxy.get_or_try_init(|| async {
             let proxy = StreamProxyHandle::start(self.stream_client.clone()).await?;
-            proxy.set_plugin_manager(Arc::clone(&self.plugins)).await;
-            proxy.set_allowed_plugin_hosts(self.plugins.collect_allowed_stream_hosts()).await;
+            if plugins::PLUGINS_ENABLED {
+                proxy.set_plugin_manager(Arc::clone(&self.plugins)).await;
+                proxy.set_allowed_plugin_hosts(self.plugins.collect_allowed_stream_hosts()).await;
+            }
             Ok(proxy)
         }).await
     }
 
     async fn sync_proxy_plugin_hosts(&self) {
+        if !plugins::PLUGINS_ENABLED { return; }
         if let Some(proxy) = self.proxy.get() {
             proxy.set_allowed_plugin_hosts(self.plugins.collect_allowed_stream_hosts()).await;
         }
@@ -143,21 +152,44 @@ fn validate_plugin_stream_mime(raw: Option<String>) -> Result<String, String> {
 #[tauri::command] async fn change_account_password(runtime: State<'_, Arc<AppRuntime>>, current_password: String, new_password: String) -> Result<AccountStatus, String> { runtime.accounts.change_password(&runtime.client, &current_password, &new_password).await }
 
 #[tauri::command]
-async fn save_persisted_state(runtime: State<'_, Arc<AppRuntime>>, mut state: PersistedState) -> Result<(), String> {
+async fn save_persisted_state(
+    runtime: State<'_, Arc<AppRuntime>>, mut state: PersistedState, expected_signed_in: Option<bool>,
+) -> Result<(), String> {
     if state.appearance.performance_mode.eq_ignore_ascii_case("feather") { state.appearance.performance_mode = "balanced".into(); }
+    // Preserve existing plugin sync entries untouched while plugins are temporarily disabled.
+    if !plugins::PLUGINS_ENABLED && state.plugins.is_empty() {
+        let existing_plugins = runtime.store.get().plugins;
+        if !existing_plugins.is_empty() {
+            state.plugins = existing_plugins;
+        }
+    }
+    let _auth_read = runtime.auth_transition.read().await;
     let rt = Arc::clone(&*runtime);
     let seq = rt.store.next_save_seq();
-    if rt.accounts.is_signed_in() {
-        tokio::task::spawn_blocking(move || { rt.store.save_device_local_fields(&state)?; let _ = rt.accounts.record_signed_in_save_with_seq(seq, &state)?; Ok::<(), String>(()) })
+    let store_epoch = rt.store.current_session_epoch();
+    let acct_sess_id = rt.accounts.active_session_id();
+    let is_signed_in = acct_sess_id != 0;
+    if let Some(expected) = expected_signed_in {
+        if expected != is_signed_in {
+            return Ok(());
+        }
+    }
+    if is_signed_in {
+        tokio::task::spawn_blocking(move || {
+            let _ = rt.accounts.record_signed_in_save_with_seq_and_session(seq, acct_sess_id, &state)?;
+            rt.store.save_device_local_fields_checked(seq, store_epoch, &state)?;
+            Ok::<(), String>(())
+        })
             .await.map_err(|e| format!("Encrypted vault save task failed: {e}"))?
     } else {
-        tokio::task::spawn_blocking(move || rt.store.save_with_seq(seq, state))
+        tokio::task::spawn_blocking(move || rt.store.save_with_seq_epoch(seq, store_epoch, state))
             .await.map_err(|e| format!("State save task failed: {e}"))?
     }
 }
 
 #[tauri::command]
 async fn connect_account_sync(runtime: State<'_, Arc<AppRuntime>>, password: String) -> Result<AccountAuthResponse, String> {
+    let _auth_write = runtime.auth_transition.write().await;
     let res = runtime.accounts.connect_active_account_to_sync(&runtime.client, &password, &runtime.store.get()).await?;
     runtime.store.set_active_in_memory(res.state.clone());
     Ok(res)
@@ -168,6 +200,7 @@ async fn register_account(
     runtime: State<'_, Arc<AppRuntime>>, username: String, password: String, include_guest_data: bool,
     remember_device: bool, sync_mode: Option<String>, sync_server_url: Option<String>,
 ) -> Result<AccountAuthResponse, String> {
+    let _auth_write = runtime.auth_transition.write().await;
     let guest = runtime.store.read_guest_from_disk();
     let res = runtime.accounts.register(&runtime.client, &username, &password, &guest, include_guest_data, remember_device, sync_mode.as_deref(), sync_server_url.as_deref()).await?;
     runtime.store.set_active_in_memory(res.state.clone());
@@ -179,6 +212,7 @@ async fn sign_in_account(
     runtime: State<'_, Arc<AppRuntime>>, username: String, password: String, merge_guest_data: bool,
     remember_device: bool, sync_mode: Option<String>, sync_server_url: Option<String>,
 ) -> Result<AccountAuthResponse, String> {
+    let _auth_write = runtime.auth_transition.write().await;
     let guest = runtime.store.read_guest_from_disk();
     let res = runtime.accounts.sign_in(&runtime.client, &username, &password, &guest, merge_guest_data, remember_device, sync_mode.as_deref(), sync_server_url.as_deref()).await?;
     runtime.store.set_active_in_memory(res.state.clone());
@@ -187,6 +221,8 @@ async fn sign_in_account(
 
 #[tauri::command]
 async fn sign_out_account(runtime: State<'_, Arc<AppRuntime>>) -> Result<AccountAuthResponse, String> {
+    let _auth_write = runtime.auth_transition.write().await;
+    runtime.store.bump_session_epoch();
     let res = runtime.accounts.sign_out(&runtime.client, runtime.store.read_guest_from_disk()).await?;
     runtime.store.set_active_in_memory(res.state.clone());
     Ok(res)
@@ -194,13 +230,22 @@ async fn sign_out_account(runtime: State<'_, Arc<AppRuntime>>) -> Result<Account
 
 #[tauri::command]
 async fn sync_account_now(runtime: State<'_, Arc<AppRuntime>>) -> Result<SyncResult, String> {
-    let res = runtime.accounts.sync_now(&runtime.client, &runtime.store.get()).await?;
-    if let Some(ref st) = res.state { runtime.store.set_active_in_memory(st.clone()); }
+    let mut res = runtime.accounts.sync_now(&runtime.client, &runtime.store.get()).await?;
+    if let Some(ref mut st) = res.state {
+        // Re-apply latest device-local fields so adjustments made during sync round-trips are never reverted.
+        let (vol, muted, perf) = runtime.store.device_local_snapshot();
+        st.volume = vol;
+        st.muted = muted;
+        st.appearance.performance_mode = perf;
+        runtime.store.set_active_in_memory(st.clone());
+    }
     Ok(res)
 }
 
 #[tauri::command]
 async fn delete_account(runtime: State<'_, Arc<AppRuntime>>, password: String) -> Result<AccountAuthResponse, String> {
+    let _auth_write = runtime.auth_transition.write().await;
+    runtime.store.bump_session_epoch();
     let res = runtime.accounts.delete_account(&runtime.client, &password, runtime.store.read_guest_from_disk()).await?;
     runtime.store.set_active_in_memory(res.state.clone());
     Ok(res)
@@ -214,16 +259,21 @@ async fn search_tracks(
 ) -> Result<Vec<Track>, String> {
     let query = sanitize_short_text(&query, 200);
     if query.is_empty() { return Ok(Vec::new()); }
-    if provider_filter.as_deref().map(|p| p.eq_ignore_ascii_case("local")).unwrap_or(false) {
-        let rt = Arc::clone(&*runtime);
-        return tokio::task::spawn_blocking(move || rt.plugins.scan_local_library(Some(&query)))
-            .await.map_err(|e| format!("Local library scan failed: {e}"))?;
+    if provider_filter.as_deref().map(|p| p.eq_ignore_ascii_case("local") || p.eq_ignore_ascii_case("plugin")).unwrap_or(false) {
+        if !plugins::PLUGINS_ENABLED {
+            return Ok(Vec::new());
+        }
+        if provider_filter.as_deref().map(|p| p.eq_ignore_ascii_case("local")).unwrap_or(false) {
+            let rt = Arc::clone(&*runtime);
+            return tokio::task::spawn_blocking(move || rt.plugins.scan_local_library(Some(&query)))
+                .await.map_err(|e| format!("Local library scan failed: {e}"))?;
+        }
     }
     let accounts = runtime.store.get_accounts();
     let mut results = providers::search_streaming(&runtime.client, &query, provider_filter.as_deref(), &accounts, move |partial| {
         if let Some(sid) = search_id { let _ = app.emit("cadence://search-partial", serde_json::json!({ "searchId": sid, "tracks": partial })); }
     }).await?;
-    if provider_filter.as_deref().map(|f| f.is_empty() || f.eq_ignore_ascii_case("all")).unwrap_or(true) {
+    if plugins::PLUGINS_ENABLED && provider_filter.as_deref().map(|f| f.is_empty() || f.eq_ignore_ascii_case("all")).unwrap_or(true) {
         let rt = Arc::clone(&*runtime);
         if let Ok(Ok(local_hits)) = tokio::task::spawn_blocking(move || rt.plugins.scan_local_library(Some(&query))).await {
             if !local_hits.is_empty() {
@@ -240,12 +290,16 @@ async fn search_tracks(
 async fn resolve_track_stream(
     runtime: State<'_, Arc<AppRuntime>>, track: Track, force_refresh: Option<bool>, preferred_provider: Option<String>,
 ) -> Result<PlaybackStream, String> {
-    if track.provider == ProviderKind::Local {
+    let use_local_direct = track.provider == ProviderKind::Local
+        && preferred_provider.as_deref().map(|p| p.trim().is_empty() || p.eq_ignore_ascii_case("local")).unwrap_or(true);
+    if use_local_direct || (!plugins::PLUGINS_ENABLED && track.provider == ProviderKind::Plugin && preferred_provider.as_deref().map(|p| p.trim().is_empty()).unwrap_or(true)) {
+        if !plugins::PLUGINS_ENABLED {
+            return Err("Plugins and local library tracks are temporarily disabled.".into());
+        }
         let (rt, sid) = (Arc::clone(&*runtime), track.source_id.clone());
         let resolved = tokio::task::spawn_blocking(move || rt.plugins.resolve_local_track(&sid))
             .await.map_err(|e| format!("Local track resolve failed: {e}"))??;
         let proxy_url = runtime.get_proxy().await?.register_stream(resolved.clone()).await;
-        runtime.is_paused.store(false, Ordering::Relaxed);
         return Ok(PlaybackStream {
             proxy_url, mime_type: resolved.mime_type, bitrate: resolved.bitrate, is_hls: false, is_embed: false,
             quality_label: resolved.quality_label, resolved_provider: ProviderKind::Local, title: track.title, artist: track.artist,
@@ -262,7 +316,6 @@ async fn resolve_track_stream(
     let proxy = runtime.get_proxy().await?;
     if !is_embed { if let Some(h) = warmed { proxy.seed_warmed_head(h).await; } }
     let proxy_url = proxy.register_stream(resolved.clone()).await;
-    runtime.is_paused.store(false, Ordering::Relaxed);
     Ok(PlaybackStream {
         proxy_url, mime_type: resolved.mime_type, bitrate: resolved.bitrate, is_hls: resolved.is_hls, is_embed,
         quality_label: resolved.quality_label, resolved_provider: resolved.provider, title: track.title, artist: track.artist,
@@ -284,13 +337,18 @@ async fn resolve_track_stream(
 #[tauri::command]
 async fn import_playlist_url(runtime: State<'_, Arc<AppRuntime>>, url: String) -> Result<ImportedPlaylist, String> {
     let clean = sanitize_short_text(&url, 2048);
-    stream_proxy::validate_public_http_url(&clean)?;
+    if providers::spotify::parse_spotify_url(&clean).is_none() {
+        stream_proxy::validate_public_http_url(&clean)?;
+    }
     providers::import_playlist_url(&runtime.client, &clean, &runtime.store.get_accounts()).await
 }
 
 #[tauri::command]
 async fn youtube_up_next(runtime: State<'_, Arc<AppRuntime>>, track: Track, limit: Option<usize>) -> Result<Vec<Track>, String> {
-    let vid = if track.provider == ProviderKind::Youtube && track.source_id.len() == 11 { track.source_id }
+    let valid_yt_id = track.provider == ProviderKind::Youtube
+        && track.source_id.len() == 11
+        && track.source_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    let vid = if valid_yt_id { track.source_id }
     else {
         providers::youtube::search_songs(&runtime.client, &format!("{} {}", track.title, track.artist), 1).await?
             .first().map(|t| t.source_id.clone()).ok_or_else(|| "Could not seed YouTube Auto-Radio for this track".to_string())?
@@ -307,31 +365,37 @@ async fn statsfm_dashboard(runtime: State<'_, Arc<AppRuntime>>, handle: String, 
 }
 
 #[tauri::command]
-fn open_auth_window(app: tauri::AppHandle, service: String) -> Result<(), String> {
-    let (label, title, target_url) = match service.as_str() {
-        "statsfm" => ("auth-statsfm", "Sign in to stats.fm", "https://stats.fm/login"),
-        "soundcloud" => ("auth-soundcloud", "Sign in to SoundCloud", "https://soundcloud.com/signin"),
-        "youtube" => ("auth-youtube", "Sign in to YouTube Music", "https://music.youtube.com/"),
-        "spotify" => ("auth-spotify", "Sign in to Spotify", "https://open.spotify.com/"),
-        "audius" => ("auth-audius", "Sign in to Audius", "https://audius.co/signin"),
-        "jamendo" => ("auth-jamendo", "Jamendo Developer Portal", "https://devportal.jamendo.com/"),
+fn open_auth_window(_app: tauri::AppHandle, service: String) -> Result<(), String> {
+    let target_url = match service.as_str() {
+        "statsfm" => "https://stats.fm/login",
+        "soundcloud" => "https://soundcloud.com/signin",
+        "youtube" => "https://music.youtube.com/",
+        "spotify" => "https://open.spotify.com/",
+        "audius" => "https://audius.co/signin",
+        "jamendo" => "https://devportal.jamendo.com/",
         _ => return Err(format!("Unknown service: {service}")),
     };
-    if let Some(existing) = app.get_webview_window(label) {
-        let _ = existing.unminimize(); let _ = existing.show(); let _ = existing.set_focus();
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", target_url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Could not open browser for {service}: {e}"))?;
         return Ok(());
     }
-    let url = target_url.parse().map_err(|e| format!("Invalid URL: {e}"))?;
-    let builder = tauri::WebviewWindowBuilder::new(&app, label, tauri::WebviewUrl::External(url))
-        .title(title).inner_size(560.0, 760.0)
-        .on_navigation(|u| u.scheme() == "https" || u.as_str() == "about:blank").center();
-    #[cfg(target_os = "windows")]
-    let builder = builder.additional_browser_args(&webview_browser_args());
-    let win = builder.build().map_err(|e| format!("Could not open {title} window: {e}"))?;
-    #[cfg(all(target_os = "windows", not(debug_assertions)))]
-    harden_webview_release_settings(&win, false);
-    let _ = win;
-    Ok(())
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(target_url).spawn().map_err(|e| format!("Could not open browser: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open").arg(target_url).spawn().map_err(|e| format!("Could not open browser: {e}"))?;
+        return Ok(());
+    }
 }
 
 #[tauri::command] fn open_statsfm_auth_window(app: tauri::AppHandle) -> Result<(), String> { open_auth_window(app, "statsfm".into()) }
@@ -374,29 +438,51 @@ fn set_webview_suspended(app: &tauri::AppHandle, suspend: bool) {
     use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
     use webview2_com::TrySuspendCompletedHandler;
     use windows_core::Interface;
-    if !suspend && !WEBVIEW_SUSPENDED.swap(false, Ordering::SeqCst) { return; }
-    let Some(win) = app.get_webview_window("main") else { return; };
-    let gen = TRIM_GENERATION.load(Ordering::SeqCst);
-    let _ = win.with_webview(move |wv| unsafe {
-        if let Ok(wv3) = wv.controller().CoreWebView2().and_then(|c| c.cast::<ICoreWebView2_3>()) {
-            if suspend {
-                if !WEBVIEW_SUSPENDED.load(Ordering::SeqCst) {
-                    let cb = wv3.clone();
-                    let handler = TrySuspendCompletedHandler::create(Box::new(move |hr, ok| {
-                        if hr.is_ok() && ok {
-                            if TRIM_GENERATION.load(Ordering::SeqCst) != gen { WEBVIEW_SUSPENDED.store(false, Ordering::SeqCst); let _ = cb.Resume(); }
-                            else { WEBVIEW_SUSPENDED.store(true, Ordering::SeqCst); }
-                        } else { WEBVIEW_SUSPENDED.store(false, Ordering::SeqCst); }
-                        Ok(())
-                    }));
-                    if wv3.TrySuspend(&handler).is_err() { WEBVIEW_SUSPENDED.store(false, Ordering::SeqCst); }
-                }
-            } else {
-                WEBVIEW_SUSPENDED.store(false, Ordering::SeqCst);
+    if !suspend {
+        SUSPEND_GENERATION.fetch_add(1, Ordering::SeqCst);
+        if WEBVIEW_SUSPEND_STATE.swap(0, Ordering::SeqCst) == 0 { return; }
+        let Some(win) = app.get_webview_window("main") else { return; };
+        let _ = win.with_webview(move |wv| unsafe {
+            if let Ok(wv3) = wv.controller().CoreWebView2().and_then(|c| c.cast::<ICoreWebView2_3>()) {
                 let _ = wv3.Resume();
             }
+        });
+        return;
+    }
+    if WEBVIEW_SUSPEND_STATE.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        return;
+    }
+    let Some(win) = app.get_webview_window("main") else {
+        WEBVIEW_SUSPEND_STATE.store(0, Ordering::SeqCst);
+        return;
+    };
+    let gen = SUSPEND_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    let res = win.with_webview(move |wv| unsafe {
+        if let Ok(wv3) = wv.controller().CoreWebView2().and_then(|c| c.cast::<ICoreWebView2_3>()) {
+            let cb = wv3.clone();
+            let handler = TrySuspendCompletedHandler::create(Box::new(move |hr, ok| {
+                if hr.is_ok() && ok {
+                    if SUSPEND_GENERATION.load(Ordering::SeqCst) != gen {
+                        WEBVIEW_SUSPEND_STATE.store(0, Ordering::SeqCst);
+                        let _ = cb.Resume();
+                    } else {
+                        WEBVIEW_SUSPEND_STATE.store(2, Ordering::SeqCst);
+                    }
+                } else {
+                    WEBVIEW_SUSPEND_STATE.store(0, Ordering::SeqCst);
+                }
+                Ok(())
+            }));
+            if wv3.TrySuspend(&handler).is_err() {
+                WEBVIEW_SUSPEND_STATE.store(0, Ordering::SeqCst);
+            }
+        } else {
+            WEBVIEW_SUSPEND_STATE.store(0, Ordering::SeqCst);
         }
     });
+    if res.is_err() {
+        WEBVIEW_SUSPEND_STATE.store(0, Ordering::SeqCst);
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -618,7 +704,9 @@ async fn trim_runtime_memory(
         if hidden {
             let gen = TRIM_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
             set_webview_memory_level(&app, is_paused);
-            set_webview_suspended(&app, is_paused);
+            if do_purge && is_paused {
+                set_webview_suspended(&app, true);
+            }
             tokio::time::sleep(Duration::from_millis(300)).await;
             if TRIM_GENERATION.load(Ordering::SeqCst) != gen { return Ok(()); }
             let extra: Vec<u32> = query_webview_process_infos(&app).await.into_iter().map(|(p, _)| p).collect();
@@ -642,7 +730,31 @@ async fn trim_runtime_memory(
 }
 
 fn emit_tray_action(app: &tauri::AppHandle, action: &'static str) {
-    #[cfg(target_os = "windows")] wake_webview(app);
+    #[cfg(target_os = "windows")]
+    {
+        cancel_pending_trim();
+        SUSPEND_GENERATION.fetch_add(1, Ordering::SeqCst);
+        set_webview_memory_level(app, false);
+        restore_runtime_memory_priority(app);
+        let was_suspended = WEBVIEW_SUSPEND_STATE.swap(0, Ordering::SeqCst) != 0;
+        if was_suspended {
+            if let Some(win) = app.get_webview_window("main") {
+                let app_c = app.clone();
+                let res = win.with_webview(move |wv| unsafe {
+                    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+                    use windows_core::Interface;
+                    if let Ok(wv3) = wv.controller().CoreWebView2().and_then(|c| c.cast::<ICoreWebView2_3>()) {
+                        let _ = wv3.Resume();
+                    }
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(65)).await;
+                        let _ = app_c.emit("cadence://tray-action", action);
+                    });
+                });
+                if res.is_ok() { return; }
+            }
+        }
+    }
     let _ = app.emit("cadence://tray-action", action);
 }
 
@@ -653,21 +765,60 @@ fn restore_main_window(app: &tauri::AppHandle) {
 
 fn exit_app(app: &tauri::AppHandle) {
     ALLOW_EXIT.store(true, Ordering::SeqCst);
+    if let Some(rt) = app.try_state::<Arc<AppRuntime>>() {
+        rt.loopback_fft.set_active(false, app.clone());
+    }
     let _ = app.remove_tray_by_id("cadence-tray");
     app.exit(0);
 }
 
-// ── Plugin Commands ──
-#[tauri::command] fn list_installed_plugins(runtime: State<'_, Arc<AppRuntime>>) -> Vec<InstalledPluginRecord> { runtime.plugins.list_installed() }
-#[tauri::command] async fn get_official_plugin_catalog(runtime: State<'_, Arc<AppRuntime>>) -> Result<OfficialCatalogResponse, String> { Ok(runtime.plugins.get_official_catalog(&runtime.client).await) }
-#[tauri::command] fn get_plugin_catalog_url(runtime: State<'_, Arc<AppRuntime>>) -> String { runtime.plugins.get_catalog_url() }
-#[tauri::command] fn set_plugin_catalog_url(runtime: State<'_, Arc<AppRuntime>>, url: String) -> Result<String, String> { runtime.plugins.set_catalog_url(&url) }
-#[tauri::command] async fn plugin_http_fetch(runtime: State<'_, Arc<AppRuntime>>, plugin_id: String, request: PluginHttpRequest) -> Result<PluginHttpResponse, String> { runtime.plugins.http_fetch(&runtime.client, &plugin_id, request).await }
-#[tauri::command] fn plugin_storage_get(runtime: State<'_, Arc<AppRuntime>>, plugin_id: String) -> Result<serde_json::Value, String> { runtime.plugins.get_plugin_storage(&plugin_id) }
-#[tauri::command] fn plugin_storage_set(runtime: State<'_, Arc<AppRuntime>>, plugin_id: String, data: serde_json::Value) -> Result<(), String> { runtime.plugins.set_plugin_storage(&plugin_id, data) }
+// ── Plugin Commands (Temporarily Gated by plugins::PLUGINS_ENABLED) ──
+const PLUGINS_DISABLED_MSG: &str = "Plugins are temporarily disabled.";
+
+#[tauri::command]
+fn list_installed_plugins(runtime: State<'_, Arc<AppRuntime>>) -> Vec<InstalledPluginRecord> {
+    if !plugins::PLUGINS_ENABLED { return Vec::new(); }
+    runtime.plugins.list_installed()
+}
+#[tauri::command]
+async fn get_official_plugin_catalog(runtime: State<'_, Arc<AppRuntime>>) -> Result<OfficialCatalogResponse, String> {
+    if !plugins::PLUGINS_ENABLED {
+        return Ok(OfficialCatalogResponse {
+            entries: Vec::new(), source: "disabled".into(),
+            catalog_url: String::new(), error: Some(PLUGINS_DISABLED_MSG.into()),
+        });
+    }
+    Ok(runtime.plugins.get_official_catalog(&runtime.client).await)
+}
+#[tauri::command]
+fn get_plugin_catalog_url(runtime: State<'_, Arc<AppRuntime>>) -> String {
+    if !plugins::PLUGINS_ENABLED { return String::new(); }
+    runtime.plugins.get_catalog_url()
+}
+#[tauri::command]
+fn set_plugin_catalog_url(runtime: State<'_, Arc<AppRuntime>>, url: String) -> Result<String, String> {
+    if !plugins::PLUGINS_ENABLED { return Err(PLUGINS_DISABLED_MSG.into()); }
+    runtime.plugins.set_catalog_url(&url)
+}
+#[tauri::command]
+async fn plugin_http_fetch(runtime: State<'_, Arc<AppRuntime>>, plugin_id: String, request: PluginHttpRequest) -> Result<PluginHttpResponse, String> {
+    if !plugins::PLUGINS_ENABLED { return Err(PLUGINS_DISABLED_MSG.into()); }
+    runtime.plugins.http_fetch(&runtime.client, &plugin_id, request).await
+}
+#[tauri::command]
+fn plugin_storage_get(runtime: State<'_, Arc<AppRuntime>>, plugin_id: String) -> Result<serde_json::Value, String> {
+    if !plugins::PLUGINS_ENABLED { return Err(PLUGINS_DISABLED_MSG.into()); }
+    runtime.plugins.get_plugin_storage(&plugin_id)
+}
+#[tauri::command]
+fn plugin_storage_set(runtime: State<'_, Arc<AppRuntime>>, plugin_id: String, data: serde_json::Value) -> Result<(), String> {
+    if !plugins::PLUGINS_ENABLED { return Err(PLUGINS_DISABLED_MSG.into()); }
+    runtime.plugins.set_plugin_storage(&plugin_id, data)
+}
 
 #[tauri::command]
 async fn install_official_plugin(runtime: State<'_, Arc<AppRuntime>>, plugin_id: String, approved_permissions: Vec<String>) -> Result<InstalledPluginRecord, String> {
+    if !plugins::PLUGINS_ENABLED { return Err(PLUGINS_DISABLED_MSG.into()); }
     let rec = runtime.plugins.install_official(&runtime.client, &plugin_id, approved_permissions).await?;
     runtime.sync_proxy_plugin_hosts().await;
     Ok(rec)
@@ -675,6 +826,7 @@ async fn install_official_plugin(runtime: State<'_, Arc<AppRuntime>>, plugin_id:
 
 #[tauri::command]
 async fn inspect_plugin_package_b64(runtime: State<'_, Arc<AppRuntime>>, data_b64: String) -> Result<PluginManifest, String> {
+    if !plugins::PLUGINS_ENABLED { return Err(PLUGINS_DISABLED_MSG.into()); }
     let bytes = crate::account_crypto::b64url_decode(&data_b64)?;
     let rt = Arc::clone(&*runtime);
     tokio::task::spawn_blocking(move || rt.plugins.inspect_package_bytes(&bytes)).await.map_err(|e| format!("Plugin inspection task failed: {e}"))?
@@ -682,12 +834,14 @@ async fn inspect_plugin_package_b64(runtime: State<'_, Arc<AppRuntime>>, data_b6
 
 #[tauri::command]
 async fn inspect_plugin_folder(runtime: State<'_, Arc<AppRuntime>>, folder_path: String) -> Result<PluginManifest, String> {
+    if !plugins::PLUGINS_ENABLED { return Err(PLUGINS_DISABLED_MSG.into()); }
     let rt = Arc::clone(&*runtime);
     tokio::task::spawn_blocking(move || rt.plugins.inspect_local_folder(&folder_path)).await.map_err(|e| format!("Plugin folder inspection failed: {e}"))?
 }
 
 #[tauri::command]
 async fn install_plugin_package_b64(runtime: State<'_, Arc<AppRuntime>>, data_b64: String, approved_permissions: Vec<String>) -> Result<InstalledPluginRecord, String> {
+    if !plugins::PLUGINS_ENABLED { return Err(PLUGINS_DISABLED_MSG.into()); }
     let bytes = crate::account_crypto::b64url_decode(&data_b64)?;
     let rt = Arc::clone(&*runtime);
     let rec = tokio::task::spawn_blocking(move || rt.plugins.install_package_bytes(&bytes, "local-package", approved_permissions))
@@ -698,6 +852,7 @@ async fn install_plugin_package_b64(runtime: State<'_, Arc<AppRuntime>>, data_b6
 
 #[tauri::command]
 async fn install_plugin_from_folder(runtime: State<'_, Arc<AppRuntime>>, folder_path: String, approved_permissions: Vec<String>) -> Result<InstalledPluginRecord, String> {
+    if !plugins::PLUGINS_ENABLED { return Err(PLUGINS_DISABLED_MSG.into()); }
     let rt = Arc::clone(&*runtime);
     let rec = tokio::task::spawn_blocking(move || rt.plugins.install_from_local_folder(&folder_path, approved_permissions))
         .await.map_err(|e| format!("Plugin folder load failed: {e}"))??;
@@ -707,6 +862,7 @@ async fn install_plugin_from_folder(runtime: State<'_, Arc<AppRuntime>>, folder_
 
 #[tauri::command]
 async fn uninstall_plugin(runtime: State<'_, Arc<AppRuntime>>, plugin_id: String) -> Result<(), String> {
+    if !plugins::PLUGINS_ENABLED { return Err(PLUGINS_DISABLED_MSG.into()); }
     runtime.plugins.uninstall(&plugin_id)?;
     runtime.sync_proxy_plugin_hosts().await;
     Ok(())
@@ -714,6 +870,7 @@ async fn uninstall_plugin(runtime: State<'_, Arc<AppRuntime>>, plugin_id: String
 
 #[tauri::command]
 async fn set_plugin_enabled(runtime: State<'_, Arc<AppRuntime>>, plugin_id: String, enabled: bool) -> Result<(), String> {
+    if !plugins::PLUGINS_ENABLED { return Err(PLUGINS_DISABLED_MSG.into()); }
     runtime.plugins.set_enabled(&plugin_id, enabled)?;
     runtime.sync_proxy_plugin_hosts().await;
     Ok(())
@@ -721,6 +878,7 @@ async fn set_plugin_enabled(runtime: State<'_, Arc<AppRuntime>>, plugin_id: Stri
 
 #[tauri::command]
 async fn update_plugin_settings(runtime: State<'_, Arc<AppRuntime>>, plugin_id: String, settings: HashMap<String, serde_json::Value>) -> Result<(), String> {
+    if !plugins::PLUGINS_ENABLED { return Err(PLUGINS_DISABLED_MSG.into()); }
     runtime.plugins.update_settings(&plugin_id, settings)?;
     runtime.sync_proxy_plugin_hosts().await;
     Ok(())
@@ -728,6 +886,7 @@ async fn update_plugin_settings(runtime: State<'_, Arc<AppRuntime>>, plugin_id: 
 
 #[tauri::command]
 async fn scan_local_library_tracks(runtime: State<'_, Arc<AppRuntime>>, query: Option<String>) -> Result<Vec<Track>, String> {
+    if !plugins::PLUGINS_ENABLED { return Ok(Vec::new()); }
     let rt = Arc::clone(&*runtime);
     tokio::task::spawn_blocking(move || rt.plugins.scan_local_library(query.as_deref())).await.map_err(|e| format!("Local library scan failed: {e}"))?
 }
@@ -737,6 +896,7 @@ async fn register_plugin_stream(
     runtime: State<'_, Arc<AppRuntime>>, plugin_id: String, url: String, mime_type: Option<String>,
     bitrate: Option<u32>, quality_label: Option<String>, title: String, artist: String,
 ) -> Result<PlaybackStream, String> {
+    if !plugins::PLUGINS_ENABLED { return Err(PLUGINS_DISABLED_MSG.into()); }
     let allow_local = runtime.plugins.validate_plugin_stream_registration(&plugin_id, &url)?;
     if !allow_local { stream_proxy::validate_public_http_url_dns(&url).await?; }
     let parsed = url::Url::parse(url.trim()).map_err(|_| "Invalid plugin stream URL.".to_string())?;
@@ -744,8 +904,9 @@ async fn register_plugin_stream(
     let rec = runtime.plugins.list_installed().into_iter().find(|p| p.manifest.id == plugin_id && p.enabled)
         .ok_or_else(|| format!("Plugin '{plugin_id}' is not installed or enabled."))?;
     let q_label = sanitize_short_text(&quality_label.unwrap_or_else(|| format!("{} · Direct", rec.manifest.name)), 80);
-    // CE-21 fix: sanitize manifest.version before embedding in HTTP User-Agent header.
-    let safe_ver = sanitize_short_text(&rec.manifest.version, 32);
+    // Sanitize manifest.version to visible ASCII only before embedding in HTTP User-Agent header.
+    let safe_ver: String = rec.manifest.version.chars().filter(|c| c.is_ascii_graphic()).take(32).collect();
+    let safe_ver = if safe_ver.is_empty() { "1.0".to_string() } else { safe_ver };
     let is_hls = mime.contains("mpegurl") || parsed.path().to_ascii_lowercase().ends_with(".m3u8");
     let resolved = ResolvedStream {
         url: parsed.to_string(), mime_type: mime.clone(), bitrate: bitrate.unwrap_or(192_000), is_hls,
@@ -753,7 +914,6 @@ async fn register_plugin_stream(
         referer: None, auth_header: None, provider: ProviderKind::Plugin, cached_at_epoch: 0, warmed_head: None,
     };
     let proxy_url = runtime.get_proxy().await?.register_stream(resolved).await;
-    runtime.is_paused.store(false, Ordering::Relaxed);
     Ok(PlaybackStream {
         proxy_url, mime_type: mime, bitrate: bitrate.unwrap_or(192_000), is_hls, is_embed: false,
         quality_label: q_label, resolved_provider: ProviderKind::Plugin,
@@ -766,14 +926,29 @@ async fn register_plugin_stream(
 
 // ── Single Instance, WebView2 Hardening & App Bootstrap ──
 #[cfg(target_os = "windows")]
-struct SingleInstanceGuard { mutex: windows_sys::Win32::Foundation::HANDLE, wake_event: usize }
+struct SingleInstanceGuard {
+    mutex: windows_sys::Win32::Foundation::HANDLE,
+    wake_event: usize,
+    shutdown: Arc<AtomicBool>,
+    listener: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+}
 #[cfg(target_os = "windows")]
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
         use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::System::Threading::SetEvent;
+        self.shutdown.store(true, Ordering::SeqCst);
         unsafe {
-            if !self.mutex.is_null() { CloseHandle(self.mutex); }
+            if self.wake_event != 0 {
+                let _ = SetEvent(self.wake_event as HANDLE);
+            }
+        }
+        if let Some(handle) = self.listener.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = handle.join();
+        }
+        unsafe {
             if self.wake_event != 0 { CloseHandle(self.wake_event as HANDLE); }
+            if !self.mutex.is_null() { CloseHandle(self.mutex); }
         }
     }
 }
@@ -787,25 +962,43 @@ fn acquire_single_instance() -> Option<SingleInstanceGuard> {
     let wide = |s: &str| OsStr::new(s).encode_wide().chain(Some(0)).collect::<Vec<u16>>();
     let (m_name, e_name) = (wide("Local\\app.cadence.player.singleinstance"), wide("Local\\app.cadence.player.show"));
     unsafe {
+        // Create wake event before mutex so a second instance's OpenEventW never races a missing event.
+        let wake_ev = CreateEventW(std::ptr::null(), 0, 0, e_name.as_ptr());
         let mutex = CreateMutexW(std::ptr::null(), 0, m_name.as_ptr());
-        if !mutex.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
+        let last_err = GetLastError();
+        if !mutex.is_null() && last_err == ERROR_ALREADY_EXISTS {
             let ev = OpenEventW(EVENT_MODIFY_STATE, 0, e_name.as_ptr());
             if !ev.is_null() { SetEvent(ev); CloseHandle(ev); }
+            if !wake_ev.is_null() { CloseHandle(wake_ev); }
             CloseHandle(mutex);
             return None;
         }
-        Some(SingleInstanceGuard { mutex, wake_event: CreateEventW(std::ptr::null(), 0, 0, e_name.as_ptr()) as usize })
+        if mutex.is_null() {
+            // Fallback when ACL denies mutex creation: allow startup without leaking wake_ev.
+            if !wake_ev.is_null() { CloseHandle(wake_ev); }
+            return Some(SingleInstanceGuard {
+                mutex: std::ptr::null_mut(), wake_event: 0,
+                shutdown: Arc::new(AtomicBool::new(false)), listener: std::sync::Mutex::new(None),
+            });
+        }
+        Some(SingleInstanceGuard {
+            mutex, wake_event: wake_ev as usize,
+            shutdown: Arc::new(AtomicBool::new(false)), listener: std::sync::Mutex::new(None),
+        })
     }
 }
 
 #[cfg(target_os = "windows")]
-fn spawn_wake_listener(wake_event: usize, handle: tauri::AppHandle) {
-    if wake_event == 0 { return; }
-    std::thread::spawn(move || {
+fn spawn_wake_listener(wake_event: usize, shutdown: Arc<AtomicBool>, handle: tauri::AppHandle) -> Option<std::thread::JoinHandle<()>> {
+    if wake_event == 0 { return None; }
+    std::thread::Builder::new().name("cadence-wake-listener".into()).spawn(move || {
         use windows_sys::Win32::Foundation::HANDLE;
         use windows_sys::Win32::System::Threading::{WaitForSingleObject, INFINITE};
-        while unsafe { WaitForSingleObject(wake_event as HANDLE, INFINITE) } == 0 { restore_main_window(&handle); }
-    });
+        while unsafe { WaitForSingleObject(wake_event as HANDLE, INFINITE) } == 0 {
+            if shutdown.load(Ordering::SeqCst) { break; }
+            restore_main_window(&handle);
+        }
+    }).ok()
 }
 
 #[cfg(all(target_os = "windows", not(debug_assertions)))]
@@ -848,11 +1041,17 @@ pub fn run() {
     #[cfg(target_os = "windows")]
     let Some(instance_guard) = acquire_single_instance() else { return; };
     #[cfg(target_os = "windows")]
-    let wake_event = instance_guard.wake_event;
+    let (wake_event, wake_shutdown, wake_slot) = (
+        instance_guard.wake_event,
+        Arc::clone(&instance_guard.shutdown),
+        Arc::new(std::sync::Mutex::new(None::<std::thread::JoinHandle<()>>)),
+    );
+    #[cfg(target_os = "windows")]
+    let wake_slot_setup = Arc::clone(&wake_slot);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4).max_blocking_threads(8).thread_keep_alive(Duration::from_secs(10))
-        .thread_stack_size(512 * 1024).enable_all().build().expect("tokio runtime init");
+        .thread_stack_size(1024 * 1024).enable_all().build().expect("tokio runtime init");
     tauri::async_runtime::set(rt.handle().clone());
 
     let runtime = Arc::new(AppRuntime::new());
@@ -888,10 +1087,16 @@ pub fn run() {
                 apply_rounded_corners(&win);
                 #[cfg(not(debug_assertions))]
                 harden_webview_release_settings(&win, true);
-                spawn_wake_listener(wake_event, app.handle().clone());
+                if let Some(h) = spawn_wake_listener(wake_event, Arc::clone(&wake_shutdown), app.handle().clone()) {
+                    *wake_slot_setup.lock().unwrap_or_else(|e| e.into_inner()) = Some(h);
+                }
                 let trim_app = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(Duration::from_millis(5200)).await;
+                    let is_hidden = trim_app.get_webview_window("main")
+                        .map(|w| !w.is_visible().unwrap_or(true) || w.is_minimized().unwrap_or(false))
+                        .unwrap_or(false);
+                    if !is_hidden { return; }
                     let extra: Vec<u32> = query_webview_process_infos(&trim_app).await.into_iter().map(|(p, _)| p).collect();
                     let _ = tokio::task::spawn_blocking(move || trim_process_tree_memory(extra, false)).await;
                 });
@@ -916,7 +1121,7 @@ pub fn run() {
                         emit_tray_action(app, "quit");
                         let fb = app.clone();
                         tauri::async_runtime::spawn(async move {
-                            tokio::time::sleep(Duration::from_millis(1500)).await;
+                            tokio::time::sleep(Duration::from_millis(3500)).await;
                             if !ALLOW_EXIT.load(Ordering::SeqCst) { exit_app(&fb); }
                         });
                     }
@@ -942,7 +1147,11 @@ pub fn run() {
                 }
                 WindowEvent::Resized(_) => {
                     #[cfg(target_os = "windows")]
-                    if window.is_minimized().unwrap_or(false) { schedule_tray_memory_trim(window.app_handle().clone(), Arc::clone(&event_rt)); }
+                    if window.is_minimized().unwrap_or(false) {
+                        schedule_tray_memory_trim(window.app_handle().clone(), Arc::clone(&event_rt));
+                    } else if window.is_visible().unwrap_or(false) {
+                        wake_webview(window.app_handle());
+                    }
                 }
                 WindowEvent::Focused(true) => {
                     #[cfg(target_os = "windows")]
@@ -973,5 +1182,10 @@ pub fn run() {
         .expect("error while running cadence");
 
     #[cfg(target_os = "windows")]
-    drop(instance_guard);
+    {
+        if let Some(h) = wake_slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            *instance_guard.listener.lock().unwrap_or_else(|e| e.into_inner()) = Some(h);
+        }
+        drop(instance_guard);
+    }
 }

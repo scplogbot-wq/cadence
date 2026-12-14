@@ -30,6 +30,37 @@ const WARM_HEAD_TTL_SECS: u64 = 180;
 const MAX_ARTWORK_CACHE_ENTRIES: usize = 4;
 const MAX_ARTWORK_ENTRY_BYTES: usize = 48 * 1024;
 const MAX_ARTWORK_STREAM_BYTES: usize = 5 * 1024 * 1024;
+pub(crate) const MAX_HLS_PLAYLIST_BYTES: usize = 1024 * 1024;
+
+/// Reads an HTTP response body incrementally up to `max_bytes` within `timeout`, preventing unbounded OOM.
+pub(crate) async fn read_body_capped(mut resp: reqwest::Response, max_bytes: usize, timeout: Duration) -> Result<Vec<u8>, &'static str> {
+    if let Some(cl) = resp.content_length() {
+        if cl as usize > max_bytes { return Err("Response body exceeds size limit"); }
+    }
+    let deadline = tokio::time::Instant::now() + timeout;
+    let init_cap = resp.content_length().map(|n| (n as usize).min(max_bytes).min(64 * 1024)).unwrap_or(0);
+    let mut buf = Vec::with_capacity(init_cap);
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline { return Err("Response body read timed out"); }
+        match tokio::time::timeout(deadline - now, resp.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
+                if buf.len().saturating_add(chunk.len()) > max_bytes {
+                    return Err("Response body exceeds size limit");
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(Ok(None)) => return Ok(buf),
+            Ok(Err(_)) => return Err("Response body read failed"),
+            Err(_) => return Err("Response body read timed out"),
+        }
+    }
+}
+
+pub(crate) async fn read_text_capped(resp: reqwest::Response, max_bytes: usize, timeout: Duration) -> Result<String, &'static str> {
+    let bytes = read_body_capped(resp, max_bytes, timeout).await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
 
 static HLS_URI_ATTR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"URI="([^"]+)""#).expect("hls uri regex"));
 static YT_EMBED_ID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]{11}$").expect("yt embed id regex"));
@@ -104,6 +135,8 @@ impl HlsHostCache {
 pub struct ArtworkCache(BoundedLru<(String, Bytes)>);
 impl ArtworkCache {
     pub(crate) fn new() -> Self { Self(BoundedLru::with_capacity(MAX_ARTWORK_CACHE_ENTRIES)) }
+    pub(crate) fn peek(&self, key: &str) -> Option<(String, Bytes)> { self.0.map.get(key).cloned() }
+    #[cfg(test)]
     pub(crate) fn get(&mut self, key: &str) -> Option<(String, Bytes)> { self.0.get_cloned(key) }
     pub(crate) fn insert(&mut self, key: String, ct: String, bytes: Bytes) {
         if bytes.len() <= MAX_ARTWORK_ENTRY_BYTES { self.0.insert_val(key, (ct, bytes)); }
@@ -124,8 +157,9 @@ impl Stream for ChannelStream {
 /// Strictly parses RFC 9110 `Content-Range: bytes <start>-<end>/<total|*>` enforcing `start <= end < total`.
 pub(crate) fn parse_content_range_bounds(header_val: &str) -> Option<(u64, u64, Option<u64>)> {
     let trimmed = header_val.trim();
-    if trimmed.len() < 7 || !trimmed[..6].eq_ignore_ascii_case("bytes ") { return None; }
-    let (range_part, total_part) = trimmed[6..].trim().split_once('/')?;
+    let prefix = trimmed.get(..6)?;
+    if !prefix.eq_ignore_ascii_case("bytes ") { return None; }
+    let (range_part, total_part) = trimmed.get(6..)?.trim().split_once('/')?;
     let (start_s, end_s) = range_part.trim().split_once('-')?;
     let start = start_s.trim().parse::<u64>().ok()?;
     let end = end_s.trim().parse::<u64>().ok()?;
@@ -183,7 +217,12 @@ pub struct ProxyState {
 #[derive(Deserialize)] pub struct ArtworkQuery { pub url: String }
 #[derive(Deserialize)] pub struct SegmentQuery { pub u: String }
 #[derive(Deserialize, Default)]
-pub struct EmbedQuery { #[serde(rename = "hostOrigin", default)] pub host_origin: Option<String> }
+pub struct EmbedQuery {
+    #[serde(rename = "hostOrigin", default)]
+    pub host_origin: Option<String>,
+    #[serde(default)]
+    pub start: Option<u32>,
+}
 
 pub struct StreamProxyHandle { pub base_url: String, pub state: ProxyState }
 
@@ -242,7 +281,7 @@ fn frame_ancestors_directive(proxy_origin: &str) -> String {
 fn check_redirect_safe(resp: &reqwest::Response, allow_local: bool) -> bool {
     if allow_local { return true; }
     validate_public_http_url(resp.url().as_str()).is_ok()
-        && resp.remote_addr().map(|a| !is_private_or_local_ip(a.ip())).unwrap_or(true)
+        && resp.remote_addr().map(|a| !is_private_or_local_ip(a.ip())).unwrap_or(false)
 }
 
 fn copy_header_str(dst: &mut HeaderMap, name: header::HeaderName, val: &str) {
@@ -282,7 +321,6 @@ impl StreamProxyHandle {
             .route("/plugin-app/{plugin_id}/{*file_path}", get(serve_plugin_app_file));
         let app = Router::new()
             .nest(&format!("/{session_secret}"), protected)
-            .route("/plugin-app/_bridge.js", get(serve_plugin_bridge_js))
             .with_state(state.clone());
         tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
         Ok(Self { base_url, state })
@@ -335,7 +373,8 @@ impl StreamProxyHandle {
             resp.headers().get(reqwest::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<u64>().ok())
         };
         if code == 200 && total_len.map(|n| n as usize > WARM_HEAD_MAX_BYTES).unwrap_or(true) { return false; }
-        let Ok(chunk) = resp.bytes().await else { return false; };
+        let Ok(raw_chunk) = read_body_capped(resp, WARM_HEAD_MAX_BYTES, Duration::from_secs(10)).await else { return false; };
+        let chunk = Bytes::from(raw_chunk);
         if chunk.is_empty() || chunk.len() > WARM_HEAD_MAX_BYTES { return false; }
         let Some(total) = total_len.or(if code == 200 { Some(chunk.len() as u64) } else { None }) else { return false; };
         if total < chunk.len() as u64 { return false; }
@@ -368,7 +407,7 @@ fn parse_head_range_request(range_hdr: Option<&str>) -> Option<Option<usize>> {
 async fn serve_local_file(state: &ProxyState, req_headers: &HeaderMap, local_path: &str, mime_type: &str, method: Method, range_hdr: Option<&str>) -> axum::response::Response {
     use std::io::{Read, Seek, SeekFrom};
     let path = std::path::PathBuf::from(local_path);
-    let Ok(meta) = std::fs::metadata(&path) else { return cors_error(state, req_headers, StatusCode::NOT_FOUND, "Local audio file not found"); };
+    let Ok(meta) = tokio::fs::metadata(&path).await else { return cors_error(state, req_headers, StatusCode::NOT_FOUND, "Local audio file not found"); };
     if !meta.is_file() { return cors_error(state, req_headers, StatusCode::FORBIDDEN, "Not a regular audio file"); }
     let total = meta.len();
     if total == 0 { return cors_error(state, req_headers, StatusCode::NO_CONTENT, "Empty audio file"); }
@@ -405,7 +444,12 @@ async fn serve_local_file(state: &ProxyState, req_headers: &HeaderMap, local_pat
             let _ = tx.blocking_send(Err(std::io::Error::new(std::io::ErrorKind::NotFound, "Failed opening local audio file")));
             return;
         };
-        if start > 0 && file.seek(SeekFrom::Start(start)).is_err() { return; }
+        if start > 0 {
+            if let Err(e) = file.seek(SeekFrom::Start(start)) {
+                let _ = tx.blocking_send(Err(e));
+                return;
+            }
+        }
         let (mut rem, mut buf) = (content_len, vec![0u8; 64 * 1024]);
         while rem > 0 {
             let to_read = (rem as usize).min(buf.len());
@@ -423,7 +467,8 @@ async fn is_allowed_plugin_host(state: &ProxyState, url_str: &str) -> bool {
     let Ok(p) = Url::parse(url_str) else { return false; };
     if p.scheme() != "http" && p.scheme() != "https" { return false; }
     let h = p.host_str().unwrap_or("").to_ascii_lowercase();
-    !h.is_empty() && state.allowed_plugin_hosts.read().await.contains(&h)
+    if h.is_empty() { return false; }
+    state.allowed_plugin_hosts.read().await.iter().any(|pat| crate::plugins::host_matches_pattern(&h, pat))
 }
 
 async fn serve_stream(method: Method, State(state): State<ProxyState>, Path(token): Path<String>, headers: HeaderMap) -> impl IntoResponse {
@@ -522,23 +567,28 @@ async fn serve_stream(method: Method, State(state): State<ProxyState>, Path(toke
         return (status, out, Body::from_stream(upstream.bytes_stream())).into_response();
     };
 
-    let (resume_url, client_c, allow_lb, spec_c) = (upstream.url().to_string(), state.client.clone(), state.allow_loopback_upstream || redir_plugin, spec.clone());
+    let (resume_url, state_c, spec_c) = (upstream.url().to_string(), state.clone(), spec.clone());
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(8);
     tokio::spawn(async move {
         let (mut resp, mut cursor, mut retries_left) = (upstream, start_offset, 3u8);
         let backoffs = [200u64, 500, 1000];
         loop {
             loop {
-                match resp.chunk().await {
-                    Ok(Some(chunk)) if chunk.is_empty() => continue,
-                    Ok(Some(chunk)) => {
+                let next = tokio::select! {
+                    biased;
+                    _ = tx.closed() => return,
+                    res = tokio::time::timeout(Duration::from_secs(18), resp.chunk()) => res,
+                };
+                match next {
+                    Ok(Ok(Some(chunk))) if chunk.is_empty() => continue,
+                    Ok(Ok(Some(chunk))) => {
                         if cursor > end_incl { return; }
                         let rem = end_incl.saturating_sub(cursor).saturating_add(1) as usize;
                         let piece = if chunk.len() > rem { chunk.slice(0..rem) } else { chunk };
                         cursor = cursor.saturating_add(piece.len() as u64);
                         if tx.send(Ok(piece)).await.is_err() || cursor > end_incl { return; }
                     }
-                    Ok(None) | Err(_) => { if cursor > end_incl { return; } break; }
+                    Ok(Ok(None)) | Ok(Err(_)) | Err(_) => { if cursor > end_incl { return; } break; }
                 }
             }
             if retries_left == 0 {
@@ -547,15 +597,33 @@ async fn serve_stream(method: Method, State(state): State<ProxyState>, Path(toke
             }
             let idx = (3 - retries_left) as usize;
             retries_left -= 1;
-            tokio::time::sleep(Duration::from_millis(backoffs.get(idx).copied().unwrap_or(1000))).await;
+            let delay = Duration::from_millis(backoffs.get(idx).copied().unwrap_or(1000));
+            tokio::select! {
+                biased;
+                _ = tx.closed() => return,
+                _ = tokio::time::sleep(delay) => {}
+            }
             if tx.is_closed() { return; }
-            let mut next_req = client_c.get(&resume_url)
+            let resume_plugin = is_allowed_plugin_host(&state_c, &resume_url).await;
+            if !state_c.allow_loopback_upstream && !resume_plugin && validate_public_http_url_dns(&resume_url).await.is_err() {
+                break;
+            }
+            let resume_host = Url::parse(&resume_url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
+            let mut next_req = state_c.client.get(&resume_url)
                 .header(reqwest::header::USER_AGENT, &spec_c.user_agent)
                 .header(reqwest::header::RANGE, format!("bytes={cursor}-{end_incl}"));
             if let Some(r) = &spec_c.referer { next_req = next_req.header(reqwest::header::REFERER, r); }
-            if let Some(a) = &spec_c.auth_header { next_req = next_req.header(reqwest::header::AUTHORIZATION, a); }
+            if let Some(a) = &spec_c.auth_header {
+                if should_forward_segment_auth(&spec_c.url, &resume_host) {
+                    next_req = next_req.header(reqwest::header::AUTHORIZATION, a);
+                }
+            }
             let Ok(Ok(nr)) = tokio::time::timeout(Duration::from_secs(15), next_req.send()).await else { continue; };
-            if !check_redirect_safe(&nr, allow_lb) || nr.status().as_u16() != 206 { break; }
+            let reconn_plugin = is_allowed_plugin_host(&state_c, nr.url().as_str()).await;
+            if !check_redirect_safe(&nr, state_c.allow_loopback_upstream || reconn_plugin) { break; }
+            let nr_code = nr.status().as_u16();
+            if matches!(nr_code, 429 | 500 | 502 | 503 | 504) { continue; }
+            if nr_code != 206 { break; }
             let aligned = nr.headers().get(reqwest::header::CONTENT_RANGE).and_then(|v| v.to_str().ok())
                 .and_then(parse_content_range_bounds).map(|(s, e, _)| s == cursor && e >= cursor).unwrap_or(false);
             if !aligned { break; }
@@ -633,7 +701,9 @@ async fn serve_hls_playlist(State(state): State<ProxyState>, method: Method, Pat
     }
     if !upstream.status().is_success() { return cors_error(&state, &req_headers, StatusCode::BAD_GATEWAY, "HLS playlist upstream error"); }
     let final_url = upstream.url().clone();
-    let Ok(manifest) = upstream.text().await else { return cors_error(&state, &req_headers, StatusCode::BAD_GATEWAY, "HLS playlist read failed"); };
+    let Ok(manifest) = read_text_capped(upstream, MAX_HLS_PLAYLIST_BYTES, Duration::from_secs(15)).await else {
+        return cors_error(&state, &req_headers, StatusCode::BAD_GATEWAY, "HLS playlist read failed");
+    };
     let (rewritten, hosts) = rewrite_hls_manifest(&manifest, &final_url, &state.base_url, &token);
     register_discovered_hosts(&state, hosts).await;
     (StatusCode::OK, m3u8_headers(), rewritten).into_response()
@@ -671,6 +741,8 @@ pub(crate) fn is_private_or_local_ip(ip: IpAddr) -> bool {
             v6.is_loopback() || v6.is_unspecified() || v6.is_multicast()
                 || (seg[0] & 0xfe00) == 0xfc00                       // fc00::/7 ULA
                 || (seg[0] & 0xffc0) == 0xfe80                       // fe80::/10 link-local
+                || (seg[0] & 0xffc0) == 0xfec0                       // fec0::/10 deprecated site-local
+                || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001) // 64:ff9b:1::/48 RFC 8215 local-use NAT64
                 || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0) // 100::/64 RFC 6666 discard-only
                 || (seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0) // 2001:2::/48 RFC 5180 benchmark
                 || (seg[0] == 0x2001 && seg[1] == 0x0db8)            // 2001:db8::/32 documentation
@@ -681,7 +753,14 @@ pub(crate) fn is_private_or_local_ip(ip: IpAddr) -> bool {
 
 pub(crate) fn is_private_or_local_host(host: &str) -> bool {
     let h = host.trim().trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_ascii_lowercase();
-    if h.is_empty() || h == "localhost" || h.ends_with(".localhost") || h.ends_with(".local") || h.ends_with(".internal") {
+    if h.is_empty()
+        || h == "localhost"
+        || h == "home.arpa"
+        || h.ends_with(".localhost")
+        || h.ends_with(".local")
+        || h.ends_with(".internal")
+        || h.ends_with(".home.arpa")
+    {
         return true;
     }
     h.parse::<IpAddr>().map(is_private_or_local_ip).unwrap_or(false)
@@ -703,10 +782,15 @@ pub(crate) async fn validate_public_http_url_dns(raw: &str) -> Result<Url, Strin
         return if is_private_or_local_ip(ip) { Err("Disallowed private or local IP".into()) } else { Ok(parsed) };
     }
     let port = parsed.port_or_known_default().unwrap_or(443);
-    if let Ok(addrs) = tokio::net::lookup_host((clean_host, port)).await {
-        for a in addrs {
-            if is_private_or_local_ip(a.ip()) { return Err("Resolved host points to a private or local IP".into()); }
-        }
+    let addrs: Vec<_> = tokio::net::lookup_host((clean_host, port))
+        .await
+        .map_err(|_| "Could not resolve host DNS".to_string())?
+        .collect();
+    if addrs.is_empty() {
+        return Err("Host DNS resolved to no addresses".into());
+    }
+    for a in addrs {
+        if is_private_or_local_ip(a.ip()) { return Err("Resolved host points to a private or local IP".into()); }
     }
     Ok(parsed)
 }
@@ -719,7 +803,10 @@ pub(crate) fn build_public_redirect_policy(max_hops: usize) -> reqwest::redirect
         let host = target.host_str().unwrap_or("");
         if host.is_empty() { return attempt.error("Missing redirect host"); }
         if is_private_or_local_host(host) {
-            let same = attempt.previous().first().and_then(|u| u.host_str()).map(|p| p.eq_ignore_ascii_case(host)).unwrap_or(false);
+            let same = attempt.previous().first().map(|u| {
+                u.host_str().map(|p| p.eq_ignore_ascii_case(host)).unwrap_or(false)
+                    && u.port_or_known_default() == target.port_or_known_default()
+            }).unwrap_or(false);
             if !same { return attempt.error("Disallowed private or local redirect target"); }
         }
         attempt.follow()
@@ -784,7 +871,9 @@ async fn serve_hls_segment(State(state): State<ProxyState>, method: Method, Path
 
     if method != Method::HEAD && (ct_raw.to_ascii_lowercase().contains("mpegurl") || parsed.path().to_ascii_lowercase().ends_with(".m3u8")) {
         let final_url = upstream.url().clone();
-        let Ok(manifest) = upstream.text().await else { return cors_error(&state, &headers, StatusCode::BAD_GATEWAY, "Nested HLS playlist read failed"); };
+        let Ok(manifest) = read_text_capped(upstream, MAX_HLS_PLAYLIST_BYTES, Duration::from_secs(15)).await else {
+            return cors_error(&state, &headers, StatusCode::BAD_GATEWAY, "Nested HLS playlist read failed");
+        };
         let (rewritten, hosts) = rewrite_hls_manifest(&manifest, &final_url, &state.base_url, &token);
         register_discovered_hosts(&state, hosts).await;
         let mut out = cors_headers_for(&state, &headers);
@@ -814,20 +903,29 @@ fn yt_embed_response(state: &ProxyState, html: String) -> axum::response::Respon
     (StatusCode::OK, h, html).into_response()
 }
 
+fn allowed_origins_js() -> &'static str {
+    #[cfg(debug_assertions)]
+    { r#"["http://tauri.localhost","https://tauri.localhost","tauri://localhost","http://localhost:1420","http://127.0.0.1:1420"]"# }
+    #[cfg(not(debug_assertions))]
+    { r#"["http://tauri.localhost","https://tauri.localhost","tauri://localhost"]"# }
+}
+
 async fn serve_yt_embed(State(state): State<ProxyState>, Path(video_id): Path<String>, Query(q): Query<EmbedQuery>) -> impl IntoResponse {
     if !YT_EMBED_ID_RE.is_match(&video_id) { return (StatusCode::BAD_REQUEST, "Invalid video ID").into_response(); }
     let host_origin = q.host_origin.as_deref().map(|s| s.trim().trim_end_matches('/')).filter(|s| is_allowed_app_origin(s, &state.origin)).unwrap_or("");
     let host_js = serde_json::to_string(host_origin).unwrap_or_else(|_| "\"\"".into());
+    let allowed_js = allowed_origins_js();
+    let start_sec = q.start.unwrap_or(0).min(86_400);
     let html = format!(r#"<!doctype html><html><head><meta charset="utf-8"><meta name="referrer" content="strict-origin-when-cross-origin"><style>html,body,#p{{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#000}}</style></head><body><div id="p"></div><script>(function(){{
-var VIDEO_ID="{video_id}",HOST_ORIGIN={host_js},ALLOWED=["http://tauri.localhost","https://tauri.localhost","tauri://localhost","http://localhost:1420","http://127.0.0.1:1420"],player=null,ready=false,pending=[],tickId=0;
+var VIDEO_ID="{video_id}",HOST_ORIGIN={host_js},START_SEC={start_sec},ALLOWED={allowed_js},player=null,ready=false,pending=[],tickId=0;
 function okO(o){{return !!o&&ALLOWED.indexOf(String(o).replace(/\/+$/,"").toLowerCase())!==-1}}
-function emit(k,d){{try{{window.parent.postMessage(Object.assign({{source:"cadence-yt-embed",videoId:VIDEO_ID,kind:k}},d||{{}}),HOST_ORIGIN||"*")}}catch(_){{}}}}
+function emit(k,d){{if(!HOST_ORIGIN)return;try{{window.parent.postMessage(Object.assign({{source:"cadence-yt-embed",videoId:VIDEO_ID,kind:k}},d||{{}}),HOST_ORIGIN)}}catch(_){{}}}}
 function startTick(){{if(tickId)return;tickId=setInterval(function(){{if(!player||!ready)return;try{{emit("time",{{currentTime:Number(player.getCurrentTime())||0,duration:Number(player.getDuration())||0}})}}catch(_){{}}}},250)}}
 function stopTick(){{if(tickId){{clearInterval(tickId);tickId=0}}}}
-function runCmd(c){{if(!player||!ready){{pending.push(c);return}}try{{if(c.action==="play")player.playVideo();else if(c.action==="pause")player.pauseVideo();else if(c.action==="stop"){{stopTick();player.stopVideo()}}else if(c.action==="seek")player.seekTo(Math.max(0,Number(c.seconds)||0),true);else if(c.action==="volume")player.setVolume(Math.max(0,Math.min(100,Math.round(Number(c.volume)||0))));else if(c.action==="mute"){{if(c.muted)player.mute();else player.unMute()}}else if(c.action==="rate")player.setPlaybackRate(Number(c.rate)||1)}}catch(_){{}}}}
+function runCmd(c){{if(!player||!ready){{pending.push(c);return}}try{{if(c.action==="play")player.playVideo();else if(c.action==="pause")player.pauseVideo();else if(c.action==="stop"){{stopTick();player.stopVideo()}}else if(c.action==="seek"){{var s=Number(c.seconds);if(Number.isFinite(s)&&s>=0)player.seekTo(s,true)}}else if(c.action==="volume")player.setVolume(Math.max(0,Math.min(100,Math.round(Number(c.volume)||0))));else if(c.action==="mute"){{if(c.muted)player.mute();else player.unMute()}}else if(c.action==="rate"){{var r=Number(c.rate);if(Number.isFinite(r)&&r>0)player.setPlaybackRate(r)}}}}catch(_){{}}}}
 window.addEventListener("message",function(ev){{if(ev.source!==window.parent)return;if(HOST_ORIGIN&&ev.origin!==HOST_ORIGIN)return;if(!HOST_ORIGIN&&!okO(ev.origin))return;if(!HOST_ORIGIN&&ev.origin)HOST_ORIGIN=ev.origin;var d=ev&&ev.data;if(d&&d.target==="cadence-yt-embed")runCmd(d)}});
-window.onYouTubeIframeAPIReady=function(){{player=new YT.Player("p",{{width:"100%",height:"100%",videoId:VIDEO_ID,playerVars:{{autoplay:1,controls:0,disablekb:1,fs:0,modestbranding:1,playsinline:1,rel:0,enablejsapi:1,origin:window.location.origin}},events:{{
-onReady:function(ev){{ready=true;var dur=0;try{{dur=Number(ev.target.getDuration())||0}}catch(_){{}}emit("ready",{{duration:dur}});while(pending.length)runCmd(pending.shift());try{{ev.target.playVideo()}}catch(_){{}}startTick()}},
+window.onYouTubeIframeAPIReady=function(){{var pVars={{autoplay:START_SEC>0?0:1,controls:0,disablekb:1,fs:0,modestbranding:1,playsinline:1,rel:0,enablejsapi:1,origin:window.location.origin}};if(START_SEC>0)pVars.start=START_SEC;player=new YT.Player("p",{{width:"100%",height:"100%",videoId:VIDEO_ID,playerVars:pVars,events:{{
+onReady:function(ev){{ready=true;var dur=0;try{{dur=Number(ev.target.getDuration())||0}}catch(_){{}}emit("ready",{{duration:dur}});while(pending.length)runCmd(pending.shift());if(START_SEC===0){{try{{ev.target.playVideo()}}catch(_){{}}}}startTick()}},
 onStateChange:function(ev){{var st=ev.data,cur=0,dur=0;try{{cur=Number(player.getCurrentTime())||0;dur=Number(player.getDuration())||0}}catch(_){{}}if(st===0){{stopTick();emit("ended",{{currentTime:cur,duration:dur}})}}else{{if(st===1)startTick();else if(st===2)stopTick();emit("state",{{state:st,playing:st===1,buffering:st===3,currentTime:cur,duration:dur}})}}}},
 onError:function(ev){{stopTick();emit("error",{{code:ev.data}})}}}}}})}};
 var s=document.createElement("script");s.src="https://www.youtube.com/iframe_api";s.onerror=function(){{emit("error",{{code:-1}})}};document.head.appendChild(s);
@@ -836,6 +934,9 @@ var s=document.createElement("script");s.src="https://www.youtube.com/iframe_api
 }
 
 async fn serve_yt_video(State(state): State<ProxyState>, Path(video_id): Path<String>) -> impl IntoResponse {
+    if state.plugins.read().await.is_none() {
+        return (StatusCode::NOT_FOUND, "Plugin host disabled").into_response();
+    }
     if !YT_EMBED_ID_RE.is_match(&video_id) { return (StatusCode::BAD_REQUEST, "Invalid video ID").into_response(); }
     let html = format!(r#"<!doctype html><html><head><meta charset="utf-8"><meta name="referrer" content="strict-origin-when-cross-origin"><style>html,body,#p{{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#000}}</style></head><body><div id="p"></div><script>(function(){{
 var VIDEO_ID="{video_id}";
@@ -847,33 +948,32 @@ var s=document.createElement("script");s.src="https://www.youtube.com/iframe_api
     yt_embed_response(&state, html)
 }
 
-const PLUGIN_APP_BRIDGE_JS: &str = r#"(function(){"use strict";
-var params=new URLSearchParams(window.location.search),TOKEN=String(params.get("token")||"").trim();
-var ALLOWED=["http://tauri.localhost","https://tauri.localhost","tauri://localhost","http://localhost:1420","http://127.0.0.1:1420"];
-function okO(o){return !!o&&ALLOWED.indexOf(String(o).replace(/\/+$/,"").toLowerCase())!==-1}
+const PLUGIN_APP_BRIDGE_JS_BODY: &str = r#"function okO(o){return !!o&&ALLOWED.indexOf(String(o).replace(/\/+$/,"").toLowerCase())!==-1}
 var rawH=String(params.get("hostOrigin")||"").trim().replace(/\/+$/,""),HOST_ORIGIN=okO(rawH)?rawH:"";
 var m=String(window.location.href||"").match(/^(https?:\/\/127\.0\.0\.1:\d+\/[a-f0-9]+)\/plugin-app\//i);
-var PROXY_BASE=(m&&m[1])||String(window.location.origin||"").replace(/\/+$/,"");
+var PROXY_BASE=(m&&m[1])||"";
 var seq=1,pending=new Map(),themeLs=new Set(),energyLs=new Set(),curTheme={},curAudio={playing:false,title:"",artist:"",album:"",bass:0,mid:0,treble:0,beatPulse:0},readyRes=null,readyDone=false;
 var readyPromise=new Promise(function(r){readyRes=r});
-function post(p){if(!TOKEN||!window.parent||window.parent===window)return;window.parent.postMessage(p,HOST_ORIGIN||"*")}
-function applyTheme(t){if(!t||typeof t!=="object")return;curTheme=t;var r=document.documentElement.style;for(var k in t)if(Object.prototype.hasOwnProperty.call(t,k)&&k.indexOf("--")===0)r.setProperty(k,String(t[k]));themeLs.forEach(function(fn){try{fn(t)}catch(_){}})}
+function post(p){if(!TOKEN||!HOST_ORIGIN||!window.parent||window.parent===window)return;window.parent.postMessage(p,HOST_ORIGIN)}
+function applyTheme(t){if(!t||typeof t!=="object")return;curTheme=t;var root=document.documentElement,r=root.style;for(var k in t)if(Object.prototype.hasOwnProperty.call(t,k)&&k.indexOf("--")===0)r.setProperty(k,String(t[k]));if(t["--polarity"])root.dataset.polarity=String(t["--polarity"]);themeLs.forEach(function(fn){try{fn(t)}catch(_){}})}
 function rpc(method,payload,ms){return new Promise(function(resolve,reject){if(!TOKEN){reject(new Error("Missing Cadence bridge session token"));return}var id=seq++,timer=setTimeout(function(){pending.delete(id);reject(new Error("Cadence bridge timeout: "+method))},ms||18000);pending.set(id,{resolve:resolve,reject:reject,timer:timer});post({source:"cadence-plugin-app",token:TOKEN,kind:"rpc",id:id,method:method,params:payload||{}})})}
 window.addEventListener("message",function(ev){
   if(!TOKEN||ev.source!==window.parent)return;if(HOST_ORIGIN&&ev.origin!==HOST_ORIGIN)return;if(!HOST_ORIGIN&&!okO(ev.origin))return;
   var msg=ev&&ev.data;if(!msg||msg.source!=="cadence-host"||msg.token!==TOKEN)return;if(!HOST_ORIGIN&&ev.origin)HOST_ORIGIN=ev.origin;
   if(msg.kind==="rpc-reply"){var e=pending.get(msg.id);if(!e)return;pending.delete(msg.id);clearTimeout(e.timer);if(msg.error)e.reject(new Error(String(msg.error)));else e.resolve(msg.result)}
-  else if(msg.kind==="ready-ack"){if(msg.theme)applyTheme(msg.theme);if(msg.audio)curAudio=msg.audio;if(typeof msg.proxyBase==="string"){var nb=msg.proxyBase.replace(/\/+$/,""),ep=String(window.location.origin||"").replace(/\/+$/,"")+"/";if(nb.indexOf(ep)===0)PROXY_BASE=nb}if(!readyDone){readyDone=true;readyRes({theme:curTheme,audio:curAudio,proxyBase:PROXY_BASE})}}
+  else if(msg.kind==="ready-ack"){if(msg.theme)applyTheme(msg.theme);if(msg.audio)curAudio=msg.audio;if(typeof msg.proxyBase==="string"){var nb=msg.proxyBase.trim().replace(/\/+$/,"");if(/^http:\/\/127\.0\.0\.1:\d+\/[a-f0-9]+$/i.test(nb))PROXY_BASE=nb}if(!readyDone){readyDone=true;readyRes({theme:curTheme,audio:curAudio,proxyBase:PROXY_BASE})}}
   else if(msg.kind==="theme")applyTheme(msg.theme);
   else if(msg.kind==="audio-energy"){curAudio=msg.frame||curAudio;energyLs.forEach(function(fn){try{fn(curAudio)}catch(_){}})}
 });
-if(TOKEN)post({source:"cadence-plugin-app",token:TOKEN,kind:"ready"});
+var readyTries=0;
+function sendReady(){if(readyDone||!TOKEN)return;post({source:"cadence-plugin-app",token:TOKEN,kind:"ready"});if(++readyTries<8)setTimeout(sendReady,150)}
+if(TOKEN)sendReady();
 setTimeout(function(){if(!readyDone){readyDone=true;readyRes({theme:curTheme,audio:curAudio,proxyBase:PROXY_BASE})}},1500);
 window.cadenceApp=Object.freeze({
   ready:function(){return readyPromise},
-  storage:Object.freeze({get:function(){return rpc("storage.get",{})},set:function(d){return rpc("storage.set",{data:d})}}),
+  storage:Object.freeze({get:function(){return rpc("storage.get",{},5000)},set:function(d){return rpc("storage.set",{data:d},5000)}}),
   http:Object.freeze({fetch:function(r){return rpc("http.fetch",r,22000)}}),
-  audio:Object.freeze({getState:function(){return rpc("audio.getState",{})},pause:function(){return rpc("audio.pause",{})},playYouTubeTrack:function(v){return rpc("audio.playYouTubeTrack",v)},onEnergy:function(fn){energyLs.add(fn);return function(){energyLs.delete(fn)}}}),
+  audio:Object.freeze({getState:function(){return rpc("audio.getState",{},5000)},pause:function(){return rpc("audio.pause",{},5000)},playYouTubeTrack:function(v){return rpc("audio.playYouTubeTrack",v,10000)},onEnergy:function(fn){energyLs.add(fn);return function(){energyLs.delete(fn)}}}),
   theme:Object.freeze({get:function(){return curTheme},onChange:function(fn){themeLs.add(fn);return function(){themeLs.delete(fn)}}}),
   youtube:Object.freeze({embedUrl:function(vid){return PROXY_BASE+"/yt-video/"+encodeURIComponent(String(vid||"").trim())}}),
   toast:function(m){post({source:"cadence-plugin-app",token:TOKEN,kind:"toast",message:String(m||"")})}
@@ -881,10 +981,18 @@ window.cadenceApp=Object.freeze({
 })();"#;
 
 async fn serve_plugin_bridge_js(State(state): State<ProxyState>, req_headers: HeaderMap) -> impl IntoResponse {
+    if state.plugins.read().await.is_none() {
+        return cors_error(&state, &req_headers, StatusCode::NOT_FOUND, "Plugin host disabled");
+    }
     let mut h = cors_headers_for(&state, &req_headers);
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/javascript; charset=utf-8"));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    (StatusCode::OK, h, PLUGIN_APP_BRIDGE_JS).into_response()
+    let script = format!(
+        "(function(){{\"use strict\";\nvar params=new URLSearchParams(window.location.search),TOKEN=String(params.get(\"token\")||\"\").trim();\nvar ALLOWED={};\n{}",
+        allowed_origins_js(),
+        PLUGIN_APP_BRIDGE_JS_BODY
+    );
+    (StatusCode::OK, h, script).into_response()
 }
 
 fn plugin_asset_mime(path: &std::path::Path) -> &'static str {
@@ -898,7 +1006,7 @@ fn plugin_asset_mime(path: &std::path::Path) -> &'static str {
 
 async fn serve_plugin_app_file(State(state): State<ProxyState>, Path((plugin_id, file_path)): Path<(String, String)>, req_headers: HeaderMap) -> impl IntoResponse {
     let Some(plugins) = state.plugins.read().await.clone() else {
-        return cors_error(&state, &req_headers, StatusCode::SERVICE_UNAVAILABLE, "Plugin host unavailable");
+        return cors_error(&state, &req_headers, StatusCode::NOT_FOUND, "Plugin host disabled");
     };
     let (canon_path, allow_embed) = match tokio::task::spawn_blocking(move || plugins.resolve_plugin_app_file(&plugin_id, &file_path)).await {
         Ok(Ok(pair)) => pair,
@@ -910,9 +1018,9 @@ async fn serve_plugin_app_file(State(state): State<ProxyState>, Path((plugin_id,
     };
     let (origin, ancestors) = (state.origin.as_ref(), frame_ancestors_directive(&state.origin));
     let csp = if allow_embed {
-        format!("default-src {origin} 'unsafe-inline' data: blob:; img-src {origin} data: blob: https://i.ytimg.com https://yt3.ggpht.com; frame-src {origin} https://www.youtube.com https://www.youtube-nocookie.com; connect-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors {ancestors}")
+        format!("default-src {origin} 'unsafe-inline' data: blob:; img-src {origin} data: blob: https://*.ytimg.com https://*.ggpht.com https://lh3.googleusercontent.com; frame-src {origin} https://www.youtube.com https://www.youtube-nocookie.com; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors {ancestors}")
     } else {
-        format!("default-src {origin} 'unsafe-inline' data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors {ancestors}")
+        format!("default-src {origin} 'unsafe-inline' data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors {ancestors}")
     };
     let mut h = cors_headers_for(&state, &req_headers);
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(plugin_asset_mime(&canon_path)));
@@ -930,10 +1038,13 @@ fn is_allowed_raster_image_mime(ct: &str) -> bool {
 async fn serve_artwork(State(state): State<ProxyState>, method: Method, Query(q): Query<ArtworkQuery>, req_headers: HeaderMap) -> impl IntoResponse {
     let Ok(parsed) = Url::parse(&q.url) else { return cors_error(&state, &req_headers, StatusCode::BAD_REQUEST, "Invalid URL"); };
     let host = parsed.host_str().unwrap_or("");
-    if (parsed.scheme() != "https" && parsed.scheme() != "http") || (!state.allow_loopback_upstream && (host.is_empty() || is_private_or_local_host(host))) {
+    let allow_plugin_local = is_allowed_plugin_host(&state, parsed.as_str()).await;
+    if (parsed.scheme() != "https" && parsed.scheme() != "http")
+        || (!state.allow_loopback_upstream && !allow_plugin_local && (host.is_empty() || is_private_or_local_host(host)))
+    {
         return cors_error(&state, &req_headers, StatusCode::FORBIDDEN, "Disallowed artwork host");
     }
-    if !state.allow_loopback_upstream && validate_public_http_url_dns(parsed.as_str()).await.is_err() {
+    if !state.allow_loopback_upstream && !allow_plugin_local && validate_public_http_url_dns(parsed.as_str()).await.is_err() {
         return cors_error(&state, &req_headers, StatusCode::FORBIDDEN, "Disallowed artwork host");
     }
     let art_headers = |ct: &str, len: Option<usize>| {
@@ -945,7 +1056,7 @@ async fn serve_artwork(State(state): State<ProxyState>, method: Method, Query(q)
         o
     };
     let cache_key = parsed.as_str().to_string();
-    if let Some((ct, bytes)) = state.artwork_cache.write().await.get(&cache_key) {
+    if let Some((ct, bytes)) = state.artwork_cache.read().await.peek(&cache_key) {
         let out = art_headers(&ct, Some(bytes.len()));
         return (StatusCode::OK, out, if method == Method::HEAD { Body::empty() } else { Body::from(bytes) }).into_response();
     }
@@ -953,11 +1064,12 @@ async fn serve_artwork(State(state): State<ProxyState>, method: Method, Query(q)
     let Ok(mut upstream) = req.timeout(Duration::from_secs(14)).header(reqwest::header::USER_AGENT, "Cadence/1.0").send().await else {
         return cors_error(&state, &req_headers, StatusCode::BAD_GATEWAY, "Artwork fetch failed");
     };
-    if !check_redirect_safe(&upstream, state.allow_loopback_upstream) {
+    let redir_plugin_local = is_allowed_plugin_host(&state, upstream.url().as_str()).await;
+    if !check_redirect_safe(&upstream, state.allow_loopback_upstream || redir_plugin_local) {
         return cors_error(&state, &req_headers, StatusCode::FORBIDDEN, "Disallowed artwork redirect host");
     }
     if !upstream.status().is_success() { return cors_error(&state, &req_headers, StatusCode::BAD_GATEWAY, "Artwork upstream error"); }
-    let ct = upstream.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("image/jpeg").to_string();
+    let ct = upstream.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     if !is_allowed_raster_image_mime(&ct) { return cors_error(&state, &req_headers, StatusCode::UNSUPPORTED_MEDIA_TYPE, "Unsupported artwork media type"); }
     let cl_num = upstream.headers().get(reqwest::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<usize>().ok());
     if cl_num.map(|n| n > MAX_ARTWORK_STREAM_BYTES).unwrap_or(false) {

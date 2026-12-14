@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -435,7 +435,7 @@ pub struct PluginStateEntry {
     pub id: String,
     pub enabled: bool,
     pub approved_permissions: Vec<String>,
-    pub settings: HashMap<String, serde_json::Value>,
+    pub settings: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

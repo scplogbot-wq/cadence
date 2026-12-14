@@ -274,7 +274,7 @@ pub(crate) fn split_artists(artist: &str) -> Vec<String> {
     let mut out = Vec::new();
     for part in normalized.split(',') {
         let p = strip_artist_channel_suffix(part.trim());
-        if p.len() >= 2 && !matches!(p.as_str(), "unknown artist" | "unknown" | "various artists")
+        if !p.is_empty() && !matches!(p.as_str(), "unknown artist" | "unknown" | "various artists")
             && !out.iter().any(|x| x == &p)
         {
             out.push(p);
@@ -324,7 +324,7 @@ pub(crate) fn matches_title_item(item: &Value, norm_target: &str) -> bool {
     }
     let alnum_t = norm_alnum(&folded_target);
     let alnum_i = norm_alnum(&clean_tn);
-    alnum_t.len() >= 3 && !alnum_i.is_empty() && (alnum_i == alnum_t || alnum_i.contains(&alnum_t))
+    alnum_t.chars().count() >= 3 && !alnum_i.is_empty() && (alnum_i == alnum_t || alnum_i.contains(&alnum_t))
 }
 
 fn non_empty_str(v: &Value, key: &str) -> bool {
@@ -371,13 +371,17 @@ pub(crate) fn select_best_lrclib_candidate_opts<'a>(
                 (Some(t), Some(d)) => (t - d).abs(),
                 _ => i64::MAX,
             };
+            let tn_low = fold_diacritics_lower(item.get("trackName").and_then(Value::as_str).unwrap_or("").trim());
+            let exact_title = tn_low == norm_target
+                || fold_diacritics_lower(&clean_title(&tn_low)) == norm_target
+                || norm_alnum(&tn_low) == alnum_target;
             if !artists_folded.is_empty() && !artist_match {
                 if require_artist {
                     return None;
                 }
                 let allow_artistless = distinct && match (target_sec, item_dur) {
-                    (Some(_), Some(_)) => dur_diff <= 8,
-                    (None, _) => true,
+                    (Some(_), Some(_)) => dur_diff <= 4,
+                    (None, _) => exact_title,
                     (Some(_), None) => false,
                 };
                 if !allow_artistless {
@@ -385,11 +389,7 @@ pub(crate) fn select_best_lrclib_candidate_opts<'a>(
                 }
             }
             let has_synced = non_empty_str(item, "syncedLyrics");
-            let tn_low = fold_diacritics_lower(item.get("trackName").and_then(Value::as_str).unwrap_or("").trim());
             let remix_aligned = tn_low.contains("remix") == wants_remix;
-            let exact_title = tn_low == norm_target
-                || fold_diacritics_lower(&clean_title(&tn_low)) == norm_target
-                || norm_alnum(&tn_low) == alnum_target;
             let dur_close = match (target_sec, item_dur) {
                 (Some(_), Some(_)) => dur_diff <= 6,
                 (None, _) => true,
@@ -489,6 +489,17 @@ async fn fetch_lyrics_ovh_fallback(client: &Client, title: &str, primary_artist:
 }
 
 pub async fn fetch_lyrics(
+    client: &Client, title: &str, artist: &str, album: Option<&str>, duration_ms: Option<u64>,
+) -> Result<LyricsData, String> {
+    tokio::time::timeout(
+        LYRICS_TOTAL_BUDGET,
+        fetch_lyrics_inner(client, title, artist, album, duration_ms),
+    )
+    .await
+    .unwrap_or_else(|_| Err("Lyrics lookup timed out.".into()))
+}
+
+async fn fetch_lyrics_inner(
     client: &Client, title: &str, artist: &str, album: Option<&str>, duration_ms: Option<u64>,
 ) -> Result<LyricsData, String> {
     let clean_t = clean_title(title);

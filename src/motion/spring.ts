@@ -102,7 +102,7 @@ export function createSpringDriver(initialValue: number, config: SpringConfig, o
   let rafId = 0;
   let lastTime = 0;
   const tick = (now: number) => {
-    const dt = lastTime ? (now - lastTime) / 1000 : 1 / 60;
+    const dt = lastTime ? Math.max(0.001, (now - lastTime) / 1000) : 1 / 60;
     lastTime = now;
     const settled = stepSpring(state, target, dt, config);
     onUpdate(state.value);
@@ -112,8 +112,8 @@ export function createSpringDriver(initialValue: number, config: SpringConfig, o
   return {
     setTarget(nextTarget: number, initialVelocity?: number) {
       target = nextTarget;
-      if (typeof initialVelocity === "number") state.velocity = initialVelocity;
-      if (!rafId) { lastTime = performance.now(); rafId = requestAnimationFrame(tick); }
+      if (typeof initialVelocity === "number" && Number.isFinite(initialVelocity)) state.velocity = initialVelocity;
+      if (!rafId) { lastTime = 0; rafId = requestAnimationFrame(tick); }
     },
     snap(value: number) {
       if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
