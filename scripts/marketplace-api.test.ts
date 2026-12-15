@@ -1,11 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import {
+import { registerEdgeTsHooks } from "./register-edge-ts.mjs";
+
+registerEdgeTsHooks();
+const {
   createMarketplaceHandler,
   MemoryMarketplaceStorage,
   UpstashMarketplaceStorage,
-} from "../website/api/marketplace/_core.ts";
+} = await import("../website/api/marketplace/_core.ts");
 
 function makeFakeZipBytes(): Uint8Array {
   const buf = new Uint8Array(32);

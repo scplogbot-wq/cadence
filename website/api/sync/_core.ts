@@ -11,8 +11,8 @@ import {
   readJsonObjectWithLimit,
   safeJsonParse,
   sha256Hex,
-} from "../_shared/edge.ts";
-import { UpstashClient, type UpstashClientOptions } from "../_shared/upstash.ts";
+} from "../_shared/edge";
+import { UpstashClient, type UpstashClientOptions } from "../_shared/upstash";
 
 export interface KdfParams {
   alg: "argon2id";

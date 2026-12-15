@@ -10,7 +10,7 @@ import {
   positionHash,
   type Color,
   type PromoPiece,
-} from "./_chessEngine.ts";
+} from "./_chessEngine";
 import {
   buildAllowedOriginSet,
   buildBaseSecurityHeaders,
@@ -21,8 +21,8 @@ import {
   readJsonObjectWithLimit,
   safeJsonParse,
   sha256Hex,
-} from "../_shared/edge.ts";
-import { UpstashClient, type UpstashClientOptions } from "../_shared/upstash.ts";
+} from "../_shared/edge";
+import { UpstashClient, type UpstashClientOptions } from "../_shared/upstash";
 
 export type TimeControlId = "1+0" | "3+2" | "5+0" | "10+0";
 

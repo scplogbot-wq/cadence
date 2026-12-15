@@ -4,13 +4,16 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import {
+import { registerEdgeTsHooks } from "../../scripts/register-edge-ts.mjs";
+
+registerEdgeTsHooks();
+const {
   createSyncHandler,
   MemorySyncStorage,
   UpstashSyncStorage,
-} from "../../website/api/sync/_core.ts";
-import worker, { KvSyncStorage } from "../src/worker.ts";
-import { createFileBackedStorage, startSyncDevServer } from "../dev-server.mjs";
+} = await import("../../website/api/sync/_core.ts");
+const { default: worker, KvSyncStorage } = await import("../src/worker.ts");
+const { createFileBackedStorage, startSyncDevServer } = await import("../dev-server.mjs");
 
 const b64u = (buf) => buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 

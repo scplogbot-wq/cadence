@@ -1,6 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {
+import { registerEdgeTsHooks } from "../../../scripts/register-edge-ts.mjs";
+
+registerEdgeTsHooks();
+const {
   INITIAL_FEN,
   parseFen,
   serializeFen,
@@ -8,12 +11,12 @@ import {
   applyMove,
   isInsufficientMaterial,
   positionHash,
-} from "./_chessEngine.ts";
-import {
+} = await import("./_chessEngine.ts");
+const {
   createChessHandler,
   MemoryChessStore,
   QUICK_CHAT_MESSAGES,
-} from "./_core.ts";
+} = await import("./_core.ts");
 
 const BASE = "https://cadence.test/api/chess";
 

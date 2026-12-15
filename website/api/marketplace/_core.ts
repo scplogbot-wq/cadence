@@ -13,8 +13,8 @@ import {
   sha256Bytes,
   sha256Hex,
   sha256HexBytes,
-} from "../_shared/edge.ts";
-import { UpstashClient, type UpstashClientOptions } from "../_shared/upstash.ts";
+} from "../_shared/edge";
+import { UpstashClient, type UpstashClientOptions } from "../_shared/upstash";
 
 export interface MarketplaceManifest {
   schemaVersion: number;

@@ -1,7 +1,10 @@
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
-import { createSyncHandler, MemorySyncStorage } from "../website/api/sync/_core.ts";
+import { registerEdgeTsHooks } from "../scripts/register-edge-ts.mjs";
+
+registerEdgeTsHooks();
+const { createSyncHandler, MemorySyncStorage } = await import("../website/api/sync/_core.ts");
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
 

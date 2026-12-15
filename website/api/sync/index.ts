@@ -3,13 +3,13 @@ import {
   digestHex,
   parseAllowedOrigins,
   unwrapVercelRoute,
-} from "../_shared/edge.ts";
-import { readUpstashEnv } from "../_shared/upstash.ts";
+} from "../_shared/edge";
+import { readUpstashEnv } from "../_shared/upstash";
 import {
   createSyncHandler,
   DEFAULT_SYNC_ALLOWED_ORIGINS,
   UpstashSyncStorage,
-} from "./_core.ts";
+} from "./_core";
 
 declare const process: { env: Record<string, string | undefined> };
 
