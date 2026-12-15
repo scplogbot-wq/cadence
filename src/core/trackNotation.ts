@@ -321,16 +321,23 @@ export class TrackNotationController {
     }
 
     // 3. Engraved sheet music / tabs
-    const sheetSig = `${wantsScore ? 1 : 0}|${trackId}|${title}|${artist}|${provider}`;
+    const sheetTrackSig = `${trackId}|${title}|${artist}|${provider}`;
+    const sheetSig = `${wantsScore ? 1 : 0}|${sheetTrackSig}`;
     if (sheetSig !== this.lastSheetSyncSig) {
+      const trackChanged = this.lastSheetSyncSig.slice(2) !== sheetTrackSig;
       this.lastSheetSyncSig = sheetSig;
       if (!wantsScore) {
-        this.update({ sheetLoading: false });
+        if (trackChanged) {
+          this.sheetReqId += 1;
+          this.update({ sheetData: null, sheetError: null, sheetLoading: false });
+        } else {
+          this.update({ sheetLoading: false });
+        }
       } else if (!track || !trackId || provider === "radio") {
         this.sheetReqId += 1;
         this.update({ sheetData: null, sheetError: null, sheetLoading: false });
       } else {
-        this.runSheetFetch(title, artist);
+        this.runSheetFetch(title, artist, undefined, undefined, false, trackChanged);
       }
     }
   }
@@ -341,6 +348,7 @@ export class TrackNotationController {
     preferredUrl?: string,
     queryOverride?: string,
     forceRefresh = false,
+    clearExisting = false,
   ): void {
     const reqId = ++this.sheetReqId;
     const key = chartCacheKey(title, artist, preferredUrl ?? "", queryOverride ?? "");
@@ -351,7 +359,7 @@ export class TrackNotationController {
         return;
       }
     }
-    this.update({ sheetLoading: true, sheetError: null });
+    this.update(clearExisting ? { sheetData: null, sheetLoading: true, sheetError: null } : { sheetLoading: true, sheetError: null });
     void this.fetchSheetCached(title, artist, preferredUrl, queryOverride, forceRefresh)
       .then((res) => {
         if (reqId === this.sheetReqId) {

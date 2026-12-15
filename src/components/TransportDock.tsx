@@ -106,9 +106,9 @@ export const TransportDock = memo(function TransportDock({
           <ArtworkImg rawUrl={currentTrack?.artworkUrl} size="thumb" eager fallback={<Music size={22} />} />
         </button>
         <div className="dock-now__meta">
-          <div className="dock-now__title">{currentTrack ? currentTrack.title : "Ready to play"}</div>
+          <div className="dock-now__title" title={currentTrack?.title}>{currentTrack ? currentTrack.title : "Ready to play"}</div>
           <div className="dock-now__sub">
-            <span className="dock-now__artist">{currentTrack ? currentTrack.artist : "Select any track to listen"}</span>
+            <span className="dock-now__artist" title={currentTrack?.artist}>{currentTrack ? currentTrack.artist : "Select any track to listen"}</span>
             {currentTrack && (
               <button type="button" className="provider-pill dock-source-pill" onClick={onOpenSources} title="Switch audio source">
                 <Radio size={10} /><span>{activeQualityLabel || providerLabel(currentTrack.provider)}</span>

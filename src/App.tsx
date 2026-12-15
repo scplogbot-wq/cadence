@@ -15,6 +15,7 @@ import { canCloudSync, StateSyncController } from "./core/stateSync";
 import { createTauriHostTransport } from "./core/tauriHostTransport";
 import { TrackNotationController } from "./core/trackNotation";
 import { sleepTimerStore } from "./hooks/useSleepTimer";
+import { useDialogFocus } from "./hooks/useDialogFocus";
 import { useTrackNotation } from "./hooks/useTrackNotation";
 import { closeChordPreviewAudio, setChordPreviewAudioPrefs } from "./chords/theory";
 import type { AccountModalTab } from "./components/AccountModal";
@@ -294,8 +295,23 @@ export default function App() {
   const statsFetchedHandleRef = useRef("");
 
   const [chameleonTheme, setChameleonTheme] = useState<ThemeWorld | null>(null);
-  const [stageBackdropMode, setStageBackdropMode] = useState<StageBackdropMode>("album-mesh");
-  const [stageMatchCover, setStageMatchCover] = useState(false);
+  const [stageBackdropMode, setStageBackdropMode] = useState<StageBackdropMode>(() => {
+    try {
+      const raw = window.localStorage.getItem("cadence.stage.backdrop.v1");
+      if (raw) {
+        const parsed = JSON.parse(raw) as { mode?: string };
+        if (parsed?.mode === "album-mesh" || parsed?.mode === "shader") return parsed.mode;
+      }
+    } catch { /* ignore */ }
+    return "shader";
+  });
+  const [stageMatchCover, setStageMatchCover] = useState(() => {
+    try {
+      const raw = window.localStorage.getItem("cadence.stage.backdrop.v1");
+      if (raw) return Boolean((JSON.parse(raw) as { matchCover?: boolean })?.matchCover);
+    } catch { /* ignore */ }
+    return false;
+  });
   const [paletteOpen, setPaletteOpen] = useState(false);
   const stageVisualTickRef = useRef<((frame: AudioAnalysisFrame) => void) | null>(null);
   const wakeShaderLoopRef = useRef<(() => void) | null>(null);
@@ -319,6 +335,8 @@ export default function App() {
   stageOpenRef.current = stageOpen;
   const stageBackdropModeRef = useRef(stageBackdropMode);
   stageBackdropModeRef.current = stageBackdropMode;
+  const stageMatchCoverRef = useRef(stageMatchCover);
+  stageMatchCoverRef.current = stageMatchCover;
   const perfModeRef = useRef(state.appearance.performanceMode);
   perfModeRef.current = state.appearance.performanceMode;
   const materialRef = useRef(state.appearance.material);
@@ -458,7 +476,8 @@ export default function App() {
   );
 
   const handleOpenAccount = useCallback((tab: AccountModalTab = "signin") => {
-    setAccountModalTab(tab);
+    const safeTab: AccountModalTab = tab === "register" ? "register" : "signin";
+    setAccountModalTab(safeTab);
     setAccountModalOpen(true);
   }, []);
   const handleCloseAccount = useCallback(() => setAccountModalOpen(false), []);
@@ -1436,8 +1455,21 @@ export default function App() {
   const handleCloseStage = useCallback(() => setStageOpen(false), []);
   const handleOpenEq = useCallback(() => setActiveNav("equalizer"), []);
   const handleOpenQueue = useCallback(() => setActiveNav("queue"), []);
-  const handleSetStageBackdropMode = useCallback((mode: StageBackdropMode) => setStageBackdropMode(mode), []);
-  const handleToggleStageMatchCover = useCallback(() => setStageMatchCover((v) => !v), []);
+  const handleSetStageBackdropMode = useCallback((mode: StageBackdropMode) => {
+    setStageBackdropMode(mode);
+    try {
+      window.localStorage.setItem("cadence.stage.backdrop.v1", JSON.stringify({ mode, matchCover: stageMatchCoverRef.current }));
+    } catch { /* ignore */ }
+  }, []);
+  const handleToggleStageMatchCover = useCallback(() => {
+    setStageMatchCover((v) => {
+      const next = !v;
+      try {
+        window.localStorage.setItem("cadence.stage.backdrop.v1", JSON.stringify({ mode: stageBackdropModeRef.current, matchCover: next }));
+      } catch { /* ignore */ }
+      return next;
+    });
+  }, []);
   const handleClosePalette = useCallback(() => setPaletteOpen(false), []);
   const handlePlayQueueIndex = useCallback((idx: number) => void playbackQueue.playIndex(idx), [playbackQueue]);
   const handleToggleAutoRadio = useCallback(() => setState((prev) => ({ ...prev, accounts: { ...prev.accounts, autoRadio: !prev.accounts.autoRadio } })), [setState]);
@@ -1515,6 +1547,13 @@ export default function App() {
     showToast("Trimmed runtime memory and cleared idle caches");
   }, [audio, playbackQueue, purgeFrontendCaches, showToast]);
 
+  const scrollRegionRef = useRef<HTMLDivElement | null>(null);
+  const sourcePickerRef = useRef<HTMLDivElement | null>(null);
+  useDialogFocus(sourcePickerOpen && Boolean(currentTrack), sourcePickerRef);
+  useEffect(() => {
+    if (scrollRegionRef.current) scrollRegionRef.current.scrollTop = 0;
+  }, [activeNav]);
+
   // Global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -1542,8 +1581,8 @@ export default function App() {
         return;
       }
       if (e.key === "Escape") {
-        if (accountModalOpen) setAccountModalOpen(false);
-        else if (paletteOpen) setPaletteOpen(false);
+        if (accountModalOpen) return;
+        if (paletteOpen) setPaletteOpen(false);
         else if (sourcePickerOpen) setSourcePickerOpen(false);
         else if (stageOpen) setStageOpen(false);
         return;
@@ -1581,10 +1620,12 @@ export default function App() {
   const paletteActions = useMemo<PaletteAction[]>(() => {
     if (!paletteOpen) return [];
     const navItems: Array<[NavSection, string]> = [
-      ["discover", "Go to Discover Music"], ["statsfm", "Go to stats.fm Analytics"],
-      ["accounts", "Go to Sources & Linked Accounts"], ["playlists", "Go to Playlists & Importer"],
-      ["queue", "Go to Up Next & Synced Lyrics"], ["equalizer", "Go to Equalizer & Audiophile DSP"],
-      ["themes", "Go to Themes, Liquid Glass & Shaders"], ["settings", "Go to Settings & Chord Mode"],
+      ["discover", "Go to Discover"], ["statsfm", "Go to stats.fm"],
+      ["accounts", "Go to Sources & Links"], ["playlists", "Go to Playlists"],
+      ["queue", "Go to Up Next & Notation"], ["equalizer", "Go to Equalizer"],
+      ["themes", "Go to Themes & Shaders"],
+      ...(PLUGINS_ENABLED ? [["plugins", "Go to Plugins"] as [NavSection, string]] : []),
+      ["settings", "Go to Settings"],
     ];
     return [
       ...navItems.map(([id, label]) => ({ id: `nav-${id}`, label, category: "Navigate", run: () => setActiveNav(id) })),
@@ -1642,7 +1683,6 @@ export default function App() {
         run: () => { setState((prev) => ({ ...prev, shader: { ...prev.shader, id: sh.id, paused: false } })); showToast(`Shader: ${sh.name}`); },
       })),
       ...(PLUGINS_ENABLED ? [
-        { id: "nav-plugins", label: "Open Official Plugins & Extensions", category: "Plugins", hint: `${pluginSnap.enabledCount} enabled · Browse official catalog or import`, run: () => setActiveNav("plugins") },
         { id: "plugin-safe-mode", label: pluginSnap.safeMode ? "Exit UI Safe Mode (Restore Custom UI)" : "Enable UI Safe Mode (Disable Custom UI)", category: "Plugins", hint: "Shortcut: Ctrl+Shift+0", run: handleToggleUiSafeMode },
         ...pluginSnap.uiSkins.map((skin) => ({
           id: `plugin-skin-${skin.key}`, label: `${skin.active ? "Disable" : "Apply"} UI Skin: ${skin.name}`, category: "Plugins",
@@ -1756,7 +1796,7 @@ export default function App() {
         />
 
         <main className="glass-panel main-stage">
-          <div className={`scroll-region ${activeNav === "plugin-app" ? "scroll-region--plugin-app" : ""}`}>
+          <div ref={scrollRegionRef} className={`scroll-region ${activeNav === "plugin-app" ? "scroll-region--plugin-app" : ""}`}>
             {activeNav === "discover" && (
               <DiscoverView
                 searchQuery={submittedQuery} searchResults={searchResults} searchLoading={searchLoading} searchError={searchError}
@@ -1937,7 +1977,7 @@ export default function App() {
 
       {sourcePickerOpen && currentTrack && (
         <div role="dialog" aria-modal="true" aria-label="Switch Audio Source" className="modal-backdrop" onClick={() => setSourcePickerOpen(false)}>
-          <div className="glass-panel glass-panel--solid modal-dialog source-picker-dialog" onClick={(e) => e.stopPropagation()}>
+          <div ref={sourcePickerRef} className="glass-panel glass-panel--solid modal-dialog source-picker-dialog" onClick={(e) => e.stopPropagation()}>
             <div className="source-picker-dialog__head">
               <div className="source-picker-dialog__copy">
                 <div className="source-picker-dialog__title">Switch Audio Source</div>

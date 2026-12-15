@@ -206,8 +206,8 @@ export const EqualizerView = memo(function EqualizerView({
             return (
               <div key={hz} className="eq-band-col">
                 <span className="mono-num eq-band-val">{val > 0 ? `+${val.toFixed(1)}` : val.toFixed(1)}</span>
-                <div className="eq-fader-track" role="slider" tabIndex={0} aria-label={`${fmtFreq(hz)} Hz band`}
-                  aria-valuemin={-12} aria-valuemax={12} aria-valuenow={val} title="Drag to adjust · Double-click to reset to 0 dB"
+                <div className="eq-fader-track" role="slider" tabIndex={0} aria-orientation="vertical" aria-label={`${fmtFreq(hz)} Hz band`}
+                  aria-valuemin={-12} aria-valuemax={12} aria-valuenow={val} aria-valuetext={`${val > 0 ? `+${val.toFixed(1)}` : val.toFixed(1)} dB`} title="Drag to adjust · Double-click to reset to 0 dB"
                   onDoubleClick={() => updateBand(i, 0)}
                   onPointerDown={(e) => { draggingBandRef.current = i; e.currentTarget.setPointerCapture(e.pointerId); onFader(i, e.currentTarget, e.clientY, true); }}
                   onPointerMove={(e) => { if (draggingBandRef.current === i) onFader(i, e.currentTarget, e.clientY); }}

@@ -42,7 +42,7 @@ export const measureHexContrast = (hexA: string, hexB: string) => contrastRatio(
 
 function clampAccentForPolarity(accentRgb: RgbTriple, bgRgb: RgbTriple, polarity: "dark" | "light"): RgbTriple {
   let [r, g, b] = accentRgb;
-  for (let i = 0; i < 10 && contrastRatio([r, g, b], bgRgb) < 4.5; i++) {
+  for (let i = 0; i < 24 && contrastRatio([r, g, b], bgRgb) < 4.5; i++) {
     if (polarity === "dark") {
       r = Math.min(255, Math.round(r + (255 - r) * 0.2));
       g = Math.min(255, Math.round(g + (255 - g) * 0.2));
@@ -61,8 +61,22 @@ function parseRgbaChannels(color: string): [number, number, number, number] | nu
   return m ? [parseFloat(m[1]), parseFloat(m[2]), parseFloat(m[3]), m[4] !== undefined ? parseFloat(m[4]) : 1] : null;
 }
 
+function compositeOver(fg: string, bg: RgbTriple): RgbTriple {
+  const ch = parseRgbaChannels(fg);
+  if (!ch) return bg;
+  const a = ch[3];
+  return [
+    Math.round(ch[0] * a + bg[0] * (1 - a)),
+    Math.round(ch[1] * a + bg[1] * (1 - a)),
+    Math.round(ch[2] * a + bg[2] * (1 - a)),
+  ];
+}
+
 const mixRgb = (a: RgbTriple, b: RgbTriple, t: number): RgbTriple =>
   [Math.round(a[0] + (b[0] - a[0]) * t), Math.round(a[1] + (b[1] - a[1]) * t), Math.round(a[2] + (b[2] - a[2]) * t)];
+
+const pickAccentInk = (rgb: RgbTriple) =>
+  contrastRatio(rgb, [16, 18, 22]) >= contrastRatio(rgb, [255, 255, 255]) ? "#101216" : "#ffffff";
 
 export const CURATED_ACCENT_CHIPS = [
   { name: "Copper Ember", hex: "#e87a3e" }, { name: "Glacier Cyan", hex: "#2bb3c0" },
@@ -114,7 +128,7 @@ export function buildCustomTheme(preset: CustomThemePreset): ThemeWorld {
     : [Math.max(226, Math.round(234 + (rawBase[0] - 128) * 0.16)), Math.max(226, Math.round(234 + (rawBase[1] - 128) * 0.16)), Math.max(228, Math.round(236 + (rawBase[2] - 128) * 0.16))];
   const [ar, ag, ab] = clampAccentForPolarity(hexToRgb255(preset.accent || "#38bdf8"), bgRgb, polarity);
   const accentHex = rgbToHex(ar, ag, ab);
-  const accentInk = relativeLuminance(ar, ag, ab) > 0.186 ? "#101216" : "#f8fafc";
+  const accentInk = pickAccentInk([ar, ag, ab]);
   const secRgb = hexToRgb255(preset.secondary || accentHex);
   const bgHex = rgbToHex(...bgRgb);
   const isLight = polarity === "light";
@@ -166,7 +180,7 @@ export function applyAccentOverride(theme: ThemeWorld, customAccentHex: string):
       ...theme.tokens, accent,
       accentSoft: `rgba(${ar}, ${ag}, ${ab}, ${light ? 0.13 : 0.17})`,
       surfaceActive: `rgba(${ar}, ${ag}, ${ab}, ${light ? 0.14 : 0.19})`,
-      accentInk: relativeLuminance(ar, ag, ab) > 0.186 ? "#101216" : "#f8fafc",
+      accentInk: pickAccentInk([ar, ag, ab]),
       selectionBg: `rgba(${ar}, ${ag}, ${ab}, ${light ? 0.22 : 0.30})`,
     },
   };
@@ -213,6 +227,11 @@ export function applyThemeCssVars(theme: ThemeWorld, appearance: AppearanceConfi
   setRootDataset(root, "beatMotion", appearance.beatMotion || "off");
 
   const t = theme.tokens, isLight = theme.polarity === "light", mat = appearance.material;
+  const colorScheme = isLight ? "light" : "dark";
+  if (lastDataset.get("__colorScheme") !== colorScheme) {
+    lastDataset.set("__colorScheme", colorScheme);
+    root.style.colorScheme = colorScheme;
+  }
   const clarity = Math.max(0.25, Math.min(1, appearance.glassClarity));
   const sheen = Math.max(0, Math.min(1, appearance.specularSheen));
   const matDelta = mat === "solid" ? 0.34 : mat === "smoked" ? 0.16 : mat === "frosted" ? 0.10 : mat === "crystal" ? -0.20 : -0.06;
@@ -231,19 +250,34 @@ export function applyThemeCssVars(theme: ThemeWorld, appearance: AppearanceConfi
     : appearance.cornerScale === "pill" ? ["34px", "30px", "22px", "18px"] : ["28px", "24px", "18px", "14px"];
   const density = appearance.density === "compact" ? ["5px", "16px", "36px"] : ["8px", "22px", "44px"];
 
+  const surfaceVal = adjustAlpha(t.surface, isLight ? 0.52 : 0.44, 0.94);
+  const raisedVal = adjustAlpha(t.surfaceRaised, isLight ? 0.64 : 0.56, 0.96);
+  const interVal = adjustAlpha(t.surfaceInteractive, isLight ? 0.72 : 0.64, 0.97);
+  const bgRgb = hexToRgb255(t.bg);
+  const surfRgb = compositeOver(surfaceVal, bgRgb);
+  const raisedRgb = compositeOver(raisedVal, surfRgb);
+  const softOnSurf = compositeOver(t.accentSoft, surfRgb);
+  const softOnRaised = compositeOver(t.accentSoft, raisedRgb);
+  const accentRgb = hexToRgb255(t.accent);
+  let fgRgb = clampAccentForPolarity(accentRgb, softOnSurf, theme.polarity);
+  fgRgb = clampAccentForPolarity(fgRgb, softOnRaised, theme.polarity);
+  fgRgb = clampAccentForPolarity(fgRgb, surfRgb, theme.polarity);
+  fgRgb = clampAccentForPolarity(fgRgb, raisedRgb, theme.polarity);
+  const accentFg = rgbToHex(...fgRgb);
+
   const vars: [string, string][] = [
     ["--bg", t.bg], ["--bg-0", t.bg], ["--bg-elevated", t.bgElevated], ["--bg-1", t.bgElevated],
-    ["--surface", adjustAlpha(t.surface, isLight ? 0.52 : 0.44, 0.94)],
-    ["--surface-raised", adjustAlpha(t.surfaceRaised, isLight ? 0.64 : 0.56, 0.96)],
-    ["--surface-interactive", adjustAlpha(t.surfaceInteractive, isLight ? 0.72 : 0.64, 0.97)],
+    ["--surface", surfaceVal],
+    ["--surface-raised", raisedVal],
+    ["--surface-interactive", interVal],
     ["--surface-active", t.surfaceActive], ["--ink", t.ink], ["--ink-muted", t.inkMuted],
-    ["--accent", t.accent], ["--accent-soft", t.accentSoft], ["--accent-ink", t.accentInk],
+    ["--accent", t.accent], ["--accent-soft", t.accentSoft], ["--accent-ink", t.accentInk], ["--accent-fg", accentFg],
     ["--specular", t.specular], ["--border-soft", t.borderSoft], ["--shadow-sm", t.shadowSm],
     ["--shadow-lg", t.shadowLg], ["--selection-bg", t.selectionBg], ["--selection-ink", t.selectionInk],
     ["--ok", isLight ? "#1b8048" : "#4ec982"], ["--ok-soft", isLight ? "rgba(27, 128, 72, 0.13)" : "rgba(78, 201, 130, 0.15)"],
     ["--ok-ink", isLight ? "#146337" : "#72e0a0"], ["--warn", isLight ? "#a6620a" : "#e8a43e"],
     ["--warn-soft", isLight ? "rgba(166, 98, 10, 0.14)" : "rgba(232, 164, 62, 0.16)"], ["--warn-ink", isLight ? "#844c06" : "#f6c46d"],
-    ["--danger", isLight ? "#b82c2c" : "#e25555"], ["--danger-soft", isLight ? "rgba(184, 44, 44, 0.13)" : "rgba(226, 85, 85, 0.16)"],
+    ["--danger", isLight ? "#b82c2c" : "#e25555"], ["--danger-hover", isLight ? "#9e2222" : "#c83737"], ["--danger-soft", isLight ? "rgba(184, 44, 44, 0.13)" : "rgba(226, 85, 85, 0.16)"],
     ["--danger-ink", isLight ? "#991f1f" : "#ff7b74"],
     ["--frost", `${safeFrost}px`], ["--glass-sat", sat], ["--glass-bright", bright],
     ["--glass-rim-top", `rgba(255, 255, 255, ${Math.min(0.88, (isLight ? 0.78 : 0.15) * rimScale).toFixed(3)})`],
@@ -380,7 +414,7 @@ export async function extractAlbumTheme(
         surfaceInteractive: `rgba(${bgRgb[0] + 34}, ${bgRgb[1] + 34}, ${bgRgb[2] + 42}, 0.88)`,
         surfaceActive: `rgba(${ar}, ${ag}, ${ab}, 0.19)`, ink: "#f4f6f9", inkMuted: "#b6becb",
         accent: accentHex, accentSoft: `rgba(${ar}, ${ag}, ${ab}, 0.18)`,
-        accentInk: relativeLuminance(ar, ag, ab) > 0.186 ? "#101216" : "#f8fafc",
+        accentInk: pickAccentInk([ar, ag, ab]),
         specular: "rgba(255, 255, 255, 0.15)", borderSoft: "rgba(255, 255, 255, 0.10)",
         shadowSm: "0 6px 20px rgba(0, 0, 0, 0.42)", shadowLg: "0 22px 56px rgba(0, 0, 0, 0.62)",
         selectionBg: `rgba(${ar}, ${ag}, ${ab}, 0.30)`, selectionInk: "#ffffff",

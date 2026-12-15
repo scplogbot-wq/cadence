@@ -5,6 +5,9 @@ export const SPRING_SETTLE: SpringConfig = { dampingRatio: 1.0, response: 0.34 }
 export const SPRING_GESTURE: SpringConfig = { dampingRatio: 0.82, response: 0.36 };
 export const SPRING_COLOR: SpringConfig = { dampingRatio: 1.0, response: 0.55 };
 
+export const prefersReducedMotion = (): boolean =>
+  typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
+
 /**
  * Exact analytical closed-form damped harmonic oscillator (TS-CE7 fix):
  * unconditionally Lyapunov-stable for ALL dampingRatio >= 0, response > 0, dt >= 0 (zero Euler blowup).

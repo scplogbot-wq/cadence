@@ -169,3 +169,34 @@ test("TrackNotationController: race safety, negative-cache vs transient errors, 
   assert.equal(ctrl.getSnapshot().sheetData?.title, "Local Score");
   assert.ok(chordCalls >= 2 && sheetCalls >= 2);
 });
+
+test("TrackNotationController clears stale sheetData immediately when switching tracks", async () => {
+  const sheetB = deferred<SheetMusicData>();
+  const transport: NotationTransport = {
+    fetchLyrics: async () => ({ syncedLyrics: null, plainLyrics: null, instrumental: false, source: "LRCLIB" }),
+    fetchChords: async () => { throw new Error("no chord"); },
+    fetchSheetMusic: (title, artist) => (title === "Song B" ? sheetB.promise : Promise.resolve(makeSheet(title, artist))),
+    pickLocalScoreFile: async () => null,
+  };
+  const ctrl = new TrackNotationController(transport);
+  const trackA = makeTrack("sa", "Song A", "Artist A");
+  const trackB = makeTrack("sb", "Song B", "Artist B");
+
+  ctrl.syncTrack(trackA, { chordsEnabled: true, notationMode: "sheet" });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(ctrl.getSnapshot().sheetData?.title, "Song A");
+
+  // Switching to Song B while Song B is in flight must clear Song A's sheet immediately
+  ctrl.syncTrack(trackB, { chordsEnabled: true, notationMode: "sheet" });
+  assert.equal(ctrl.getSnapshot().sheetData, null);
+  assert.equal(ctrl.getSnapshot().sheetLoading, true);
+
+  sheetB.resolve(makeSheet("Song B", "Artist B"));
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(ctrl.getSnapshot().sheetData?.title, "Song B");
+  assert.equal(ctrl.getSnapshot().sheetLoading, false);
+
+  // Switching to Song A while notationMode is chords clears stale Song B sheet too
+  ctrl.syncTrack(trackA, { chordsEnabled: false, notationMode: "chords" });
+  assert.equal(ctrl.getSnapshot().sheetData, null);
+});

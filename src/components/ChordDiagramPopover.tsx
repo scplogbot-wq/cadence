@@ -81,14 +81,17 @@ const PianoDiagramSvg = memo(function PianoDiagramSvg({ symbol }: { symbol: stri
       {whites.map((pc, i) => (
         <g key={`w-${pc}`}>
           <rect x={1 + i * 24} y={2} width={22} height={78} rx={4}
-            fill={active.has(pc) ? "var(--accent)" : "var(--surface-interactive)"}
-            fillOpacity={active.has(pc) ? (pc === rootPc ? 1 : 0.72) : 0.92} stroke="var(--border-soft)" strokeWidth={1} />
+            className={active.has(pc) ? undefined : "piano-key--white"}
+            fill={active.has(pc) ? "var(--accent)" : undefined}
+            fillOpacity={active.has(pc) ? (pc === rootPc ? 1 : 0.72) : 0.96} stroke="var(--border-soft)" strokeWidth={1} />
           {pc === rootPc && <circle cx={12 + i * 24} cy={67} r={3.5} fill="var(--accent-ink)" />}
         </g>
       ))}
       {blacks.map(({ pc, x }) => (
         <g key={`b-${pc}`}>
-          <rect x={x} y={2} width={14} height={48} rx={3} fill={active.has(pc) ? "var(--accent)" : "var(--bg)"} stroke="var(--border-soft)" strokeWidth={1} />
+          <rect x={x} y={2} width={14} height={48} rx={3}
+            className={active.has(pc) ? undefined : "piano-key--black"}
+            fill={active.has(pc) ? "var(--accent)" : undefined} stroke="var(--border-soft)" strokeWidth={1} />
           {pc === rootPc && <circle cx={x + 7} cy={38} r={2.8} fill="var(--accent-ink)" />}
         </g>
       ))}
@@ -100,15 +103,18 @@ export const ChordDiagramPopover = memo(function ChordDiagramPopover({
   symbol, anchorRect, instrument, preferFlats, chartVoicings, useChartVoicing, onChangeInstrument, onClose,
 }: ChordDiagramPopoverProps) {
   const popRef = useRef<HTMLDivElement | null>(null);
-  const [pos, setPos] = useState({ left: anchorRect.left, top: anchorRect.bottom + 8 });
+  const [pos, setPos] = useState({ left: anchorRect.left, top: anchorRect.bottom + 8, placedAbove: false, originX: 118 });
 
   useLayoutEffect(() => {
     const popW = popRef.current?.offsetWidth || 236, popH = popRef.current?.offsetHeight || 228, pad = 12;
-    const left = Math.max(pad, Math.min(window.innerWidth - popW - pad, anchorRect.left + anchorRect.width * 0.5 - popW * 0.5));
-    let top = anchorRect.bottom + 8;
-    top = top + popH > window.innerHeight - pad && anchorRect.top - popH - 8 >= pad
-      ? anchorRect.top - popH - 8 : Math.max(pad, Math.min(window.innerHeight - popH - pad, top));
-    setPos({ left, top });
+    const anchorCenterX = anchorRect.left + anchorRect.width * 0.5;
+    const left = Math.max(pad, Math.min(window.innerWidth - popW - pad, anchorCenterX - popW * 0.5));
+    const placedAbove = anchorRect.bottom + 8 + popH > window.innerHeight - pad && anchorRect.top - popH - 8 >= pad;
+    const top = placedAbove
+      ? anchorRect.top - popH - 8
+      : Math.max(pad, Math.min(window.innerHeight - popH - pad, anchorRect.bottom + 8));
+    const originX = Math.max(16, Math.min(popW - 16, Math.round(anchorCenterX - left)));
+    setPos({ left, top, placedAbove, originX });
   }, [anchorRect, symbol, instrument]);
 
   useEffect(() => {
@@ -139,7 +145,7 @@ export const ChordDiagramPopover = memo(function ChordDiagramPopover({
 
   const content = (
     <div ref={popRef} role="dialog" aria-label={`${symbol} chord diagram`} className="chord-popover"
-      style={{ left: `${pos.left}px`, top: `${pos.top}px` }}
+      style={{ left: `${pos.left}px`, top: `${pos.top}px`, transformOrigin: `${pos.originX}px ${pos.placedAbove ? "100%" : "0%"}` }}
       onPointerDown={(e) => e.stopPropagation()} onClick={(e) => e.stopPropagation()}>
       <div className="chord-popover__head">
         <div>

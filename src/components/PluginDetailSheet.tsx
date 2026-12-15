@@ -1,8 +1,10 @@
-import { memo, useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle, CheckCircle2, Download, FolderOpen, Layers, Play, Power,
   RefreshCw, ShieldCheck, Sliders, Trash2, Wifi, X,
 } from "lucide-react";
+import { useConfirmAction } from "../hooks/useConfirmAction";
+import { useDialogFocus } from "../hooks/useDialogFocus";
 import { CadenceSwitch } from "./CadenceControls";
 import { renderPluginAppIcon } from "../plugins/icons";
 import {
@@ -26,7 +28,7 @@ export interface PluginDetailSheetProps {
   busy: boolean;
   onClose: () => void;
   onInstallOfficial: (pluginId: string, approvedPermissions: string[]) => Promise<void>;
-  onUninstall: (pluginId: string) => Promise<void>;
+  onUninstall: (pluginId: string) => Promise<boolean>;
   onSetEnabled: (pluginId: string, enabled: boolean) => Promise<void>;
   onUpdateSettings: (pluginId: string, settings: Record<string, unknown>) => Promise<void>;
   onUpdatePermissions: (pluginId: string, approvedPermissions: string[]) => Promise<void>;
@@ -58,8 +60,12 @@ export const PluginDetailSheet = memo(function PluginDetailSheet({
   const [connTesting, setConnTesting] = useState(false);
   const [connResult, setConnResult] = useState<{ ok: boolean; detail: string } | null>(null);
   const [localMsg, setLocalMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const sheetRef = useRef<HTMLElement | null>(null);
+  const { armedKey, confirm, clear: clearConfirm } = useConfirmAction();
+  useDialogFocus(true, sheetRef);
 
   useEffect(() => {
+    clearConfirm();
     setSelectedPerms(installed ? [...installed.approvedPermissions] : [...manifest.permissions]);
     setPermDirty(false);
     const base: Record<string, unknown> = {};
@@ -137,7 +143,7 @@ export const PluginDetailSheet = memo(function PluginDetailSheet({
 
   return (
     <div className="plugin-sheet-backdrop" role="dialog" aria-modal="true" aria-labelledby="plugin-sheet-title" onClick={onClose}>
-      <aside className="plugin-sheet glass-panel glass-panel--solid" onClick={(e) => e.stopPropagation()}>
+      <aside ref={sheetRef} className="plugin-sheet glass-panel glass-panel--solid" onClick={(e) => e.stopPropagation()}>
         <header className="plugin-sheet__head">
           <div className="plugin-sheet__title-wrap">
             <span className="plugin-sheet__icon" aria-hidden="true">
@@ -208,18 +214,21 @@ export const PluginDetailSheet = memo(function PluginDetailSheet({
                 </button>
                 <button
                   type="button"
-                  className="pill-btn pill-btn--ghost"
+                  className={`pill-btn ${armedKey === manifest.id ? "pill-btn--danger" : ""}`}
                   disabled={busy}
-                  onClick={() => void onUninstall(manifest.id).then(onClose)}
+                  aria-label={armedKey === manifest.id ? `Confirm uninstalling ${manifest.name}` : `Uninstall ${manifest.name}`}
+                  onClick={() => confirm(manifest.id, () => {
+                    void onUninstall(manifest.id).then((ok) => { if (ok) onClose(); });
+                  })}
                 >
-                  <Trash2 size={14} /><span>Uninstall</span>
+                  <Trash2 size={14} aria-hidden="true" /><span>{armedKey === manifest.id ? "Confirm?" : "Uninstall"}</span>
                 </button>
               </>
             )}
           </div>
 
           {localMsg && (
-            <div className={`status-banner ${localMsg.ok ? "status-banner--ok" : "status-banner--err"}`} role="status">
+            <div className={`status-banner ${localMsg.ok ? "status-banner--ok" : "status-banner--err"}`} role={localMsg.ok ? "status" : "alert"}>
               <span className="status-banner__row">
                 {localMsg.ok ? <CheckCircle2 size={14} /> : <AlertTriangle size={14} />}
                 <span className="status-banner__text">{localMsg.text}</span>
@@ -347,7 +356,7 @@ export const PluginDetailSheet = memo(function PluginDetailSheet({
                   )}
                 </div>
                 {connResult && (
-                  <div className={`status-banner ${connResult.ok ? "status-banner--ok" : "status-banner--err"}`} role="status">
+                  <div className={`status-banner ${connResult.ok ? "status-banner--ok" : "status-banner--err"}`} role={connResult.ok ? "status" : "alert"}>
                     <span className="status-banner__row">
                       {connResult.ok ? <CheckCircle2 size={14} /> : <AlertTriangle size={14} />}
                       <span className="status-banner__text">{connResult.detail}</span>

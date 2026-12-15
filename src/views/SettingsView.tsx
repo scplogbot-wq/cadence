@@ -103,7 +103,7 @@ export const SettingsView = memo(function SettingsView({
           {!accountStatus.signedIn ? (
             <>
               <button type="button" className="pill-btn pill-btn--accent" onClick={() => onOpenAccount("signin")}><Lock size={14} /><span>Sign In</span></button>
-              <button type="button" className="pill-btn pill-btn--ghost" onClick={() => onOpenAccount("register")}><span>Create Account</span></button>
+              <button type="button" className="pill-btn" onClick={() => onOpenAccount("register")}><span>Create Account</span></button>
             </>
           ) : (
             <>
@@ -112,8 +112,8 @@ export const SettingsView = memo(function SettingsView({
                   <RefreshCw size={14} className={accountSyncing ? "spin-icon" : ""} /><span>{accountSyncing ? "Syncing…" : "Sync Now"}</span>
                 </button>
               )}
-              <button type="button" className="pill-btn pill-btn--ghost" onClick={() => onOpenAccount("signin")}><Lock size={14} /><span>Manage Account</span></button>
-              <button type="button" className="pill-btn pill-btn--ghost" onClick={() => void onSignOutAccount()} disabled={accountSyncing}><LogOut size={14} /><span>Sign Out to Guest</span></button>
+              <button type="button" className="pill-btn" onClick={() => onOpenAccount("signin")}><Lock size={14} /><span>Manage Account</span></button>
+              <button type="button" className="pill-btn" onClick={() => void onSignOutAccount()} disabled={accountSyncing}><LogOut size={14} /><span>Sign Out to Guest</span></button>
             </>
           )}
         </div>
@@ -233,9 +233,9 @@ export const SettingsView = memo(function SettingsView({
             </div>
           </div>
           <div className="settings-links-row">
-            <button type="button" className="pill-btn" onClick={() => onNavigate("themes")}><Palette size={14} /><span>Appearance &amp; Shaders</span></button>
-            <button type="button" className="pill-btn" onClick={() => onNavigate("equalizer")}><Sliders size={14} /><span>Equalizer &amp; DSP</span></button>
-            <button type="button" className="pill-btn" onClick={() => onNavigate("accounts")}><Link2 size={14} /><span>Sources &amp; Accounts</span></button>
+            <button type="button" className="pill-btn" onClick={() => onNavigate("themes")}><Palette size={14} aria-hidden="true" /><span>Themes &amp; Shaders</span></button>
+            <button type="button" className="pill-btn" onClick={() => onNavigate("equalizer")}><Sliders size={14} aria-hidden="true" /><span>Equalizer</span></button>
+            <button type="button" className="pill-btn" onClick={() => onNavigate("accounts")}><Link2 size={14} aria-hidden="true" /><span>Sources &amp; Links</span></button>
           </div>
         </div>
       </section>

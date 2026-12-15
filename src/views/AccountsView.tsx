@@ -294,7 +294,18 @@ export const AccountsView = memo(function AccountsView({
             </form>
           </div>
 
-          {scError && <div className="empty-capsule empty-capsule--flush"><div className="empty-capsule__title">SoundCloud sync error</div><div className="empty-capsule__hint">{scError}</div></div>}
+          {scError && (
+            <div className="empty-capsule empty-capsule--flush" role="alert">
+              <div className="empty-capsule__title">SoundCloud sync error</div>
+              <div className="empty-capsule__hint">{scError}</div>
+              {draft.soundcloudHandle.trim() && (
+                <button type="button" className="pill-btn pill-btn--accent pill-btn--sm" disabled={scLoading}
+                  onClick={() => void syncSoundCloud(draft.soundcloudHandle)}>
+                  <RefreshCw size={13} className={scLoading ? "spin-icon" : ""} aria-hidden="true" /><span>Retry</span>
+                </button>
+              )}
+            </div>
+          )}
 
           {scLib && (
             <div className="view-stack">
@@ -329,7 +340,7 @@ export const AccountsView = memo(function AccountsView({
                           }
                         }}>
                         <ArtworkImg rawUrl={pl.artworkUrl} size="card" alt={pl.name} fallback={<Radio size={32} />} />
-                        <span className="media-card__play" aria-hidden="true"><Play size={16} fill="currentColor" /></span>
+                        {pl.tracks.length > 0 && <span className="media-card__play" aria-hidden="true"><Play size={16} fill="currentColor" /></span>}
                       </div>
                       <div className="media-card__title">{pl.name}</div>
                       <div className="media-card__sub">{pl.tracks.length} tracks · SoundCloud</div>
@@ -450,14 +461,16 @@ export const AccountsView = memo(function AccountsView({
             </div>
           </div>
 
-          <form onSubmit={(e) => void syncAudius(e)} className="glass-raised panel-card panel-card--stack">
-            <div className="panel-card__title">Audius Profile</div>
-            <div className="pill-input-row">
-              <input type="text" className="cadence-input cadence-input--grow" value={draft.audiusHandle} onChange={(e) => setDraft({ ...draft, audiusHandle: e.target.value })}
-                placeholder="Audius @handle (e.g., deadmau5 or audius.co/handle)" aria-label="Audius handle" />
-              <button type="submit" className="pill-btn pill-btn--accent" disabled={auLoading || !draft.audiusHandle.trim()}><Link2 size={14} /><span>{auLoading ? "Loading…" : "Load Profile"}</span></button>
-            </div>
-            {auError && <div className="inline-error-text">{auError}</div>}
+          <div className="glass-raised panel-card panel-card--stack">
+            <form onSubmit={(e) => void syncAudius(e)} className="panel-card--stack">
+              <div className="panel-card__title">Audius Profile</div>
+              <div className="pill-input-row">
+                <input type="text" className="cadence-input cadence-input--grow" value={draft.audiusHandle} onChange={(e) => setDraft({ ...draft, audiusHandle: e.target.value })}
+                  placeholder="Audius @handle (e.g., deadmau5 or audius.co/handle)" aria-label="Audius handle" />
+                <button type="submit" className="pill-btn pill-btn--accent" disabled={auLoading || !draft.audiusHandle.trim()}><Link2 size={14} aria-hidden="true" /><span>{auLoading ? "Loading…" : "Load Profile"}</span></button>
+              </div>
+            </form>
+            {auError && <div className="inline-error-text" role="alert">{auError}</div>}
             {auLib && (
               <div className="view-stack">
                 <div className="panel-card__head">
@@ -475,7 +488,7 @@ export const AccountsView = memo(function AccountsView({
                   emptyTitle={auSubTab === "tracks" ? "No Audius uploads found" : "No public Audius favorites found"} />
               </div>
             )}
-          </form>
+          </div>
 
           <div className="glass-raised panel-card panel-card--stack">
             <div className="panel-card__title">Jamendo &amp; ListenBrainz</div>

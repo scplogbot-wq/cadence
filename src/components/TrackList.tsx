@@ -80,28 +80,28 @@ const TrackRow = memo(function TrackRow({
         <span className="track-art__play" aria-hidden="true"><Play size={14} fill="currentColor" /></span>
       </div>
       <div className="track-primary">
-        <div className="track-title">{track.title}</div>
-        <div className="track-artist">{secondary || "Unknown artist"}</div>
+        <div className="track-title" title={track.title}>{track.title}</div>
+        <div className="track-artist" title={secondary || undefined}>{secondary || "Unknown artist"}</div>
       </div>
-      <div className="track-album">{track.album || track.platform || ""}</div>
+      <div className="track-album" title={track.album || track.platform || undefined}>{track.album || track.platform || ""}</div>
       <div className="track-row-right">
         <span className="provider-pill">{providerLabel(track.provider)}</span>
         <span className="mono-num track-duration">{track.durationMs > 0 ? formatClock(track.durationMs, true) : "—"}</span>
       </div>
       <div className="track-actions" onClick={(e) => e.stopPropagation()}>
-        <button type="button" className={`icon-circle icon-circle--sm track-action-fav ${isFav ? "icon-circle--active track-action-fav--pinned" : ""}`}
-          onClick={() => onToggleFavorite(track)} aria-label={isFav ? `Remove ${track.title} from favorites` : `Favorite ${track.title}`}
-          title={isFav ? "Remove favorite" : "Favorite"}><Heart size={14} fill={isFav ? "currentColor" : "none"} /></button>
         <button type="button" className="icon-circle icon-circle--sm track-action-reveal" onClick={() => onAddToQueue(track)}
-          aria-label={`Queue ${track.title}`} title="Add to queue"><ListPlus size={15} /></button>
+          aria-label={`Queue ${track.title}`} title="Add to queue"><ListPlus size={15} aria-hidden="true" /></button>
         {onAddToPlaylist && (
           <button type="button" className="icon-circle icon-circle--sm track-action-reveal" onClick={() => onAddToPlaylist(track)}
-            aria-label={`Save ${track.title} to playlist`} title="Save to playlist"><Plus size={15} /></button>
+            aria-label={`Save ${track.title} to playlist`} title="Save to playlist"><Plus size={15} aria-hidden="true" /></button>
         )}
         {onRemoveTrack && (
           <button type="button" className="icon-circle icon-circle--sm track-action-reveal" onClick={() => onRemoveTrack(track, idx)}
-            aria-label={`Remove ${track.title} from playlist`} title="Remove from playlist"><Trash2 size={14} /></button>
+            aria-label={`Remove ${track.title} from playlist`} title="Remove from playlist"><Trash2 size={14} aria-hidden="true" /></button>
         )}
+        <button type="button" className={`icon-circle icon-circle--sm track-action-fav ${isFav ? "icon-circle--active track-action-fav--pinned" : ""}`}
+          onClick={() => onToggleFavorite(track)} aria-label={isFav ? `Remove ${track.title} from favorites` : `Favorite ${track.title}`}
+          title={isFav ? "Remove favorite" : "Favorite"}><Heart size={14} fill={isFav ? "currentColor" : "none"} aria-hidden="true" /></button>
       </div>
     </div>
   );

@@ -5,6 +5,7 @@ import {
   FileMusic,
   FolderOpen,
   Guitar,
+  Info,
   Minus,
   Moon,
   Music2,
@@ -20,16 +21,22 @@ import type {
   SheetMusicData,
 } from "../api/bridge";
 import type { AudioEngine } from "../audio/AudioEngine";
+import { prefersReducedMotion } from "../motion/spring";
+import { CadenceSelect } from "./CadenceControls";
 import {
   buildLeadSheetFromChords,
   buildSheetPalette,
   decodeScoreBytes,
   estimateMeasureStartSec,
   findActiveMeasureIndex,
+  normalizeScoreStaves,
+  resolveSafeStaveProfile,
+  type SafeStaveProfileKey,
 } from "../sheet/leadSheet";
 
 interface SheetMusicPaneProps {
   variant: "stage" | "panel";
+  hideModeSwitcher?: boolean;
   audio: AudioEngine;
   trackId: string;
   trackTitle: string;
@@ -59,6 +66,7 @@ const NOTATION_MODES: Array<{ id: NotationMode; label: string; title: string }> 
 
 export const SheetMusicPane = memo(function SheetMusicPane({
   variant,
+  hideModeSwitcher = false,
   audio,
   trackId,
   trackTitle,
@@ -87,16 +95,20 @@ export const SheetMusicPane = memo(function SheetMusicPane({
     h: -1,
     visible: false,
   });
-  const lastAppliedSettingsRef = useRef("");
+  const lastRenderedSigRef = useRef("");
   const apiRef = useRef<InstanceType<AlphaTabModule["AlphaTabApi"]> | null>(null);
   const modRef = useRef<AlphaTabModule | null>(null);
+  const scoreRef = useRef<InstanceType<AlphaTabModule["model"]["Score"]> | null>(null);
+  const loadedSheetRef = useRef<SheetMusicData | null>(null);
   const barCountRef = useRef(0);
   const tempoRef = useRef<number | null>(null);
   const beatsRef = useRef(4);
   const userScrolledUntilRef = useRef(0);
+  const mountedRef = useRef(true);
 
   const [renderBusy, setRenderBusy] = useState(false);
   const [renderErr, setRenderErr] = useState<string | null>(null);
+  const [fallbackNotice, setFallbackNotice] = useState<string | null>(null);
   const [scoreTracks, setScoreTracks] = useState<Array<{ index: number; name: string }>>([]);
   const [selectedTrackIdx, setSelectedTrackIdx] = useState(0);
   const [transpose, setTranspose] = useState(0);
@@ -109,7 +121,8 @@ export const SheetMusicPane = memo(function SheetMusicPane({
 
   const notationMode: NotationMode = config.notationMode || "sheet";
   const zoom = Math.max(75, Math.min(150, config.sheetZoom || 100));
-  const settingsSig = `${notationMode}|${zoom}|${surface}|${transpose}`;
+  const renderSettingsRef = useRef({ notationMode, zoom, surface, transpose });
+  renderSettingsRef.current = { notationMode, zoom, surface, transpose };
 
   const effectiveSheet = useMemo<SheetMusicData | null>(() => {
     if (sheetData) return sheetData;
@@ -118,6 +131,18 @@ export const SheetMusicPane = memo(function SheetMusicPane({
     }
     return null;
   }, [sheetData, sheetLoading, chordChart, trackTitle, trackArtist]);
+
+  const liveRef = useRef({ trackDurationSec, syncOffsetSec, onSeek, fallbackTempo: effectiveSheet?.tempoBpm ?? null });
+  liveRef.current = { trackDurationSec, syncOffsetSec, onSeek, fallbackTempo: effectiveSheet?.tempoBpm ?? null };
+
+  const trackOptions = useMemo(
+    () => scoreTracks.map((t) => ({ value: String(t.index), label: t.name })),
+    [scoreTracks],
+  );
+  const versionOptions = useMemo(
+    () => (effectiveSheet?.versions ?? []).map((v) => ({ value: v.url, label: `${v.title} (${v.source})` })),
+    [effectiveSheet?.versions],
+  );
 
   // Reset per-track transpose/selection cleanly
   useEffect(() => {
@@ -130,55 +155,87 @@ export const SheetMusicPane = memo(function SheetMusicPane({
     setFollowPaused(false);
   }, [trackId]);
 
-  const applyStaveAndTheme = useCallback(
-    (api: InstanceType<AlphaTabModule["AlphaTabApi"]>, mod: AlphaTabModule) => {
+  const applyRenderSettings = useCallback(
+    (
+      api: InstanceType<AlphaTabModule["AlphaTabApi"]>,
+      mod: AlphaTabModule,
+      profileKey: SafeStaveProfileKey,
+      trackCount: number,
+      zoomVal: number,
+      surfaceVal: "paper" | "ink",
+      transposeVal: number,
+    ) => {
       const polarity = document.documentElement.dataset.polarity === "light" ? "light" : "dark";
       const accent = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#38bdf8";
-      const pal = buildSheetPalette(surface, polarity, accent);
+      const pal = buildSheetPalette(surfaceVal, polarity, accent);
       const profile =
-        notationMode === "tabs"
+        profileKey === "Tab"
           ? mod.StaveProfile.Tab
-          : notationMode === "scoreTab"
+          : profileKey === "ScoreTab"
             ? mod.StaveProfile.ScoreTab
-            : mod.StaveProfile.Score;
+            : profileKey === "Default"
+              ? mod.StaveProfile.Default
+              : mod.StaveProfile.Score;
 
       api.settings.display.staveProfile = profile;
-      api.settings.display.scale = zoom / 100;
-      api.settings.display.resources.mainGlyphColor = mod.model.Color.fromJson(pal.mainGlyphColor)!;
-      api.settings.display.resources.secondaryGlyphColor = mod.model.Color.fromJson(pal.secondaryGlyphColor)!;
-      api.settings.display.resources.staffLineColor = mod.model.Color.fromJson(pal.staffLineColor)!;
-      api.settings.display.resources.barSeparatorColor = mod.model.Color.fromJson(pal.barSeparatorColor)!;
-      api.settings.display.resources.barNumberColor = mod.model.Color.fromJson(pal.barNumberColor)!;
-      api.settings.display.resources.scoreInfoColor = mod.model.Color.fromJson(pal.scoreInfoColor)!;
-      api.settings.notation.displayTranspositionPitches = [transpose];
+      api.settings.display.scale = zoomVal / 100;
+      const setColor = (
+        key: "mainGlyphColor" | "secondaryGlyphColor" | "staffLineColor" | "barSeparatorColor" | "barNumberColor" | "scoreInfoColor",
+        hex: string,
+      ) => {
+        const parsed = mod.model.Color.fromJson(hex);
+        if (parsed) api.settings.display.resources[key] = parsed;
+      };
+      setColor("mainGlyphColor", pal.mainGlyphColor);
+      setColor("secondaryGlyphColor", pal.secondaryGlyphColor);
+      setColor("staffLineColor", pal.staffLineColor);
+      setColor("barSeparatorColor", pal.barSeparatorColor);
+      setColor("barNumberColor", pal.barNumberColor);
+      setColor("scoreInfoColor", pal.scoreInfoColor);
+      api.settings.notation.displayTranspositionPitches = Array.from(
+        { length: Math.max(1, trackCount) },
+        () => transposeVal,
+      );
       api.updateSettings();
     },
-    [notationMode, zoom, surface, transpose],
+    [],
   );
 
-  // Lazy-load @coderline/alphatab & render current score
+  // Lazy-load @coderline/alphatab, parse & normalize current score once per effectiveSheet
   useEffect(() => {
-    if (!effectiveSheet || !hostRef.current) return;
-    let disposed = false;
+    if (!effectiveSheet) {
+      scoreRef.current = null;
+      loadedSheetRef.current = null;
+      lastRenderedSigRef.current = "";
+      barCountRef.current = 0;
+      setScoreTracks([]);
+      setSelectedTrackIdx(0);
+      setFallbackNotice(null);
+      setRenderErr(null);
+      setRenderBusy(false);
+      setActiveBarIdx(-1);
+      lastCursorRef.current = { el: null, x: -1, y: -1, w: -1, h: -1, visible: false };
+      if (cursorElRef.current) cursorElRef.current.style.display = "none";
+      return;
+    }
+    if (!hostRef.current) return;
+    let cancelled = false;
     setRenderBusy(true);
     setRenderErr(null);
+    setFallbackNotice(null);
+    setSelectedTrackIdx(0);
 
     void (async () => {
       try {
         const mod = modRef.current ?? (await import("@coderline/alphatab/core"));
-        if (disposed || !hostRef.current) return;
+        if (cancelled || !mountedRef.current || !hostRef.current) return;
         modRef.current = mod;
 
+        const cur = renderSettingsRef.current;
         if (!apiRef.current) {
           const polarity = document.documentElement.dataset.polarity === "light" ? "light" : "dark";
           const accent = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#38bdf8";
-          const pal = buildSheetPalette(surface, polarity, accent);
-          const profile =
-            notationMode === "tabs"
-              ? mod.StaveProfile.Tab
-              : notationMode === "scoreTab"
-                ? mod.StaveProfile.ScoreTab
-                : mod.StaveProfile.Score;
+          const pal = buildSheetPalette(cur.surface, polarity, accent);
 
           const api = new mod.AlphaTabApi(hostRef.current, {
             core: {
@@ -189,34 +246,25 @@ export const SheetMusicPane = memo(function SheetMusicPane({
             },
             display: {
               layoutMode: mod.LayoutMode.Page,
-              staveProfile: profile,
-              scale: zoom / 100,
+              staveProfile: mod.StaveProfile.Default,
+              scale: cur.zoom / 100,
               stretchForce: 0.9,
               resources: pal,
             },
             notation: {
-              displayTranspositionPitches: [transpose],
+              displayTranspositionPitches: [cur.transpose],
             },
             player: {
               enablePlayer: false,
             },
           });
 
-          api.scoreLoaded.on((score) => {
-            if (disposed) return;
-            barCountRef.current = score.masterBars.length;
-            tempoRef.current = score.tempo || effectiveSheet.tempoBpm || 120;
-            const firstBar = score.masterBars[0];
-            beatsRef.current = firstBar ? firstBar.timeSignatureNumerator : 4;
-            setScoreTracks(score.tracks.map((t, idx) => ({ index: idx, name: t.name || `Track ${idx + 1}` })));
-          });
-
           api.renderFinished.on(() => {
-            if (!disposed) setRenderBusy(false);
+            if (mountedRef.current) setRenderBusy(false);
           });
 
           api.error.on((err) => {
-            if (!disposed) {
+            if (mountedRef.current) {
               setRenderErr(err?.message || "Could not engrave this score.");
               setRenderBusy(false);
             }
@@ -225,28 +273,65 @@ export const SheetMusicPane = memo(function SheetMusicPane({
           api.beatMouseDown.on((beat) => {
             const barIdx = beat?.voice?.bar?.index;
             if (typeof barIdx === "number" && barCountRef.current > 0) {
+              const { trackDurationSec: dur, syncOffsetSec: off, onSeek: seek } = liveRef.current;
               const sec = estimateMeasureStartSec(
                 barIdx,
                 barCountRef.current,
-                trackDurationSec,
+                dur,
                 tempoRef.current,
                 beatsRef.current,
               );
-              onSeek(Math.max(0, sec - syncOffsetSec));
+              seek(Math.max(0, sec - off));
             }
           });
 
           apiRef.current = api;
-          lastAppliedSettingsRef.current = settingsSig;
-        } else if (lastAppliedSettingsRef.current !== settingsSig) {
-          applyStaveAndTheme(apiRef.current, mod);
-          lastAppliedSettingsRef.current = settingsSig;
         }
 
+        const api = apiRef.current;
         const bytes = decodeScoreBytes(effectiveSheet);
-        apiRef.current.load(bytes, [selectedTrackIdx]);
+        const score = mod.importer.ScoreLoader.loadScoreFromBytes(bytes, api.settings);
+        if (cancelled || !mountedRef.current) return;
+
+        if (!normalizeScoreStaves(score)) {
+          scoreRef.current = null;
+          loadedSheetRef.current = null;
+          lastRenderedSigRef.current = "";
+          barCountRef.current = 0;
+          setScoreTracks([]);
+          setRenderErr("This score contains no playable notation bars.");
+          setRenderBusy(false);
+          return;
+        }
+
+        scoreRef.current = score;
+        loadedSheetRef.current = effectiveSheet;
+        barCountRef.current = score.masterBars.length;
+        tempoRef.current = score.tempo || liveRef.current.fallbackTempo || 120;
+        const firstBar = score.masterBars[0];
+        beatsRef.current = firstBar ? firstBar.timeSignatureNumerator : 4;
+        setScoreTracks(score.tracks.map((t, idx) => ({ index: idx, name: t.name || `Track ${idx + 1}` })));
+
+        const latest = renderSettingsRef.current;
+        const resolved = resolveSafeStaveProfile(score, 0, latest.notationMode);
+        setSelectedTrackIdx(resolved.safeTrackIndex);
+        setFallbackNotice(resolved.fallbackNotice);
+        applyRenderSettings(
+          api,
+          mod,
+          resolved.profileKey,
+          score.tracks.length,
+          latest.zoom,
+          latest.surface,
+          latest.transpose,
+        );
+        lastRenderedSigRef.current = `${resolved.safeTrackIndex}|${latest.notationMode}|${latest.zoom}|${latest.surface}|${latest.transpose}`;
+        api.renderScore(score, [resolved.safeTrackIndex]);
       } catch (err) {
-        if (!disposed) {
+        if (!cancelled && mountedRef.current) {
+          scoreRef.current = null;
+          loadedSheetRef.current = null;
+          lastRenderedSigRef.current = "";
           setRenderErr(err instanceof Error ? err.message : String(err));
           setRenderBusy(false);
         }
@@ -254,23 +339,39 @@ export const SheetMusicPane = memo(function SheetMusicPane({
     })();
 
     return () => {
-      disposed = true;
+      cancelled = true;
     };
-  }, [effectiveSheet, selectedTrackIdx]);
+  }, [effectiveSheet, applyRenderSettings]);
 
-  // Re-apply StaveProfile / Zoom / Paper-Ink / Transpose instantaneously without double-rendering on score load
+  // Re-apply track selection, StaveProfile, Zoom, Paper-Ink, or Transpose without re-parsing score bytes
   useEffect(() => {
     const api = apiRef.current;
     const mod = modRef.current;
-    if (!api || !mod || !effectiveSheet || lastAppliedSettingsRef.current === settingsSig) return;
-    lastAppliedSettingsRef.current = settingsSig;
-    applyStaveAndTheme(api, mod);
-    api.render();
-  }, [applyStaveAndTheme, settingsSig, effectiveSheet]);
+    const score = scoreRef.current;
+    if (!api || !mod || !score || !effectiveSheet || loadedSheetRef.current !== effectiveSheet) return;
+    const resolved = resolveSafeStaveProfile(score, selectedTrackIdx, notationMode);
+    const sig = `${resolved.safeTrackIndex}|${notationMode}|${zoom}|${surface}|${transpose}`;
+    if (lastRenderedSigRef.current === sig) return;
+    lastRenderedSigRef.current = sig;
+    setRenderErr(null);
+    setFallbackNotice(resolved.fallbackNotice);
+    try {
+      applyRenderSettings(api, mod, resolved.profileKey, score.tracks.length, zoom, surface, transpose);
+      api.renderScore(score, [resolved.safeTrackIndex]);
+    } catch (err) {
+      setRenderErr(err instanceof Error ? err.message : String(err));
+      setRenderBusy(false);
+    }
+  }, [applyRenderSettings, selectedTrackIdx, notationMode, zoom, surface, transpose, effectiveSheet]);
 
   // Dispose alphaTab cleanly on unmount to preserve WebView2 RAM ceiling
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      scoreRef.current = null;
+      loadedSheetRef.current = null;
+      lastRenderedSigRef.current = "";
       try {
         apiRef.current?.destroy();
       } catch {
@@ -319,7 +420,7 @@ export const SheetMusicPane = memo(function SheetMusicPane({
         if (scroller && performance.now() >= userScrolledUntilRef.current) {
           const targetTop = Math.max(0, b.y - scroller.clientHeight * 0.32);
           if (Math.abs(scroller.scrollTop - targetTop) > 72) {
-            scroller.scrollTo({ top: targetTop, behavior: "smooth" });
+            scroller.scrollTo({ top: targetTop, behavior: prefersReducedMotion() ? "auto" : "smooth" });
           }
         }
       }
@@ -358,22 +459,24 @@ export const SheetMusicPane = memo(function SheetMusicPane({
     <div className={`sheet-pane sheet-pane--${variant}`}>
       {/* Primary Notation Mode & Source Header */}
       <div className="sheet-toolbar">
-        <div className="pill-tabs sheet-mode-tabs" role="tablist" aria-label="Notation view mode">
-          {NOTATION_MODES.map((m) => (
-            <button
-              key={m.id}
-              type="button"
-              role="tab"
-              aria-selected={notationMode === m.id}
-              title={m.title}
-              className={`pill-tab ${notationMode === m.id ? "pill-tab--active" : ""}`}
-              onClick={() => handleModeChange(m.id)}
-            >
-              {m.id === "tabs" ? <Guitar size={12} /> : m.id === "sheet" ? <FileMusic size={12} /> : m.id === "scoreTab" ? <BookOpen size={12} /> : <Music2 size={12} />}
-              <span>{m.label}</span>
-            </button>
-          ))}
-        </div>
+        {!hideModeSwitcher && (
+          <div className="pill-tabs sheet-mode-tabs" role="tablist" aria-label="Notation view mode">
+            {NOTATION_MODES.map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                role="tab"
+                aria-selected={notationMode === m.id}
+                title={m.title}
+                className={`pill-tab ${notationMode === m.id ? "pill-tab--active" : ""}`}
+                onClick={() => handleModeChange(m.id)}
+              >
+                {m.id === "tabs" ? <Guitar size={12} aria-hidden="true" /> : m.id === "sheet" ? <FileMusic size={12} aria-hidden="true" /> : m.id === "scoreTab" ? <BookOpen size={12} aria-hidden="true" /> : <Music2 size={12} aria-hidden="true" />}
+                <span>{m.label}</span>
+              </button>
+            ))}
+          </div>
+        )}
 
         <div className="sheet-toolbar__right">
           {effectiveSheet && (
@@ -404,37 +507,29 @@ export const SheetMusicPane = memo(function SheetMusicPane({
       {/* Engraving Controls Strip */}
       <div className="sheet-subbar">
         {scoreTracks.length > 1 && (
-          <label className="sheet-select-wrap">
+          <div className="sheet-select-wrap">
             <span className="sheet-subbar__lbl">Part</span>
-            <select
-              className="sheet-select"
-              value={selectedTrackIdx}
-              onChange={(e) => setSelectedTrackIdx(Number(e.target.value) || 0)}
-              aria-label="Select score instrument part"
-            >
-              {scoreTracks.map((t) => (
-                <option key={t.index} value={t.index}>{t.name}</option>
-              ))}
-            </select>
-          </label>
+            <CadenceSelect
+              variant="inline"
+              ariaLabel="Select score instrument part"
+              value={String(selectedTrackIdx)}
+              options={trackOptions}
+              onChange={(val) => setSelectedTrackIdx(Number(val) || 0)}
+            />
+          </div>
         )}
 
         {effectiveSheet && effectiveSheet.versions.length > 1 && (
-          <label className="sheet-select-wrap">
+          <div className="sheet-select-wrap">
             <span className="sheet-subbar__lbl">Edition</span>
-            <select
-              className="sheet-select"
+            <CadenceSelect
+              variant="inline"
+              ariaLabel="Select sheet music edition"
               value={effectiveSheet.sourceUrl}
-              onChange={(e) => { if (e.target.value) onSelectVersion(e.target.value); }}
-              aria-label="Select sheet music edition"
-            >
-              {effectiveSheet.versions.map((v) => (
-                <option key={v.id} value={v.url}>
-                  {v.title} ({v.source})
-                </option>
-              ))}
-            </select>
-          </label>
+              options={versionOptions}
+              onChange={(val) => { if (val) onSelectVersion(val); }}
+            />
+          </div>
         )}
 
         <div className="sheet-stepper" aria-label="Transpose semitones">
@@ -539,17 +634,22 @@ export const SheetMusicPane = memo(function SheetMusicPane({
           </div>
         )}
 
-        {effectiveSheet && (
-          <div className="sheet-canvas-wrap">
-            <div
-              ref={cursorElRef}
-              className="sheet-bar-cursor"
-              aria-hidden="true"
-              style={{ display: "none" }}
-            />
-            <div ref={hostRef} className="sheet-alphatab-host" />
+        {fallbackNotice && !renderErr && effectiveSheet && (
+          <div className="sheet-info-pill" role="status">
+            <Info size={13} aria-hidden="true" />
+            <span>{fallbackNotice}</span>
           </div>
         )}
+
+        <div className="sheet-canvas-wrap" style={effectiveSheet ? undefined : { display: "none" }}>
+          <div
+            ref={cursorElRef}
+            className="sheet-bar-cursor"
+            aria-hidden="true"
+            style={{ display: "none" }}
+          />
+          <div ref={hostRef} className="sheet-alphatab-host" />
+        </div>
 
         {followPaused && effectiveSheet && (
           <button

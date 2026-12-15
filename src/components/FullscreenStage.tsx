@@ -6,11 +6,12 @@ import {
 } from "lucide-react";
 import { ChordChartData, LyricsChordConfig, LyricsData, SheetMusicData, Track } from "../api/bridge";
 import { AudioAnalysisFrame, AudioEngine } from "../audio/AudioEngine";
+import { useDialogFocus } from "../hooks/useDialogFocus";
 import { useSleepRemainingSec } from "../hooks/useSleepTimer";
 import { ArtworkImg } from "./ArtworkImg";
 import { ChordLyricsPane } from "./ChordLyricsPane";
 import {
-  createSpringDriver, project, rubberband, SPRING_GESTURE, SPRING_SETTLE,
+  createSpringDriver, prefersReducedMotion, project, rubberband, SPRING_GESTURE, SPRING_SETTLE,
   SpringConfig, SpringDriverHandle, VelocityTracker,
 } from "../motion/spring";
 import { findActiveLyricIndex, formatClock, parseSyncedLyrics, providerLabel, readSavedLyricOffset, writeSavedLyricOffset } from "../utils/format";
@@ -95,6 +96,7 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
   const activeWordsWrapRef = useRef<HTMLSpanElement | null>(null);
   const queueScrollRef = useRef<HTMLDivElement | null>(null);
   const ambienceRef = useRef<HTMLDivElement | null>(null);
+  const ambienceBtnRef = useRef<HTMLButtonElement | null>(null);
 
   const sheetDriverRef = useRef<SpringDriverHandle | null>(null);
   const lyricScrollDriverRef = useRef<SpringDriverHandle | null>(null);
@@ -334,6 +336,8 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
     if (!live.current.open && y >= h - 4) setRendered(false);
   }, []);
 
+  useDialogFocus(open && rendered, sheetRef, sheetRef);
+
   useEffect(() => {
     if (!rendered) {
       swipeClosingRef.current = false;
@@ -343,6 +347,13 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
     }
     const h = window.innerHeight || 820;
     viewportHRef.current = h;
+    if (prefersReducedMotion()) {
+      sheetDriverRef.current?.cancel();
+      sheetDriverRef.current = null;
+      if (open) { swipeClosingRef.current = false; paintSheet(0); }
+      else setRendered(false);
+      return;
+    }
     if (!sheetDriverRef.current) {
       const startY = open ? h : 0;
       currentOffsetY.current = startY;
@@ -371,6 +382,11 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
     const target = Math.min(Math.max(0, c.scrollHeight - c.clientHeight), Math.max(0, el.offsetTop - c.clientHeight * anchor + el.clientHeight * 0.5));
     if (Math.abs(c.scrollTop - target) < 1.5) return;
     lyricScrollDriverRef.current?.cancel();
+    if (prefersReducedMotion()) {
+      progScrollUntilRef.current = performance.now() + 90;
+      c.scrollTop = target;
+      return;
+    }
     lyricScrollDriverRef.current = createSpringDriver(c.scrollTop, SPRING_LYRIC_SCROLL, (val) => {
       if (!lyricsScrollRef.current) return;
       progScrollUntilRef.current = performance.now() + 90;
@@ -384,7 +400,10 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
   }, [rendered, isLyricsVisible, stageMode, activeLyricIdx, userScrolledLyrics, springScrollToActive]);
 
   useEffect(() => {
-    if (rendered) hairlineInkRef.current = getComputedStyle(document.documentElement).getPropertyValue("--ink").trim() || "#ffffff";
+    if (rendered) {
+      const target = sheetRef.current ?? document.documentElement;
+      hairlineInkRef.current = getComputedStyle(target).getPropertyValue("--stage-ink").trim() || "#ffffff";
+    }
   }, [rendered, activeThemeName]);
 
   useEffect(() => {
@@ -394,6 +413,8 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
       registerVisualTick(null);
       return;
     }
+    const reduced = prefersReducedMotion();
+    if (reduced && artPulseRef.current) artPulseRef.current.style.transform = "";
     let lastScale = "", vizCtx: CanvasRenderingContext2D | null = null, vizW = 260, vizH = 20, vizRo: ResizeObserver | null = null;
     const syncViz = () => {
       const c = vizCanvasRef.current;
@@ -422,7 +443,7 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
           else paintWords(t);
         }
       }
-      if (artPulseRef.current) {
+      if (!reduced && artPulseRef.current) {
         const sc = `scale(${(1 + frame.bass * 0.024 + frame.beatPulse * 0.015).toFixed(3)})`;
         if (sc !== lastScale) { artPulseRef.current.style.transform = sc; lastScale = sc; }
       }
@@ -462,7 +483,7 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       const el = e.target as HTMLElement | null;
       if (el && (["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName) || el.isContentEditable)) return;
-      if (e.key === "Escape" && ambienceOpen) { e.preventDefault(); e.stopPropagation(); setAmbienceOpen(false); return; }
+      if (e.key === "Escape" && ambienceOpen) { e.preventDefault(); e.stopPropagation(); setAmbienceOpen(false); ambienceBtnRef.current?.focus(); return; }
       const k = e.key.toLowerCase();
       const act: Record<string, () => void> = {
         l: () => selectMode(live.current.stageMode === "lyrics" ? "cinema" : "lyrics"),
@@ -521,8 +542,9 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
   const qPadTop = qStart * STAGE_Q_STRIDE, qPadBottom = Math.max(0, (queue.length - qEnd) * STAGE_Q_STRIDE);
 
   return (
-    <div ref={sheetRef} role="dialog" aria-label="Fullscreen Stage"
+    <div ref={sheetRef} tabIndex={-1} role="dialog" aria-modal="true" aria-label="Fullscreen Stage"
       className={`stage-overlay stage-overlay--${stageMode} ${zenMode ? "stage-overlay--zen" : ""} ${chromeIdle ? "stage-overlay--idle" : ""}`}
+      onFocus={wakeChrome}
       onPointerDown={(e) => {
         wakeChrome();
         if (e.button !== 0 || (e.target as HTMLElement).closest("button, [role='slider'], .stage-lyrics-scroll, .stage-queue-scroll, .stage-interactive, .stage-ambience-menu")) return;
@@ -545,10 +567,12 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
         if (currentOffsetY.current + project(vy, 0.996) > h * 0.28) {
           swipeClosingRef.current = true;
           sheetDriverRef.current?.cancel();
+          if (prefersReducedMotion()) { onClose(); return; }
           sheetDriverRef.current = createSpringDriver(currentOffsetY.current, SPRING_GESTURE, paintSheet);
           sheetDriverRef.current.setTarget(h, vy);
           onClose();
-        } else sheetDriverRef.current?.setTarget(0, vy);
+        } else if (prefersReducedMotion()) paintSheet(0);
+        else sheetDriverRef.current?.setTarget(0, vy);
       }}
       onPointerCancel={(e) => {
         if (dragStartY.current === null) return;
@@ -607,16 +631,16 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
             </div>
           </div>
           <div ref={ambienceRef} className="stage-ambience-anchor">
-            <button type="button" className={`stage-glass-icon ${ambienceOpen ? "stage-glass-icon--active" : ""}`}
+            <button ref={ambienceBtnRef} type="button" className={`stage-glass-icon ${ambienceOpen ? "stage-glass-icon--active" : ""}`}
               onClick={() => setAmbienceOpen((v) => !v)} aria-label="Stage ambience and lyric timing settings" aria-expanded={ambienceOpen}
-              title="Stage Ambience, Shaders & Lyric Sync"><SlidersHorizontal size={15} /></button>
+              aria-haspopup="dialog" title="Stage Ambience, Shaders & Lyric Sync"><SlidersHorizontal size={15} aria-hidden="true" /></button>
             {ambienceOpen && (
-              <div className="stage-ambience-menu" role="menu" aria-label="Stage ambience controls">
+              <div className="stage-ambience-menu" role="dialog" aria-label="Stage ambience controls">
                 <div className="stage-menu-section">
                   <div className="stage-menu-label">Backdrop</div>
                   <div className="stage-seg-control">
-                    <button type="button" className={`stage-seg-btn ${stageBackdropMode === "album-mesh" ? "stage-seg-btn--active" : ""}`} onClick={() => onSetStageBackdropMode("album-mesh")}><Disc3 size={13} /><span>Album Mesh</span></button>
                     <button type="button" className={`stage-seg-btn ${stageBackdropMode === "shader" ? "stage-seg-btn--active" : ""}`} onClick={() => onSetStageBackdropMode("shader")}><Sparkles size={13} /><span>Shader</span></button>
+                    <button type="button" className={`stage-seg-btn ${stageBackdropMode === "album-mesh" ? "stage-seg-btn--active" : ""}`} onClick={() => onSetStageBackdropMode("album-mesh")}><Disc3 size={13} /><span>Album Mesh</span></button>
                   </div>
                 </div>
                 {stageBackdropMode === "shader" && (
@@ -675,14 +699,14 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
           <section className="stage-hero-col">
             <div className={`stage-art-frame ${playing ? "stage-art-frame--playing" : "stage-art-frame--paused"}`}>
               <div ref={artPulseRef} className="stage-artwork">
-                <ArtworkImg rawUrl={currentTrack?.artworkUrl} size="stage" eager alt={currentTrack?.title || "Album art"} fallback={<Music size={76} style={{ color: "var(--ink-muted)" }} />} />
+                <ArtworkImg rawUrl={currentTrack?.artworkUrl} size="stage" eager alt={currentTrack?.title || "Album art"} fallback={<Music size={76} style={{ color: "var(--stage-ink-muted)" }} />} />
               </div>
             </div>
             <div className="stage-meta-block">
               <div className="stage-meta-head">
                 <div style={{ minWidth: 0, flex: 1 }}>
-                  <h2 className="stage-meta-title">{currentTrack ? currentTrack.title : "Nothing playing"}</h2>
-                  <div className="stage-meta-artist">
+                  <h2 className="stage-meta-title" title={currentTrack?.title}>{currentTrack ? currentTrack.title : "Nothing playing"}</h2>
+                  <div className="stage-meta-artist" title={currentTrack ? [currentTrack.artist, currentTrack.album].filter(Boolean).join(" — ") : undefined}>
                     {currentTrack ? <><span>{currentTrack.artist}</span>{currentTrack.album ? <span>{` — ${currentTrack.album}`}</span> : null}</>
                       : "Pick any track from Discover or your stats.fm library"}
                   </div>
@@ -811,7 +835,7 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
                   onWheel={pauseAutoScroll} onTouchStart={pauseAutoScroll}>
                   {lyricsChords.enabled && currentTrack && currentTrack.provider !== "radio" ? (
                     <ChordLyricsPane variant="stage" trackId={currentTrack.id} trackTitle={currentTrack.title} trackArtist={currentTrack.artist}
-                      config={lyricsChords} chordChart={chordChart} chordLoading={chordLoading} chordError={chordError}
+                      config={stageMode === "sing" && lyricsChords.notationMode !== "chords" ? { ...lyricsChords, notationMode: "chords" } : lyricsChords} chordChart={chordChart} chordLoading={chordLoading} chordError={chordError}
                       lyrics={lyrics} lyricsLoading={lyricsLoading} syncedLines={syncedLines} activeLyricIdx={activeLyricIdx}
                       lyricOffsetSec={lyricOffsetSec} introWaiting={introWaiting} copiedLineIdx={copiedLineIdx}
                       activeLyricRef={activeLyricRef} lyricDepthClass={lyricDepthClass}
@@ -836,18 +860,19 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
                             {line.interludeBeforeSec && idx > 0 && (
                               <div className={`stage-lyric-dots stage-lyric-dots--mid ${idx === activeLyricIdx + 1 ? "stage-lyric-dots--live" : ""}`} aria-hidden="true"><span /><span /><span /></div>
                             )}
-                            <div ref={isActive ? (activeLyricRef as RefObject<HTMLDivElement | null>) : undefined} role="button" tabIndex={0}
-                              className={`stage-lyric-line ${lyricDepthClass(idx)}`} onClick={seekLine}
-                              onKeyDown={(e) => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); e.stopPropagation(); seekLine(); } }}>
-                              {isActive ? (
-                                <span ref={activeWordsWrapRef} className="stage-lyric-text stage-lyric-text--active">
-                                  {line.words.map((w, wi) => <span key={wi} className="stage-word">{w.text}{wi < line.words.length - 1 ? " " : ""}</span>)}
-                                </span>
-                              ) : <span className="stage-lyric-text">{line.text}</span>}
+                            <div ref={isActive ? (activeLyricRef as RefObject<HTMLDivElement | null>) : undefined}
+                              className={`stage-lyric-line ${lyricDepthClass(idx)}`} onClick={seekLine}>
+                              <button type="button" className="stage-lyric-seek" onClick={(e) => { e.stopPropagation(); seekLine(); }}>
+                                {isActive ? (
+                                  <span ref={activeWordsWrapRef} className="stage-lyric-text stage-lyric-text--active">
+                                    {line.words.map((w, wi) => <span key={wi} className="stage-word">{w.text}{wi < line.words.length - 1 ? " " : ""}</span>)}
+                                  </span>
+                                ) : <span className="stage-lyric-text">{line.text}</span>}
+                              </button>
                               <span className="stage-lyric-meta">
                                 <span className="stage-lyric-time mono-num">{formatClock(line.timeSec, false)}</span>
                                 <button type="button" className="stage-lyric-copy" onClick={(e) => handleCopyLyric(e, line.text, idx)} title="Copy lyric line" aria-label="Copy lyric line">
-                                  {copiedLineIdx === idx ? <Check size={13} /> : <Copy size={13} />}
+                                  {copiedLineIdx === idx ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
                                 </button>
                               </span>
                             </div>

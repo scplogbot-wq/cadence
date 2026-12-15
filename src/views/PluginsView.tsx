@@ -7,6 +7,8 @@ import {
 import type { Track } from "../api/bridge";
 import { CadenceSwitch } from "../components/CadenceControls";
 import { PluginDetailSheet } from "../components/PluginDetailSheet";
+import { useConfirmAction } from "../hooks/useConfirmAction";
+import { useDialogFocus } from "../hooks/useDialogFocus";
 import { renderPluginAppIcon } from "../plugins/icons";
 import { DEFAULT_MARKETPLACE_CATALOG_URL, pluginHost, type PluginHostSnapshot } from "../plugins/PluginHost";
 import {
@@ -69,6 +71,9 @@ export const PluginsView = memo(function PluginsView({
   const [localTracks, setLocalTracks] = useState<Track[]>([]);
   const [scanningLocal, setScanningLocal] = useState(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
+  const importDialogRef = useRef<HTMLDivElement | null>(null);
+  const { armedKey: armedAction, confirm: confirmAction } = useConfirmAction();
+  useDialogFocus(Boolean(pendingImport), importDialogRef);
 
   useEffect(() => { setCatalogUrlDraft(snapshot.catalogUrl); }, [snapshot.catalogUrl]);
 
@@ -123,10 +128,10 @@ export const PluginsView = memo(function PluginsView({
 
   const showUiLayersBar = snapshot.uiSkins.length > 0 || snapshot.widgets.length > 0 || hasUserUiCustom || snapshot.safeMode;
 
-  const run = async (id: string, fn: () => Promise<void>, okMsg?: string) => {
+  const run = async (id: string, fn: () => Promise<void>, okMsg?: string): Promise<boolean> => {
     setBusyId(id); setError(null); setNotice(null);
-    try { await fn(); if (okMsg) setNotice(okMsg); }
-    catch (err) { setError(err instanceof Error ? err.message : String(err)); }
+    try { await fn(); if (okMsg) setNotice(okMsg); return true; }
+    catch (err) { setError(err instanceof Error ? err.message : String(err)); return false; }
     finally { setBusyId(null); }
   };
 
@@ -328,17 +333,22 @@ export const PluginsView = memo(function PluginsView({
               </button>
             )}
             {hasUserUiCustom && (
-              <button type="button" className="pill-btn pill-btn--ghost pill-btn--sm" onClick={onResetUserUiOverrides}>
-                <RotateCcw size={12} /><span>Reset Custom</span>
+              <button
+                type="button"
+                className={`pill-btn pill-btn--sm ${armedAction === "reset-ui" ? "pill-btn--danger" : "pill-btn--ghost"}`}
+                aria-label={armedAction === "reset-ui" ? "Confirm resetting custom UI overrides" : "Reset custom UI overrides"}
+                onClick={() => confirmAction("reset-ui", onResetUserUiOverrides)}
+              >
+                <RotateCcw size={12} aria-hidden="true" /><span>{armedAction === "reset-ui" ? "Confirm?" : "Reset Custom"}</span>
               </button>
             )}
             <button
               type="button"
-              className={`pill-btn pill-btn--sm cadence-safemode-pill ${snapshot.safeMode ? "pill-btn--accent" : ""}`}
+              className={`pill-btn pill-btn--sm ${snapshot.safeMode ? "cadence-safemode-pill" : ""}`}
               onClick={onToggleSafeMode}
               title="Toggle UI Safe Mode (Ctrl+Shift+0)"
             >
-              <ShieldAlert size={13} />
+              <ShieldAlert size={13} aria-hidden="true" />
               <span>{snapshot.safeMode ? "Exit Safe Mode" : "Safe Mode"}</span>
             </button>
           </div>
@@ -346,7 +356,7 @@ export const PluginsView = memo(function PluginsView({
       )}
 
       {(error || notice) && (
-        <div className={`status-banner ${error ? "status-banner--err" : "status-banner--ok"}`} role="status">
+        <div className={`status-banner ${error ? "status-banner--err" : "status-banner--ok"}`} role={error ? "alert" : "status"}>
           <span className="status-banner__row">
             {error ? <AlertTriangle size={15} className="status-banner__icon" aria-hidden="true" /> : <CheckCircle2 size={15} className="status-banner__icon" aria-hidden="true" />}
             <span className="status-banner__text">{error || notice}</span>
@@ -456,6 +466,21 @@ export const PluginsView = memo(function PluginsView({
               <CloudOff size={24} className="empty-capsule__icon" aria-hidden="true" />
               <div className="empty-capsule__title">{snapshot.catalog.length ? "No matching plugins" : "No marketplace packages loaded"}</div>
               <div className="empty-capsule__hint">{query.trim() ? "Try another search phrase or clear your category filter." : snapshot.catalogError || "Press Sync to load the official plugin catalog."}</div>
+              {snapshot.catalog.length ? (
+                <button type="button" className="pill-btn pill-btn--sm" onClick={() => { setQuery(""); setCategory("all"); }}>
+                  <X size={13} aria-hidden="true" /><span>Clear Filter</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="pill-btn pill-btn--accent pill-btn--sm"
+                  disabled={busyId === "refresh" || snapshot.catalogSyncing}
+                  onClick={() => void run("refresh", async () => { await pluginHost.refresh(); }, "Plugin catalog synced")}
+                >
+                  <RefreshCw size={13} className={busyId === "refresh" || snapshot.catalogSyncing ? "spin-icon" : ""} aria-hidden="true" />
+                  <span>Retry Sync</span>
+                </button>
+              )}
             </div>
           ) : (
             <div className="plugin-grid plugin-grid--visual">
@@ -535,7 +560,7 @@ export const PluginsView = memo(function PluginsView({
             <div className="empty-capsule">
               <Puzzle size={24} className="empty-capsule__icon" aria-hidden="true" />
               <div className="empty-capsule__title">{snapshot.installed.length ? "No installed plugins match your filter" : "No plugins installed yet"}</div>
-              <div className="empty-capsule__hint">Install official plugins in one click from Catalog, or import a local `.cadence-plugin` package.</div>
+              <div className="empty-capsule__hint">Install official plugins in one click from Catalog, or import a local <code>.cadence-plugin</code> package.</div>
               <button type="button" className="pill-btn pill-btn--accent pill-btn--sm" onClick={() => setTab("catalog")}>Browse Catalog</button>
             </div>
           ) : (
@@ -582,16 +607,28 @@ export const PluginsView = memo(function PluginsView({
                       >
                         <Power size={12} /><span>{rec.enabled ? "Enabled" : "Disabled"}</span>
                       </button>
-                      <button
-                        type="button"
-                        className="icon-circle icon-circle--sm"
-                        disabled={busy}
-                        aria-label={`Uninstall ${m.name}`}
-                        title={`Uninstall ${m.name}`}
-                        onClick={() => void run(m.id, () => pluginHost.uninstall(m.id), `Uninstalled ${m.name}`)}
-                      >
-                        <Trash2 size={14} />
-                      </button>
+                      {armedAction === `uninstall:${m.id}` ? (
+                        <button
+                          type="button"
+                          className="pill-btn pill-btn--sm pill-btn--danger"
+                          disabled={busy}
+                          aria-label={`Confirm uninstalling ${m.name}`}
+                          onClick={() => confirmAction(`uninstall:${m.id}`, () => { void run(m.id, () => pluginHost.uninstall(m.id), `Uninstalled ${m.name}`); })}
+                        >
+                          <Trash2 size={13} aria-hidden="true" /><span>Confirm?</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="icon-circle icon-circle--sm"
+                          disabled={busy}
+                          aria-label={`Uninstall ${m.name}`}
+                          title={`Uninstall ${m.name}`}
+                          onClick={() => confirmAction(`uninstall:${m.id}`, () => { void run(m.id, () => pluginHost.uninstall(m.id), `Uninstalled ${m.name}`); })}
+                        >
+                          <Trash2 size={14} aria-hidden="true" />
+                        </button>
+                      )}
                     </div>
                   </div>
                 );
@@ -625,7 +662,7 @@ export const PluginsView = memo(function PluginsView({
           <div
             className={`glass-raised panel-card panel-card--stack plugin-dropzone ${dropActive ? "plugin-dropzone--active" : ""}`}
             onDragOver={(e) => { e.preventDefault(); setDropActive(true); }}
-            onDragLeave={() => setDropActive(false)}
+            onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropActive(false); }}
             onDrop={(e) => {
               e.preventDefault();
               setDropActive(false);
@@ -721,11 +758,11 @@ export const PluginsView = memo(function PluginsView({
           snapshot={snapshot}
           busy={busyId === detailManifest.id}
           onClose={() => setDetailPluginId(null)}
-          onInstallOfficial={(id, perms) => run(id, () => pluginHost.installOfficial(id, perms), `Installed ${detailManifest.name}`)}
+          onInstallOfficial={async (id, perms) => { await run(id, () => pluginHost.installOfficial(id, perms), `Installed ${detailManifest.name}`); }}
           onUninstall={(id) => run(id, () => pluginHost.uninstall(id), `Uninstalled ${detailManifest.name}`)}
-          onSetEnabled={(id, en) => run(id, () => pluginHost.setEnabled(id, en), `${detailManifest.name} ${en ? "enabled" : "disabled"}`)}
-          onUpdateSettings={(id, s) => run(id, () => pluginHost.updateSettings(id, s), `Saved settings for ${detailManifest.name}`)}
-          onUpdatePermissions={(id, perms) => run(id, () => pluginHost.updatePermissions(id, perms), `Updated permissions for ${detailManifest.name}`)}
+          onSetEnabled={async (id, en) => { await run(id, () => pluginHost.setEnabled(id, en), `${detailManifest.name} ${en ? "enabled" : "disabled"}`); }}
+          onUpdateSettings={async (id, s) => { await run(id, () => pluginHost.updateSettings(id, s), `Saved settings for ${detailManifest.name}`); }}
+          onUpdatePermissions={async (id, perms) => { await run(id, () => pluginHost.updatePermissions(id, perms), `Updated permissions for ${detailManifest.name}`); }}
           onLaunchApp={onLaunchApp}
           onToggleSkin={(key, active) => pluginHost.setSkinActive(key, active)}
           onToggleWidget={(key, active) => pluginHost.setWidgetActive(key, active)}
@@ -736,7 +773,7 @@ export const PluginsView = memo(function PluginsView({
 
       {pendingImport && (
         <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="plugin-import-title" onClick={() => setPendingImport(null)}>
-          <div className="glass-panel glass-panel--solid modal-dialog account-modal" onClick={(e) => e.stopPropagation()}>
+          <div ref={importDialogRef} className="glass-panel glass-panel--solid modal-dialog account-modal" onClick={(e) => e.stopPropagation()}>
             <header className="account-modal__header">
               <div className="account-modal__title-group">
                 <span className="account-modal__icon" aria-hidden="true"><ShieldCheck size={18} /></span>

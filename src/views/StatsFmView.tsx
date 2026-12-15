@@ -3,6 +3,7 @@ import { Disc3, ExternalLink, KeyRound, Link2, Play, RefreshCw, ShieldAlert, Use
 import { openStatsFmAuthWindow, StatsFmDashboard, Track } from "../api/bridge";
 import { ArtworkImg } from "../components/ArtworkImg";
 import { TrackList } from "../components/TrackList";
+import { useConfirmAction } from "../hooks/useConfirmAction";
 import { formatClock, formatHoursTotal } from "../utils/format";
 import { sanitizeHandle, sanitizeHeaderToken } from "../utils/sanitize";
 
@@ -32,6 +33,7 @@ export const StatsFmView = memo(function StatsFmView({
   const [tokenInput, setTokenInput] = useState(linkedToken);
   const [showToken, setShowToken] = useState(Boolean(linkedToken));
   const [activeTab, setActiveTab] = useState<"topTracks" | "recent" | "artists" | "albums">("topTracks");
+  const { armedKey: armedUnlink, confirm: confirmUnlink } = useConfirmAction();
 
   useEffect(() => setHandleInput(linkedHandle), [linkedHandle]);
   useEffect(() => { setTokenInput(linkedToken); if (linkedToken) setShowToken(true); }, [linkedToken]);
@@ -62,7 +64,12 @@ export const StatsFmView = memo(function StatsFmView({
             <button type="button" className="pill-btn pill-btn--sm" onClick={onRefresh} disabled={loading}>
               <RefreshCw size={13} className={loading ? "spin-icon" : ""} /><span>Sync Now</span>
             </button>
-            <button type="button" className="pill-btn pill-btn--ghost pill-btn--sm" onClick={onUnlinkAccount}>Unlink</button>
+            <button type="button"
+              className={`pill-btn pill-btn--sm ${armedUnlink === "statsfm" ? "pill-btn--danger" : "pill-btn--ghost"}`}
+              aria-label={armedUnlink === "statsfm" ? "Confirm unlinking stats.fm account" : "Unlink stats.fm account"}
+              onClick={() => confirmUnlink("statsfm", onUnlinkAccount)}>
+              {armedUnlink === "statsfm" ? "Confirm Unlink?" : "Unlink"}
+            </button>
           </div>
         )}
       </div>
@@ -92,9 +99,14 @@ export const StatsFmView = memo(function StatsFmView({
       </form>
 
       {error && (
-        <div className="empty-capsule empty-capsule--flush">
+        <div className="empty-capsule empty-capsule--flush" role="alert">
           <div className="empty-capsule__title">Could not load stats.fm profile</div>
           <div className="empty-capsule__hint">{error}</div>
+          {linkedHandle && (
+            <button type="button" className="pill-btn pill-btn--accent pill-btn--sm" onClick={onRefresh} disabled={loading}>
+              <RefreshCw size={13} className={loading ? "spin-icon" : ""} aria-hidden="true" /><span>Retry</span>
+            </button>
+          )}
         </div>
       )}
       {loading && !dashboard && <div className="track-list">{Array.from({ length: 6 }, (_, i) => <div key={i} className="skeleton-row" />)}</div>}
@@ -189,8 +201,8 @@ export const StatsFmView = memo(function StatsFmView({
                 <div key={`${art.position}-${art.name}-${idx}`} role="button" tabIndex={0} className="media-card" onClick={() => onSearchArtistOrAlbum(art.name)}
                   onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); onSearchArtistOrAlbum(art.name); } }}>
                   <div className="media-card__art media-card__art--round"><ArtworkImg rawUrl={art.image} size="card" alt={art.name} fallback={<User size={34} />} /></div>
-                  <div className="media-card__title">#{art.position} · {art.name}</div>
-                  <div className="media-card__sub">{art.streams} streams · {formatHoursTotal(art.playedMs)}</div>
+                  <div className="media-card__title" title={`#${art.position} · ${art.name}`}>#{art.position} · {art.name}</div>
+                  <div className="media-card__sub" title={`${art.streams} streams · ${formatHoursTotal(art.playedMs)}`}>{art.streams} streams · {formatHoursTotal(art.playedMs)}</div>
                 </div>
               ))}
             </div>
@@ -206,8 +218,8 @@ export const StatsFmView = memo(function StatsFmView({
                   <div key={`${alb.position}-${alb.artist}-${alb.name}-${idx}`} role="button" tabIndex={0} className="media-card" onClick={() => onSearchArtistOrAlbum(q)}
                     onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); onSearchArtistOrAlbum(q); } }}>
                     <div className="media-card__art"><ArtworkImg rawUrl={alb.image} size="card" alt={alb.name} fallback={<Disc3 size={34} />} /><span className="media-card__rank mono-num">#{alb.position}</span></div>
-                    <div className="media-card__title">{alb.name}</div>
-                    <div className="media-card__sub">{alb.artist} · {alb.streams} streams</div>
+                    <div className="media-card__title" title={alb.name}>{alb.name}</div>
+                    <div className="media-card__sub" title={`${alb.artist} · ${alb.streams} streams`}>{alb.artist} · {alb.streams} streams</div>
                   </div>
                 );
               })}

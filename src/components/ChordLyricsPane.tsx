@@ -9,7 +9,7 @@ import { previewChordAudio, shouldUseFlatsForKey, transposeChord } from "../chor
 import { ChordDiagramPopover } from "./ChordDiagramPopover";
 
 interface ChordLyricsPaneProps {
-  variant: "stage" | "panel"; trackId?: string; trackTitle?: string; trackArtist?: string;
+  variant: "stage" | "panel"; hideModeSwitcher?: boolean; trackId?: string; trackTitle?: string; trackArtist?: string;
   config: LyricsChordConfig; chordChart: ChordChartData | null; chordLoading: boolean;
   chordError: string | null; lyrics: LyricsData | null; lyricsLoading?: boolean;
   syncedLines: SyncedLyricLine[]; activeLyricIdx: number; lyricOffsetSec?: number;
@@ -54,7 +54,7 @@ const ChordSegmentsRow = memo(function ChordSegmentsRow({
 });
 
 export const ChordLyricsPane = memo(function ChordLyricsPane({
-  variant, trackId, trackTitle, trackArtist, config, chordChart, chordLoading, chordError,
+  variant, hideModeSwitcher = false, trackId, trackTitle, trackArtist, config, chordChart, chordLoading, chordError,
   lyrics, lyricsLoading = false, syncedLines, activeLyricIdx, lyricOffsetSec = 0, introWaiting = false,
   copiedLineIdx = null, activeLyricRef, lyricDepthClass, onSeek, onCopyLyric,
   onChangeConfig, onSelectVersion, onSearchCustomChart,
@@ -78,7 +78,7 @@ export const ChordLyricsPane = memo(function ChordLyricsPane({
       const t = e.target as Node;
       if (!versionMenuRef.current?.contains(t) && !versionBtnRef.current?.contains(t)) close();
     };
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); } };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); versionBtnRef.current?.focus(); } };
     const onUserScroll = (e: Event) => { if (!versionMenuRef.current?.contains(e.target as Node)) close(); };
     window.addEventListener("pointerdown", onDown, true); window.addEventListener("keydown", onKey, true);
     window.addEventListener("resize", close);
@@ -161,37 +161,43 @@ export const ChordLyricsPane = memo(function ChordLyricsPane({
     <div className={`chord-pane chord-pane--${variant}`}>
       <div className="chord-toolbar stage-interactive">
         <div className="chord-toolbar__group">
-          <div className="chord-view-toggle" role="tablist" aria-label="Switch notation mode">
-            {([
-              ["chords", "Chords"],
-              ["tabs", "Tabs"],
-              ["sheet", "Sheet"],
-              ["scoreTab", "Both"],
-            ] as Array<[NotationMode, string]>).map(([modeId, label]) => (
-              <button
-                key={modeId}
-                type="button"
-                role="tab"
-                aria-selected={(config.notationMode || "chords") === modeId}
-                className={`chord-view-btn ${(config.notationMode || "chords") === modeId ? "chord-view-btn--active" : ""}`}
-                onClick={() => onChangeConfig({ ...config, enabled: true, notationMode: modeId })}
-                title={modeId === "tabs" ? "Switch to Guitar / Bass Tabs" : modeId === "sheet" ? "Switch to Engraved Sheet Music" : modeId === "scoreTab" ? "Show Sheet Music + Tabs together" : "Lyrics & Chords"}
-              >
-                {modeId === "tabs" ? <Guitar size={11} /> : modeId === "sheet" ? <FileMusic size={11} /> : null}
-                <span>{label}</span>
-              </button>
-            ))}
-          </div>
+          {!hideModeSwitcher && (
+            <div className="chord-view-toggle" role="tablist" aria-label="Switch notation mode">
+              {([
+                ["chords", "Chords"],
+                ["tabs", "Tabs"],
+                ["sheet", "Sheet"],
+                ["scoreTab", "Both"],
+              ] as Array<[NotationMode, string]>).map(([modeId, label]) => (
+                <button
+                  key={modeId}
+                  type="button"
+                  role="tab"
+                  aria-selected={(config.notationMode || "chords") === modeId}
+                  className={`chord-view-btn ${(config.notationMode || "chords") === modeId ? "chord-view-btn--active" : ""}`}
+                  onClick={() => onChangeConfig({ ...config, enabled: true, notationMode: modeId })}
+                  title={modeId === "tabs" ? "Switch to Guitar / Bass Tabs" : modeId === "sheet" ? "Switch to Engraved Sheet Music" : modeId === "scoreTab" ? "Show Sheet Music + Tabs together" : "Lyrics & Chords"}
+                >
+                  {modeId === "tabs" ? <Guitar size={11} aria-hidden="true" /> : modeId === "sheet" ? <FileMusic size={11} aria-hidden="true" /> : null}
+                  <span>{label}</span>
+                </button>
+              ))}
+            </div>
+          )}
           {chordChart && (
             <>
               {(displayKey || chordChart.capo > 0) && (
-                <button type="button" className={`chord-meta-chip ${chordChart.capo > 0 ? "chord-meta-chip--clickable" : ""}`}
-                  onClick={chordChart.capo > 0 ? () => onChangeConfig({ ...config, pitchMode: config.pitchMode === "capo" ? "concert" : "capo" }) : undefined}
-                  title={chordChart.capo > 0 ? (config.pitchMode === "capo" ? "Showing Capo shapes — click for exact Concert Pitch" : "Showing Concert Pitch — click for easier Capo shapes") : "Verified song key"}>
-                  {displayKey && <span>Key {displayKey}</span>}
-                  {displayKey && chordChart.capo > 0 && <span aria-hidden="true">·</span>}
-                  {chordChart.capo > 0 && <span>{config.pitchMode === "capo" ? `Capo ${chordChart.capo}` : "Concert Pitch"}</span>}
-                </button>
+                chordChart.capo > 0 ? (
+                  <button type="button" className="chord-meta-chip chord-meta-chip--clickable"
+                    onClick={() => onChangeConfig({ ...config, pitchMode: config.pitchMode === "capo" ? "concert" : "capo" })}
+                    title={config.pitchMode === "capo" ? "Showing Capo shapes — click for exact Concert Pitch" : "Showing Concert Pitch — click for easier Capo shapes"}>
+                    {displayKey && <span>Key {displayKey}</span>}
+                    {displayKey && <span aria-hidden="true">·</span>}
+                    <span>{config.pitchMode === "capo" ? `Capo ${chordChart.capo}` : "Concert Pitch"}</span>
+                  </button>
+                ) : (
+                  <span className="chord-meta-chip" title="Verified song key">Key {displayKey}</span>
+                )
               )}
               <div className="chord-transpose-ctrl" aria-label="Transpose chords">
                 <button type="button" className="chord-ctrl-btn" onClick={() => setUserTranspose((v) => Math.max(-6, v - 1))} disabled={userTranspose <= -6} aria-label="Transpose down one semitone" title="Transpose -1 semitone"><Minus size={12} /></button>
@@ -381,7 +387,7 @@ export const ChordLyricsPane = memo(function ChordLyricsPane({
           <form className="chord-version-search" onSubmit={submitCustomSearch}>
             <input type="text" className="chord-search-input" value={customQuery} onChange={(e) => setCustomQuery(e.target.value)}
               placeholder="Search another chart (e.g. Song Artist)..." aria-label="Search another chord chart" />
-            <button type="submit" className="chord-search-btn" disabled={!customQuery.trim()}><Search size={13} /></button>
+            <button type="submit" className="chord-search-btn" disabled={!customQuery.trim()} aria-label="Search chord chart"><Search size={13} aria-hidden="true" /></button>
           </form>
         </div>,
         document.body,

@@ -105,6 +105,11 @@ export function CadenceSelect<T extends string = string>({
 
   useEffect(() => {
     if (!open) return;
+    (menuRef.current?.children[activeIdx] as HTMLElement | undefined)?.scrollIntoView({ block: "nearest" });
+  }, [open, activeIdx]);
+
+  useEffect(() => {
+    if (!open) return;
     const close = () => setOpen(false);
     const onDown = (e: PointerEvent) => {
       const t = e.target as Node;
@@ -145,6 +150,7 @@ export function CadenceSelect<T extends string = string>({
     <>
       <button ref={triggerRef} type="button" role="combobox" aria-label={ariaLabel} aria-expanded={open}
         aria-haspopup="listbox" aria-controls={open ? listboxId : undefined}
+        aria-activedescendant={open && options[activeIdx] ? `${listboxId}-opt-${activeIdx}` : undefined}
         className={`cadence-select cadence-select--${variant} ${open ? "cadence-select--open" : ""} ${className}`.trim()}
         onClick={() => setOpen((v) => !v)}
         onKeyDown={(e) => {
@@ -158,11 +164,11 @@ export function CadenceSelect<T extends string = string>({
       {open && pos && createPortal(
         <div ref={menuRef} id={listboxId} role="listbox" aria-label={ariaLabel}
           className={`cadence-select-menu ${pos.upward ? "cadence-select-menu--up" : ""}`}
-          style={{ left: pos.left, top: pos.top, minWidth: pos.minWidth }}>
+          style={{ left: pos.left, top: pos.top, minWidth: pos.minWidth, transformOrigin: `${pos.upward ? "bottom" : "top"} ${align}` }}>
           {options.map((opt, idx) => {
             const selected = opt.value === value;
             return (
-              <button key={opt.value} type="button" role="option" aria-selected={selected}
+              <button key={opt.value} id={`${listboxId}-opt-${idx}`} type="button" role="option" aria-selected={selected}
                 className={`cadence-select-option ${selected ? "cadence-select-option--selected" : ""} ${idx === activeIdx ? "cadence-select-option--focused" : ""}`}
                 onMouseEnter={() => setActiveIdx(idx)}
                 onClick={() => { onChange(opt.value); setOpen(false); triggerRef.current?.focus(); }}>

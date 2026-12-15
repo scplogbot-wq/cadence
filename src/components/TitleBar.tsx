@@ -118,7 +118,7 @@ export const TitleBar = memo(function TitleBar({
         {query.trim().length > 0 && (
           <button type="button" className="icon-circle icon-circle--xs" aria-label="Clear search" title="Clear search"
             onClick={() => { onClearSearch(); searchInputRef.current?.focus(); }}>
-            <X size={12} />
+            <X size={12} aria-hidden="true" />
           </button>
         )}
         <span className="search-capsule__divider" aria-hidden="true" />
@@ -131,7 +131,7 @@ export const TitleBar = memo(function TitleBar({
         {uiSafeMode && onToggleUiSafeMode && (
           <button type="button" className="pill-btn pill-btn--sm cadence-safemode-pill" onClick={onToggleUiSafeMode}
             title="UI Safe Mode is active — click or press Ctrl+Shift+0 to re-enable custom UI skins">
-            <ShieldAlert size={13} /><span>Safe Mode</span>
+            <ShieldAlert size={13} aria-hidden="true" /><span>Safe Mode</span>
           </button>
         )}
         <button ref={btnRef} type="button"
@@ -143,16 +143,16 @@ export const TitleBar = memo(function TitleBar({
           <span className="titlebar-cycle-label">{activeThemeName}</span>
         </button>
         <button type="button" className="icon-circle icon-circle--sm" onClick={onOpenPalette}
-          aria-label="Open Command Palette" title="Command Palette (Ctrl+P)"><Command size={14} /></button>
+          aria-label="Open Command Palette" title="Command Palette (Ctrl+P)"><Command size={14} aria-hidden="true" /></button>
         <div className="window-controls">
           <button type="button" className="win-btn" aria-label="Minimize window" title="Minimize"
-            onClick={() => isTauriRuntime() && void getCurrentWindow().minimize().catch(() => {})}><Minus size={14} /></button>
+            onClick={() => isTauriRuntime() && void getCurrentWindow().minimize().catch(() => {})}><Minus size={14} aria-hidden="true" /></button>
           <button type="button" className="win-btn" onClick={handleMaximize}
             aria-label={maximized ? "Restore window" : "Maximize window"} title={maximized ? "Restore" : "Maximize"}>
-            {maximized ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
+            {maximized ? <Minimize2 size={12} aria-hidden="true" /> : <Maximize2 size={12} aria-hidden="true" />}
           </button>
           <button type="button" className="win-btn win-btn--close" aria-label="Minimize Cadence to system tray"
-            title="Minimize to system tray" onClick={() => isTauriRuntime() && void getCurrentWindow().close().catch(() => {})}><X size={14} /></button>
+            title="Minimize to system tray" onClick={() => isTauriRuntime() && void getCurrentWindow().close().catch(() => {})}><X size={14} aria-hidden="true" /></button>
         </div>
       </div>
 

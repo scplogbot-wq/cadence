@@ -1,4 +1,4 @@
-import type { ChordChartData, SheetMusicData } from "../api/bridge.ts";
+import type { ChordChartData, NotationMode, SheetMusicData } from "../api/bridge.ts";
 import { parseChordSheet } from "../chords/parser.ts";
 import { parseChordSymbol } from "../chords/theory.ts";
 
@@ -238,6 +238,103 @@ export function estimateMeasureStartSec(
   }
   const bpm = tempoBpm && tempoBpm >= 30 && tempoBpm <= 280 ? tempoBpm : 120;
   return measureIdx * (60 / bpm) * Math.max(1, beatsPerMeasure);
+}
+
+export interface AlphaTabStaffLike {
+  isStringed?: boolean;
+  isPercussion?: boolean;
+  showStandardNotation: boolean;
+  showTablature: boolean;
+}
+
+export interface AlphaTabTrackLike {
+  name?: string;
+  staves: AlphaTabStaffLike[];
+}
+
+export interface AlphaTabScoreLike {
+  tracks: AlphaTabTrackLike[];
+  masterBars: unknown[];
+}
+
+export type SafeStaveProfileKey = "Score" | "Tab" | "ScoreTab" | "Default";
+
+export interface ResolvedStaveProfile {
+  safeTrackIndex: number;
+  profileKey: SafeStaveProfileKey;
+  fallbackNotice: string | null;
+}
+
+/**
+ * Ensures every track/staff in a parsed alphaTab score exposes valid notation flags so
+ * switching between Sheet, Tabs, and Both never yields an empty StaffSystem (`reading 'staves'`).
+ */
+export function normalizeScoreStaves(score: AlphaTabScoreLike | null | undefined): boolean {
+  if (!score || !Array.isArray(score.tracks) || score.tracks.length === 0) return false;
+  if (!Array.isArray(score.masterBars) || score.masterBars.length === 0) return false;
+  let hasRenderableTrack = false;
+  for (const track of score.tracks) {
+    if (!track || !Array.isArray(track.staves) || track.staves.length === 0) continue;
+    hasRenderableTrack = true;
+    for (const staff of track.staves) {
+      if (!staff) continue;
+      if (staff.isStringed && !staff.isPercussion) {
+        staff.showStandardNotation = true;
+        staff.showTablature = true;
+      } else if (!staff.showStandardNotation && !staff.showTablature) {
+        staff.showStandardNotation = true;
+      }
+    }
+  }
+  return hasRenderableTrack;
+}
+
+/**
+ * Resolves a crash-proof StaveProfile + clamped track index for any score (lead sheet,
+ * guitar/bass tab, piano/classical MIDI, ABC, or local GP/MusicXML).
+ */
+export function resolveSafeStaveProfile(
+  score: AlphaTabScoreLike,
+  requestedTrackIndex: number,
+  requestedMode: NotationMode,
+): ResolvedStaveProfile {
+  const maxIdx = Math.max(0, score.tracks.length - 1);
+  let safeTrackIndex = Math.min(
+    Math.max(0, Number.isFinite(requestedTrackIndex) ? Math.floor(requestedTrackIndex) : 0),
+    maxIdx,
+  );
+  if (!Array.isArray(score.tracks[safeTrackIndex]?.staves) || score.tracks[safeTrackIndex].staves.length === 0) {
+    const firstValid = score.tracks.findIndex((t) => Array.isArray(t?.staves) && t.staves.length > 0);
+    if (firstValid >= 0) safeTrackIndex = firstValid;
+  }
+
+  const staves = Array.isArray(score.tracks[safeTrackIndex]?.staves) ? score.tracks[safeTrackIndex].staves : [];
+  const hasStandard = staves.some((s) => Boolean(s?.showStandardNotation));
+  const hasTab = staves.some((s) => Boolean(s?.showTablature) && !s?.isPercussion);
+
+  if (requestedMode === "tabs") {
+    if (hasTab) return { safeTrackIndex, profileKey: "Tab", fallbackNotice: null };
+    return {
+      safeTrackIndex,
+      profileKey: hasStandard ? "Score" : "Default",
+      fallbackNotice: "No tablature on this part — showing standard notation",
+    };
+  }
+  if (requestedMode === "scoreTab") {
+    if (hasTab && hasStandard) return { safeTrackIndex, profileKey: "ScoreTab", fallbackNotice: null };
+    if (hasTab) return { safeTrackIndex, profileKey: "Tab", fallbackNotice: null };
+    return {
+      safeTrackIndex,
+      profileKey: hasStandard ? "Score" : "Default",
+      fallbackNotice: "No tablature on this part — showing standard notation",
+    };
+  }
+  if (hasStandard) return { safeTrackIndex, profileKey: "Score", fallbackNotice: null };
+  return {
+    safeTrackIndex,
+    profileKey: hasTab ? "Tab" : "Default",
+    fallbackNotice: hasTab ? "Tablature-only part — showing tabs" : null,
+  };
 }
 
 export function findActiveMeasureIndex(

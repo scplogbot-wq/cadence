@@ -2,6 +2,7 @@ import { memo, useMemo, useState } from "react";
 import { Activity, Check, Droplets, Gauge, Layers, Moon, Pause, Play, Plus, RotateCcw, Sun, Trash2, Wand2, Waves } from "lucide-react";
 import { AppearanceConfig, BeatMotion, CornerScale, CustomThemePreset, MaterialStyle, PerformanceMode, ShaderConfig, UiDensity } from "../api/bridge";
 import { CadenceSelect, CadenceSlider } from "../components/CadenceControls";
+import { useConfirmAction } from "../hooks/useConfirmAction";
 import { getAllShaderPresets } from "../shaders/presets";
 import { buildCustomTheme, CURATED_ACCENT_CHIPS, getAllThemes, measureHexContrast } from "../themes/themes";
 
@@ -51,6 +52,7 @@ export const ThemesShadersView = memo(function ThemesShadersView({
   const [themeFilter, setThemeFilter] = useState<"all" | "dark" | "light" | "custom">("all");
   const [shaderFilter, setShaderFilter] = useState<"all" | "glass" | "organic" | "optical" | "audio">("all");
   const [builderOpen, setBuilderOpen] = useState(false);
+  const { armedKey: armedDeleteId, confirm: confirmDeleteTheme } = useConfirmAction();
   const [draft, setDraft] = useState({ name: "", polarity: "dark" as "dark" | "light", base: "#0c1420", accent: "#38bdf8", secondary: "#7dd3fc", shader: "liquid-glass" });
 
   const allThemes = useMemo(() => getAllThemes(appearance.customThemes), [appearance.customThemes, pluginRevision]);
@@ -205,7 +207,7 @@ export const ThemesShadersView = memo(function ThemesShadersView({
               <span className="provider-pill mono-num">Contrast {draftContrast.toFixed(1)}:1 {draftContrast >= 4.5 ? "· AA" : "· Clamped"}</span>
             </div>
             <div className="builder-controls-row">
-              <input type="text" className="cadence-input cadence-input--grow" placeholder="Theme name (e.g., Tokyo Midnight)"
+              <input type="text" className="cadence-input cadence-input--grow" aria-label="Custom theme name" placeholder="Theme name (e.g., Tokyo Midnight)"
                 value={draft.name} onChange={(e) => setDraft((d) => ({ ...d, name: e.target.value }))} />
               <div className="pill-tabs" role="radiogroup" aria-label="Custom theme polarity">
                 {(["dark", "light"] as const).map((pol) => (
@@ -246,23 +248,36 @@ export const ThemesShadersView = memo(function ThemesShadersView({
         <div className="swatch-grid">
           {filteredThemes.map((theme) => {
             const active = theme.id === activeThemeId;
+            const armed = armedDeleteId === theme.id;
             return (
-              <div key={theme.id} role="button" tabIndex={0} aria-pressed={active} aria-label={`Select theme ${theme.name}`}
-                className={`theme-card ${active ? "theme-card--active" : ""}`}
-                onClick={() => onSelectTheme(theme.id)}
-                onKeyDown={(e) => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); e.stopPropagation(); onSelectTheme(theme.id); } }}>
-                <div className="theme-card__top">
-                  <div className="swatch-dots">{theme.swatches.map((hex, i) => <span key={i} className="swatch-dot" style={{ background: hex }} />)}</div>
-                  <div className="theme-card__badges">
-                    {theme.custom && (
-                      <button type="button" className="icon-circle icon-circle--xs" aria-label={`Delete custom theme ${theme.name}`} title="Delete custom theme"
-                        onClick={(e) => { e.stopPropagation(); onDeleteCustomTheme(theme.id); }}><Trash2 size={12} /></button>
-                    )}
-                    {active && <span className="theme-card__check" aria-hidden="true"><Check size={12} strokeWidth={2.8} /></span>}
+              <div key={theme.id} className="theme-card-wrap">
+                <button type="button" aria-pressed={active} aria-label={`Select theme ${theme.name}`}
+                  className={`theme-card ${active ? "theme-card--active" : ""}`}
+                  onClick={() => onSelectTheme(theme.id)}>
+                  <div className="theme-card__top" style={theme.custom ? { paddingRight: armed ? 78 : 28 } : undefined}>
+                    <div className="swatch-dots">{theme.swatches.map((hex, i) => <span key={i} className="swatch-dot" style={{ background: hex }} />)}</div>
+                    <div className="theme-card__badges">
+                      {active && <span className="theme-card__check" aria-hidden="true"><Check size={12} strokeWidth={2.8} /></span>}
+                    </div>
                   </div>
-                </div>
-                <div className="theme-card__name">{theme.name}</div>
-                <div className="theme-card__tagline">{theme.tagline}</div>
+                  <div className="theme-card__name">{theme.name}</div>
+                  <div className="theme-card__tagline">{theme.tagline}</div>
+                </button>
+                {theme.custom && (
+                  armed ? (
+                    <button type="button" className="pill-btn pill-btn--sm pill-btn--danger theme-card-wrap__del"
+                      aria-label={`Confirm deleting custom theme ${theme.name}`}
+                      onClick={() => confirmDeleteTheme(theme.id, () => onDeleteCustomTheme(theme.id))}>
+                      <span>Confirm?</span>
+                    </button>
+                  ) : (
+                    <button type="button" className="icon-circle icon-circle--xs theme-card-wrap__del"
+                      aria-label={`Delete custom theme ${theme.name}`} title="Delete custom theme"
+                      onClick={() => confirmDeleteTheme(theme.id, () => onDeleteCustomTheme(theme.id))}>
+                      <Trash2 size={12} aria-hidden="true" />
+                    </button>
+                  )
+                )}
               </div>
             );
           })}

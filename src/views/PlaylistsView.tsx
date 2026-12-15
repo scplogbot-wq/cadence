@@ -138,8 +138,7 @@ export const PlaylistsView = memo(function PlaylistsView({
             </button>
             {effectiveId === pl.id && (
               confirmDeleteId === pl.id ? (
-                <button type="button" className="pill-btn pill-btn--sm" aria-label={`Confirm deleting playlist ${pl.name}`}
-                  style={{ color: "var(--danger-ink)", borderColor: "var(--danger)" }}
+                <button type="button" className="pill-btn pill-btn--sm pill-btn--danger" aria-label={`Confirm deleting playlist ${pl.name}`}
                   onClick={() => requestDeletePlaylist(pl)}>
                   <Trash2 size={13} /><span>Confirm?</span>
                 </button>

@@ -1,8 +1,9 @@
-import { memo, useMemo, useState } from "react";
-import { Clock, CloudMoon, Disc3, Flame, Headphones, Moon, Play, Radio, RefreshCw, X, Zap } from "lucide-react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { ChevronLeft, ChevronRight, Clock, CloudMoon, Disc3, Flame, Headphones, Moon, Play, Radio, RefreshCw, X, Zap } from "lucide-react";
 import { FeedShelf, ProviderKind, Track } from "../api/bridge";
 import { ArtworkImg } from "../components/ArtworkImg";
 import { TrackList } from "../components/TrackList";
+import { prefersReducedMotion } from "../motion/spring";
 import { providerLabel } from "../utils/format";
 
 export type DiscoverFeedTab = "home" | "charts" | "audius" | "radio";
@@ -45,6 +46,30 @@ export const DiscoverView = memo(function DiscoverView({
   const [localTab, setLocalTab] = useState<DiscoverFeedTab>("home");
   const feedTab = controlledTab ?? localTab;
   const [showAllCharts, setShowAllCharts] = useState(false);
+  const moodRailRef = useRef<HTMLDivElement | null>(null);
+  const [moodScroll, setMoodScroll] = useState({ left: false, right: false });
+
+  useEffect(() => {
+    const el = moodRailRef.current;
+    if (!el) return;
+    const sync = () => {
+      const left = el.scrollLeft > 2;
+      const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 2;
+      setMoodScroll((p) => (p.left === left && p.right === right ? p : { left, right }));
+    };
+    sync();
+    el.addEventListener("scroll", sync, { passive: true });
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(sync) : null;
+    ro?.observe(el);
+    return () => { el.removeEventListener("scroll", sync); ro?.disconnect(); };
+  }, []);
+
+  const scrollMood = (dir: -1 | 1) => {
+    moodRailRef.current?.scrollBy({ left: dir * 220, behavior: prefersReducedMotion() ? "auto" : "smooth" });
+  };
+  const moodFadeCls = moodScroll.left && moodScroll.right ? "mood-rail--fade-both"
+    : moodScroll.right ? "mood-rail--fade-right"
+    : moodScroll.left ? "mood-rail--fade-left" : "";
   const showSearch = searchQuery.trim().length > 0 || searchResults.length > 0 || searchLoading;
   const homeCharts = useMemo(() => (showAllCharts ? charts : charts.slice(0, 12)), [charts, showAllCharts]);
   const homeShelves = useMemo(() => ytShelves.map((shelf) => ({ shelf, preview: shelf.tracks.slice(0, 6) })), [ytShelves]);
@@ -85,12 +110,29 @@ export const DiscoverView = memo(function DiscoverView({
         </div>
       </div>
 
-      <div className="mood-rail" aria-label="Quick mood and station picks">
-        {MOOD_CHIPS.map(({ label, query, provider, icon: Icon }) => (
-          <button key={label} type="button" className="mood-chip" onClick={() => onQuickSearch(query, provider)}>
-            <Icon size={12} aria-hidden="true" /><span>{label}</span>
+      <div className="mood-rail-wrap">
+        {moodScroll.left && (
+          <button type="button" className="mood-rail__btn mood-rail__btn--left" onClick={() => scrollMood(-1)} aria-label="Scroll mood picks left">
+            <ChevronLeft size={14} aria-hidden="true" />
           </button>
-        ))}
+        )}
+        <div ref={moodRailRef} className={`mood-rail ${moodFadeCls}`} aria-label="Quick mood and station picks"
+          onWheel={(e) => {
+            const el = moodRailRef.current;
+            if (!el || el.scrollWidth <= el.clientWidth || Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
+            el.scrollLeft += e.deltaY;
+          }}>
+          {MOOD_CHIPS.map(({ label, query, provider, icon: Icon }) => (
+            <button key={label} type="button" className="mood-chip" onClick={() => onQuickSearch(query, provider)}>
+              <Icon size={12} aria-hidden="true" /><span>{label}</span>
+            </button>
+          ))}
+        </div>
+        {moodScroll.right && (
+          <button type="button" className="mood-rail__btn mood-rail__btn--right" onClick={() => scrollMood(1)} aria-label="Scroll mood picks right">
+            <ChevronRight size={14} aria-hidden="true" />
+          </button>
+        )}
       </div>
 
       {!showSearch && recentSearches.length > 0 && (
@@ -141,7 +183,7 @@ export const DiscoverView = memo(function DiscoverView({
       </div>
 
       {feedTab === "home" ? (
-        <div>
+        <>
           {chartsLoading && charts.length === 0 && ytShelves.length === 0 ? <SkeletonRows /> : (
             <>
               {charts.length > 0 && (
@@ -157,8 +199,8 @@ export const DiscoverView = memo(function DiscoverView({
                           <span className="media-card__rank mono-num">#{idx + 1}</span>
                           <span className="media-card__play" aria-hidden="true"><Play size={16} fill="currentColor" /></span>
                         </div>
-                        <div className="media-card__title">{track.title}</div>
-                        <div className="media-card__sub">{track.artist}</div>
+                        <div className="media-card__title" title={track.title}>{track.title}</div>
+                        <div className="media-card__sub" title={track.artist}>{track.artist}</div>
                       </div>
                     ))}
                   </div>
@@ -190,7 +232,7 @@ export const DiscoverView = memo(function DiscoverView({
               </section>
             </>
           )}
-        </div>
+        </>
       ) : (() => {
         const spec = feedSpec[feedTab];
         return spec.loading && !spec.tracks.length ? <SkeletonRows /> : (

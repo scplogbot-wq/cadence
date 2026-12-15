@@ -183,13 +183,51 @@ initShaCopy();
 
 /* ------------------------------------------------------------------ Releases Hub */
 const RELEASES_API = "https://api.github.com/repos/scplogbot-wq/cadence/releases?per_page=30";
-const RELEASES_CACHE_KEY = "cadence_releases_cache_v9";
+const RELEASES_CACHE_KEY = "cadence_releases_cache_v10";
 const RELEASES_CACHE_TTL_MS = 5 * 60 * 1000;
 const LOCAL_ASSET_OVERRIDES = {
-  "v1.3.7.1::Cadence-1.3.7.1-Setup.exe": "downloads/Cadence-1.3.7.1-Setup.exe",
+  "v1.4.0::Cadence-1.4.0-Setup.exe": "downloads/Cadence-1.4.0-Setup.exe",
 };
 
 const FALLBACK_RELEASES = [
+  {
+    tag_name: "v1.4.0",
+    name: "Cadence v1.4.0",
+    published_at: "2026-12-15T13:45:00Z",
+    prerelease: false,
+    html_url: "https://github.com/scplogbot-wq/cadence/releases/tag/v1.4.0",
+    assets: [
+      {
+        name: "Cadence-1.4.0-Setup.exe",
+        size: 7691953,
+        browser_download_url: "https://github.com/scplogbot-wq/cadence/releases/download/v1.4.0/Cadence-1.4.0-Setup.exe",
+      },
+      {
+        name: "cadence.exe",
+        size: 12686848,
+        browser_download_url: "https://github.com/scplogbot-wq/cadence/releases/download/v1.4.0/cadence.exe",
+      },
+    ],
+    body: [
+      "## Cadence v1.4.0 (Transparent Shader Stage, Sheet Engine Fix & Interaction Craft)",
+      "",
+      "### Transparent Fullscreen Stage & Live WebGL2 Shaders",
+      "- **True Transparent Stage Backdrop:** Removed opaque dark scrims and the `prefers-reduced-transparency` `.stage-overlay` override so all 16 live WebGL2 shaders (such as *Silk Folds* and *Liquid Glass*) flow smoothly behind playing lyrics, chords, and sheet music.",
+      "- **Shader-First Ambience & Optical Readability:** Defaulted Fullscreen Stage Ambience to `Shader` (persisted via `cadence.stage.backdrop.v1`), added soft adaptive text shadows (`--stage-text-shadow`) for effortless legibility on bright themes, and focused the stage container rather than the Library button so idle/Zen auto-fade works immediately.",
+      "",
+      "### Sheet Music & Tabs Engine Hardening",
+      "- **Fixed AlphaTab `staves` Crash:** Resolved `Cannot read properties of undefined (reading 'staves')` in `@coderline/alphatab` 1.9.0 via pre-render `normalizeScoreStaves()` and `resolveSafeStaveProfile()` — clamping track indices strictly in-bounds, enabling standard + tab rendering on stringed instruments, and gracefully falling back to Standard Notation with a calm info pill when opening non-stringed parts in Tabs/Both mode.",
+      "- **Track-Switch Score Lifecycle:** Kept the AlphaTab DOM container mounted continuously across track switches (fixing detached-DOM blank scores) and cleared stale `sheetData` immediately on track transitions in `TrackNotationController`.",
+      "",
+      "### App-Wide UI, Motion & Accessibility Polish",
+      "- **Interruptible Motion & Tactile Craft:** Converted popovers, drawers, modals, and toasts to `@starting-style` CSS transitions with calibrated `--ease-out` / `--ease-drawer` curves, added anchor-aware `transform-origin` to `CadenceSelect` and `ChordDiagramPopover`, made `CommandPalette` open instantaneously (`0ms`), added `:active` press scale across buttons/tabs/rows, and gated decorative hover motion behind `@media (hover: hover) and (pointer: fine)`.",
+      "- **Focus Traps, Inline Confirmations & Contrast Calibration:** Added `useDialogFocus` modal Tab-trapping & opener focus restoration across all dialogs, two-step inline confirmation (`useConfirmAction`) for destructive actions, calibrated polarity contrast tokens across all 20 theme worlds, and headless AlphaTab SVG regression tests.",
+      "",
+      "### Windows Checksums (SHA-256)",
+      "- `Cadence-1.4.0-Setup.exe` (`7,691,953` bytes · `7.34 MiB`): `FE3DC9EFC06E09BE42CE11E42452BC056ABF6B60B56DB341093E4CA2F17CF8AD`",
+      "- `cadence.exe` (`12,686,848` bytes · `12.10 MiB`): `9BC3E42E95443A52649556A297F085869B6889DCE4F6E90263110F8BC3491BAD`",
+    ].join("\n"),
+  },
   {
     tag_name: "v1.3.7.1",
     name: "Cadence v1.3.7.1",

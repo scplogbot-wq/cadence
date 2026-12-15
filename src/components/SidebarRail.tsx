@@ -28,7 +28,7 @@ export const SidebarRail = memo(function SidebarRail({
     { label: "Browse", items: [
       { id: "discover", label: "Discover", icon: Compass },
       { id: "playlists", label: "Playlists", icon: ListMusic, badge: favoritesCount || undefined },
-      { id: "queue", label: "Up Next & Lyrics", icon: ListOrdered, badge: queueCount || undefined },
+      { id: "queue", label: "Up Next & Notation", icon: ListOrdered, badge: queueCount || undefined },
     ]},
     { label: "Library", items: [
       { id: "statsfm", label: "stats.fm", icon: Activity },
@@ -54,7 +54,7 @@ export const SidebarRail = memo(function SidebarRail({
                 <button key={id} type="button" onClick={() => onSelect(id)}
                   className={`nav-item ${isActive ? "nav-item--active" : ""}`}
                   aria-current={isActive ? "page" : undefined} aria-label={label} title={label}>
-                  <Icon size={17} strokeWidth={2.05} />
+                  <Icon size={17} strokeWidth={2.05} aria-hidden="true" />
                   <span className="nav-label">{label}</span>
                   {badge ? <span className="nav-badge">{badge}</span> : null}
                 </button>
@@ -80,7 +80,7 @@ export const SidebarRail = memo(function SidebarRail({
       </nav>
       {sidebarWidgetSlot}
       <div className="sidebar-footer">
-        <button type="button" className={`sidebar-account-pill sidebar-account-pill--${syncMeta.tone}`} onClick={onOpenAccount}
+        <button type="button" className={`sidebar-account-pill sidebar-account-pill--${syncMeta.tone}`} onClick={() => onOpenAccount()}
           title={accountStatus.signedIn ? `Cadence Account @${accountStatus.username} (${syncMeta.label})` : "Guest Mode · Optional encrypted account sync"}
           aria-label={accountStatus.signedIn ? `Manage Cadence account ${accountStatus.username}` : "Sign in or create encrypted Cadence account"}>
           <span className="sidebar-account-avatar" aria-hidden="true">

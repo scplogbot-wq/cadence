@@ -9,8 +9,10 @@ import {
   formatLastSynced, registerAccount, setSyncConfig, signInAccount, signOutAccount,
   syncAccountNow, SyncResult, SyncServerHealth,
 } from "../api/bridge";
-import { createSpringDriver, project, rubberband, SPRING_SETTLE, SpringDriverHandle, VelocityTracker } from "../motion/spring";
+import { createSpringDriver, prefersReducedMotion, project, rubberband, SPRING_SETTLE, SpringDriverHandle, VelocityTracker } from "../motion/spring";
+import { useDialogFocus } from "../hooks/useDialogFocus";
 import { sanitizeExternalUrl, validateNewPasswordStrength } from "../utils/sanitize";
+import { CadenceSwitch } from "./CadenceControls";
 
 export type AccountModalTab = "signin" | "register";
 interface AccountModalProps {
@@ -74,6 +76,7 @@ function SyncModeFields({
       {syncMode === "custom" && (
         <div className="account-inline-row">
           <input type="url" className="account-input" value={customUrlInput} spellCheck={false} disabled={isWorking}
+            aria-label="Custom sync server URL"
             onChange={(e) => { setCustomUrlInput(e.target.value); setHealthCheck(null); }}
             placeholder="https://cadence-sync.your-domain.workers.dev" />
           <button type="button" className="pill-btn pill-btn--ghost" onClick={onTest}
@@ -139,15 +142,15 @@ export const AccountModal = memo(function AccountModal({
     setServerExpanded(false); setHealthCheck(null); setError(null); setInfo(null);
     setPassword(""); setConfirmPassword(""); setLinkPassword(""); setCurPw(""); setNewPw(""); setConfirmNewPw(""); setDeletePw("");
     setChangePwOpen(false); setDeleteOpen(false);
-    const id = window.setTimeout(() => { if (!status.signedIn) usernameRef.current?.focus(); }, 30);
-    return () => window.clearTimeout(id);
   }, [open, initialTab, hasGuestData, status.signedIn, status.syncMode, status.customSyncServerUrl]);
+
+  useDialogFocus(open, sheetRef, status.signedIn ? undefined : usernameRef);
 
   useEffect(() => {
     if (!open) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { e.preventDefault(); requestClose(); } };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); requestClose(); } };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
   }, [open, requestClose]);
 
   useEffect(() => () => { dragDriverRef.current?.cancel(); }, []);
@@ -180,6 +183,7 @@ export const AccountModal = memo(function AccountModal({
     if (!isWorkingRef.current && (projected > Math.min(130, (sheetRef.current?.offsetHeight || 420) * 0.28) || vy > 720)) {
       applyOffset(0); onClose(); return;
     }
+    if (prefersReducedMotion()) { applyOffset(0); return; }
     if (!dragDriverRef.current) dragDriverRef.current = createSpringDriver(dragRef.current.offset, SPRING_SETTLE, applyOffset);
     else dragDriverRef.current.snap(dragRef.current.offset);
     dragDriverRef.current.setTarget(0, vy);
@@ -359,8 +363,8 @@ export const AccountModal = memo(function AccountModal({
                       onChange={(e) => setPassword(e.target.value)} placeholder={tab === "register" ? "At least 10 characters" : "Enter your password"}
                       autoComplete={tab === "register" ? "new-password" : "current-password"} disabled={isWorking} />
                     <button type="button" className="account-eye-btn" onClick={() => setShowPassword((v) => !v)}
-                      aria-label={showPassword ? "Hide password" : "Show password"} tabIndex={-1}>
-                      {showPassword ? <EyeOff size={15} /> : <Eye size={15} />}
+                      aria-label={showPassword ? "Hide password" : "Show password"}>
+                      {showPassword ? <EyeOff size={15} aria-hidden="true" /> : <Eye size={15} aria-hidden="true" />}
                     </button>
                   </div>
                   {tab === "register" && password.length > 0 && <StrengthMeter strength={strength} />}
@@ -378,10 +382,7 @@ export const AccountModal = memo(function AccountModal({
                       <span className="account-toggle-title">{tab === "register" ? "Include my Guest library & settings" : "Merge Guest library into this account"}</span>
                       <span className="account-toggle-sub">{tab === "register" ? "Copies favorites, playlists, themes & EQ into your encrypted vault. Guest stays untouched." : "Combines local Guest favorites & playlists with your synced vault."}</span>
                     </div>
-                    <button type="button" role="switch" aria-checked={includeGuestData} aria-label="Include Guest library and settings"
-                      className={`cadence-switch ${includeGuestData ? "cadence-switch--on" : ""}`} onClick={() => setIncludeGuestData((v) => !v)} disabled={isWorking}>
-                      <span className="cadence-switch__thumb" />
-                    </button>
+                    <CadenceSwitch size="md" checked={includeGuestData} onChange={setIncludeGuestData} ariaLabel="Include Guest library and settings" disabled={isWorking} />
                   </div>
                 )}
                 <div className="account-toggle-row">
@@ -389,10 +390,7 @@ export const AccountModal = memo(function AccountModal({
                     <span className="account-toggle-title">Stay signed in on this device</span>
                     <span className="account-toggle-sub">Protects your vault key with OS device encryption so you don&apos;t re-type on launch.</span>
                   </div>
-                  <button type="button" role="switch" aria-checked={rememberDevice} aria-label="Stay signed in on this device"
-                    className={`cadence-switch ${rememberDevice ? "cadence-switch--on" : ""}`} onClick={() => setRememberDevice((v) => !v)} disabled={isWorking}>
-                    <span className="cadence-switch__thumb" />
-                  </button>
+                  <CadenceSwitch size="md" checked={rememberDevice} onChange={setRememberDevice} ariaLabel="Stay signed in on this device" disabled={isWorking} />
                 </div>
                 <div className="account-disclosure">
                   <button type="button" className="account-disclosure__trigger" onClick={() => setServerExpanded((v) => !v)} aria-expanded={serverExpanded}>
@@ -418,7 +416,7 @@ export const AccountModal = memo(function AccountModal({
                 <span>End-to-end encrypted inside Cadence ({status.encryptionLabel}). Your password never leaves this device.</span>
               </div>
               <div className="account-guest-footer">
-                <span>Prefer not to sign in? Guest Mode stays 100% unlocked offline.</span>
+                <span>Prefer staying offline? Guest Mode stays unlocked.</span>
                 <button type="button" className="account-link-btn" onClick={requestClose} disabled={isWorking}>Continue as Guest</button>
               </div>
             </>
@@ -440,7 +438,7 @@ export const AccountModal = memo(function AccountModal({
                   title={status.needsCloudLink ? "Confirm your password below to connect this local vault to sync" : status.syncServerUrl ? "Push and merge encrypted vault now" : "Switch Sync Mode to Cadence Cloud below to sync across devices"}>
                   <RefreshCw size={14} className={isWorking ? "spin-icon" : ""} /><span>{isWorking ? "Syncing…" : "Sync Now"}</span>
                 </button>
-                <button type="button" className="pill-btn pill-btn--ghost" disabled={isWorking}
+                <button type="button" className="pill-btn" disabled={isWorking}
                   onClick={() => void runBusy(async () => { const res = await signOutAccount(); onAuthComplete(res, "Returned to Guest Mode"); onClose(); })}>
                   <LogOut size={14} /><span>Sign Out to Guest</span>
                 </button>
@@ -453,7 +451,7 @@ export const AccountModal = memo(function AccountModal({
                   </div>
                   <p className="account-field__hint">This vault is currently stored locally. Confirm your password once to upload your encrypted vault to {syncModeLabel(status.syncMode)} (merges automatically if @{status.username} already exists on another device).</p>
                   <div className="account-inline-row">
-                    <input type="password" className="account-input" value={linkPassword} onChange={(e) => setLinkPassword(e.target.value)} placeholder="Enter your account password" autoComplete="current-password" disabled={isWorking} />
+                    <input type="password" className="account-input" value={linkPassword} onChange={(e) => setLinkPassword(e.target.value)} aria-label="Account password for cloud sync" placeholder="Enter your account password" autoComplete="current-password" disabled={isWorking} />
                     <button type="submit" className="pill-btn pill-btn--accent" disabled={isWorking || [...linkPassword].length < 8}>Enable Sync</button>
                   </div>
                   <button type="button" className="account-link-btn" style={{ alignSelf: "flex-start", paddingLeft: 0 }} disabled={isWorking}
@@ -463,7 +461,7 @@ export const AccountModal = memo(function AccountModal({
                 </form>
               )}
               {(error || info) && (
-                <div className={`account-alert ${error ? "account-alert--error" : "account-alert--ok"}`} role="status" aria-live="polite">
+                <div className={`account-alert ${error ? "account-alert--error" : "account-alert--ok"}`} role={error ? "alert" : "status"} aria-live="polite">
                   {error ? <CloudOff size={14} style={{ flexShrink: 0 }} /> : <CheckCircle2 size={14} style={{ flexShrink: 0 }} />}
                   <span>{error || info}</span>
                 </div>
@@ -491,10 +489,10 @@ export const AccountModal = memo(function AccountModal({
                 </button>
                 {changePwOpen && (
                   <form className="account-subform" onSubmit={handleChangePassword}>
-                    <input type="password" className="account-input" value={curPw} onChange={(e) => setCurPw(e.target.value)} placeholder="Current password" autoComplete="current-password" disabled={isWorking} />
-                    <input type="password" className="account-input" value={newPw} onChange={(e) => setNewPw(e.target.value)} placeholder="New password (min 10 characters)" autoComplete="new-password" disabled={isWorking} />
+                    <input type="password" className="account-input" value={curPw} onChange={(e) => setCurPw(e.target.value)} aria-label="Current password" placeholder="Current password" autoComplete="current-password" disabled={isWorking} />
+                    <input type="password" className="account-input" value={newPw} onChange={(e) => setNewPw(e.target.value)} aria-label="New password" placeholder="New password (min 10 characters)" autoComplete="new-password" disabled={isWorking} />
                     {newPw.length > 0 && <StrengthMeter strength={newStrength} />}
-                    <input type="password" className="account-input" value={confirmNewPw} onChange={(e) => setConfirmNewPw(e.target.value)} placeholder="Confirm new password" autoComplete="new-password" disabled={isWorking} />
+                    <input type="password" className="account-input" value={confirmNewPw} onChange={(e) => setConfirmNewPw(e.target.value)} aria-label="Confirm new password" placeholder="Confirm new password" autoComplete="new-password" disabled={isWorking} />
                     <button type="submit" className="pill-btn pill-btn--accent" disabled={isWorking}>Re-Encrypt &amp; Update Password</button>
                   </form>
                 )}
@@ -508,7 +506,7 @@ export const AccountModal = memo(function AccountModal({
                 {deleteOpen && (
                   <form className="account-subform" onSubmit={handleDelete}>
                     <p className="account-field__hint">Permanently deletes your encrypted vault from this device and the sync server. Your local Guest library stays intact.</p>
-                    <input type="password" className="account-input" value={deletePw} onChange={(e) => setDeletePw(e.target.value)} placeholder="Confirm your password to delete" autoComplete="current-password" disabled={isWorking} />
+                    <input type="password" className="account-input" value={deletePw} onChange={(e) => setDeletePw(e.target.value)} aria-label="Confirm password to delete account" placeholder="Confirm your password to delete" autoComplete="current-password" disabled={isWorking} />
                     <button type="submit" className="pill-btn account-danger-btn" disabled={isWorking}>Permanently Delete Account</button>
                   </form>
                 )}

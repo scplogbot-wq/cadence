@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Command, CornerDownLeft, Search, X } from "lucide-react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { CornerDownLeft, Search, X } from "lucide-react";
+import { useDialogFocus } from "../hooks/useDialogFocus";
 
 export interface PaletteAction { id: string; label: string; category: string; hint?: string; run: () => void; }
 interface CommandPaletteProps { open: boolean; onClose: () => void; actions: PaletteAction[]; }
@@ -7,15 +8,17 @@ interface CommandPaletteProps { open: boolean; onClose: () => void; actions: Pal
 export function CommandPalette({ open, onClose, actions }: CommandPaletteProps) {
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState(0);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
+  const listId = useId();
 
   useEffect(() => {
     if (!open) return;
     setQuery(""); setSelected(0);
-    const id = window.setTimeout(() => inputRef.current?.focus(), 10);
-    return () => window.clearTimeout(id);
   }, [open]);
+
+  useDialogFocus(open, dialogRef, inputRef);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -49,11 +52,13 @@ export function CommandPalette({ open, onClose, actions }: CommandPaletteProps) 
   const execute = (a?: PaletteAction) => { if (a) { onClose(); a.run(); } };
 
   return (
-    <div role="dialog" aria-modal="true" aria-label="Command Palette" className="modal-backdrop modal-backdrop--top" onClick={onClose}>
-      <div className="glass-panel glass-panel--solid modal-dialog palette-dialog" onClick={(e) => e.stopPropagation()}>
+    <div role="dialog" aria-modal="true" aria-label="Command Palette" className="modal-backdrop modal-backdrop--top modal-backdrop--instant" onClick={onClose}>
+      <div ref={dialogRef} className="glass-panel glass-panel--solid modal-dialog palette-dialog" onClick={(e) => e.stopPropagation()}>
         <div className="palette-header">
           <Search size={16} className="palette-header__icon" aria-hidden="true" />
           <input ref={inputRef} type="text" className="palette-input" value={query} onChange={(e) => setQuery(e.target.value)}
+            role="combobox" aria-expanded={true} aria-autocomplete="list" aria-controls={listId}
+            aria-activedescendant={filtered[safeSelected] ? `${listId}-opt-${safeSelected}` : undefined}
             onKeyDown={(e) => {
               if (e.key === "ArrowDown") { e.preventDefault(); if (filtered.length) setSelected((i) => Math.min(filtered.length - 1, i + 1)); }
               else if (e.key === "ArrowUp") { e.preventDefault(); setSelected((i) => Math.max(0, i - 1)); }
@@ -61,16 +66,17 @@ export function CommandPalette({ open, onClose, actions }: CommandPaletteProps) 
               else if (e.key === "Escape") { e.preventDefault(); onClose(); }
             }}
             placeholder="Jump to theme, shader, sleep timer, tempo, or view..." aria-label="Command palette search" />
-          <span className="mono-num palette-shortcut"><Command size={11} aria-hidden="true" /> Ctrl+P</span>
-          <button type="button" className="icon-circle icon-circle--xs" onClick={onClose} aria-label="Close command palette"><X size={14} /></button>
+          <span className="mono-num palette-shortcut">Ctrl+P</span>
+          <button type="button" className="icon-circle icon-circle--xs" onClick={onClose} aria-label="Close command palette"><X size={14} aria-hidden="true" /></button>
         </div>
-        <div ref={listRef} className="palette-list">
+        <div ref={listRef} id={listId} role="listbox" aria-label="Commands" className="palette-list">
           {filtered.length === 0 ? (
             <div className="palette-empty">No matching commands for &ldquo;{query}&rdquo;</div>
           ) : filtered.map((item, idx) => {
             const active = idx === safeSelected;
             return (
-              <button key={item.id} type="button" className={`palette-item ${active ? "palette-item--active" : ""}`}
+              <button key={item.id} id={`${listId}-opt-${idx}`} type="button" role="option" aria-selected={active}
+                className={`palette-item ${active ? "palette-item--active" : ""}`}
                 onMouseEnter={() => setSelected(idx)} onClick={() => execute(item)}>
                 <div className="palette-item__copy">
                   <div className="palette-item__label">{item.label}</div>
