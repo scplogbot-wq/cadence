@@ -143,7 +143,49 @@
   }
   .now-title { font-size: 14.5px; font-weight: 700; line-height: 1.3; }
   .now-sub { font-size: 12px; color: var(--ink-muted); margin-top: 2px; }
-  .now-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+  .now-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .speed-select {
+    border: 1px solid var(--border-soft); background: var(--surface-interactive);
+    color: var(--ink); border-radius: 9999px; padding: 6px 10px;
+    font-size: 12px; font-weight: 700; font-family: "JetBrains Mono", ui-monospace, monospace;
+    cursor: pointer; outline: none;
+  }
+  .speed-select:focus { border-color: var(--accent); }
+  .chapters-bar {
+    display: none; flex-wrap: wrap; gap: 6px; padding: 8px 12px;
+    border-radius: 14px; background: var(--surface-raised); border: 1px solid var(--border-soft);
+  }
+  .chapters-bar.show { display: flex; }
+  .chapter-chip {
+    display: inline-flex; align-items: center; gap: 5px;
+    border: 1px solid var(--border-soft); background: var(--surface-interactive);
+    color: var(--ink); border-radius: 9999px; padding: 4px 10px;
+    font-size: 11.5px; font-weight: 600; cursor: pointer;
+  }
+  .chapter-chip:hover { border-color: var(--accent); background: var(--accent-soft); }
+  .chapter-time {
+    font-family: "JetBrains Mono", ui-monospace, monospace;
+    font-size: 11px; font-weight: 800; color: var(--accent);
+  }
+  .modal-backdrop {
+    position: fixed; inset: 0; z-index: 40;
+    background: rgba(10, 9, 8, 0.64); backdrop-filter: blur(8px);
+    display: none; align-items: center; justify-content: center; padding: 16px;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal-card {
+    width: min(420px, 100%); border-radius: 18px; padding: 16px 18px;
+    background: var(--surface-raised); border: 1px solid var(--border-soft);
+    box-shadow: 0 22px 48px rgba(0,0,0,0.48);
+    display: flex; flex-direction: column; gap: 10px;
+  }
+  .modal-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .shortcut-list { display: flex; flex-direction: column; gap: 6px; }
+  .shortcut-row {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 6px 8px; border-radius: 10px; background: var(--surface-interactive);
+    font-size: 12.5px;
+  }
 
   .side-col {
     display: flex; flex-direction: column; min-height: 0;
@@ -207,6 +249,7 @@
     <button type="submit" class="pill accent" id="btn-search">Search</button>
     <button type="button" class="pill active" id="btn-autopause" title="Pause Cadence background music when a YouTube video plays">Auto-Pause Music: On</button>
     <button type="button" class="pill" id="btn-theater" title="Toggle theater layout (T)">Theater</button>
+    <button type="button" class="pill" id="btn-shortcuts" title="Keyboard shortcuts (?)">?</button>
   </form>
 
   <div class="quick-chips" id="quick-chips">
@@ -232,11 +275,22 @@
           <div class="now-sub" id="now-sub"></div>
         </div>
         <div class="now-actions">
+          <select id="sel-speed" class="speed-select" aria-label="Playback speed" title="Playback speed ([ / ])">
+            <option value="0.5">0.5×</option>
+            <option value="0.75">0.75×</option>
+            <option value="1" selected>1×</option>
+            <option value="1.25">1.25×</option>
+            <option value="1.5">1.5×</option>
+            <option value="1.75">1.75×</option>
+            <option value="2">2×</option>
+          </select>
           <button type="button" class="pill accent" id="btn-send-audio">Play Audio in Cadence EQ</button>
           <button type="button" class="pill" id="btn-bookmark">Save</button>
           <button type="button" class="pill" id="btn-next-q">Next in Queue</button>
         </div>
       </div>
+
+      <div class="chapters-bar" id="chapters-bar" aria-label="Video chapters"></div>
     </div>
 
     <aside class="side-col">
@@ -250,6 +304,24 @@
         <div class="status-msg">Search YouTube above or tap a quick topic to browse videos.</div>
       </div>
     </aside>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="shortcuts-modal" role="dialog" aria-label="Keyboard shortcuts">
+  <div class="modal-card">
+    <div class="modal-head">
+      <strong style="font-size:15px">Keyboard Shortcuts</strong>
+      <button type="button" class="pill" id="btn-shortcuts-close">Close</button>
+    </div>
+    <div class="shortcut-list">
+      <div class="shortcut-row"><span>Focus Search</span><span class="kbd-hint">/</span></div>
+      <div class="shortcut-row"><span>Toggle Theater Mode</span><span class="kbd-hint">T</span></div>
+      <div class="shortcut-row"><span>Decrease / Increase Speed</span><span class="kbd-hint">[ / ]</span></div>
+      <div class="shortcut-row"><span>Play Next in Queue</span><span class="kbd-hint">N</span></div>
+      <div class="shortcut-row"><span>Save / Bookmark Current Video</span><span class="kbd-hint">S</span></div>
+      <div class="shortcut-row"><span>Play Audio in Cadence EQ</span><span class="kbd-hint">E</span></div>
+      <div class="shortcut-row"><span>Show / Hide Shortcuts</span><span class="kbd-hint">?</span></div>
+    </div>
   </div>
 </div>
 
@@ -269,6 +341,10 @@
   let history = [];
   let activeTab = "results";
   let autoPauseMusic = true;
+  let playbackRate = 1;
+  const SPEED_STEPS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+  let currentChapters = [];
+  let chapterSeq = 0;
   let theater = false;
   let loading = false;
   let errorMsg = "";
@@ -536,6 +612,131 @@
     }
   }
 
+  function applyPlaybackRate(rate, notify = false) {
+    const valid = SPEED_STEPS.includes(Number(rate)) ? Number(rate) : 1;
+    playbackRate = valid;
+    const sel = document.getElementById("sel-speed");
+    if (sel) sel.value = String(valid);
+    if (activeFrame?.contentWindow) {
+      try {
+        activeFrame.contentWindow.postMessage({ target: "cadence-yt-video", action: "rate", rate: valid }, window.location.origin);
+        activeFrame.contentWindow.postMessage(JSON.stringify({ event: "command", func: "setPlaybackRate", args: [valid] }), "*");
+      } catch (_) {}
+    }
+    if (notify) window.cadenceApp?.toast?.(`Playback speed ${valid}×`);
+    persist();
+  }
+
+  function parseTimestampSec(str) {
+    const parts = String(str || "").trim().split(":").map(Number);
+    if (parts.some((n) => !Number.isFinite(n))) return -1;
+    if (parts.length === 2) return parts[0] * 60 + parts[1];
+    if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+    return -1;
+  }
+
+  function extractChaptersFromNextJson(root) {
+    const found = [];
+    const seenSec = new Set();
+    const walk = (node, depth = 0) => {
+      if (!node || typeof node !== "object" || depth > 20 || found.length >= 24) return;
+      if (Array.isArray(node)) {
+        for (const it of node) walk(it, depth + 1);
+        return;
+      }
+      if (node.chapterRenderer && typeof node.chapterRenderer === "object") {
+        const cr = node.chapterRenderer;
+        const title = runsText(cr.title).trim();
+        const sec = Math.max(0, Math.floor(Number(cr.timeRangeStartMillis || 0) / 1000));
+        if (title && !seenSec.has(sec)) {
+          seenSec.add(sec);
+          const mins = Math.floor(sec / 60);
+          const s = sec % 60;
+          found.push({ sec, label: title.slice(0, 44), timeText: `${mins}:${String(s).padStart(2, "0")}` });
+        }
+      }
+      if (typeof node.attributedDescriptionBodyText?.content === "string" && found.length === 0) {
+        const text = node.attributedDescriptionBodyText.content;
+        const re = /(?:^|\n)\s*((?:\d{1,2}:)?\d{1,2}:\d{2})\s*(?:[-–—:]\s*)?([^\n]{2,56})/g;
+        let m;
+        while ((m = re.exec(text)) !== null && found.length < 24) {
+          const sec = parseTimestampSec(m[1]);
+          const label = m[2].trim().replace(/^[-–—:]\s*/, "");
+          if (sec >= 0 && label && !seenSec.has(sec)) {
+            seenSec.add(sec);
+            found.push({ sec, label: label.slice(0, 44), timeText: m[1] });
+          }
+        }
+      }
+      for (const k of Object.keys(node)) {
+        if (k !== "chapterRenderer") walk(node[k], depth + 1);
+      }
+    };
+    walk(root, 0);
+    return found.sort((a, b) => a.sec - b.sec);
+  }
+
+  function renderChapters() {
+    const bar = document.getElementById("chapters-bar");
+    bar.replaceChildren();
+    if (!currentVideo || currentChapters.length === 0) {
+      bar.classList.remove("show");
+      return;
+    }
+    for (const ch of currentChapters) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "chapter-chip";
+      const tm = document.createElement("span");
+      tm.className = "chapter-time";
+      tm.textContent = ch.timeText;
+      const lb = document.createElement("span");
+      lb.textContent = ch.label;
+      btn.append(tm, lb);
+      btn.onclick = () => seekToChapter(ch);
+      bar.appendChild(btn);
+    }
+    bar.classList.add("show");
+  }
+
+  function seekToChapter(ch) {
+    if (!currentVideo) return;
+    if (activeFrame?.contentWindow) {
+      try {
+        activeFrame.contentWindow.postMessage({ target: "cadence-yt-video", action: "seek", seconds: ch.sec }, window.location.origin);
+        activeFrame.contentWindow.postMessage(JSON.stringify({ event: "command", func: "seekTo", args: [ch.sec, true] }), "*");
+      } catch (_) {}
+    }
+    const base = window.cadenceApp?.youtube?.embedUrl?.(currentVideo.videoId);
+    if (base && activeFrame) {
+      const sep = base.includes("?") ? "&" : "?";
+      activeFrame.src = `${base}${sep}start=${ch.sec}`;
+    }
+    window.cadenceApp?.toast?.(`Jumped to ${ch.timeText} · ${ch.label}`);
+  }
+
+  async function fetchVideoChapters(videoId) {
+    const seq = ++chapterSeq;
+    currentChapters = [];
+    renderChapters();
+    if (!window.cadenceApp?.http?.fetch) return;
+    try {
+      const res = await window.cadenceApp.http.fetch({
+        url: "https://www.youtube.com/youtubei/v1/next?prettyPrint=false",
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          context: { client: { clientName: "WEB", clientVersion: "2.20250101.00.00", hl: "en", gl: "US" } },
+          videoId,
+        }),
+      });
+      if (seq !== chapterSeq || res.status < 200 || res.status >= 300) return;
+      const parsed = JSON.parse(res.body);
+      currentChapters = extractChaptersFromNextJson(parsed);
+      renderChapters();
+    } catch (_) {}
+  }
+
   function playVideo(rawVideo) {
     const video = sanitizeVideoRecord(rawVideo);
     if (!video) return;
@@ -566,6 +767,7 @@
     updateBookmarkButton();
     renderList();
     persist();
+    void fetchVideoChapters(video.videoId);
   }
 
   function updateBookmarkButton() {
@@ -689,6 +891,26 @@
         qBtn.onclick = (e) => { e.stopPropagation(); enqueue(v); };
         btns.appendChild(qBtn);
       } else {
+        if (idx > 0) {
+          const upBtn = document.createElement("button");
+          upBtn.className = "mini-btn"; upBtn.textContent = "↑"; upBtn.title = "Move up";
+          upBtn.onclick = (e) => {
+            e.stopPropagation();
+            const tmp = queue[idx - 1]; queue[idx - 1] = queue[idx]; queue[idx] = tmp;
+            persist(); renderList();
+          };
+          btns.appendChild(upBtn);
+        }
+        if (idx < queue.length - 1) {
+          const dnBtn = document.createElement("button");
+          dnBtn.className = "mini-btn"; dnBtn.textContent = "↓"; dnBtn.title = "Move down";
+          dnBtn.onclick = (e) => {
+            e.stopPropagation();
+            const tmp = queue[idx + 1]; queue[idx + 1] = queue[idx]; queue[idx] = tmp;
+            persist(); renderList();
+          };
+          btns.appendChild(dnBtn);
+        }
         const rmBtn = document.createElement("button");
         rmBtn.className = "mini-btn"; rmBtn.textContent = "Remove";
         rmBtn.onclick = (e) => { e.stopPropagation(); queue.splice(idx, 1); persist(); renderTabs(); renderList(); };
@@ -712,6 +934,7 @@
     if (!storageHydrated || !window.cadenceApp?.storage?.set) return;
     void window.cadenceApp.storage.set({
       autoPauseMusic,
+      playbackRate,
       queue: queue.slice(0, 40),
       saved: saved.slice(0, 60),
       history: history.slice(0, 30),
@@ -725,7 +948,9 @@
     if (!activeFrame || ev.source !== activeFrame.contentWindow) return;
     const d = ev.data;
     if (!d || d.source !== "cadence-yt-video") return;
-    if (d.kind === "playing" && autoPauseMusic && window.cadenceApp?.audio?.pause) {
+    if (d.kind === "ready" && playbackRate !== 1) {
+      applyPlaybackRate(playbackRate, false);
+    } else if (d.kind === "playing" && autoPauseMusic && window.cadenceApp?.audio?.pause) {
       void window.cadenceApp.audio.pause().catch(() => {});
     } else if (d.kind === "ended" && queue.length > 0) {
       playNextInQueue();
@@ -773,19 +998,47 @@
     if (currentVideo) sendVideoToCadenceEq(currentVideo);
   };
 
+  document.getElementById("sel-speed").onchange = (e) => applyPlaybackRate(Number(e.target.value), true);
+  document.getElementById("btn-shortcuts").onclick = () => document.getElementById("shortcuts-modal").classList.toggle("open");
+  document.getElementById("btn-shortcuts-close").onclick = () => document.getElementById("shortcuts-modal").classList.remove("open");
+  document.getElementById("shortcuts-modal").addEventListener("click", (e) => {
+    if (e.target.id === "shortcuts-modal") e.currentTarget.classList.remove("open");
+  });
+
   window.addEventListener("keydown", (e) => {
     const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : "";
-    const inField = tag === "input" || tag === "textarea";
-    if (e.key === "/" && !inField && !e.ctrlKey && !e.metaKey) {
+    const inField = tag === "input" || tag === "textarea" || tag === "select";
+    if (e.key === "Escape") {
+      document.getElementById("shortcuts-modal").classList.remove("open");
+      return;
+    }
+    if (inField || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === "/") {
       e.preventDefault();
       const inp = document.getElementById("q-input");
       inp.focus();
       inp.select();
-    } else if ((e.key === "t" || e.key === "T") && !inField && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    } else if (e.key === "?") {
+      e.preventDefault();
+      document.getElementById("shortcuts-modal").classList.toggle("open");
+    } else if (e.key === "t" || e.key === "T") {
       e.preventDefault();
       theater = !theater;
       document.getElementById("main-grid").classList.toggle("theater", theater);
       document.getElementById("btn-theater").classList.toggle("active", theater);
+    } else if (e.key === "[") {
+      const idx = Math.max(0, SPEED_STEPS.indexOf(playbackRate) - 1);
+      applyPlaybackRate(SPEED_STEPS[idx], true);
+    } else if (e.key === "]") {
+      const cur = SPEED_STEPS.indexOf(playbackRate);
+      const idx = Math.min(SPEED_STEPS.length - 1, (cur < 0 ? 2 : cur) + 1);
+      applyPlaybackRate(SPEED_STEPS[idx], true);
+    } else if (e.key === "n" || e.key === "N") {
+      playNextInQueue();
+    } else if ((e.key === "s" || e.key === "S") && currentVideo) {
+      document.getElementById("btn-bookmark").click();
+    } else if ((e.key === "e" || e.key === "E") && currentVideo) {
+      sendVideoToCadenceEq(currentVideo);
     }
   });
 
@@ -793,6 +1046,8 @@
     const apBtn = document.getElementById("btn-autopause");
     apBtn.textContent = autoPauseMusic ? "Auto-Pause Music: On" : "Auto-Pause Music: Off";
     apBtn.classList.toggle("active", autoPauseMusic);
+    const sel = document.getElementById("sel-speed");
+    if (sel) sel.value = String(playbackRate);
     renderTabs();
     renderList();
     if (!currentVideo) renderEmptyStage();
@@ -807,6 +1062,7 @@
         const st = await window.cadenceApp.storage.get();
         if (st && typeof st === "object") {
           if (typeof st.autoPauseMusic === "boolean") autoPauseMusic = st.autoPauseMusic;
+          if (SPEED_STEPS.includes(Number(st.playbackRate))) playbackRate = Number(st.playbackRate);
           if (Array.isArray(st.queue)) {
             const loadedQ = st.queue.map(sanitizeVideoRecord).filter(Boolean);
             const seenQ = new Set(queue.map((v) => v.videoId));

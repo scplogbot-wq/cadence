@@ -129,6 +129,24 @@ function authParams(settings) {
   };
 }
 
+function parseSongCount(settings) {
+  const n = Math.floor(Number(settings.songCount));
+  if (!Number.isFinite(n) || n <= 0) return 40;
+  return Math.max(20, Math.min(100, n));
+}
+
+function parseMaxBitRate(settings) {
+  const n = Math.floor(Number(settings.maxBitRate));
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.max(32, Math.min(1411, n));
+}
+
+function parseTranscodeFormat(settings) {
+  const fmt = String(settings.transcodeFormat || "raw").trim().toLowerCase();
+  if (fmt === "opus" || fmt === "mp3") return fmt;
+  return "raw";
+}
+
 const songMetaCache = new Map();
 function rememberSongMeta(song) {
   if (!song || song.id == null) return;
@@ -146,10 +164,41 @@ function rememberSongMeta(song) {
   songMetaCache.set(key, { mimeType: mime, kbps, suffix });
 }
 
-function normalizeSongArray(raw) {
+function normalizeArray(raw) {
   if (Array.isArray(raw)) return raw;
   if (raw && typeof raw === "object") return [raw];
   return [];
+}
+
+function mapSongToTrack(s, baseUrl, settings) {
+  rememberSongMeta(s);
+  return {
+    id: `plugin:cadence.subsonic-navidrome:${s.id}`,
+    title: String(s.title || "Untitled"),
+    artist: String(s.artist || "Unknown Artist"),
+    album: String(s.album || ""),
+    durationMs: Math.max(0, Math.round(Number(s.duration || 0) * 1000)),
+    artworkUrl: s.coverArt
+      ? buildUrl(baseUrl, "getCoverArt.view", { ...authParams(settings), id: String(s.coverArt), size: "300" })
+      : "",
+    provider: "plugin",
+    sourceId: `cadence.subsonic-navidrome:${s.id}`,
+    externalUrl: baseUrl,
+  };
+}
+
+async function fetchSubsonicJson(baseUrl, endpoint, params) {
+  const url = buildUrl(baseUrl, endpoint, params);
+  const res = await cadence.http.fetch({ url, method: "GET" });
+  if (res.status < 200 || res.status >= 300) {
+    throw new Error(`Subsonic server HTTP ${res.status}`);
+  }
+  const parsed = JSON.parse(res.body);
+  const root = parsed["subsonic-response"] || {};
+  if (root.status !== "ok") {
+    throw new Error(root.error?.message || "Subsonic API error");
+  }
+  return root;
 }
 
 cadence.registerProvider({
@@ -162,10 +211,12 @@ cadence.registerProvider({
       return { ok: false, detail: "Enter your Navidrome / Subsonic username." };
     }
     const baseUrl = validateServerUrl(rawUrl);
+    const t0 = Date.now();
     const url = buildUrl(baseUrl, "ping.view", authParams(settings));
     const res = await cadence.http.fetch({ url, method: "GET" });
+    const latencyMs = Math.max(1, Date.now() - t0);
     if (res.status < 200 || res.status >= 300) {
-      return { ok: false, detail: `Server returned HTTP ${res.status}.` };
+      return { ok: false, detail: `Server returned HTTP ${res.status} (${latencyMs} ms).` };
     }
     const parsed = JSON.parse(res.body);
     const root = parsed["subsonic-response"] || {};
@@ -174,7 +225,10 @@ cadence.registerProvider({
     }
     const serverType = root.type || "Subsonic";
     const ver = root.serverVersion || root.version || "1.16.1";
-    return { ok: true, detail: `Connected to ${serverType} ${ver}` };
+    const fmt = parseTranscodeFormat(settings);
+    const br = parseMaxBitRate(settings);
+    const streamNote = fmt === "raw" && br === 0 ? "Direct" : `${fmt.toUpperCase()}${br ? ` ${br}k` : ""}`;
+    return { ok: true, detail: `Connected to ${serverType} ${ver} · ${latencyMs} ms · ${streamNote}` };
   },
 
   async search(query, settings) {
@@ -183,41 +237,60 @@ cadence.registerProvider({
       return [];
     }
     const baseUrl = validateServerUrl(rawUrl);
-    const url = buildUrl(baseUrl, "search3.view", {
+    const limit = parseSongCount(settings);
+    const trimmed = String(query || "").trim();
+
+    // Support starred: prefix (lists starred tracks, optionally filtered by term)
+    if (/^starred:/i.test(trimmed)) {
+      const needle = trimmed.slice(8).trim().toLowerCase();
+      const root = await fetchSubsonicJson(baseUrl, "getStarred2.view", authParams(settings));
+      let songs = normalizeArray(root.starred2?.song).filter((s) => s && s.id != null);
+      if (needle) {
+        songs = songs.filter((s) =>
+          `${s.title || ""} ${s.artist || ""} ${s.album || ""}`.toLowerCase().includes(needle),
+        );
+      }
+      return songs.slice(0, limit).map((s) => mapSongToTrack(s, baseUrl, settings));
+    }
+
+    // Support album: prefix (finds matching albums and returns their tracks in album order)
+    if (/^album:/i.test(trimmed)) {
+      const albumQuery = trimmed.slice(6).trim();
+      const root = await fetchSubsonicJson(baseUrl, "search3.view", {
+        ...authParams(settings),
+        query: albumQuery,
+        songCount: "0",
+        albumCount: "6",
+        artistCount: "0",
+      });
+      const albums = normalizeArray(root.searchResult3?.album).filter((a) => a && a.id != null);
+      const tracks = [];
+      for (const alb of albums) {
+        if (tracks.length >= limit) break;
+        try {
+          const albRoot = await fetchSubsonicJson(baseUrl, "getAlbum.view", {
+            ...authParams(settings),
+            id: String(alb.id),
+          });
+          const albSongs = normalizeArray(albRoot.album?.song).filter((s) => s && s.id != null);
+          for (const s of albSongs) {
+            tracks.push(mapSongToTrack(s, baseUrl, settings));
+            if (tracks.length >= limit) break;
+          }
+        } catch (_) {}
+      }
+      return tracks;
+    }
+
+    const root = await fetchSubsonicJson(baseUrl, "search3.view", {
       ...authParams(settings),
-      query: String(query || "").trim(),
-      songCount: "20",
+      query: trimmed,
+      songCount: String(limit),
       albumCount: "0",
       artistCount: "0",
     });
-    const res = await cadence.http.fetch({ url, method: "GET" });
-    if (res.status < 200 || res.status >= 300) {
-      throw new Error(`Subsonic server HTTP ${res.status}`);
-    }
-    const parsed = JSON.parse(res.body);
-    const root = parsed["subsonic-response"] || {};
-    if (root.status !== "ok") {
-      throw new Error(root.error?.message || "Subsonic API error");
-    }
-    const songs = normalizeSongArray(root.searchResult3?.song);
-    return songs
-      .filter((s) => s && s.id != null)
-      .map((s) => {
-        rememberSongMeta(s);
-        return {
-          id: `plugin:cadence.subsonic-navidrome:${s.id}`,
-          title: String(s.title || "Untitled"),
-          artist: String(s.artist || "Unknown Artist"),
-          album: String(s.album || ""),
-          durationMs: Math.max(0, Math.round(Number(s.duration || 0) * 1000)),
-          artworkUrl: s.coverArt
-            ? buildUrl(baseUrl, "getCoverArt.view", { ...authParams(settings), id: String(s.coverArt), size: "300" })
-            : "",
-          provider: "plugin",
-          sourceId: `cadence.subsonic-navidrome:${s.id}`,
-          externalUrl: baseUrl,
-        };
-      });
+    const songs = normalizeArray(root.searchResult3?.song).filter((s) => s && s.id != null);
+    return songs.slice(0, limit).map((s) => mapSongToTrack(s, baseUrl, settings));
   },
 
   async resolveStream(track, settings) {
@@ -230,27 +303,48 @@ cadence.registerProvider({
     let meta = songMetaCache.get(rawId);
     if (!meta) {
       try {
-        const infoUrl = buildUrl(baseUrl, "getSong.view", { ...authParams(settings), id: rawId });
-        const infoRes = await cadence.http.fetch({ url: infoUrl, method: "GET" });
-        if (infoRes.status >= 200 && infoRes.status < 300) {
-          const parsed = JSON.parse(infoRes.body);
-          const song = parsed["subsonic-response"]?.song;
-          if (song && song.id != null) {
-            rememberSongMeta(song);
-            meta = songMetaCache.get(rawId);
-          }
+        const root = await fetchSubsonicJson(baseUrl, "getSong.view", { ...authParams(settings), id: rawId });
+        const song = root.song;
+        if (song && song.id != null) {
+          rememberSongMeta(song);
+          meta = songMetaCache.get(rawId);
         }
       } catch (_) {}
     }
-    const url = buildUrl(baseUrl, "stream.view", {
+
+    const fmt = parseTranscodeFormat(settings);
+    const maxBr = parseMaxBitRate(settings);
+    const streamParams = {
       ...authParams(settings),
       id: rawId,
-    });
-    const mimeType = meta?.mimeType || "audio/mpeg";
-    const bitrate = meta?.kbps ? meta.kbps * 1000 : 320000;
-    const tag = meta?.suffix && meta?.kbps
+    };
+    if (fmt !== "raw") {
+      streamParams.format = fmt;
+    }
+    if (maxBr > 0) {
+      streamParams.maxBitRate = String(maxBr);
+    }
+
+    const url = buildUrl(baseUrl, "stream.view", streamParams);
+    let mimeType = meta?.mimeType || "audio/mpeg";
+    let bitrate = meta?.kbps ? meta.kbps * 1000 : 320000;
+    let tag = meta?.suffix && meta?.kbps
       ? `${meta.suffix} ${meta.kbps}k`
       : meta?.suffix || (meta?.kbps ? `${meta.kbps}k` : "Direct");
+
+    if (fmt === "opus") {
+      mimeType = "audio/ogg";
+      bitrate = (maxBr || 160) * 1000;
+      tag = `OPUS ${maxBr || 160}k`;
+    } else if (fmt === "mp3") {
+      mimeType = "audio/mpeg";
+      bitrate = (maxBr || 320) * 1000;
+      tag = `MP3 ${maxBr || 320}k`;
+    } else if (maxBr > 0) {
+      bitrate = maxBr * 1000;
+      tag = `${meta?.suffix || "Stream"} ≤${maxBr}k`;
+    }
+
     return {
       url,
       mimeType,

@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "cadence.shader-atelier",
   "name": "Shader & Theme Atelier",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "author": "Cadence Official",
   "tagline": "Prism Caustics & Velvet Ribbon WebGL2 shaders paired with obsidian gold themes and subtle atelier glass skin",
   "description": "Adds two curated WebGL2 shaders (Prism Caustics & Velvet Ribbon) paired with Obsidian Gold and Kyoto Cedar theme worlds plus an optional Velvet Atelier Glass UI skin with refined gallery spacing.",

@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "cadence.subsonic-navidrome",
   "name": "Subsonic / Navidrome",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "author": "Cadence Official",
-  "tagline": "Self-hosted Navidrome & OpenSubsonic streaming with DPAPI token auth and 1-click connection test",
-  "description": "Stream your self-hosted Navidrome, Subsonic, or OpenSubsonic music library directly through Cadence's 10-band Web Audio EQ with DPAPI-encrypted credentials and salted 1.16.1 token authentication.",
+  "tagline": "Self-hosted Navidrome & OpenSubsonic streaming with DPAPI token auth, bitrate transcoding, and album:/starred: search",
+  "description": "Stream your self-hosted Navidrome, Subsonic, or OpenSubsonic music library directly through Cadence's 10-band Web Audio EQ with DPAPI-encrypted credentials, salted 1.16.1 token auth, configurable search limit & transcoding (raw/opus/mp3), album: & starred: search prefixes, and server latency diagnostics.",
   "previewImage": "assets/preview.webp",
   "minAppVersion": "1.3.0",
   "official": true,
@@ -65,6 +65,33 @@
       "default": "",
       "placeholder": "••••••••",
       "secret": true
+    },
+    {
+      "key": "songCount",
+      "type": "text",
+      "label": "Search Results Limit (20–100)",
+      "description": "Maximum tracks returned per search query (supports album: and starred: prefixes).",
+      "default": "40",
+      "placeholder": "40",
+      "secret": false
+    },
+    {
+      "key": "maxBitRate",
+      "type": "text",
+      "label": "Max Bitrate kbps (0 = Original)",
+      "description": "Optional server-side bitrate cap (e.g. 0 for lossless/original, 192, or 320).",
+      "default": "0",
+      "placeholder": "0",
+      "secret": false
+    },
+    {
+      "key": "transcodeFormat",
+      "type": "text",
+      "label": "Stream Format (raw, opus, or mp3)",
+      "description": "Use raw for direct original files, or opus / mp3 for server transcoding.",
+      "default": "raw",
+      "placeholder": "raw",
+      "secret": false
     }
   ]
 }

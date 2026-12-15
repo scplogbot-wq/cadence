@@ -133,6 +133,7 @@
       <span class="medal-chip plat" id="m-plat">Platinum 40</span>
     </div>
     <div class="controls">
+      <button type="button" class="pill" id="btn-daily" title="Play today's deterministic Daily Seeded Run">Daily</button>
       <button type="button" class="pill active" id="btn-beat">Beat Sync</button>
       <button type="button" class="pill active" id="btn-sfx">SFX: On</button>
       <button type="button" class="pill" id="btn-pause">Pause</button>
@@ -246,15 +247,43 @@
     return `rgba(${r},${g},${b},${Math.max(0, Math.min(1, a)).toFixed(3)})`;
   }
 
+  // --- Deterministic Daily Seeded PRNG (mulberry32) ---
+  function todayUtcKey() {
+    return new Date().toISOString().slice(0, 10);
+  }
+  function hashSeed(str) {
+    let h = 2166136261 >>> 0;
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619) >>> 0;
+    }
+    return h >>> 0;
+  }
+  function makeMulberry32(seed) {
+    let a = seed >>> 0;
+    return () => {
+      a = (a + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
   // --- Game State ---
   let W = 820, H = 420, DPR = 1;
   let phase = "ready"; // ready | playing | paused | over
   let visible = true;
   let score = 0, best = 0, runs = 0;
+  let dailyMode = false;
+  let dailyDateKey = todayUtcKey();
+  let dailyBest = 0;
+  let runRng = Math.random;
   let newBestThisRun = false;
   let beatSync = true, sfxOn = true;
   let accentColor = "#e87a3e";
   let audioEnergy = { bass: 0, mid: 0, treble: 0, beatPulse: 0, playing: false, title: "" };
+  let lastBeatRingAt = 0;
+  let beatTelegraphs = [];
   let deadCooldown = 0;
   let scrollX = 0, skyScrollX = 0;
   let spawnTimer = 0;
@@ -303,19 +332,37 @@
     }
   }
 
+  function activeBest() {
+    return dailyMode ? dailyBest : best;
+  }
+
   function syncHud() {
+    const ab = activeBest();
     document.getElementById("hud-score").textContent = String(score);
-    document.getElementById("hud-best").textContent = String(best);
+    document.getElementById("hud-best").textContent = String(ab);
     document.getElementById("hud-runs").textContent = String(runs);
-    document.getElementById("m-bronze").classList.toggle("earned", best >= 10);
-    document.getElementById("m-silver").classList.toggle("earned", best >= 20);
-    document.getElementById("m-gold").classList.toggle("earned", best >= 30);
-    document.getElementById("m-plat").classList.toggle("earned", best >= 40);
+    document.getElementById("m-bronze").classList.toggle("earned", ab >= 10);
+    document.getElementById("m-silver").classList.toggle("earned", ab >= 20);
+    document.getElementById("m-gold").classList.toggle("earned", ab >= 30);
+    document.getElementById("m-plat").classList.toggle("earned", ab >= 40);
+    const dBtn = document.getElementById("btn-daily");
+    if (dBtn) {
+      dBtn.classList.toggle("active", dailyMode);
+      dBtn.textContent = dailyMode ? `Daily ${dailyDateKey.slice(5)}` : "Daily";
+    }
   }
 
   function persist() {
     if (!storageHydrated || !window.cadenceApp?.storage?.set) return;
-    void window.cadenceApp.storage.set({ best, runs, beatSync, sfxOn }).catch(() => {});
+    void window.cadenceApp.storage.set({
+      best,
+      runs,
+      beatSync,
+      sfxOn,
+      dailyMode,
+      dailyDateKey,
+      dailyBest,
+    }).catch(() => {});
   }
 
   function pauseGame() {
@@ -334,8 +381,14 @@
 
   function resetRun(autoFlap) {
     const gY = H - groundHeight();
+    const today = todayUtcKey();
+    if (today !== dailyDateKey) {
+      dailyDateKey = today;
+      dailyBest = 0;
+    }
+    runRng = dailyMode ? makeMulberry32(hashSeed(`cadence-flappy:${dailyDateKey}`)) : Math.random;
     score = 0; newBestThisRun = false;
-    pipes = []; particles = []; ringBursts = []; popups = [];
+    pipes = []; particles = []; ringBursts = []; popups = []; beatTelegraphs = [];
     spawnTimer = 0.52;
     bird.x = Math.round(W * 0.27);
     bird.y = Math.round(gY * 0.48);
@@ -393,7 +446,7 @@
     const maxGap = Math.max(100, Math.min(158, gY * (0.40 - diff * 0.08)));
     const gap = Math.max(92, Math.min(gY - minMargin * 2 - 12, maxGap));
     const maxTop = Math.max(minMargin + 10, gY - gap - minMargin);
-    const topH = minMargin + Math.random() * (maxTop - minMargin);
+    const topH = minMargin + runRng() * (maxTop - minMargin);
     const pw = Math.max(50, Math.min(66, Math.round(W * 0.082)));
     pipes.push({ x: W + 40, w: pw, topH, gap, passed: false });
   }
@@ -419,7 +472,11 @@
         life: 0.55, maxLife: 0.55, r: 3.1, feather: i % 3 === 0,
       });
     }
-    if (score > best) { best = score; localBestDirty = true; }
+    if (dailyMode) {
+      if (score > dailyBest) dailyBest = score;
+    } else if (score > best) {
+      best = score; localBestDirty = true;
+    }
     syncHud(); persist();
   }
 
@@ -451,6 +508,26 @@
       const rb = ringBursts[i];
       rb.r += 118 * dt; rb.life -= dt;
       if (rb.life <= 0) ringBursts.splice(i, 1);
+    }
+    for (let i = beatTelegraphs.length - 1; i >= 0; i--) {
+      const bt = beatTelegraphs[i];
+      bt.r += 145 * dt; bt.life -= dt;
+      if (bt.life <= 0) beatTelegraphs.splice(i, 1);
+    }
+    // Emit beat-drop visual ring telegraph on the next upcoming pipe gap center
+    const nowPerf = performance.now();
+    if (
+      beatSync &&
+      audioEnergy.playing &&
+      audioEnergy.beatPulse > 0.55 &&
+      !REDUCED_MOTION() &&
+      nowPerf - lastBeatRingAt > 360
+    ) {
+      lastBeatRingAt = nowPerf;
+      const upcoming = pipes.find((p) => !p.passed && p.x + p.w > bird.x);
+      const tx = upcoming ? upcoming.x + upcoming.w * 0.5 : W * 0.62;
+      const ty = upcoming ? upcoming.topH + upcoming.gap * 0.5 : gY * 0.48;
+      beatTelegraphs.push({ x: tx, y: ty, r: 10, life: 0.48, maxLife: 0.48 });
     }
     for (let i = popups.length - 1; i >= 0; i--) {
       const pp = popups[i];
@@ -489,13 +566,16 @@
           p.passed = true;
           score++;
           ringBursts.push({ x: bird.x, y: bird.y, r: bird.r + 4, life: 0.42, maxLife: 0.42, gold: false });
-          if (score > best) {
-            const firstBest = !newBestThisRun && best > 0;
-            best = score; localBestDirty = true; newBestThisRun = true;
+          const prevBest = activeBest();
+          if (score > prevBest) {
+            const firstBest = !newBestThisRun && prevBest > 0;
+            if (dailyMode) dailyBest = score;
+            else { best = score; localBestDirty = true; }
+            newBestThisRun = true;
             persist();
             if (firstBest) {
               playSfx("best");
-              popups.push({ x: bird.x + 12, y: bird.y - 26, text: "NEW BEST!", life: 1.05, maxLife: 1.05, gold: true });
+              popups.push({ x: bird.x + 12, y: bird.y - 26, text: dailyMode ? "DAILY BEST!" : "NEW BEST!", life: 1.05, maxLife: 1.05, gold: true });
               ringBursts.push({ x: bird.x, y: bird.y, r: bird.r + 8, life: 0.58, maxLife: 0.58, gold: true });
             } else {
               playSfx("score");
@@ -684,7 +764,16 @@
       ctx.fill();
     }
 
-    // 5. Ring Bursts & Feather/Spark Particles
+    // 5. Beat-Drop Telegraph Rings, Ring Bursts & Particles
+    for (const bt of beatTelegraphs) {
+      const t = Math.max(0, bt.life / bt.maxLife);
+      ctx.save();
+      ctx.strokeStyle = rgbaOf(accentColor, t * 0.72);
+      ctx.lineWidth = 2.2 * t;
+      ctx.setLineDash([6, 4]);
+      ctx.beginPath(); ctx.arc(bt.x, bt.y, bt.r, 0, Math.PI * 2); ctx.stroke();
+      ctx.restore();
+    }
     for (const rb of ringBursts) {
       const t = Math.max(0, rb.life / rb.maxLife);
       ctx.strokeStyle = rb.gold ? `rgba(255,222,112,${(t * 0.9).toFixed(3)})` : rgbaOf(accentColor, t * 0.8);
@@ -758,18 +847,18 @@
       ctx.fillStyle = "rgba(246,239,231,0.74)";
       ctx.font = "600 12.5px Figtree, system-ui, sans-serif";
       if (phase === "ready") {
-        ctx.fillText("Tap, click, or press Space to fly", W * 0.5, cy + 68);
+        ctx.fillText("Tap, click, or press Space to fly · R to restart", W * 0.5, cy + 68);
         ctx.fillStyle = accentColor;
-        ctx.fillText("Skies shift every 10 points · Beat-reactive", W * 0.5, cy + 94);
+        ctx.fillText(dailyMode ? `Daily Seeded Run (${dailyDateKey}) · Beat-reactive` : "Skies shift every 10 points · Beat-reactive", W * 0.5, cy + 94);
       } else if (phase === "paused") {
-        ctx.fillText("Press Space or click anywhere to resume", W * 0.5, cy + 72);
+        ctx.fillText("Press Space to resume · R to quick-restart", W * 0.5, cy + 72);
       } else {
         ctx.font = "800 22px 'JetBrains Mono', monospace";
         ctx.fillStyle = "#fffaf4";
-        ctx.fillText(`${score}  ·  Best ${best}`, W * 0.5, cy + 78);
+        ctx.fillText(`${score}  ·  Best ${activeBest()}`, W * 0.5, cy + 78);
         ctx.font = "600 12.5px Figtree, system-ui, sans-serif";
         ctx.fillStyle = accentColor;
-        ctx.fillText("Click or press Space to fly again", W * 0.5, cy + 122);
+        ctx.fillText("Click, Space, or R to fly again", W * 0.5, cy + 122);
       }
       ctx.restore();
     }
@@ -781,19 +870,21 @@
     ctx.restore();
   }
 
-  // Fixed-timestep rAF loop (pauses completely when tab is hidden in keep-alive pool!)
+  // Fixed-timestep rAF loop with high-refresh (120/144Hz+) substep cap
   let lastTs = performance.now();
   let acc = 0;
   const FIXED_DT = 1 / 120;
   function tick(ts) {
     requestAnimationFrame(tick);
-    if (!visible || document.hidden) { lastTs = ts; return; }
-    const rawDt = Math.min(0.05, Math.max(0, (ts - lastTs) / 1000));
+    if (!visible || document.hidden) { lastTs = ts; acc = 0; return; }
+    const rawDt = Math.min(0.033, Math.max(0, (ts - lastTs) / 1000));
     lastTs = ts;
-    acc += rawDt;
-    while (acc >= FIXED_DT) {
+    acc = Math.min(FIXED_DT * 4, acc + rawDt);
+    let steps = 0;
+    while (acc >= FIXED_DT && steps < 4) {
       stepPhysics(FIXED_DT);
       acc -= FIXED_DT;
+      steps++;
     }
     draw();
   }
@@ -809,10 +900,20 @@
     if (e.code === "Space" || e.code === "ArrowUp" || e.key === "w" || e.key === "W") {
       e.preventDefault();
       if (!e.repeat) flap();
+    } else if ((e.key === "r" || e.key === "R") && !e.repeat && !e.ctrlKey && !e.metaKey) {
+      e.preventDefault();
+      resetRun(true);
     } else if (e.key === "p" || e.key === "P" || e.key === "Escape") {
       if (phase === "playing") pauseGame();
       else if (phase === "paused") resumeGame(false);
     }
+  });
+
+  document.getElementById("btn-daily").addEventListener("click", () => {
+    dailyMode = !dailyMode;
+    resetRun(false);
+    persist();
+    window.cadenceApp?.toast?.(dailyMode ? `Daily Seeded Run active (${dailyDateKey})` : "Switched to Standard Run");
   });
 
   document.getElementById("btn-beat").addEventListener("click", (e) => {
@@ -865,6 +966,11 @@
           const sb = Number(saved.best) || 0;
           if (!localBestDirty || sb > best) best = Math.max(best, sb);
           runs = (Number(saved.runs) || 0) + localRunsDelta;
+          if (typeof saved.dailyMode === "boolean") dailyMode = saved.dailyMode;
+          if (saved.dailyDateKey === todayUtcKey() && Number.isFinite(Number(saved.dailyBest))) {
+            dailyBest = Math.max(dailyBest, Math.floor(Number(saved.dailyBest)));
+          }
+          runRng = dailyMode ? makeMulberry32(hashSeed(`cadence-flappy:${dailyDateKey}`)) : Math.random;
           if (typeof saved.beatSync === "boolean") {
             beatSync = saved.beatSync;
             document.getElementById("btn-beat").classList.toggle("active", beatSync);

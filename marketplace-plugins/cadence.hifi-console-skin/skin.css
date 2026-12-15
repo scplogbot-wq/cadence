@@ -37,11 +37,9 @@
 
 .sidebar-item.is-active,
 .sidebar-item[aria-current="page"] {
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.1), rgba(255, 255, 255, 0.04)) !important;
-  border-color: color-mix(in srgb, var(--accent) 42%, rgba(255, 255, 255, 0.12)) !important;
-  box-shadow:
-    inset 2px 0 0 var(--accent),
-    inset 0 1px 0 rgba(255, 255, 255, 0.1) !important;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 16%, rgba(255, 255, 255, 0.08)), color-mix(in srgb, var(--accent) 8%, rgba(255, 255, 255, 0.03))) !important;
+  border-color: color-mix(in srgb, var(--accent) 46%, rgba(255, 255, 255, 0.14)) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14) !important;
 }
 
 .play-btn,
@@ -60,22 +58,35 @@
   border-color: rgba(255, 255, 255, 0.1) !important;
 }
 
-/* Light Polarity — Machined Brushed Silver Faceplate */
+/* Light Polarity — Machined Brushed Silver Faceplate with high-contrast legibility */
 [data-polarity="light"] .titlebar,
 [data-polarity="light"] .sidebar-rail,
 [data-polarity="light"] .transport-dock {
   background-image:
-    linear-gradient(180deg, rgba(244, 245, 247, 0.86), rgba(220, 223, 228, 0.9)),
+    linear-gradient(180deg, rgba(248, 249, 251, 0.91), rgba(226, 229, 234, 0.94)),
     url("plugin-asset://assets/brushed-aluminum.webp") !important;
   background-size: auto, 420px 420px !important;
-  border-color: rgba(24, 26, 30, 0.14) !important;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.78) !important;
+  border-color: rgba(20, 22, 26, 0.16) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.86) !important;
+}
+
+[data-polarity="light"] .plugin-card-v2,
+[data-polarity="light"] .plugin-spotlight,
+[data-polarity="light"] .glass-panel,
+[data-polarity="light"] .track-row {
+  border-color: rgba(20, 22, 26, 0.14) !important;
+}
+
+[data-polarity="light"] .sidebar-item {
+  color: #1f2328;
 }
 
 [data-polarity="light"] .sidebar-item.is-active,
 [data-polarity="light"] .sidebar-item[aria-current="page"] {
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.8), rgba(232, 235, 240, 0.7)) !important;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 12%, rgba(255, 255, 255, 0.94)), color-mix(in srgb, var(--accent) 6%, rgba(236, 239, 244, 0.9))) !important;
+  border-color: color-mix(in srgb, var(--accent) 52%, rgba(20, 22, 26, 0.18)) !important;
+  color: #111316 !important;
   box-shadow:
-    inset 2px 0 0 var(--accent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.85),
     0 1px 3px rgba(0, 0, 0, 0.08) !important;
 }

@@ -233,6 +233,21 @@
   .ach-card.locked { opacity: 0.45; }
   .ach-badge { font-size: 11px; font-weight: 700; padding: 2px 9px; border-radius: 9999px; background: var(--accent); color: var(--accent-ink); flex-shrink: 0; }
   .empty-note { text-align: center; color: var(--ink-muted); padding: 22px 10px; font-size: 12px; }
+  .offline-banner {
+    display: none; align-items: center; justify-content: space-between; gap: 8px;
+    width: 100%; padding: 6px 10px; border-radius: 12px; z-index: 5;
+    background: color-mix(in srgb, var(--accent) 22%, rgba(20, 16, 13, 0.85));
+    border: 1px solid color-mix(in srgb, var(--accent) 48%, var(--border-soft));
+    font-size: 11.5px; font-weight: 700; color: #fffaf4; flex-shrink: 0;
+  }
+  .offline-banner.show { display: flex; }
+  .milestone-list { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
+  .milestone-card {
+    padding: 9px 11px; border-radius: 12px; background: var(--surface-interactive);
+    display: flex; flex-direction: column; gap: 5px;
+  }
+  .milestone-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; font-weight: 700; }
+  .milestone-sub { font-family: "JetBrains Mono", monospace; font-size: 11px; color: var(--ink-muted); font-variant-numeric: tabular-nums; }
 
   @media (max-width: 680px), (max-height: 360px) {
     .layout { padding: 6px 8px; gap: 8px; grid-template-columns: minmax(210px, 0.94fr) minmax(220px, 1.06fr); }
@@ -253,6 +268,11 @@
         <div class="grooves-num" id="grooves-num">0 Grooves</div>
         <div class="grooves-sub" id="grooves-sub">0.0 / sec · +1 per press</div>
         <div class="buff-row" id="buff-row"></div>
+      </div>
+
+      <div class="offline-banner" id="offline-banner" role="status">
+        <span id="offline-banner-txt"></span>
+        <button type="button" class="pill" id="btn-offline-dismiss" style="padding:2px 8px;font-size:11px">OK</button>
       </div>
 
       <div class="platter-stage" id="platter-stage">
@@ -291,7 +311,7 @@
         <button type="button" class="qty-btn" data-qty="10">10×</button>
         <button type="button" class="qty-btn" data-qty="max">Max</button>
       </div>
-      <button type="button" class="pill active" id="btn-buy-all" style="display:none;padding:3px 9px;font-size:10.5px">Buy All</button>
+      <button type="button" class="pill active" id="btn-buy-all" style="display:none;padding:3px 9px;font-size:11px">Buy All</button>
     </div>
     <div class="scroll-list" id="shop-list"></div>
   </section>
@@ -473,8 +493,16 @@
   let audioEnergy = { bass: 0, mid: 0, treble: 0, beatPulse: 0, playing: false, title: "", artist: "" };
   let accentColor = "#e87a3e";
 
+  const PRESTIGE_MILESTONES = [
+    { id: "m1", name: "Bronze Pressing", target: 100_000, badge: "100K" },
+    { id: "m2", name: "Gold Record", target: 1_000_000, badge: "1M" },
+    { id: "m3", name: "Multi-Platinum", target: 25_000_000, badge: "25M" },
+    { id: "m4", name: "Diamond Master", target: 250_000_000, badge: "250M" },
+    { id: "m5", name: "Hall of Fame", target: 2_500_000_000, badge: "2.5B" },
+  ];
+
   let angle = 0, strobePhase = 0, rpm = 33.3, pressScale = 1, armAngle = 0.08;
-  let comboClicks = [], ripples = [], popups = [];
+  let comboClicks = [], ripples = [], popups = [], sparkles = [];
   let lastShopSig = "", lastBuffSig = "";
 
   const vuLedsL = [], vuLedsR = [];
@@ -605,6 +633,20 @@
     const x = clientX ? clientX - rect.left : rect.width * 0.45;
     const y = clientY ? clientY - rect.top : rect.height * 0.51;
     ripples.push({ x: rect.width * 0.45, y: rect.height * 0.51, r: Math.max(18, rect.width * 0.12), alpha: 0.72 });
+    // Muted-friendly tactile groove sparkle motes along the platter microgrooves
+    if (!REDUCED_MOTION() && sparkles.length < 36) {
+      for (let i = 0; i < 6; i++) {
+        sparkles.push({
+          a: Math.random() * Math.PI * 2,
+          radFrac: 0.44 + Math.random() * 0.5,
+          va: (1.2 + Math.random() * 1.8),
+          life: 0.55 + Math.random() * 0.35,
+          maxLife: 0.9,
+          size: 1.6 + Math.random() * 1.8,
+          gold: frenzyLeft > 0 || !st.sfxOn,
+        });
+      }
+    }
     if (popups.length < 24) {
       popups.push({ x, y, vx: (Math.random() - 0.5) * 24, vy: -64, text: `+${fmt(gain)}`, life: 0.72, maxLife: 0.72, gold: frenzyLeft > 0 });
     }
@@ -715,7 +757,7 @@
     vCtx.beginPath(); vCtx.arc(0, 0, Math.max(4, R * 0.052), 0, Math.PI * 2); vCtx.fill();
     vCtx.restore();
 
-    // 5. Press Ripples
+    // 5. Press Ripples & Groove Sparkle Motes
     for (let i = ripples.length - 1; i >= 0; i--) {
       const rp = ripples[i];
       rp.r += dt * 130; rp.alpha -= dt * 1.9;
@@ -723,6 +765,17 @@
       vCtx.strokeStyle = rgbaOf(accentColor, rp.alpha);
       vCtx.lineWidth = 2;
       vCtx.beginPath(); vCtx.arc(rp.x, rp.y, rp.r, 0, Math.PI * 2); vCtx.stroke();
+    }
+    for (let i = sparkles.length - 1; i >= 0; i--) {
+      const sp = sparkles[i];
+      sp.a += sp.va * dt;
+      sp.life -= dt;
+      if (sp.life <= 0) { sparkles.splice(i, 1); continue; }
+      const t = Math.max(0, sp.life / sp.maxLife);
+      const sx = cx + Math.cos(sp.a) * (R * sp.radFrac);
+      const sy = cy + Math.sin(sp.a) * (R * sp.radFrac);
+      vCtx.fillStyle = sp.gold ? `rgba(255,228,132,${(t * 0.92).toFixed(3)})` : rgbaOf(accentColor, t * 0.88);
+      vCtx.beginPath(); vCtx.arc(sx, sy, sp.size * t, 0, Math.PI * 2); vCtx.fill();
     }
 
     // 6. Real Brushed-Chrome Articulated S-Tonearm Cutout (top-right gimbal pivot)
@@ -772,7 +825,8 @@
   function renderHud() {
     document.getElementById("grooves-num").textContent = `${fmt(st.grooves)} Grooves`;
     document.getElementById("grooves-sub").textContent = `${fmt(getTotalGps())} / sec · +${fmt(getClickPower())} per press`;
-    document.getElementById("rpm-readout").textContent = `${rpm.toFixed(1)} RPM · ${st.totalClicks.toLocaleString()} presses`;
+    const syncTag = audioEnergy.playing ? " · BEAT SYNC" : "";
+    document.getElementById("rpm-readout").textContent = `${rpm.toFixed(1)} RPM${syncTag} · ${st.totalClicks.toLocaleString()} presses`;
 
     const buffs = [];
     if (audioEnergy.playing) buffs.push({ cls: "live", text: audioEnergy.title ? `Now Spinning: ${audioEnergy.title.slice(0, 26)}` : "Live Audio +15%" });
@@ -829,7 +883,7 @@
       : activeTab === "upgrades"
         ? `u:${upgs.map((u) => `${u.id}:${st.grooves >= u.cost ? 1 : 0}`).join("|")}`
         : activeTab === "prestige"
-          ? `p:${st.platinum}:${claimablePlatinum()}:${Date.now() < prestigeConfirmUntil ? 1 : 0}`
+          ? `p:${st.platinum}:${claimablePlatinum()}:${Math.floor(st.lifetime / 1000)}:${Date.now() < prestigeConfirmUntil ? 1 : 0}`
           : `a:${Object.keys(st.achievements).length}`;
     if (!force && sig === lastShopSig) return;
     lastShopSig = sig;
@@ -915,6 +969,32 @@
       act.appendChild(btn);
       box.append(h, p, tr, act);
       list.appendChild(box);
+
+      const msWrap = document.createElement("div");
+      msWrap.className = "milestone-list";
+      for (const ms of PRESTIGE_MILESTONES) {
+        const ratio = Math.max(0, Math.min(1, st.lifetime / ms.target));
+        const reached = st.lifetime >= ms.target;
+        const card = document.createElement("div");
+        card.className = "milestone-card";
+        const hd = document.createElement("div");
+        hd.className = "milestone-head";
+        const nm = document.createElement("span");
+        nm.textContent = ms.name;
+        const sb = document.createElement("span");
+        sb.className = "milestone-sub";
+        sb.textContent = reached ? `${ms.badge} ✓` : `${fmt(st.lifetime)} / ${ms.badge} (${(ratio * 100).toFixed(0)}%)`;
+        hd.append(nm, sb);
+        const bar = document.createElement("div");
+        bar.className = "prog-track";
+        const fill = document.createElement("div");
+        fill.className = "prog-fill";
+        fill.style.width = `${(ratio * 100).toFixed(1)}%`;
+        bar.appendChild(fill);
+        card.append(hd, bar);
+        msWrap.appendChild(card);
+      }
+      list.appendChild(msWrap);
     } else {
       for (const a of ACHIEVEMENTS) {
         const unlocked = Boolean(st.achievements[a.id]);
@@ -995,9 +1075,22 @@
     lastFrame = ts;
 
     accrueIdle();
-    const targetRpm = 33.3 + Math.min(18, Math.log10(1 + getTotalGps()) * 3) + (audioEnergy.playing ? audioEnergy.bass * 12 : 0);
-    rpm += (targetRpm - rpm) * Math.min(1, dt * 3.4);
+    const beatSurge = audioEnergy.playing ? (audioEnergy.bass * 11 + audioEnergy.beatPulse * 14) : 0;
+    const targetRpm = 33.3 + Math.min(18, Math.log10(1 + getTotalGps()) * 3) + beatSurge;
+    rpm += (targetRpm - rpm) * Math.min(1, dt * 3.8);
     pressScale += (1 - pressScale) * Math.min(1, dt * 16);
+
+    if (audioEnergy.playing && audioEnergy.beatPulse > 0.6 && !REDUCED_MOTION() && sparkles.length < 28 && Math.random() < 0.35) {
+      sparkles.push({
+        a: Math.random() * Math.PI * 2,
+        radFrac: 0.42 + Math.random() * 0.52,
+        va: 1.4 + Math.random() * 1.4,
+        life: 0.48,
+        maxLife: 0.48,
+        size: 1.5 + Math.random() * 1.4,
+        gold: true,
+      });
+    }
 
     if (!REDUCED_MOTION()) {
       const radPerSec = (rpm / 60) * Math.PI * 2;
@@ -1058,6 +1151,7 @@
   document.getElementById("btn-save").onclick = () => persist(true);
   document.getElementById("btn-stats").onclick = () => { statsOpen = true; renderStatsDrawer(); document.getElementById("stats-drawer").classList.add("open"); };
   document.getElementById("btn-stats-close").onclick = () => { statsOpen = false; document.getElementById("stats-drawer").classList.remove("open"); };
+  document.getElementById("btn-offline-dismiss").onclick = () => document.getElementById("offline-banner").classList.remove("show");
 
   function readTheme() {
     const cs = getComputedStyle(document.documentElement);
@@ -1112,7 +1206,12 @@
           if (elapsedSec > 15 && offlineGps > 0) {
             const gain = offlineGps * elapsedSec * 0.5;
             st.grooves += gain; st.lifetime += gain;
-            window.cadenceApp.toast(`Studio pressed +${fmt(gain)} Grooves while you were away`);
+            const mins = Math.max(1, Math.round(elapsedSec / 60));
+            const summary = `Welcome back (${mins}m away) · Pressed +${fmt(gain)} Grooves`;
+            const ob = document.getElementById("offline-banner");
+            document.getElementById("offline-banner-txt").textContent = summary;
+            ob.classList.add("show");
+            window.cadenceApp.toast(summary);
           }
         }
       } catch (_) {}

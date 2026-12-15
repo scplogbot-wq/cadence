@@ -98,7 +98,7 @@ check("marketplace API: no raw err.message leaked in 500 handler", !mktCore.incl
 
 // 4. Desktop Tauri configs, capabilities, CSP & release profiles
 for (const [label, dir, expectedVer] of [
-  ["windows", "player", "1.3.6"],
+  ["windows", "player", "1.3.7"],
   ["macos", "player-macos", "1.3.3"],
   ["android", "player-android", "1.3.3-beta.1"],
 ]) {

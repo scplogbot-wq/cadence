@@ -28,6 +28,10 @@
     --board-rim: rgba(232, 198, 152, 0.24);
     --eval-w: #f4eee6;
     --eval-b: #241f1c;
+    --ok: #34d399;
+    --warn: #f59e0b;
+    --danger: #f87171;
+    --premove: rgba(139, 92, 246, 0.42);
     --polarity: dark;
   }
   [data-polarity="light"] {
@@ -42,6 +46,10 @@
     --ink-muted: #5a5148;
     --border-soft: rgba(28,22,18,0.12);
     --board-frame-tint: rgba(34, 22, 14, 0.22);
+    --ok: #059669;
+    --warn: #d97706;
+    --danger: #dc2626;
+    --premove: rgba(124, 58, 237, 0.34);
   }
   [data-board-theme="walnut"] {
     --sq-light: #e6d3b6; --sq-dark: #8b5e40;
@@ -77,6 +85,7 @@
   }
 
   * { box-sizing: border-box; user-select: none; -webkit-user-select: none; }
+  input { user-select: text; -webkit-user-select: text; }
   html, body {
     margin: 0; padding: 0; width: 100%; height: 100%;
     background: var(--bg-0); color: var(--ink);
@@ -85,13 +94,14 @@
   }
   .layout {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(248px, 304px);
+    grid-template-columns: minmax(0, 1fr) minmax(268px, 326px);
     gap: 12px;
     height: 100%;
     padding: 10px 12px;
     align-items: stretch;
   }
   .board-stage {
+    position: relative;
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -134,6 +144,16 @@
   .dot-side.w { background: linear-gradient(145deg, #fffdf9, #dfd4c5); }
   .dot-side.b { background: linear-gradient(145deg, #3c3632, #171412); }
   .player-name { font-weight: 700; font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .presence-pill {
+    display: none; align-items: center; gap: 4px;
+    font-size: 11px; font-weight: 700; padding: 2px 7px;
+    border-radius: 9999px; background: var(--surface-interactive);
+    color: var(--ink-muted); flex-shrink: 0;
+  }
+  .presence-pill.show { display: inline-flex; }
+  .presence-dot { width: 6px; height: 6px; border-radius: 9999px; background: var(--ok); }
+  .presence-pill.thinking .presence-dot { background: var(--warn); }
+  .presence-pill.offline .presence-dot { background: var(--danger); }
   .captured-row {
     display: flex; align-items: center; gap: 1px; font-size: 12px;
     color: var(--ink-muted); overflow: hidden; white-space: nowrap; flex-shrink: 1;
@@ -148,10 +168,29 @@
     font-size: 12px; font-weight: 700; font-variant-numeric: tabular-nums;
     padding: 3px 9px; border-radius: 9999px;
     background: var(--surface-interactive); color: var(--ink);
-    flex-shrink: 0;
+    flex-shrink: 0; min-width: 56px; text-align: center;
   }
-  .clock.low { background: rgba(239,68,68,0.22); color: #f87171; }
-  [data-polarity="light"] .clock.low { color: #b91c1c; background: rgba(220,38,38,0.14); }
+  .clock.low { background: rgba(239,68,68,0.22); color: var(--danger); }
+
+  .chat-toast {
+    position: absolute;
+    top: 44px;
+    left: 50%;
+    transform: translateX(-50%) translateY(-8px);
+    z-index: 25;
+    padding: 6px 13px;
+    border-radius: 9999px;
+    background: var(--surface-raised);
+    border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border-soft));
+    box-shadow: 0 10px 26px rgba(0,0,0,0.42);
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--ink);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 180ms ease, transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .chat-toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 
   .eval-rail {
     position: relative;
@@ -166,6 +205,7 @@
     justify-content: flex-end;
     flex-shrink: 0;
   }
+  .eval-rail.hidden { display: none; }
   .eval-fill {
     width: 100%;
     height: 50%;
@@ -245,6 +285,12 @@
     box-shadow: inset 0 0 0 2.5px var(--accent);
     pointer-events: none; z-index: 1;
   }
+  .sq.premove-sq::before {
+    content: ""; position: absolute; inset: 0;
+    background: var(--premove);
+    box-shadow: inset 0 0 0 2px rgba(167, 139, 250, 0.85);
+    pointer-events: none; z-index: 2;
+  }
   .sq.drag-over::after {
     content: ""; position: absolute; inset: 2px; border-radius: 6px;
     box-shadow: inset 0 0 0 2.5px var(--accent);
@@ -286,9 +332,7 @@
     filter: drop-shadow(0 3px 3.5px rgba(0,0,0,0.38)) drop-shadow(0 1px 1px rgba(0,0,0,0.22));
     will-change: transform;
   }
-  .promo-btn img.piece {
-    width: 40px; height: 40px;
-  }
+  .promo-btn img.piece { width: 40px; height: 40px; }
   .piece.dragging-src { opacity: 0.25; }
   .drag-ghost {
     position: fixed;
@@ -327,7 +371,7 @@
   }
   .promo-btn:hover { background: var(--accent-soft); border-color: var(--accent); transform: translateY(-1px); }
   .promo-btn:active { transform: scale(0.94); }
-  .overlay-actions { display: flex; gap: 8px; justify-content: center; margin-top: 12px; }
+  .overlay-actions { display: flex; gap: 8px; justify-content: center; margin-top: 12px; flex-wrap: wrap; }
 
   .side-panel {
     display: flex; flex-direction: column; gap: 8px;
@@ -338,6 +382,22 @@
     box-shadow: inset 0 1px 0 rgba(255,255,255,0.08);
     overflow-y: auto;
   }
+  .seg-tabs {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px;
+    padding: 3px; border-radius: 9999px;
+    background: var(--surface); border: 1px solid var(--border-soft);
+    flex-shrink: 0;
+  }
+  .seg-tab {
+    border: 0; background: transparent; color: var(--ink-muted);
+    border-radius: 9999px; padding: 5px 6px;
+    font-size: 11.5px; font-weight: 700; cursor: pointer;
+    transition: background 120ms ease, color 120ms ease;
+    white-space: nowrap;
+  }
+  .seg-tab:hover { color: var(--ink); }
+  .seg-tab.active { background: var(--accent); color: var(--accent-ink); }
+
   .status-banner {
     padding: 2px 0 8px;
     border-bottom: 1px solid var(--border-soft);
@@ -353,7 +413,7 @@
     font-size: 11px; font-weight: 700; text-transform: uppercase;
     letter-spacing: 0.05em; color: var(--ink-muted); margin-bottom: 4px;
   }
-  .pill-row { display: flex; flex-wrap: wrap; gap: 5px; }
+  .pill-row { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
   .pill {
     border: 1px solid var(--border-soft); background: var(--surface-interactive);
     color: var(--ink); border-radius: 9999px; padding: 4px 9px;
@@ -363,12 +423,14 @@
   }
   .pill:hover { background: color-mix(in srgb, var(--ink) 12%, transparent); }
   .pill:active { transform: scale(0.95); }
-  .pill.active {
-    background: var(--accent); color: var(--accent-ink); border-color: transparent;
-  }
+  .pill:disabled { opacity: 0.45; cursor: not-allowed; }
+  .pill.active { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
+  .pill.danger { border-color: rgba(248,113,113,0.45); color: var(--danger); }
+  .pill.danger-confirm { background: #dc2626; color: #fff; border-color: transparent; }
+
   .theme-swatches { display: flex; gap: 6px; align-items: center; }
   .swatch-btn {
-    width: 24px; height: 24px; border-radius: 9999px; padding: 0;
+    width: 22px; height: 22px; border-radius: 9999px; padding: 0;
     border: 2px solid var(--border-soft); cursor: pointer; overflow: hidden;
     display: grid; grid-template-columns: 1fr 1fr;
     transition: transform 90ms ease, border-color 120ms ease;
@@ -377,7 +439,66 @@
   .swatch-btn.active { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
   .swatch-half { width: 100%; height: 100%; }
 
-  .moves-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }
+  /* Online 1v1 Lobby & Match Controls */
+  .online-box { display: flex; flex-direction: column; gap: 8px; }
+  .online-box.hidden, .offline-box.hidden { display: none; }
+  .field-row { display: flex; gap: 6px; align-items: center; }
+  .text-input {
+    flex: 1; min-width: 0;
+    background: var(--surface); color: var(--ink);
+    border: 1px solid var(--border-soft); border-radius: 10px;
+    padding: 6px 9px; font-size: 12px; font-family: inherit; outline: none;
+  }
+  .text-input:focus { border-color: var(--accent); }
+  .text-input.code-input {
+    font-family: "JetBrains Mono", ui-monospace, monospace;
+    text-transform: uppercase; letter-spacing: 0.14em; font-weight: 800; text-align: center;
+  }
+  .tc-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .tc-card {
+    display: flex; flex-direction: column; align-items: flex-start; gap: 2px;
+    padding: 8px 10px; border-radius: 12px;
+    background: var(--surface); border: 1px solid var(--border-soft);
+    color: var(--ink); cursor: pointer; text-align: left;
+    transition: border-color 120ms ease, background 120ms ease, transform 90ms ease;
+  }
+  .tc-card:hover { border-color: var(--accent); background: var(--accent-soft); }
+  .tc-card:active { transform: scale(0.97); }
+  .tc-title { font-family: "JetBrains Mono", ui-monospace, monospace; font-size: 13px; font-weight: 800; }
+  .tc-meta { font-size: 11px; color: var(--ink-muted); font-weight: 600; }
+
+  .lobby-banner {
+    padding: 9px 10px; border-radius: 12px;
+    background: var(--accent-soft);
+    border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border-soft));
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .lobby-banner.hidden { display: none; }
+  .lobby-banner-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; font-weight: 700; }
+  .invite-code-big {
+    font-family: "JetBrains Mono", ui-monospace, monospace;
+    font-size: 20px; font-weight: 800; letter-spacing: 0.18em;
+    text-align: center; padding: 6px 8px; border-radius: 10px;
+    background: var(--surface); border: 1px dashed var(--accent);
+    color: var(--ink);
+  }
+  .offer-banner {
+    padding: 8px 10px; border-radius: 12px;
+    background: var(--accent-soft);
+    border: 1px solid color-mix(in srgb, var(--accent) 50%, var(--border-soft));
+    display: none; flex-direction: column; gap: 6px; font-size: 12px; font-weight: 700;
+  }
+  .offer-banner.show { display: flex; }
+  .quick-chat-row { display: flex; flex-wrap: wrap; gap: 4px; }
+  .chat-chip {
+    border: 1px solid var(--border-soft); background: var(--surface);
+    color: var(--ink-muted); border-radius: 9999px;
+    padding: 3px 8px; font-size: 11px; font-weight: 600; cursor: pointer;
+  }
+  .chat-chip:hover { color: var(--ink); border-color: var(--accent); background: var(--accent-soft); }
+  .server-meta { font-size: 11px; color: var(--ink-muted); display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+
+  .moves-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; gap: 6px; }
   .moves-box {
     flex: 1; min-height: 54px; overflow-y: auto;
     padding: 6px 2px;
@@ -395,28 +516,21 @@
   .moves-empty { color: var(--ink-muted); text-align: center; padding: 12px 6px; font-family: inherit; font-size: 12px; }
 
   .stats-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; flex-shrink: 0; padding-top: 4px; border-top: 1px solid var(--border-soft); }
-  .stat-chip {
-    padding: 4px 6px; text-align: center;
-  }
+  .stat-chip { padding: 4px 6px; text-align: center; }
   .stat-val { font-family: "JetBrains Mono", ui-monospace, monospace; font-size: 13px; font-weight: 800; font-variant-numeric: tabular-nums; }
   .stat-k { font-size: 11px; color: var(--ink-muted); font-weight: 600; }
   .actions-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; flex-shrink: 0; }
 
-  @media (max-width: 680px), (max-height: 360px) {
-    .layout { grid-template-columns: minmax(0, 1fr) 216px; gap: 8px; padding: 6px 8px; }
+  @media (max-width: 720px), (max-height: 360px) {
+    .layout { grid-template-columns: minmax(0, 1fr) 232px; gap: 8px; padding: 6px 8px; }
     .board-stage { gap: 4px; }
     .player-strip { padding: 3px 8px; border-radius: 10px; }
     .player-name { font-size: 11px; }
     .clock { font-size: 11px; padding: 2px 7px; }
     .eval-rail { width: 24px; }
-    .eval-label { font-size: 11px; }
     .board-frame { padding: 4px; border-radius: 16px; }
-    .board-wrap { border-radius: 12px; }
     .side-panel { padding: 8px; gap: 6px; border-radius: 16px; }
-    .status-banner { padding: 6px 8px; font-size: 11.5px; border-radius: 10px; }
     .pill { padding: 3px 7px; font-size: 11px; }
-    .stat-chip { padding: 3px 4px; }
-    .stat-val { font-size: 11.5px; }
   }
   @media (prefers-reduced-motion: reduce) {
     .sq.in-check { animation: none; }
@@ -427,10 +541,13 @@
 <body data-board-theme="walnut">
 <div class="layout">
   <div class="board-stage" id="board-stage">
+    <div id="chat-toast" class="chat-toast" role="status" aria-live="polite"></div>
+
     <div id="top-strip" class="player-strip">
       <div class="player-meta">
         <span id="top-dot" class="dot-side b"></span>
         <span id="top-name" class="player-name">Cadence Bot (Club)</span>
+        <span id="top-presence" class="presence-pill"><span class="presence-dot"></span><span id="top-presence-lbl">Online</span></span>
         <span id="top-cap" class="captured-row"></span>
       </div>
       <div id="top-clock" class="clock" style="display:none">05:00</div>
@@ -461,50 +578,181 @@
   </div>
 
   <aside class="side-panel">
+    <div class="seg-tabs" id="top-mode-tabs" role="tablist" aria-label="Play mode">
+      <button type="button" class="seg-tab" data-playmode="online" role="tab">Online 1v1</button>
+      <button type="button" class="seg-tab active" data-playmode="ai" role="tab">vs AI</button>
+      <button type="button" class="seg-tab" data-playmode="pvp" role="tab">Pass &amp; Play</button>
+    </div>
+
     <div class="status-banner">
       <span id="status-main">White to move</span>
       <span id="status-sub" class="status-sub">Move 1</span>
     </div>
 
-    <div>
-      <div class="section-lbl">Opponent &amp; Level</div>
-      <div class="pill-row" id="mode-pills">
-        <button type="button" class="pill" data-mode="casual">Casual</button>
-        <button type="button" class="pill active" data-mode="club">Club AI</button>
-        <button type="button" class="pill" data-mode="master">Master</button>
-        <button type="button" class="pill" data-mode="pvp">2 Players</button>
-      </div>
-    </div>
+    <!-- Online 1v1 Lobby & Live Controls -->
+    <div id="online-panel" class="online-box hidden">
+      <div id="online-lobby">
+        <div class="server-meta">
+          <span id="server-status-txt">Checking live lobby…</span>
+          <button type="button" class="pill" id="btn-refresh-lobby" style="padding:2px 8px;font-size:11px">Refresh</button>
+        </div>
 
-    <div>
-      <div class="section-lbl">Side · Clock · Board</div>
-      <div class="pill-row" id="side-pills" style="margin-bottom:5px">
-        <button type="button" class="pill active" data-side="w">White</button>
-        <button type="button" class="pill" data-side="b">Black</button>
-        <div class="theme-swatches" id="theme-swatches" style="margin-left:auto" role="radiogroup" aria-label="Board theme">
-          <button type="button" class="swatch-btn active" data-theme="walnut" title="Walnut Studio" aria-label="Walnut Studio board">
-            <span class="swatch-half" style="background:#e9dcc6"></span><span class="swatch-half" style="background:#9c7254"></span>
-          </button>
-          <button type="button" class="swatch-btn" data-theme="obsidian" title="Obsidian Slate" aria-label="Obsidian Slate board">
-            <span class="swatch-half" style="background:#cbd2dc"></span><span class="swatch-half" style="background:#546173"></span>
-          </button>
-          <button type="button" class="swatch-btn" data-theme="emerald" title="Emerald Club" aria-label="Emerald Club board">
-            <span class="swatch-half" style="background:#e5ebd8"></span><span class="swatch-half" style="background:#5c8462"></span>
-          </button>
-          <button type="button" class="swatch-btn" data-theme="porcelain" title="Porcelain Marble" aria-label="Porcelain Marble board">
-            <span class="swatch-half" style="background:#f3efe9"></span><span class="swatch-half" style="background:#a69b90"></span>
-          </button>
+        <div style="margin-top:6px">
+          <div class="section-lbl">Your Display Name</div>
+          <div class="field-row">
+            <input type="text" id="online-name" class="text-input" maxlength="20" placeholder="Your handle or alias" />
+          </div>
+        </div>
+
+        <div id="mm-searching" class="lobby-banner hidden" style="margin-top:6px">
+          <div class="lobby-banner-row">
+            <span id="mm-search-text">Searching 5+0…</span>
+            <button type="button" class="pill danger" id="btn-mm-cancel">Cancel</button>
+          </div>
+        </div>
+
+        <div id="private-waiting" class="lobby-banner hidden" style="margin-top:6px">
+          <div class="lobby-banner-row">
+            <span>Share Invite Code</span>
+            <button type="button" class="pill" id="btn-copy-code">Copy Code</button>
+          </div>
+          <div id="invite-code-display" class="invite-code-big">------</div>
+          <div class="lobby-banner-row" style="font-size:11px;color:var(--ink-muted)">
+            <span id="private-wait-sub">Waiting for opponent…</span>
+            <button type="button" class="pill danger" id="btn-leave-waiting">Leave</button>
+          </div>
+        </div>
+
+        <div id="lobby-pickers">
+          <div style="margin-top:6px">
+            <div class="section-lbl">Quick Match</div>
+            <div class="tc-grid" id="quick-tc-grid">
+              <button type="button" class="tc-card" data-tc="1+0">
+                <span class="tc-title">1+0 Bullet</span>
+                <span class="tc-meta" data-qbadge="1+0">0 in queue</span>
+              </button>
+              <button type="button" class="tc-card" data-tc="3+2">
+                <span class="tc-title">3+2 Blitz</span>
+                <span class="tc-meta" data-qbadge="3+2">0 in queue</span>
+              </button>
+              <button type="button" class="tc-card" data-tc="5+0">
+                <span class="tc-title">5+0 Blitz</span>
+                <span class="tc-meta" data-qbadge="5+0">0 in queue</span>
+              </button>
+              <button type="button" class="tc-card" data-tc="10+0">
+                <span class="tc-title">10+0 Rapid</span>
+                <span class="tc-meta" data-qbadge="10+0">0 in queue</span>
+              </button>
+            </div>
+          </div>
+
+          <div style="margin-top:8px">
+            <div class="section-lbl">Private Room</div>
+            <div class="pill-row" id="priv-tc-pills" style="margin-bottom:5px">
+              <button type="button" class="pill" data-ptc="1+0">1+0</button>
+              <button type="button" class="pill" data-ptc="3+2">3+2</button>
+              <button type="button" class="pill active" data-ptc="5+0">5+0</button>
+              <button type="button" class="pill" data-ptc="10+0">10+0</button>
+            </div>
+            <div class="pill-row" id="priv-color-pills" style="margin-bottom:6px">
+              <button type="button" class="pill active" data-pcol="random">Random</button>
+              <button type="button" class="pill" data-pcol="w">White</button>
+              <button type="button" class="pill" data-pcol="b">Black</button>
+              <button type="button" class="pill active" id="btn-create-room" style="margin-left:auto">Create</button>
+            </div>
+            <div class="field-row">
+              <input type="text" id="join-code-input" class="text-input code-input" maxlength="6" placeholder="ROOM CODE" />
+              <button type="button" class="pill active" id="btn-join-room">Join</button>
+            </div>
+          </div>
         </div>
       </div>
-      <div class="pill-row" id="clock-pills">
-        <button type="button" class="pill active" data-clock="0">No Clock</button>
-        <button type="button" class="pill" data-clock="180">3+2</button>
-        <button type="button" class="pill" data-clock="300">5+0</button>
-        <button type="button" class="pill" data-clock="600">10+0</button>
+
+      <div id="online-live-controls" style="display:none;flex-direction:column;gap:6px">
+        <div class="server-meta">
+          <span id="live-room-meta">Room · 5+0</span>
+          <span id="premove-indicator" style="color:var(--accent);font-weight:700;display:none">Premove queued</span>
+        </div>
+
+        <div id="incoming-offer-banner" class="offer-banner">
+          <span id="incoming-offer-text">Opponent offered a draw</span>
+          <div class="pill-row">
+            <button type="button" class="pill active" id="btn-offer-accept">Accept</button>
+            <button type="button" class="pill" id="btn-offer-decline">Decline</button>
+          </div>
+        </div>
+
+        <div class="pill-row" id="online-match-actions">
+          <button type="button" class="pill" id="btn-online-draw">Offer Draw</button>
+          <button type="button" class="pill" id="btn-online-takeback">Takeback</button>
+          <button type="button" class="pill danger" id="btn-online-resign">Resign</button>
+          <button type="button" class="pill active" id="btn-online-rematch" style="display:none">Rematch</button>
+          <button type="button" class="pill" id="btn-online-leave" style="margin-left:auto">Lobby</button>
+        </div>
+
+        <div>
+          <div class="section-lbl">Quick Chat</div>
+          <div class="quick-chat-row" id="quick-chat-row">
+            <button type="button" class="chat-chip" data-chat="Good luck!">Good luck!</button>
+            <button type="button" class="chat-chip" data-chat="Nice move!">Nice move!</button>
+            <button type="button" class="chat-chip" data-chat="Good game!">Good game!</button>
+            <button type="button" class="chat-chip" data-chat="Thanks!">Thanks!</button>
+            <button type="button" class="chat-chip" data-chat="Rematch?">Rematch?</button>
+          </div>
+        </div>
       </div>
     </div>
 
-    <div style="display:flex;flex-direction:column;flex:1;min-height:68px">
+    <!-- Offline (vs AI / Pass & Play) Controls -->
+    <div id="offline-panel" class="offline-box">
+      <div id="ai-tier-section">
+        <div class="section-lbl">AI Strength (5 Tiers)</div>
+        <div class="pill-row" id="ai-pills">
+          <button type="button" class="pill" data-ai="novice">Novice</button>
+          <button type="button" class="pill" data-ai="casual">Casual</button>
+          <button type="button" class="pill active" data-ai="club">Club</button>
+          <button type="button" class="pill" data-ai="expert">Expert</button>
+          <button type="button" class="pill" data-ai="master">Master</button>
+        </div>
+      </div>
+
+      <div style="margin-top:6px">
+        <div class="section-lbl">Side · Clock</div>
+        <div class="pill-row" id="side-pills" style="margin-bottom:5px">
+          <button type="button" class="pill active" data-side="w">White</button>
+          <button type="button" class="pill" data-side="b">Black</button>
+          <button type="button" class="pill" id="btn-eval-toggle" style="margin-left:auto">Eval: On</button>
+        </div>
+        <div class="pill-row" id="clock-pills">
+          <button type="button" class="pill active" data-clock="0">No Clock</button>
+          <button type="button" class="pill" data-clock="60">1+0</button>
+          <button type="button" class="pill" data-clock="180">3+2</button>
+          <button type="button" class="pill" data-clock="300">5+0</button>
+          <button type="button" class="pill" data-clock="600">10+0</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Shared Board Theme Row -->
+    <div class="pill-row" style="justify-content:space-between;flex-shrink:0">
+      <span class="section-lbl" style="margin:0">Board Style</span>
+      <div class="theme-swatches" id="theme-swatches" role="radiogroup" aria-label="Board theme">
+        <button type="button" class="swatch-btn active" data-theme="walnut" title="Walnut Studio" aria-label="Walnut Studio board">
+          <span class="swatch-half" style="background:#e9dcc6"></span><span class="swatch-half" style="background:#9c7254"></span>
+        </button>
+        <button type="button" class="swatch-btn" data-theme="obsidian" title="Obsidian Slate" aria-label="Obsidian Slate board">
+          <span class="swatch-half" style="background:#cbd2dc"></span><span class="swatch-half" style="background:#546173"></span>
+        </button>
+        <button type="button" class="swatch-btn" data-theme="emerald" title="Emerald Club" aria-label="Emerald Club board">
+          <span class="swatch-half" style="background:#e5ebd8"></span><span class="swatch-half" style="background:#5c8462"></span>
+        </button>
+        <button type="button" class="swatch-btn" data-theme="porcelain" title="Porcelain Marble" aria-label="Porcelain Marble board">
+          <span class="swatch-half" style="background:#f3efe9"></span><span class="swatch-half" style="background:#a69b90"></span>
+        </button>
+      </div>
+    </div>
+
+    <div style="display:flex;flex-direction:column;flex:1;min-height:64px">
       <div class="moves-head">
         <span class="section-lbl" style="margin:0">Moves</span>
         <button type="button" class="pill" id="btn-pgn" style="padding:2px 9px;font-size:11px">Copy PGN</button>
@@ -518,7 +766,7 @@
       <div class="stat-chip"><div class="stat-val" id="st-l">0</div><div class="stat-k">Losses</div></div>
     </div>
 
-    <div class="actions-grid">
+    <div class="actions-grid" id="bottom-actions">
       <button type="button" class="pill" id="btn-undo">Undo</button>
       <button type="button" class="pill" id="btn-flip">Flip Board</button>
       <button type="button" class="pill" id="btn-sfx">SFX: On</button>
@@ -549,6 +797,7 @@
 <script src="../_bridge.js"></script>
 <script>
 (() => {
+  const CHESS_API_BASE = "https://cadence-self-omega.vercel.app/api/chess";
   const FILES = "abcdefgh";
   const INITIAL_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
   const VALS = { P: 100, N: 320, B: 330, R: 500, Q: 900, K: 20000 };
@@ -556,9 +805,16 @@
   const CAP_GLYPH = { P: "♟", N: "♞", B: "♝", R: "♜", Q: "♛" };
   const VALID_PIECES = new Set(["wP","wN","wB","wR","wQ","wK","bP","bN","bB","bR","bQ","bK"]);
   const BOARD_THEMES = new Set(["walnut", "obsidian", "emerald", "porcelain"]);
+  const AI_TIERS = {
+    novice: { label: "Novice", depth: 1, useQ: false, budgetMs: 140, bookDrop: 0.75, noiseCp: 380 },
+    casual: { label: "Casual", depth: 1, useQ: false, budgetMs: 180, bookDrop: 0.45, noiseCp: 240 },
+    club:   { label: "Club",   depth: 2, useQ: false, budgetMs: 220, bookDrop: 0.15, noiseCp: 30  },
+    expert: { label: "Expert", depth: 2, useQ: true,  budgetMs: 320, bookDrop: 0.05, noiseCp: 10  },
+    master: { label: "Master", depth: 3, useQ: true,  budgetMs: 420, bookDrop: 0.0,  noiseCp: 0   },
+  };
   const REDUCED_MOTION = () => window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-  // --- Tournament Staunton SVG Piece Renderer (Lichess cburnett CC-BY-SA, Zero innerHTML) ---
+  // --- Tournament Staunton SVG Piece Renderer (Zero innerHTML) ---
   const PIECE_URLS = {};
   for (const code of VALID_PIECES) {
     PIECE_URLS[code] = `./assets/pieces/${code}.svg`;
@@ -579,7 +835,7 @@
     return img;
   }
 
-  // --- Piece-Square Tables (Middlegame + Endgame King) ---
+  // --- Piece-Square Tables ---
   const PST = {
     P: [
        0,  0,  0,  0,  0,  0,  0,  0,
@@ -653,7 +909,6 @@
     ]
   };
 
-  // Curated 14-line opening book (keyed by space-joined UCI prefix)
   const OPENING_BOOK = {
     "": ["e2e4", "d2d4", "c2c4", "g1f3"],
     "e2e4": ["e7e5", "c7c5", "e7e6", "c7c6", "d7d5"],
@@ -677,18 +932,21 @@
     "g1f3": ["d7d5", "g8f6", "c7c5"],
   };
 
-  // --- State ---
+  // --- Core & Online State ---
+  let playMode = "ai"; // "online" | "ai" | "pvp"
+  let aiTier = "club";
   let state = null;
   let selectedSq = -1;
   let legalForSelected = [];
   let flipped = false;
-  let mode = "club";
   let humanSide = "w";
   let boardTheme = "walnut";
-  let clockBase = 0;
-  let clocks = { w: 0, b: 0 };
+  let clockBase = 0; // seconds for offline modes
+  let clocksMs = { w: 0, b: 0 };
+  let lastClockTickPerf = 0;
   let clockTimer = 0;
   let sfxEnabled = true;
+  let showEvalBar = true;
   let botThinking = false;
   let botTimer = 0;
   let gameGen = 0;
@@ -705,7 +963,24 @@
   let prevPieceRects = new Map();
   let dragState = null;
 
-  // --- Recorded Wooden Chess Foley Audio Pool (Lichess Standard & SFX) ---
+  // Online 1v1 state
+  let playerName = "Player";
+  let privTc = "5+0";
+  let privColor = "random";
+  let mmTicket = null; // { ticketId, ticketToken, tc, startedAt }
+  let mmLoopGen = 0;
+  let onlineMatch = null; // { roomCode, seatToken, color, tc, serverState, clockSkewMs, lastChatId }
+  let pollLoopGen = 0;
+  let premove = null; // { from, to }
+  let premoveFromSq = -1;
+  let resignConfirmUntil = 0;
+  let resignConfirmTimer = 0;
+  let onlineMoveBusy = false;
+  let chatToastTimer = 0;
+  let onlineError = "";
+  let onlineReconnecting = false;
+
+  // --- Recorded Wooden Chess Foley Audio Pool ---
   const SFX_BANK = {};
   const SFX_DEFS = {
     move: { src: "./assets/sfx/move.mp3", vol: 0.72 },
@@ -748,12 +1023,67 @@
     triggerSample(SFX_BANK[kind] ? kind : "move");
   }
 
+  // --- Network Bridge Helper (Cadence plugin_http_fetch or standalone fetch) ---
+  async function apiRequest(path, opts = {}) {
+    const url = `${CHESS_API_BASE}${path}`;
+    const method = opts.method || "GET";
+    const headers = { ...(opts.headers || {}) };
+    let bodyStr = undefined;
+    if (opts.body !== undefined) {
+      headers["Content-Type"] = "application/json";
+      bodyStr = JSON.stringify(opts.body);
+    }
+    const timeoutMs = opts.timeoutMs || 15000;
+
+    let status = 0;
+    let rawBody = "";
+    if (window.cadenceApp?.http?.fetch) {
+      const res = await window.cadenceApp.http.fetch({
+        url,
+        method,
+        headers,
+        body: bodyStr,
+        timeoutMs,
+      });
+      status = Number(res?.status) || 0;
+      rawBody = typeof res?.body === "string" ? res.body : "";
+    } else {
+      const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const t = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : 0;
+      try {
+        const res = await fetch(url, { method, headers, body: bodyStr, signal: ctrl?.signal });
+        status = res.status;
+        rawBody = await res.text();
+      } finally {
+        if (t) clearTimeout(t);
+      }
+    }
+    let json = null;
+    if (rawBody) {
+      try { json = JSON.parse(rawBody); } catch (_) {}
+    }
+    return { ok: status >= 200 && status < 300, status, json };
+  }
+
+  function toast(msg) {
+    window.cadenceApp?.toast?.(msg);
+  }
+
+  function showChatToast(text) {
+    const el = document.getElementById("chat-toast");
+    if (!el) return;
+    el.textContent = text;
+    el.classList.add("show");
+    if (chatToastTimer) clearTimeout(chatToastTimer);
+    chatToastTimer = setTimeout(() => el.classList.remove("show"), 3200);
+  }
+
   // --- Chess Rules & Validation ---
   function opp(c) { return c === "w" ? "b" : "w"; }
   function sqToAlg(sq) { return FILES[sq % 8] + (8 - Math.floor(sq / 8)); }
   function algToSq(s) {
     if (typeof s !== "string" || s.length !== 2) return -1;
-    const f = FILES.indexOf(s[0]);
+    const f = FILES.indexOf(s[0].toLowerCase());
     const rk = Number(s[1]);
     if (f < 0 || !Number.isInteger(rk) || rk < 1 || rk > 8) return -1;
     return (8 - rk) * 8 + f;
@@ -884,7 +1214,6 @@
     return false;
   }
 
-  // FIDE-accurate repetition key: includes ep square ONLY if legal en passant capture exists
   function posKey(st) {
     let s = "";
     for (let i = 0; i < 64; i++) s += st.board[i] || ".";
@@ -1043,6 +1372,42 @@
     });
   }
 
+  // Geometry-only premove targets for responsive single-move premoving
+  function genPremoveTargets(board, fromSq) {
+    const p = board[fromSq];
+    if (!p) return [];
+    const us = p[0], t = p[1], r = Math.floor(fromSq / 8), c = fromSq % 8;
+    const out = [];
+    const add = (nr, nc) => { if (nr >= 0 && nr < 8 && nc >= 0 && nc < 8) out.push(nr * 8 + nc); };
+    if (t === "P") {
+      const dir = us === "w" ? -1 : 1;
+      const startR = us === "w" ? 6 : 1;
+      add(r + dir, c);
+      add(r + dir, c - 1);
+      add(r + dir, c + 1);
+      if (r === startR) add(r + dir * 2, c);
+    } else if (t === "N") {
+      for (const [dr, dc] of [[-2,-1],[-2,1],[-1,-2],[-1,2],[1,-2],[1,2],[2,-1],[2,1]]) add(r + dr, c + dc);
+    } else if (t === "K") {
+      for (let dr = -1; dr <= 1; dr++) for (let dc = -1; dc <= 1; dc++) if (dr || dc) add(r + dr, c + dc);
+      if ((us === "w" && fromSq === 60) || (us === "b" && fromSq === 4)) {
+        add(r, c + 2); add(r, c - 2);
+      }
+    } else {
+      const dirs = t === "B" ? [[-1,-1],[-1,1],[1,-1],[1,1]]
+        : t === "R" ? [[-1,0],[1,0],[0,-1],[0,1]]
+        : [[-1,-1],[-1,1],[1,-1],[1,1],[-1,0],[1,0],[0,-1],[0,1]];
+      for (const [dr, dc] of dirs) {
+        let nr = r + dr, nc = c + dc;
+        while (nr >= 0 && nr < 8 && nc >= 0 && nc < 8) {
+          out.push(nr * 8 + nc);
+          nr += dr; nc += dc;
+        }
+      }
+    }
+    return out;
+  }
+
   function moveToSan(st, m, nextSt) {
     let san = "";
     if (m.castle === "K" || m.castle === "k") {
@@ -1071,7 +1436,6 @@
         san += dest;
       }
     }
-    // Check / Checkmate suffix applies to castling as well (C-6)
     const enemyKing = findKing(nextSt.board, nextSt.turn);
     if (enemyKing >= 0 && isAttacked(nextSt.board, enemyKing, st.turn)) {
       const replies = genLegalMoves(nextSt);
@@ -1089,14 +1453,14 @@
       minors.push({ side: p[0], type: p[1], sqColor: (Math.floor(i / 8) + (i % 8)) % 2 });
     }
     if (minors.length <= 1) return true;
-    // K+B vs K+B on same-colored squares (C-8)
-    if (minors.length === 2 && minors[0].type === "B" && minors[1].type === "B" && minors[0].side !== minors[1].side) {
-      return minors[0].sqColor === minors[1].sqColor;
+    if (minors.every((m) => m.type === "B")) {
+      const c0 = minors[0].sqColor;
+      if (minors.every((m) => m.sqColor === c0)) return true;
     }
     return false;
   }
 
-  // --- Evaluation & Search (Tapered King PST, Check-Safe Quiescence, Node/Time Budget, Repetition) ---
+  // --- Evaluation & 5-Tier AI ---
   function evaluateWhiteCp(st) {
     const b = st.board;
     let nonPawnMat = 0;
@@ -1138,10 +1502,7 @@
     return s;
   }
 
-  let searchNodes = 0;
-  let searchDeadline = 0;
-  let searchAborted = false;
-
+  let searchNodes = 0, searchDeadline = 0, searchAborted = false;
   function checkBudget() {
     if ((++searchNodes & 255) === 0 && (searchNodes >= 28000 || performance.now() >= searchDeadline)) {
       searchAborted = true;
@@ -1205,58 +1566,55 @@
     return best;
   }
 
-  function pickBookMove(st, legalMoves) {
-    if (mode === "casual" && Math.random() < 0.45) return null;
-    const key = st.uciMoves.join(" ");
-    const candidates = OPENING_BOOK[key];
-    if (!candidates || !candidates.length) return null;
-    const valid = [];
-    for (const uci of candidates) {
-      const found = legalMoves.find((m) => moveToUci(m) === uci);
-      if (found) valid.push(found);
-    }
-    return valid.length ? valid[Math.floor(Math.random() * valid.length)] : null;
-  }
-
   function pickBotMove(st) {
+    const cfg = AI_TIERS[aiTier] || AI_TIERS.club;
     const moves = genLegalMoves(st);
     if (!moves.length) return null;
-    const book = pickBookMove(st, moves);
-    if (book) return book;
+
+    if (Math.random() >= cfg.bookDrop) {
+      const key = st.uciMoves.join(" ");
+      const candidates = OPENING_BOOK[key];
+      if (candidates?.length) {
+        const valid = candidates.map((u) => moves.find((m) => moveToUci(m) === u)).filter(Boolean);
+        if (valid.length) return valid[Math.floor(Math.random() * valid.length)];
+      }
+    }
 
     moves.sort((a, b) => scoreMoveOrder(st, b) - scoreMoveOrder(st, a));
-    const depth = mode === "casual" ? 1 : mode === "club" ? 2 : 3;
-    const useQ = mode === "master";
-    const fullWindow = mode !== "master"; // C-7: exact scores for Casual & Club selection pools
+    const fullWindow = cfg.noiseCp > 0;
     searchNodes = 0;
     searchAborted = false;
-    searchDeadline = performance.now() + (mode === "master" ? 420 : 220);
+    searchDeadline = performance.now() + cfg.budgetMs;
 
     const scored = [];
     let alpha = -999999;
     for (const m of moves) {
       const next = applyMoveClone(st, m);
-      const pathCounts = new Map();
       const searchAlpha = fullWindow ? -999999 : alpha;
-      const val = -negamax(next, depth - 1, -999999, -searchAlpha, useQ, pathCounts);
+      const val = -negamax(next, cfg.depth - 1, -999999, -searchAlpha, cfg.useQ, new Map());
       scored.push({ m, val });
       if (!fullWindow && val > alpha) alpha = val;
       if (searchAborted && scored.length >= 1) break;
     }
     scored.sort((a, b) => b.val - a.val);
-    if (mode === "casual" && scored.length > 1) {
+    if (cfg.noiseCp > 0 && scored.length > 1) {
       const top = scored[0].val;
-      const reasonable = scored.filter((x) => top - x.val <= 260).slice(0, 4);
-      const pool = reasonable.length ? reasonable : scored.slice(0, 2);
-      return pool[Math.floor(Math.random() * pool.length)].m;
-    }
-    if (mode === "club" && scored.length > 1 && scored[0].val - scored[1].val < 30) {
-      return Math.random() < 0.35 ? scored[1].m : scored[0].m;
+      const pool = scored.filter((x) => top - x.val <= cfg.noiseCp).slice(0, aiTier === "novice" ? 6 : 4);
+      return (pool.length ? pool : scored.slice(0, 2))[Math.floor(Math.random() * (pool.length || 2))].m;
     }
     return scored[0].m;
   }
 
-  // --- Gameplay, History Replay & Evaluation Bar ---
+  // --- Evaluation Bar & Piece Animation ---
+  function isOnlineLive() {
+    return playMode === "online" && Boolean(onlineMatch);
+  }
+
+  function shouldShowEvalRail() {
+    if (isOnlineLive() && onlineMatch.serverState?.status !== "finished") return false;
+    return showEvalBar;
+  }
+
   function updateLiveEval() {
     if (!state) return;
     if (gameOver) {
@@ -1271,6 +1629,10 @@
   }
 
   function renderEvalBar() {
+    const rail = document.getElementById("eval-rail");
+    const visible = shouldShowEvalRail();
+    rail.classList.toggle("hidden", !visible);
+    if (!visible) return;
     const fill = document.getElementById("eval-fill");
     const topL = document.getElementById("eval-top");
     const botL = document.getElementById("eval-bot");
@@ -1279,7 +1641,7 @@
     const pct = flipped ? 100 - whiteShare : whiteShare;
     fill.style.height = `${pct.toFixed(1)}%`;
     fill.style.background = flipped ? "var(--eval-b)" : "var(--eval-w)";
-    document.getElementById("eval-rail").style.background = flipped ? "var(--eval-w)" : "var(--eval-b)";
+    rail.style.background = flipped ? "var(--eval-w)" : "var(--eval-b)";
     const text = lastEvalMate || (Math.abs(pawns) < 0.05 ? "0.0" : (pawns > 0 ? `+${pawns.toFixed(1)}` : pawns.toFixed(1)));
     const whiteAdv = pawns >= 0;
     const labelOnBottom = flipped ? !whiteAdv : whiteAdv;
@@ -1302,8 +1664,7 @@
   function snapshotPieceRects() {
     prevPieceRects.clear();
     if (REDUCED_MOTION()) return;
-    const board = document.getElementById("board");
-    board.querySelectorAll(".sq[data-sq]").forEach((cell) => {
+    document.getElementById("board").querySelectorAll(".sq[data-sq]").forEach((cell) => {
       const piece = cell.querySelector(".piece");
       if (piece) prevPieceRects.set(Number(cell.dataset.sq), piece.getBoundingClientRect());
     });
@@ -1327,6 +1688,7 @@
     });
   }
 
+  // --- Offline Move & End Conditions ---
   function commitMove(m, opts = {}) {
     const { fromBot = false, silent = false, skipUi = false } = opts;
     if (!skipUi) snapshotPieceRects();
@@ -1338,7 +1700,7 @@
       halfmove: state.halfmove,
       fullmove: state.fullmove,
       lastMove: state.lastMove,
-      clocks: { ...clocks },
+      clocksMs: { ...clocksMs },
       capturedPiece: m.cap || null,
       posKeyAfter: "",
     };
@@ -1359,7 +1721,7 @@
       if (snapshot.turn === "w") state.capturedByW.push(m.cap[1]);
       else state.capturedByB.push(m.cap[1]);
     }
-    if (!skipUi && clockBase === 180) clocks[snapshot.turn] += 2;
+    if (!skipUi && clockBase === 180) clocksMs[snapshot.turn] += 2000;
 
     const pk = posKey(state);
     snapshot.posKeyAfter = pk;
@@ -1370,6 +1732,7 @@
     if (!storageHydrated && !fromBot) userActedBeforeHydrate = true;
     selectedSq = -1;
     legalForSelected = [];
+    lastClockTickPerf = performance.now();
 
     evaluateEndConditions(true);
     if (!silent) {
@@ -1385,12 +1748,13 @@
     animateMovedPiece(m.from, m.to);
     saveState();
 
-    if (!gameOver && mode !== "pvp" && state.turn !== humanSide && !fromBot) {
+    if (!gameOver && playMode === "ai" && state.turn !== humanSide && !fromBot) {
       scheduleBot();
     }
   }
 
   function evaluateEndConditions(allowRecordStats) {
+    if (isOnlineLive()) return;
     const legal = genLegalMoves(state);
     const kSq = findKing(state.board, state.turn);
     const inCheck = kSq >= 0 && isAttacked(state.board, kSq, opp(state.turn));
@@ -1424,6 +1788,15 @@
     if (!gameOver) return;
     document.getElementById("result-title").textContent = gameOver.title;
     document.getElementById("result-sub").textContent = gameOver.reason;
+    const remBtn = document.getElementById("btn-rematch");
+    if (isOnlineLive()) {
+      const s = onlineMatch.serverState;
+      remBtn.textContent = s?.rematchOfferBy === onlineMatch.color ? "Rematch Sent…"
+        : s?.rematchOfferBy && s.rematchOfferBy !== onlineMatch.color ? "Accept Rematch"
+        : "Offer Rematch";
+    } else {
+      remBtn.textContent = "Rematch";
+    }
     document.getElementById("result-overlay").classList.add("open");
   }
 
@@ -1432,21 +1805,22 @@
   }
 
   function recordStat(winner) {
-    if (mode === "pvp") return;
-    if (winner === "d") stats.d++;
-    else if (winner === humanSide) stats.w++;
+    if (playMode === "pvp") return;
+    const mySide = isOnlineLive() ? onlineMatch.color : humanSide;
+    if (winner === "d" || winner === "draw") stats.d++;
+    else if (winner === mySide) stats.w++;
     else stats.l++;
   }
 
   function scheduleBot() {
-    if (botThinking || gameOver || mode === "pvp") return;
+    if (botThinking || gameOver || playMode !== "ai") return;
     cancelBot();
     const myGen = gameGen;
     botThinking = true;
     renderStatus();
     botTimer = setTimeout(() => {
       botTimer = 0;
-      if (myGen !== gameGen || gameOver || mode === "pvp" || state.turn === humanSide) {
+      if (myGen !== gameGen || gameOver || playMode !== "ai" || state.turn === humanSide) {
         botThinking = false;
         renderStatus();
         return;
@@ -1461,10 +1835,11 @@
         botThinking = false;
         render();
       }
-    }, mode === "master" ? 190 : 120);
+    }, aiTier === "master" ? 190 : 120);
   }
 
   function startNewGame(userInitiated = true) {
+    if (playMode === "online") return;
     if (userInitiated && !storageHydrated) userActedBeforeHydrate = true;
     gameGen++;
     cancelBot();
@@ -1475,27 +1850,64 @@
     state.posCounts[posKey(state)] = 1;
     selectedSq = -1; legalForSelected = []; gameOver = null; gameRecorded = false;
     lowTimeAlerted = { w: false, b: false };
-    flipped = mode !== "pvp" && humanSide === "b";
-    clocks = { w: clockBase, b: clockBase };
+    flipped = playMode === "ai" && humanSide === "b";
+    clocksMs = { w: clockBase * 1000, b: clockBase * 1000 };
+    lastClockTickPerf = performance.now();
     if (clockBase > 0) startClock();
     if (userInitiated) playSfx("confirm");
     updateLiveEval();
     render();
+    layoutBoardSize();
     saveState();
-    if (mode !== "pvp" && humanSide === "b") scheduleBot();
+    if (playMode === "ai" && humanSide === "b") scheduleBot();
+  }
+
+  // --- Monotonic High-Precision Clock (B25 fix + Online 1v1 Server Sync) ---
+  function getDisplayedClocksMs() {
+    if (isOnlineLive()) {
+      const s = onlineMatch.serverState;
+      if (!s) return { w: 0, b: 0 };
+      let w = s.whiteMs;
+      let b = s.blackMs;
+      if (s.status === "active" && s.turnStartedAtMs !== null) {
+        const estServerNow = Date.now() + (onlineMatch.clockSkewMs || 0);
+        const elapsed = Math.max(0, estServerNow - s.serverNowMs);
+        if (s.turn === "w") w = Math.max(0, w - elapsed);
+        else b = Math.max(0, b - elapsed);
+      }
+      return { w, b };
+    }
+    return clocksMs;
   }
 
   function startClock() {
     stopClock();
-    if (clockBase <= 0) return;
+    lastClockTickPerf = performance.now();
     clockTimer = setInterval(() => {
-      if (document.hidden || !stageVisible || gameOver || !state || state.san.length === 0) return;
-      clocks[state.turn] = Math.max(0, clocks[state.turn] - 1);
-      if (clocks[state.turn] <= 15 && clocks[state.turn] > 0 && !lowTimeAlerted[state.turn]) {
+      const nowPerf = performance.now();
+      const dt = Math.min(250, Math.max(0, nowPerf - lastClockTickPerf));
+      lastClockTickPerf = nowPerf;
+
+      if (isOnlineLive()) {
+        const s = onlineMatch.serverState;
+        if (!s || s.status !== "active") return;
+        const disp = getDisplayedClocksMs();
+        const myMs = disp[onlineMatch.color];
+        if (myMs <= 20000 && myMs > 0 && !lowTimeAlerted[onlineMatch.color]) {
+          lowTimeAlerted[onlineMatch.color] = true;
+          playSfx("lowtime");
+        }
+        renderClocks();
+        return;
+      }
+
+      if (clockBase <= 0 || document.hidden || !stageVisible || gameOver || !state || state.san.length === 0) return;
+      clocksMs[state.turn] = Math.max(0, clocksMs[state.turn] - dt);
+      if (clocksMs[state.turn] <= 20000 && clocksMs[state.turn] > 0 && !lowTimeAlerted[state.turn]) {
         lowTimeAlerted[state.turn] = true;
         playSfx("lowtime");
       }
-      if (clocks[state.turn] <= 0) {
+      if (clocksMs[state.turn] <= 0) {
         const winner = opp(state.turn);
         gameOver = { winner, title: "Time Out", reason: `${winner === "w" ? "White" : "Black"} wins on time` };
         if (!gameRecorded) { recordStat(winner); gameRecorded = true; }
@@ -1507,19 +1919,513 @@
       }
       renderClocks();
       renderStatus();
-    }, 1000);
+    }, 100);
   }
 
   function stopClock() {
     if (clockTimer) { clearInterval(clockTimer); clockTimer = 0; }
   }
 
-  function fmtClock(sec) {
-    const s = Math.max(0, Math.floor(Number.isFinite(sec) ? sec : 0));
-    return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+  function fmtClockMs(ms) {
+    const clamped = Math.max(0, Number.isFinite(ms) ? ms : 0);
+    if (clamped < 10000) {
+      const secs = Math.floor(clamped / 1000);
+      const tenths = Math.floor((clamped % 1000) / 100);
+      return `0:0${secs}.${tenths}`;
+    }
+    const totalSec = Math.ceil(clamped / 1000);
+    return `${String(Math.floor(totalSec / 60)).padStart(2, "0")}:${String(totalSec % 60).padStart(2, "0")}`;
   }
 
+  // --- Online 1v1 Multiplayer Client Logic ---
+  function getSanitizedName() {
+    const inp = document.getElementById("online-name");
+    const raw = (inp?.value || playerName || "Player").replace(/[\u0000-\u001F\u007F<>]/g, "").trim().slice(0, 20);
+    return raw.length >= 2 ? raw : "Player";
+  }
+
+  function clearPremove() {
+    premove = null;
+    premoveFromSq = -1;
+    const ind = document.getElementById("premove-indicator");
+    if (ind) ind.style.display = "none";
+  }
+
+  function formatEndReason(reason, winner) {
+    const wName = winner === "w" ? "White" : winner === "b" ? "Black" : "Draw";
+    switch (reason) {
+      case "checkmate": return { title: "Checkmate", reason: `${wName} wins by checkmate` };
+      case "timeout": return { title: "Time Out", reason: winner === "draw" ? "Draw · Timeout vs insufficient material" : `${wName} wins on time` };
+      case "resign": return { title: "Resignation", reason: `${wName} wins by resignation` };
+      case "agreement": return { title: "Draw Agreed", reason: "Draw by mutual agreement" };
+      case "stalemate": return { title: "Stalemate", reason: "Draw by stalemate" };
+      case "threefold": return { title: "Threefold Repetition", reason: "Draw by repetition" };
+      case "fifty_move": return { title: "50-Move Rule", reason: "Draw by 50-move rule" };
+      case "insufficient_material": return { title: "Insufficient Material", reason: "Draw · Insufficient material" };
+      default: return { title: "Game Over", reason: winner === "draw" ? "Draw" : `${wName} wins` };
+    }
+  }
+
+  function applyOnlineState(serverState, opts = {}) {
+    if (!onlineMatch || !serverState) return;
+    const prevRev = onlineMatch.serverState?.rev ?? -1;
+    const prevMoveCount = onlineMatch.serverState?.moves?.length ?? 0;
+    const prevStatus = onlineMatch.serverState?.status || "waiting";
+
+    onlineMatch.serverState = serverState;
+    onlineMatch.clockSkewMs = (Number(serverState.serverNowMs) || Date.now()) - Date.now();
+    onlineReconnecting = false;
+    onlineError = "";
+
+    // Check if opponent accepted rematch -> seamlessly enter new room with swapped colors!
+    if (serverState.rematch && serverState.rematch.roomCode && serverState.rematch.roomCode !== onlineMatch.roomCode) {
+      const claim = serverState.rematch;
+      hideResultOverlay();
+      toast(`Rematch started! You are ${claim.color === "w" ? "White" : "Black"}.`);
+      enterOnlineRoom(claim.roomCode, claim.color, claim.seatToken, null);
+      return;
+    }
+
+    // Reconstruct local board + captured pieces from server moves
+    const prevBoardRectsReady = !opts.silent && serverState.moves.length > prevMoveCount;
+    if (prevBoardRectsReady) snapshotPieceRects();
+
+    let nextState = null;
+    if (Array.isArray(serverState.moves) && serverState.moves.length > 0) {
+      nextState = replayUciMoves(serverState.moves.map((m) => m.uci));
+    }
+    if (!nextState) {
+      nextState = parseFenStrict(serverState.fen) || parseFenStrict(INITIAL_FEN);
+      nextState.san = (serverState.moves || []).map((m) => m.san);
+      nextState.uciMoves = (serverState.moves || []).map((m) => m.uci);
+      if (serverState.lastMove) {
+        nextState.lastMove = { from: algToSq(serverState.lastMove.from), to: algToSq(serverState.lastMove.to) };
+      }
+    }
+    state = nextState;
+
+    // Detect newly arrived quick chat from opponent
+    const chats = Array.isArray(serverState.chats) ? serverState.chats : [];
+    if (chats.length > 0) {
+      const latest = chats[chats.length - 1];
+      if (latest.id > (onlineMatch.lastChatId || 0)) {
+        onlineMatch.lastChatId = latest.id;
+        if (prevRev >= 0 && latest.by !== onlineMatch.color) {
+          const sender = latest.by === "w" ? (serverState.white?.name || "White") : (serverState.black?.name || "Black");
+          showChatToast(`${sender}: "${latest.text}"`);
+          playSfx("confirm");
+        }
+      }
+    }
+
+    // Sound cues for transitions
+    if (!opts.silent) {
+      if (prevStatus === "waiting" && serverState.status === "active") {
+        playSfx("confirm");
+        toast("Opponent joined — game on!");
+      } else if (serverState.status === "finished" && prevStatus !== "finished") {
+        playSfx("end");
+      } else if (serverState.moves.length > prevMoveCount && serverState.lastMove) {
+        const lm = serverState.lastMove;
+        if (lm.san.endsWith("#") || lm.san.endsWith("+")) playSfx("check");
+        else if (lm.san.startsWith("O-O")) playSfx("castle");
+        else if (lm.san.includes("x")) playSfx("capture");
+        else playSfx("move");
+      }
+    }
+
+    if (serverState.status === "finished") {
+      clearPremove();
+      const info = formatEndReason(serverState.endReason, serverState.winner);
+      gameOver = { winner: serverState.winner === "draw" ? "d" : serverState.winner, ...info };
+      if (!gameRecorded && prevStatus !== "finished") {
+        recordStat(serverState.winner);
+        gameRecorded = true;
+      }
+      if (prevStatus !== "finished") showResultOverlay();
+    } else {
+      gameOver = null;
+      gameRecorded = false;
+      hideResultOverlay();
+    }
+
+    // Update resign confirmation state
+    if (serverState.status !== "active") resetResignConfirm();
+
+    // Update UI & clocks
+    startClock();
+    updateLiveEval();
+    render();
+    layoutBoardSize();
+    if (prevBoardRectsReady && state.lastMove) {
+      animateMovedPiece(state.lastMove.from, state.lastMove.to);
+    }
+    saveState();
+
+    // Execute queued premove immediately if it is now our turn!
+    if (
+      premove &&
+      serverState.status === "active" &&
+      serverState.turn === onlineMatch.color &&
+      !onlineMoveBusy
+    ) {
+      const queued = premove;
+      clearPremove();
+      const legal = genLegalMoves(state).filter((m) => m.from === queued.from && m.to === queued.to);
+      if (legal.length > 0) {
+        const chosen = legal.find((m) => m.promo === "Q") || legal[0];
+        void submitOnlineMove(chosen);
+      } else {
+        renderBoard();
+      }
+    }
+  }
+
+  async function refreshLobbyHealth() {
+    const lbl = document.getElementById("server-status-txt");
+    try {
+      const res = await apiRequest("/v1/health", { timeoutMs: 8000 });
+      if (!res.ok || !res.json?.ok) {
+        lbl.textContent = "Lobby unavailable";
+        return;
+      }
+      const d = res.json;
+      lbl.textContent = `Live · ${d.onlinePlayers || 0} online · ${d.activeRooms || 0} games`;
+      if (d.queues) {
+        for (const [tc, count] of Object.entries(d.queues)) {
+          const el = document.querySelector(`[data-qbadge="${tc}"]`);
+          if (el) el.textContent = `${count} in queue`;
+        }
+      }
+    } catch (_) {
+      lbl.textContent = "Offline — check connection";
+    }
+  }
+
+  async function startQuickMatch(tc) {
+    if (mmTicket || onlineMatch) return;
+    playerName = getSanitizedName();
+    saveState();
+    try {
+      const res = await apiRequest("/v1/matchmaking/join", {
+        method: "POST",
+        body: { tc, name: playerName },
+        timeoutMs: 12000,
+      });
+      if (!res.ok || !res.json) {
+        toast(res.json?.error || "Could not join matchmaking.");
+        return;
+      }
+      if (res.json.status === "matched") {
+        playSfx("confirm");
+        enterOnlineRoom(res.json.roomCode, res.json.color, res.json.seatToken, res.json.state);
+        return;
+      }
+      mmTicket = {
+        ticketId: res.json.ticketId,
+        ticketToken: res.json.ticketToken,
+        tc,
+        startedAt: Date.now(),
+      };
+      renderOnlinePanels();
+      void pollMatchmakingLoop(++mmLoopGen);
+    } catch (_) {
+      toast("Matchmaking server unreachable.");
+    }
+  }
+
+  async function pollMatchmakingLoop(gen) {
+    while (gen === mmLoopGen && mmTicket) {
+      const elapsedSec = Math.floor((Date.now() - mmTicket.startedAt) / 1000);
+      const txt = document.getElementById("mm-search-text");
+      if (txt) txt.textContent = `Searching ${mmTicket.tc}… (${elapsedSec}s)`;
+      try {
+        const res = await apiRequest(
+          `/v1/matchmaking/poll?ticketId=${encodeURIComponent(mmTicket.ticketId)}&waitMs=16000`,
+          {
+            headers: { Authorization: `Bearer ${mmTicket.ticketToken}` },
+            timeoutMs: 21000,
+          },
+        );
+        if (gen !== mmLoopGen || !mmTicket) return;
+        if (res.ok && res.json?.status === "matched") {
+          const matched = res.json;
+          mmTicket = null;
+          playSfx("confirm");
+          enterOnlineRoom(matched.roomCode, matched.color, matched.seatToken, matched.state);
+          return;
+        }
+        if (res.status === 404 || res.status === 410 || res.json?.status === "cancelled") {
+          mmTicket = null;
+          renderOnlinePanels();
+          toast("Matchmaking search ended.");
+          return;
+        }
+      } catch (_) {
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+    }
+  }
+
+  async function cancelQuickMatch() {
+    if (!mmTicket) return;
+    const t = mmTicket;
+    mmTicket = null;
+    mmLoopGen++;
+    renderOnlinePanels();
+    try {
+      await apiRequest(`/v1/matchmaking/leave?ticketId=${encodeURIComponent(t.ticketId)}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${t.ticketToken}` },
+        timeoutMs: 8000,
+      });
+    } catch (_) {}
+    void refreshLobbyHealth();
+  }
+
+  async function createPrivateRoom() {
+    if (mmTicket || onlineMatch) return;
+    playerName = getSanitizedName();
+    saveState();
+    try {
+      const res = await apiRequest("/v1/rooms", {
+        method: "POST",
+        body: { tc: privTc, preferredColor: privColor, name: playerName },
+        timeoutMs: 12000,
+      });
+      if (!res.ok || !res.json) {
+        toast(res.json?.error || "Failed to create private room.");
+        return;
+      }
+      playSfx("confirm");
+      enterOnlineRoom(res.json.roomCode, res.json.color, res.json.seatToken, res.json.state);
+    } catch (_) {
+      toast("Could not reach live chess server.");
+    }
+  }
+
+  async function joinPrivateRoom() {
+    const inp = document.getElementById("join-code-input");
+    const code = String(inp?.value || "").trim().toUpperCase();
+    if (!/^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{6}$/.test(code)) {
+      toast("Enter a valid 6-character room code.");
+      return;
+    }
+    playerName = getSanitizedName();
+    saveState();
+    try {
+      const res = await apiRequest(`/v1/rooms/${code}/join`, {
+        method: "POST",
+        body: { name: playerName },
+        timeoutMs: 12000,
+      });
+      if (!res.ok || !res.json) {
+        toast(res.json?.error || "Could not join room.");
+        return;
+      }
+      if (inp) inp.value = "";
+      playSfx("confirm");
+      enterOnlineRoom(res.json.roomCode, res.json.color, res.json.seatToken, res.json.state);
+    } catch (_) {
+      toast("Could not reach live chess server.");
+    }
+  }
+
+  function enterOnlineRoom(roomCode, color, seatToken, initialServerState) {
+    playMode = "online";
+    cancelBot();
+    dismissPromo();
+    hideResultOverlay();
+    clearPremove();
+    resetResignConfirm();
+    selectedSq = -1;
+    legalForSelected = [];
+    lowTimeAlerted = { w: false, b: false };
+    gameRecorded = false;
+    flipped = color === "b";
+
+    onlineMatch = {
+      roomCode,
+      color,
+      seatToken,
+      tc: initialServerState?.tc || privTc,
+      serverState: null,
+      clockSkewMs: 0,
+      lastChatId: 0,
+    };
+
+    syncControlPills();
+    if (initialServerState) {
+      applyOnlineState(initialServerState, { silent: true });
+    } else {
+      state = parseFenStrict(INITIAL_FEN);
+      render();
+    }
+    saveState();
+    void pollRoomLoop(++pollLoopGen);
+  }
+
+  function leaveOnlineRoom(silent = false) {
+    pollLoopGen++;
+    onlineMatch = null;
+    onlineReconnecting = false;
+    onlineError = "";
+    clearPremove();
+    resetResignConfirm();
+    hideResultOverlay();
+    stopClock();
+    gameOver = null;
+    state = parseFenStrict(INITIAL_FEN);
+    state.posCounts[posKey(state)] = 1;
+    flipped = false;
+    saveState();
+    render();
+    layoutBoardSize();
+    if (!silent) void refreshLobbyHealth();
+  }
+
+  async function pollRoomLoop(gen) {
+    let consecutiveErr = 0;
+    while (gen === pollLoopGen && onlineMatch) {
+      const curMatch = onlineMatch;
+      const sinceRev = curMatch.serverState ? curMatch.serverState.rev : -1;
+      const waitMs = sinceRev < 0 ? 0 : 16000;
+      try {
+        const res = await apiRequest(
+          `/v1/rooms/${curMatch.roomCode}/poll?sinceRev=${sinceRev}&waitMs=${waitMs}`,
+          {
+            headers: { Authorization: `Bearer ${curMatch.seatToken}` },
+            timeoutMs: waitMs === 0 ? 10000 : 21000,
+          },
+        );
+        if (gen !== pollLoopGen || onlineMatch !== curMatch) return;
+        if (res.status === 404 || res.status === 403) {
+          toast("Online room expired or closed.");
+          leaveOnlineRoom(false);
+          return;
+        }
+        if (res.ok && res.json?.state) {
+          consecutiveErr = 0;
+          applyOnlineState(res.json.state, { silent: sinceRev < 0 });
+        } else {
+          await new Promise((r) => setTimeout(r, 1200));
+        }
+      } catch (_) {
+        if (gen !== pollLoopGen || onlineMatch !== curMatch) return;
+        consecutiveErr++;
+        if (consecutiveErr >= 2) {
+          onlineReconnecting = true;
+          renderStatus();
+        }
+        await new Promise((r) => setTimeout(r, Math.min(4000, 800 * consecutiveErr)));
+      }
+    }
+  }
+
+  async function submitOnlineMove(mv) {
+    if (!onlineMatch || !onlineMatch.serverState || onlineMoveBusy) return;
+    const curMatch = onlineMatch;
+    const s = curMatch.serverState;
+    if (s.status !== "active" || s.turn !== curMatch.color) return;
+
+    onlineMoveBusy = true;
+    selectedSq = -1;
+    legalForSelected = [];
+    renderBoard();
+
+    try {
+      const res = await apiRequest(`/v1/rooms/${curMatch.roomCode}/move`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${curMatch.seatToken}` },
+        body: {
+          from: sqToAlg(mv.from),
+          to: sqToAlg(mv.to),
+          ...(mv.promo ? { promo: mv.promo.toLowerCase() } : {}),
+          clientRev: s.rev,
+        },
+        timeoutMs: 12000,
+      });
+      if (onlineMatch !== curMatch) return;
+      if (res.ok && res.json?.state) {
+        applyOnlineState(res.json.state);
+      } else {
+        if (res.json?.state) applyOnlineState(res.json.state, { silent: true });
+        if (res.json?.error) toast(res.json.error);
+      }
+    } catch (_) {
+      toast("Move failed to send — reconnecting…");
+    } finally {
+      onlineMoveBusy = false;
+    }
+  }
+
+  async function sendOnlineAction(type, extra = {}) {
+    if (!onlineMatch) return;
+    const curMatch = onlineMatch;
+    try {
+      const res = await apiRequest(`/v1/rooms/${curMatch.roomCode}/action`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${curMatch.seatToken}` },
+        body: { type, ...extra },
+        timeoutMs: 12000,
+      });
+      if (onlineMatch !== curMatch) return;
+      if (res.ok && res.json) {
+        if (res.json.rematch && res.json.newRoomState) {
+          const cl = res.json.rematch;
+          hideResultOverlay();
+          toast(`Rematch started! You are ${cl.color === "w" ? "White" : "Black"}.`);
+          enterOnlineRoom(cl.roomCode, cl.color, cl.seatToken, res.json.newRoomState);
+          return;
+        }
+        if (res.json.state) applyOnlineState(res.json.state);
+      } else if (res.json?.error) {
+        toast(res.json.error);
+      }
+    } catch (_) {
+      toast("Action failed — network unreachable.");
+    }
+  }
+
+  function resetResignConfirm() {
+    resignConfirmUntil = 0;
+    if (resignConfirmTimer) { clearTimeout(resignConfirmTimer); resignConfirmTimer = 0; }
+    const btn = document.getElementById("btn-online-resign");
+    if (btn) {
+      btn.textContent = "Resign";
+      btn.classList.remove("danger-confirm");
+      btn.classList.add("danger");
+    }
+  }
+
+  // --- Interaction (Click & 1:1 Pointer Drag, Offline + Online + Premove) ---
   function attemptMoveTo(fromSq, toSq) {
+    if (isOnlineLive()) {
+      const s = onlineMatch.serverState;
+      if (!s || s.status !== "active") return false;
+      if (s.turn !== onlineMatch.color) {
+        // Queue single-move premove
+        const targets = genPremoveTargets(state.board, fromSq);
+        if (targets.includes(toSq) && state.board[fromSq]?.[0] === onlineMatch.color) {
+          premove = { from: fromSq, to: toSq };
+          premoveFromSq = -1;
+          document.getElementById("premove-indicator").style.display = "inline";
+          renderBoard();
+          return true;
+        }
+        return false;
+      }
+      const matching = genLegalMoves(state).filter((m) => m.from === fromSq && m.to === toSq);
+      if (!matching.length) return false;
+      if (matching.length > 1 && matching[0].promo) {
+        pendingPromo = matching;
+        renderPromo();
+      } else {
+        void submitOnlineMove(matching[0]);
+      }
+      return true;
+    }
+
     const matching = genLegalMoves(state).filter((m) => m.from === fromSq && m.to === toSq);
     if (!matching.length) return false;
     if (matching.length > 1 && matching[0].promo) {
@@ -1532,8 +2438,49 @@
   }
 
   function handleSquareTap(sq) {
-    if (gameOver || botThinking || pendingPromo) return;
-    if (mode !== "pvp" && state.turn !== humanSide) return;
+    if (pendingPromo) return;
+    if (isOnlineLive()) {
+      const s = onlineMatch.serverState;
+      if (!s || s.status !== "active" || onlineMoveBusy) return;
+      if (s.turn !== onlineMatch.color) {
+        // Premove tap flow
+        if (premoveFromSq >= 0 && premoveFromSq !== sq) {
+          const targets = genPremoveTargets(state.board, premoveFromSq);
+          if (targets.includes(sq)) {
+            premove = { from: premoveFromSq, to: sq };
+            premoveFromSq = -1;
+            document.getElementById("premove-indicator").style.display = "inline";
+            renderBoard();
+            return;
+          }
+        }
+        const p = state.board[sq];
+        if (p && p[0] === onlineMatch.color) {
+          if (premoveFromSq === sq) { premoveFromSq = -1; clearPremove(); }
+          else { premoveFromSq = sq; }
+        } else {
+          clearPremove();
+        }
+        renderBoard();
+        return;
+      }
+
+      if (selectedSq >= 0 && selectedSq !== sq) {
+        if (attemptMoveTo(selectedSq, sq)) return;
+      }
+      const p = state.board[sq];
+      if (p && p[0] === onlineMatch.color) {
+        if (selectedSq === sq) { selectedSq = -1; legalForSelected = []; }
+        else { selectedSq = sq; legalForSelected = genLegalMoves(state).filter((m) => m.from === sq); }
+      } else {
+        selectedSq = -1; legalForSelected = [];
+      }
+      renderBoard();
+      return;
+    }
+
+    if (playMode === "online" || gameOver || botThinking) return;
+    if (playMode === "ai" && state.turn !== humanSide) return;
 
     if (selectedSq >= 0 && selectedSq !== sq) {
       const matching = legalForSelected.filter((m) => m.to === sq);
@@ -1562,7 +2509,6 @@
     renderBoard();
   }
 
-  // --- Pointer-Captured 1:1 Drag-and-Drop ---
   function sqFromPoint(clientX, clientY) {
     const rect = document.getElementById("board").getBoundingClientRect();
     if (clientX < rect.left || clientX > rect.right || clientY < rect.top || clientY > rect.bottom) return -1;
@@ -1585,19 +2531,30 @@
   }
 
   function onBoardPointerDown(e) {
-    if (e.button !== 0 || gameOver || botThinking || pendingPromo) return;
-    if (mode !== "pvp" && state.turn !== humanSide) return;
+    if (e.button === 2 && isOnlineLive()) {
+      clearPremove();
+      renderBoard();
+      return;
+    }
+    if (e.button !== 0 || pendingPromo) return;
+    if (playMode === "online" && !onlineMatch) return;
+    if (!isOnlineLive() && (gameOver || botThinking)) return;
+    if (!isOnlineLive() && playMode === "ai" && state.turn !== humanSide) return;
+
     const sq = sqFromPoint(e.clientX, e.clientY);
     if (sq < 0) return;
 
-    // If tapping a legal destination for an already selected piece, move immediately
-    if (selectedSq >= 0 && legalForSelected.some((m) => m.to === sq)) {
+    const onlineTurn = isOnlineLive() && onlineMatch.serverState?.status === "active";
+    const isPremovePhase = onlineTurn && onlineMatch.serverState.turn !== onlineMatch.color;
+    const controllableSide = isOnlineLive() ? onlineMatch.color : state.turn;
+
+    if (!isPremovePhase && selectedSq >= 0 && legalForSelected.some((m) => m.to === sq)) {
       handleSquareTap(sq);
       return;
     }
 
     const p = state.board[sq];
-    if (!p || p[0] !== state.turn) {
+    if (!p || p[0] !== controllableSide || (isOnlineLive() && !onlineTurn)) {
       handleSquareTap(sq);
       return;
     }
@@ -1605,9 +2562,15 @@
     e.preventDefault();
     const wrap = document.getElementById("board-wrap");
     try { wrap.setPointerCapture(e.pointerId); } catch (_) {}
-    selectedSq = sq;
-    legalForSelected = genLegalMoves(state).filter((m) => m.from === sq);
-    renderBoard();
+
+    if (isPremovePhase) {
+      premoveFromSq = sq;
+      renderBoard();
+    } else {
+      selectedSq = sq;
+      legalForSelected = genLegalMoves(state).filter((m) => m.from === sq);
+      renderBoard();
+    }
 
     const cell = document.querySelector(`.sq[data-sq="${sq}"]`);
     const srcPiece = cell?.querySelector(".piece") || null;
@@ -1620,6 +2583,7 @@
       startY: e.clientY,
       active: false,
       srcPiece,
+      isPremove: isPremovePhase,
       size: cellRect ? Math.round(cellRect.width * 0.9) : 44,
       ghost: null,
     };
@@ -1645,7 +2609,10 @@
       dragState.ghost.style.top = `${e.clientY}px`;
       clearDragHover();
       const hoverSq = sqFromPoint(e.clientX, e.clientY);
-      if (hoverSq >= 0 && legalForSelected.some((m) => m.to === hoverSq)) {
+      const validTargets = dragState.isPremove
+        ? genPremoveTargets(state.board, dragState.fromSq)
+        : legalForSelected.map((m) => m.to);
+      if (hoverSq >= 0 && validTargets.includes(hoverSq)) {
         document.querySelector(`.sq[data-sq="${hoverSq}"]`)?.classList.add("drag-over");
       }
     }
@@ -1664,7 +2631,7 @@
     renderBoard();
   }
 
-  // --- Safe DOM Rendering ---
+  // --- Safe DOM Rendering (Zero innerHTML) ---
   function renderPromo() {
     const ov = document.getElementById("promo-overlay");
     const box = document.getElementById("promo-choices");
@@ -1681,16 +2648,15 @@
       btn.onclick = () => {
         const chosen = mv;
         dismissPromo();
-        commitMove(chosen);
+        if (isOnlineLive()) void submitOnlineMove(chosen);
+        else commitMove(chosen);
       };
       box.appendChild(btn);
     }
-    const firstBtn = box.querySelector(".promo-btn");
-    if (firstBtn) firstBtn.focus();
+    box.querySelector(".promo-btn")?.focus();
   }
 
   function computeCapturedAndMaterial() {
-    // Promotion-safe captured list + standard 1/3/3/5/9 material scoring (C-9)
     const order = { Q: 0, R: 1, B: 2, N: 3, P: 4 };
     const sortCaps = (arr) => arr.slice().sort((a, b) => (order[a] ?? 9) - (order[b] ?? 9)).map((t) => CAP_GLYPH[t] || "").join("");
     let wMat = 0, bMat = 0;
@@ -1699,11 +2665,7 @@
       const v = STD_VALS[p[1]] || 0;
       if (p[0] === "w") wMat += v; else bMat += v;
     }
-    return {
-      wCaps: sortCaps(state.capturedByW),
-      bCaps: sortCaps(state.capturedByB),
-      diff: wMat - bMat,
-    };
+    return { wCaps: sortCaps(state.capturedByW), bCaps: sortCaps(state.capturedByB), diff: wMat - bMat };
   }
 
   function renderCapturedEl(el, glyphs, diff) {
@@ -1724,6 +2686,7 @@
     const inCheck = kSq >= 0 && isAttacked(state.board, kSq, opp(state.turn));
     const destMap = new Map();
     for (const m of legalForSelected) destMap.set(m.to, m);
+    const pmTargets = premoveFromSq >= 0 ? new Set(genPremoveTargets(state.board, premoveFromSq)) : null;
 
     for (let viewIdx = 0; viewIdx < 64; viewIdx++) {
       const sq = flipped ? 63 - viewIdx : viewIdx;
@@ -1732,7 +2695,8 @@
       cell.className = "sq " + ((r + c) % 2 === 0 ? "light" : "dark");
       cell.dataset.sq = String(sq);
       if (state.lastMove && (state.lastMove.from === sq || state.lastMove.to === sq)) cell.classList.add("last-move");
-      if (selectedSq === sq) cell.classList.add("selected");
+      if (selectedSq === sq || premoveFromSq === sq) cell.classList.add("selected");
+      if (premove && (premove.from === sq || premove.to === sq)) cell.classList.add("premove-sq");
       if (inCheck && sq === kSq) cell.classList.add("in-check");
 
       if (viewIdx % 8 === 0) {
@@ -1752,6 +2716,10 @@
         const marker = document.createElement("span");
         marker.className = hint.cap ? "hint-ring" : "hint-dot";
         cell.appendChild(marker);
+      } else if (pmTargets && pmTargets.has(sq)) {
+        const marker = document.createElement("span");
+        marker.className = "hint-dot";
+        cell.appendChild(marker);
       }
       frag.appendChild(cell);
     }
@@ -1763,19 +2731,44 @@
     const botSide = flipped ? "b" : "w";
     const tc = document.getElementById("top-clock");
     const bc = document.getElementById("bot-clock");
-    if (clockBase <= 0) {
+    const show = isOnlineLive() || (playMode !== "online" && clockBase > 0);
+    if (!show) {
       tc.style.display = "none"; bc.style.display = "none"; return;
     }
+    const disp = getDisplayedClocksMs();
     tc.style.display = "block"; bc.style.display = "block";
-    tc.textContent = fmtClock(clocks[topSide]);
-    bc.textContent = fmtClock(clocks[botSide]);
-    tc.classList.toggle("low", clocks[topSide] <= 20);
-    bc.classList.toggle("low", clocks[botSide] <= 20);
+    tc.textContent = fmtClockMs(disp[topSide]);
+    bc.textContent = fmtClockMs(disp[botSide]);
+    tc.classList.toggle("low", disp[topSide] <= 20000);
+    bc.classList.toggle("low", disp[botSide] <= 20000);
   }
 
   function renderStatus() {
     const main = document.getElementById("status-main");
     const sub = document.getElementById("status-sub");
+    if (playMode === "online") {
+      if (!onlineMatch) {
+        main.textContent = mmTicket ? `Searching ${mmTicket.tc}…` : "Online 1v1 Lobby";
+        sub.textContent = "LIVE";
+        return;
+      }
+      const s = onlineMatch.serverState;
+      if (!s) { main.textContent = "Connecting…"; sub.textContent = onlineMatch.roomCode; return; }
+      if (onlineReconnecting) { main.textContent = "Reconnecting…"; sub.textContent = onlineMatch.roomCode; return; }
+      if (s.status === "waiting") { main.textContent = "Waiting for opponent"; sub.textContent = s.code; return; }
+      if (s.status === "finished") {
+        main.textContent = gameOver?.reason || "Match finished";
+        sub.textContent = s.tc;
+        return;
+      }
+      const myTurn = s.turn === onlineMatch.color;
+      const kSq = findKing(state.board, state.turn);
+      const inCheck = kSq >= 0 && isAttacked(state.board, kSq, opp(state.turn));
+      main.textContent = (myTurn ? "Your turn" : "Opponent's turn") + (inCheck ? " · Check!" : "");
+      sub.textContent = `${s.tc} · #${state.fullmove}`;
+      return;
+    }
+
     if (gameOver) {
       main.textContent = gameOver.reason;
       sub.textContent = "Finished";
@@ -1785,14 +2778,79 @@
     const inCheck = kSq >= 0 && isAttacked(state.board, kSq, opp(state.turn));
     if (botThinking) {
       main.textContent = "Bot is thinking…";
-      sub.textContent = mode.toUpperCase();
+      sub.textContent = (AI_TIERS[aiTier]?.label || aiTier).toUpperCase();
     } else {
       main.textContent = `${state.turn === "w" ? "White" : "Black"} to move${inCheck ? " · Check!" : ""}`;
       sub.textContent = `Move ${state.fullmove}`;
     }
   }
 
+  function renderOnlinePanels() {
+    const isOnlineTab = playMode === "online";
+    document.getElementById("online-panel").classList.toggle("hidden", !isOnlineTab);
+    document.getElementById("offline-panel").classList.toggle("hidden", isOnlineTab);
+    document.getElementById("ai-tier-section").style.display = playMode === "ai" ? "block" : "none";
+    document.getElementById("side-pills").style.display = playMode === "pvp" ? "none" : "flex";
+    document.getElementById("btn-undo").style.display = isOnlineTab ? "none" : "inline-flex";
+    document.getElementById("btn-new").style.display = isOnlineTab ? "none" : "inline-flex";
+
+    if (!isOnlineTab) return;
+
+    const s = onlineMatch?.serverState;
+    const isWaitingRoom = Boolean(onlineMatch && (!s || s.status === "waiting"));
+    const isLiveOrDone = Boolean(onlineMatch && s && s.status !== "waiting");
+
+    document.getElementById("online-lobby").style.display = isLiveOrDone ? "none" : "block";
+    document.getElementById("online-live-controls").style.display = isLiveOrDone ? "flex" : "none";
+    document.getElementById("mm-searching").classList.toggle("hidden", !mmTicket);
+    document.getElementById("private-waiting").classList.toggle("hidden", !isWaitingRoom);
+    document.getElementById("lobby-pickers").style.display = (mmTicket || isWaitingRoom) ? "none" : "block";
+
+    if (isWaitingRoom) {
+      document.getElementById("invite-code-display").textContent = onlineMatch.roomCode;
+      document.getElementById("private-wait-sub").textContent = `${onlineMatch.tc} · You play ${onlineMatch.color === "w" ? "White" : "Black"}`;
+    }
+
+    if (isLiveOrDone && s) {
+      document.getElementById("live-room-meta").textContent = `Room ${s.code} · ${s.tc}`;
+      const isFinished = s.status === "finished";
+      document.getElementById("btn-online-draw").style.display = isFinished ? "none" : "inline-flex";
+      document.getElementById("btn-online-takeback").style.display = isFinished ? "none" : "inline-flex";
+      document.getElementById("btn-online-takeback").disabled = (s.moves?.length || 0) === 0;
+      document.getElementById("btn-online-resign").style.display = isFinished ? "none" : "inline-flex";
+      const remBtn = document.getElementById("btn-online-rematch");
+      remBtn.style.display = isFinished ? "inline-flex" : "none";
+      remBtn.textContent = s.rematchOfferBy === onlineMatch.color ? "Rematch Sent…"
+        : s.rematchOfferBy && s.rematchOfferBy !== onlineMatch.color ? "Accept Rematch"
+        : "Rematch";
+
+      const drawBtn = document.getElementById("btn-online-draw");
+      drawBtn.textContent = s.drawOfferBy === onlineMatch.color ? "Draw Sent" : "Offer Draw";
+      const tbBtn = document.getElementById("btn-online-takeback");
+      tbBtn.textContent = s.takebackOfferBy === onlineMatch.color ? "Takeback Sent" : "Takeback";
+
+      // Incoming offer banner
+      const banner = document.getElementById("incoming-offer-banner");
+      const bText = document.getElementById("incoming-offer-text");
+      const oppSide = opp(onlineMatch.color);
+      let offerKind = "";
+      if (!isFinished && s.drawOfferBy === oppSide) {
+        offerKind = "draw";
+        bText.textContent = "Opponent offers a draw";
+      } else if (!isFinished && s.takebackOfferBy === oppSide) {
+        offerKind = "takeback";
+        bText.textContent = "Opponent requests a takeback";
+      } else if (isFinished && s.rematchOfferBy === oppSide) {
+        offerKind = "rematch";
+        bText.textContent = "Opponent wants a rematch!";
+      }
+      banner.dataset.offer = offerKind;
+      banner.classList.toggle("show", Boolean(offerKind));
+    }
+  }
+
   function render() {
+    renderOnlinePanels();
     renderBoard();
     renderStatus();
     renderClocks();
@@ -1800,18 +2858,49 @@
     const topSide = flipped ? "w" : "b";
     const botSide = flipped ? "b" : "w";
     const labelFor = (side) => {
-      if (mode === "pvp") return side === "w" ? "Player 1 (White)" : "Player 2 (Black)";
+      if (isOnlineLive()) {
+        const s = onlineMatch.serverState;
+        const seat = side === "w" ? s?.white : s?.black;
+        if (!seat) return side === "w" ? "Waiting for White…" : "Waiting for Black…";
+        return side === onlineMatch.color ? `${seat.name} (You)` : seat.name;
+      }
+      if (playMode === "online") return side === "w" ? "White" : "Black";
+      if (playMode === "pvp") return side === "w" ? "Player 1 (White)" : "Player 2 (Black)";
       if (side === humanSide) return `You (${side === "w" ? "White" : "Black"})`;
-      const tier = mode === "casual" ? "Casual" : mode === "club" ? "Club" : "Master";
-      return `Cadence Bot (${tier})`;
+      return `Cadence Bot (${AI_TIERS[aiTier]?.label || "Club"})`;
     };
+
     const caps = computeCapturedAndMaterial();
     document.getElementById("top-dot").className = "dot-side " + topSide;
     document.getElementById("bot-dot").className = "dot-side " + botSide;
     document.getElementById("top-name").textContent = labelFor(topSide);
     document.getElementById("bot-name").textContent = labelFor(botSide);
-    document.getElementById("top-strip").classList.toggle("active-turn", !gameOver && state.turn === topSide);
-    document.getElementById("bot-strip").classList.toggle("active-turn", !gameOver && state.turn === botSide);
+
+    const isActiveMatch = isOnlineLive() ? onlineMatch.serverState?.status === "active" : !gameOver && playMode !== "online";
+    document.getElementById("top-strip").classList.toggle("active-turn", isActiveMatch && state.turn === topSide);
+    document.getElementById("bot-strip").classList.toggle("active-turn", isActiveMatch && state.turn === botSide);
+
+    // Opponent online / thinking / reconnecting indicator
+    const pres = document.getElementById("top-presence");
+    const presLbl = document.getElementById("top-presence-lbl");
+    if (isOnlineLive() && onlineMatch.serverState?.status === "active") {
+      const oppSeat = topSide === "w" ? onlineMatch.serverState.white : onlineMatch.serverState.black;
+      pres.className = "presence-pill show";
+      if (onlineReconnecting) {
+        pres.classList.add("offline");
+        presLbl.textContent = "Reconnecting";
+      } else if (oppSeat && !oppSeat.online) {
+        pres.classList.add("offline");
+        presLbl.textContent = "Reconnecting";
+      } else if (state.turn === topSide) {
+        pres.classList.add("thinking");
+        presLbl.textContent = "Thinking";
+      } else {
+        presLbl.textContent = "Online";
+      }
+    } else {
+      pres.className = "presence-pill";
+    }
 
     const topDiff = topSide === "w" ? caps.diff : -caps.diff;
     const botDiff = botSide === "w" ? caps.diff : -caps.diff;
@@ -1823,7 +2912,7 @@
     if (state.san.length === 0) {
       const empty = document.createElement("div");
       empty.className = "moves-empty";
-      empty.textContent = "Drag or click a piece to begin";
+      empty.textContent = playMode === "online" && !onlineMatch ? "Start a Quick Match or Private Room" : "Drag or click a piece to begin";
       frag.appendChild(empty);
     } else {
       for (let i = 0; i < state.san.length; i += 2) {
@@ -1845,7 +2934,6 @@
     document.getElementById("st-l").textContent = String(stats.l);
   }
 
-  // --- Responsive Square Board Sizing (Zero Distortion at 868×402 & 528×306) ---
   function layoutBoardSize() {
     const stage = document.getElementById("board-stage");
     const topStrip = document.getElementById("top-strip");
@@ -1855,7 +2943,7 @@
     if (!stage || !frame || !rail) return;
     const rect = stage.getBoundingClientRect();
     const stripH = (topStrip.offsetHeight || 28) + (botStrip.offsetHeight || 28) + 16;
-    const railW = (rail.offsetWidth || 18) + 8;
+    const railW = rail.classList.contains("hidden") ? 0 : (rail.offsetWidth || 28) + 8;
     const availW = Math.max(172, Math.floor(rect.width - railW));
     const availH = Math.max(172, Math.floor(rect.height - stripH));
     const side = Math.min(availW, availH, 540);
@@ -1868,16 +2956,19 @@
   }
 
   function buildPgn() {
-    const white = mode === "pvp" ? "Player 1" : humanSide === "w" ? "You" : `Cadence Bot (${mode})`;
-    const black = mode === "pvp" ? "Player 2" : humanSide === "b" ? "You" : `Cadence Bot (${mode})`;
+    let white = "White", black = "Black", eventName = "Cadence Chess";
+    if (isOnlineLive() && onlineMatch.serverState) {
+      white = onlineMatch.serverState.white?.name || "White";
+      black = onlineMatch.serverState.black?.name || "Black";
+      eventName = `Cadence Live 1v1 (${onlineMatch.serverState.tc})`;
+    } else if (playMode === "pvp") {
+      white = "Player 1"; black = "Player 2";
+    } else {
+      white = humanSide === "w" ? "You" : `Cadence Bot (${AI_TIERS[aiTier]?.label || aiTier})`;
+      black = humanSide === "b" ? "You" : `Cadence Bot (${AI_TIERS[aiTier]?.label || aiTier})`;
+    }
     const res = !gameOver ? "*" : gameOver.winner === "w" ? "1-0" : gameOver.winner === "b" ? "0-1" : "1/2-1/2";
-    const lines = [
-      `[Event "Cadence Chess"]`,
-      `[White "${white}"]`,
-      `[Black "${black}"]`,
-      `[Result "${res}"]`,
-      "",
-    ];
+    const lines = [`[Event "${eventName}"]`, `[White "${white}"]`, `[Black "${black}"]`, `[Result "${res}"]`, ""];
     let body = "";
     for (let i = 0; i < state.san.length; i += 2) {
       body += `${Math.floor(i / 2) + 1}. ${state.san[i]}` + (state.san[i + 1] ? ` ${state.san[i + 1]} ` : " ");
@@ -1888,151 +2979,43 @@
 
   function saveState() {
     if (!storageHydrated || !window.cadenceApp?.storage?.set) return;
-    void window.cadenceApp.storage.set({
-      fen: toFen(state),
-      uciMoves: state.uciMoves.slice(-260),
-      san: state.san.slice(-260),
-      lastMove: state.lastMove,
-      mode,
+    const payload = {
+      playMode,
+      aiTier,
       humanSide,
       boardTheme,
       clockBase,
-      clocks,
       sfxEnabled,
+      showEvalBar,
+      playerName: getSanitizedName(),
       stats,
-      gameRecorded,
-    }).catch(() => {});
+      activeOnlineMatch: onlineMatch && onlineMatch.serverState?.status !== "finished"
+        ? { roomCode: onlineMatch.roomCode, seatToken: onlineMatch.seatToken, color: onlineMatch.color, tc: onlineMatch.tc }
+        : null,
+    };
+    if (playMode !== "online" && state) {
+      payload.fen = toFen(state);
+      payload.uciMoves = state.uciMoves.slice(-260);
+      payload.san = state.san.slice(-260);
+      payload.lastMove = state.lastMove;
+      payload.clocksMs = clocksMs;
+      payload.gameRecorded = gameRecorded;
+    }
+    void window.cadenceApp.storage.set(payload).catch(() => {});
   }
 
   function syncControlPills() {
     document.body.dataset.boardTheme = boardTheme;
-    document.querySelectorAll("#mode-pills .pill").forEach((b) => b.classList.toggle("active", b.dataset.mode === mode));
-    document.querySelectorAll("#side-pills .pill").forEach((b) => b.classList.toggle("active", b.dataset.side === humanSide));
+    document.querySelectorAll("#top-mode-tabs .seg-tab").forEach((b) => b.classList.toggle("active", b.dataset.playmode === playMode));
+    document.querySelectorAll("#ai-pills .pill").forEach((b) => b.classList.toggle("active", b.dataset.ai === aiTier));
+    document.querySelectorAll("#side-pills .pill[data-side]").forEach((b) => b.classList.toggle("active", b.dataset.side === humanSide));
     document.querySelectorAll("#clock-pills .pill").forEach((b) => b.classList.toggle("active", Number(b.dataset.clock) === clockBase));
+    document.querySelectorAll("#priv-tc-pills .pill").forEach((b) => b.classList.toggle("active", b.dataset.ptc === privTc));
+    document.querySelectorAll("#priv-color-pills .pill[data-pcol]").forEach((b) => b.classList.toggle("active", b.dataset.pcol === privColor));
     document.querySelectorAll("#theme-swatches .swatch-btn").forEach((b) => b.classList.toggle("active", b.dataset.theme === boardTheme));
     document.getElementById("btn-sfx").textContent = sfxEnabled ? "SFX: On" : "SFX: Off";
+    document.getElementById("btn-eval-toggle").textContent = showEvalBar ? "Eval: On" : "Eval: Off";
   }
-
-  // --- Wire Controls ---
-  const boardWrap = document.getElementById("board-wrap");
-  boardWrap.addEventListener("pointerdown", onBoardPointerDown);
-  boardWrap.addEventListener("pointermove", onBoardPointerMove);
-  boardWrap.addEventListener("pointerup", onBoardPointerUp);
-  boardWrap.addEventListener("pointercancel", () => endDrag());
-
-  document.getElementById("promo-overlay").addEventListener("click", (e) => {
-    if (e.target.id === "promo-overlay") dismissPromo();
-  });
-  document.getElementById("btn-rematch").onclick = () => startNewGame(true);
-  document.getElementById("btn-review").onclick = () => hideResultOverlay();
-
-  window.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") {
-      if (pendingPromo) { e.preventDefault(); dismissPromo(); }
-      else hideResultOverlay();
-    }
-  });
-
-  document.querySelectorAll("#mode-pills .pill").forEach((btn) => {
-    btn.onclick = () => {
-      mode = btn.dataset.mode;
-      syncControlPills();
-      startNewGame(true);
-    };
-  });
-  document.querySelectorAll("#side-pills .pill").forEach((btn) => {
-    btn.onclick = () => {
-      humanSide = btn.dataset.side;
-      syncControlPills();
-      startNewGame(true);
-    };
-  });
-  document.querySelectorAll("#clock-pills .pill").forEach((btn) => {
-    btn.onclick = () => {
-      clockBase = Number(btn.dataset.clock) || 0;
-      syncControlPills();
-      startNewGame(true);
-    };
-  });
-  document.querySelectorAll("#theme-swatches .swatch-btn").forEach((btn) => {
-    btn.onclick = () => {
-      if (!BOARD_THEMES.has(btn.dataset.theme)) return;
-      boardTheme = btn.dataset.theme;
-      syncControlPills();
-      saveState();
-    };
-  });
-  document.getElementById("btn-flip").onclick = () => { flipped = !flipped; render(); renderEvalBar(); };
-  document.getElementById("btn-new").onclick = () => startNewGame(true);
-  document.getElementById("btn-sfx").onclick = () => {
-    sfxEnabled = !sfxEnabled;
-    syncControlPills();
-    saveState();
-  };
-  document.getElementById("btn-pgn").onclick = async () => {
-    const pgn = buildPgn();
-    const btn = document.getElementById("btn-pgn");
-    try {
-      await navigator.clipboard.writeText(pgn);
-      btn.textContent = "Copied ✓";
-      window.cadenceApp?.toast?.("Copied PGN to clipboard");
-      setTimeout(() => { btn.textContent = "Copy PGN"; }, 1400);
-    } catch (_) {
-      window.cadenceApp?.toast?.("Clipboard unavailable in sandbox");
-    }
-  };
-  document.getElementById("btn-undo").onclick = () => {
-    dismissPromo();
-    hideResultOverlay();
-    if (state.history.length === 0) return;
-    gameGen++;
-    cancelBot();
-    const steps = (mode !== "pvp" && state.turn === humanSide && state.history.length >= 2) ? 2 : 1;
-    for (let i = 0; i < steps && state.history.length > 0; i++) {
-      const prev = state.history.pop();
-      if (prev.posKeyAfter && state.posCounts[prev.posKeyAfter]) {
-        state.posCounts[prev.posKeyAfter] = Math.max(0, state.posCounts[prev.posKeyAfter] - 1);
-      }
-      if (prev.capturedPiece) {
-        if (prev.turn === "w") state.capturedByW.pop();
-        else state.capturedByB.pop();
-      }
-      state.board = prev.board;
-      state.turn = prev.turn;
-      state.castling = prev.castling;
-      state.ep = prev.ep;
-      state.halfmove = prev.halfmove;
-      state.fullmove = prev.fullmove;
-      state.lastMove = prev.lastMove;
-      if (prev.clocks && clockBase > 0) clocks = { ...prev.clocks };
-      state.san.pop();
-      state.uciMoves.pop();
-    }
-    gameOver = null;
-    selectedSq = -1;
-    legalForSelected = [];
-    if (clockBase > 0 && !clockTimer) startClock();
-    updateLiveEval();
-    render();
-    saveState();
-    // C-2/C-16: Re-trigger bot if Undo landed on AI's turn (e.g., playing Black ply 1)
-    if (!gameOver && mode !== "pvp" && state.turn !== humanSide) {
-      scheduleBot();
-    }
-  };
-
-  window.addEventListener("resize", layoutBoardSize);
-  if (typeof ResizeObserver !== "undefined") {
-    new ResizeObserver(layoutBoardSize).observe(document.getElementById("board-stage"));
-  }
-
-  // --- Non-Blocking Immediate Boot + Async Storage Hydration ---
-  state = parseFenStrict(INITIAL_FEN);
-  state.posCounts[posKey(state)] = 1;
-  syncControlPills();
-  updateLiveEval();
-  render();
-  layoutBoardSize();
 
   function replayUciMoves(uciList) {
     if (!Array.isArray(uciList) || !uciList.length) return null;
@@ -2057,17 +3040,254 @@
     }
   }
 
+  // --- Wire Controls ---
+  const boardWrap = document.getElementById("board-wrap");
+  boardWrap.addEventListener("pointerdown", onBoardPointerDown);
+  boardWrap.addEventListener("pointermove", onBoardPointerMove);
+  boardWrap.addEventListener("pointerup", onBoardPointerUp);
+  boardWrap.addEventListener("pointercancel", () => endDrag());
+  boardWrap.addEventListener("contextmenu", (e) => e.preventDefault());
+
+  document.getElementById("promo-overlay").addEventListener("click", (e) => {
+    if (e.target.id === "promo-overlay") dismissPromo();
+  });
+  document.getElementById("btn-rematch").onclick = () => {
+    if (isOnlineLive()) {
+      const s = onlineMatch.serverState;
+      const oppOffered = s?.rematchOfferBy && s.rematchOfferBy !== onlineMatch.color;
+      void sendOnlineAction(oppOffered ? "accept_rematch" : "offer_rematch");
+      hideResultOverlay();
+    } else {
+      startNewGame(true);
+    }
+  };
+  document.getElementById("btn-review").onclick = () => hideResultOverlay();
+
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      if (pendingPromo) { e.preventDefault(); dismissPromo(); }
+      else if (premove) { clearPremove(); renderBoard(); }
+      else hideResultOverlay();
+    }
+  });
+
+  // Top mode tabs
+  document.querySelectorAll("#top-mode-tabs .seg-tab").forEach((tab) => {
+    tab.onclick = () => {
+      const next = tab.dataset.playmode;
+      if (next === playMode) return;
+      if (playMode === "online" && mmTicket) void cancelQuickMatch();
+      playMode = next;
+      syncControlPills();
+      if (playMode === "online") {
+        cancelBot();
+        if (!onlineMatch) {
+          stopClock();
+          state = parseFenStrict(INITIAL_FEN);
+          flipped = false;
+          void refreshLobbyHealth();
+        }
+        updateLiveEval();
+        render();
+        layoutBoardSize();
+      } else {
+        startNewGame(true);
+      }
+      saveState();
+    };
+  });
+
+  // Online lobby wiring
+  document.getElementById("btn-refresh-lobby").onclick = () => void refreshLobbyHealth();
+  document.getElementById("online-name").addEventListener("change", () => {
+    playerName = getSanitizedName();
+    saveState();
+  });
+  document.querySelectorAll("#quick-tc-grid .tc-card").forEach((card) => {
+    card.onclick = () => void startQuickMatch(card.dataset.tc);
+  });
+  document.getElementById("btn-mm-cancel").onclick = () => void cancelQuickMatch();
+  document.querySelectorAll("#priv-tc-pills .pill").forEach((btn) => {
+    btn.onclick = () => { privTc = btn.dataset.ptc; syncControlPills(); };
+  });
+  document.querySelectorAll("#priv-color-pills .pill[data-pcol]").forEach((btn) => {
+    btn.onclick = () => { privColor = btn.dataset.pcol; syncControlPills(); };
+  });
+  document.getElementById("btn-create-room").onclick = () => void createPrivateRoom();
+  document.getElementById("btn-join-room").onclick = () => void joinPrivateRoom();
+  document.getElementById("join-code-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") void joinPrivateRoom();
+  });
+  document.getElementById("btn-copy-code").onclick = async () => {
+    if (!onlineMatch?.roomCode) return;
+    try {
+      await navigator.clipboard.writeText(onlineMatch.roomCode);
+      toast(`Copied invite code ${onlineMatch.roomCode}`);
+    } catch (_) {
+      toast(`Room code: ${onlineMatch.roomCode}`);
+    }
+  };
+  document.getElementById("btn-leave-waiting").onclick = () => leaveOnlineRoom(false);
+  document.getElementById("btn-online-leave").onclick = () => leaveOnlineRoom(false);
+  document.getElementById("btn-online-draw").onclick = () => void sendOnlineAction("offer_draw");
+  document.getElementById("btn-online-takeback").onclick = () => void sendOnlineAction("request_takeback");
+  document.getElementById("btn-online-resign").onclick = () => {
+    const btn = document.getElementById("btn-online-resign");
+    if (Date.now() < resignConfirmUntil) {
+      resetResignConfirm();
+      void sendOnlineAction("resign");
+      return;
+    }
+    resignConfirmUntil = Date.now() + 3500;
+    btn.textContent = "Confirm Resign?";
+    btn.classList.remove("danger");
+    btn.classList.add("danger-confirm");
+    if (resignConfirmTimer) clearTimeout(resignConfirmTimer);
+    resignConfirmTimer = setTimeout(resetResignConfirm, 3600);
+  };
+  document.getElementById("btn-online-rematch").onclick = () => {
+    const s = onlineMatch?.serverState;
+    const oppOffered = s?.rematchOfferBy && s.rematchOfferBy !== onlineMatch.color;
+    void sendOnlineAction(oppOffered ? "accept_rematch" : "offer_rematch");
+  };
+  document.getElementById("btn-offer-accept").onclick = () => {
+    const kind = document.getElementById("incoming-offer-banner").dataset.offer;
+    if (kind === "draw") void sendOnlineAction("accept_draw");
+    else if (kind === "takeback") void sendOnlineAction("accept_takeback");
+    else if (kind === "rematch") void sendOnlineAction("accept_rematch");
+  };
+  document.getElementById("btn-offer-decline").onclick = () => {
+    const kind = document.getElementById("incoming-offer-banner").dataset.offer;
+    if (kind === "draw") void sendOnlineAction("decline_draw");
+    else if (kind === "takeback") void sendOnlineAction("decline_takeback");
+    else document.getElementById("incoming-offer-banner").classList.remove("show");
+  };
+  document.querySelectorAll("#quick-chat-row .chat-chip").forEach((chip) => {
+    chip.onclick = () => {
+      const msg = chip.dataset.chat;
+      if (msg) {
+        showChatToast(`You: "${msg}"`);
+        void sendOnlineAction("quick_chat", { message: msg });
+      }
+    };
+  });
+
+  // Offline controls
+  document.querySelectorAll("#ai-pills .pill").forEach((btn) => {
+    btn.onclick = () => { aiTier = btn.dataset.ai; syncControlPills(); startNewGame(true); };
+  });
+  document.querySelectorAll("#side-pills .pill[data-side]").forEach((btn) => {
+    btn.onclick = () => { humanSide = btn.dataset.side; syncControlPills(); startNewGame(true); };
+  });
+  document.getElementById("btn-eval-toggle").onclick = () => {
+    showEvalBar = !showEvalBar;
+    syncControlPills();
+    renderEvalBar();
+    layoutBoardSize();
+    saveState();
+  };
+  document.querySelectorAll("#clock-pills .pill").forEach((btn) => {
+    btn.onclick = () => { clockBase = Number(btn.dataset.clock) || 0; syncControlPills(); startNewGame(true); };
+  });
+  document.querySelectorAll("#theme-swatches .swatch-btn").forEach((btn) => {
+    btn.onclick = () => {
+      if (!BOARD_THEMES.has(btn.dataset.theme)) return;
+      boardTheme = btn.dataset.theme;
+      syncControlPills();
+      saveState();
+    };
+  });
+  document.getElementById("btn-flip").onclick = () => { flipped = !flipped; render(); renderEvalBar(); };
+  document.getElementById("btn-new").onclick = () => startNewGame(true);
+  document.getElementById("btn-sfx").onclick = () => { sfxEnabled = !sfxEnabled; syncControlPills(); saveState(); };
+  document.getElementById("btn-pgn").onclick = async () => {
+    const pgn = buildPgn();
+    const btn = document.getElementById("btn-pgn");
+    try {
+      await navigator.clipboard.writeText(pgn);
+      btn.textContent = "Copied ✓";
+      toast("Copied PGN to clipboard");
+      setTimeout(() => { btn.textContent = "Copy PGN"; }, 1400);
+    } catch (_) {
+      toast("Clipboard unavailable in sandbox");
+    }
+  };
+  document.getElementById("btn-undo").onclick = () => {
+    if (playMode === "online") return;
+    dismissPromo();
+    hideResultOverlay();
+    if (state.history.length === 0) return;
+    gameGen++;
+    cancelBot();
+    const steps = (playMode === "ai" && state.turn === humanSide && state.history.length >= 2) ? 2 : 1;
+    for (let i = 0; i < steps && state.history.length > 0; i++) {
+      const prev = state.history.pop();
+      if (prev.posKeyAfter && state.posCounts[prev.posKeyAfter]) {
+        state.posCounts[prev.posKeyAfter] = Math.max(0, state.posCounts[prev.posKeyAfter] - 1);
+      }
+      if (prev.capturedPiece) {
+        if (prev.turn === "w") state.capturedByW.pop();
+        else state.capturedByB.pop();
+      }
+      state.board = prev.board;
+      state.turn = prev.turn;
+      state.castling = prev.castling;
+      state.ep = prev.ep;
+      state.halfmove = prev.halfmove;
+      state.fullmove = prev.fullmove;
+      state.lastMove = prev.lastMove;
+      if (prev.clocksMs && clockBase > 0) clocksMs = { ...prev.clocksMs };
+      state.san.pop();
+      state.uciMoves.pop();
+    }
+    gameOver = null;
+    selectedSq = -1;
+    legalForSelected = [];
+    lastClockTickPerf = performance.now();
+    if (clockBase > 0 && !clockTimer) startClock();
+    updateLiveEval();
+    render();
+    saveState();
+    if (!gameOver && playMode === "ai" && state.turn !== humanSide) scheduleBot();
+  };
+
+  window.addEventListener("resize", layoutBoardSize);
+  if (typeof ResizeObserver !== "undefined") {
+    new ResizeObserver(layoutBoardSize).observe(document.getElementById("board-stage"));
+  }
+
+  // --- Non-Blocking Immediate Boot + Async Storage & Identity Hydration ---
+  state = parseFenStrict(INITIAL_FEN);
+  state.posCounts[posKey(state)] = 1;
+  syncControlPills();
+  updateLiveEval();
+  render();
+  layoutBoardSize();
+
   async function hydrate() {
+    let savedMatch = null;
     if (window.cadenceApp) {
       if (window.cadenceApp.visibility?.onChange) {
         window.cadenceApp.visibility.onChange((vis) => {
           stageVisible = Boolean(vis);
           if (!stageVisible) endDrag();
-          else layoutBoardSize();
+          else {
+            lastClockTickPerf = performance.now();
+            layoutBoardSize();
+          }
         });
       }
       try {
         await window.cadenceApp.ready();
+        // Prefill Cadence @handle if available
+        if (window.cadenceApp.account?.getPublicIdentity) {
+          try {
+            const id = await window.cadenceApp.account.getPublicIdentity();
+            if (id && id.signedIn && typeof id.handle === "string" && id.handle.trim().length >= 2) {
+              playerName = id.handle.trim().slice(0, 20);
+            }
+          } catch (_) {}
+        }
         const saved = await window.cadenceApp.storage.get();
         if (saved && typeof saved === "object" && !userActedBeforeHydrate) {
           if (saved.stats && typeof saved.stats === "object") {
@@ -2078,49 +3298,70 @@
               l: Number.isFinite(l) && l >= 0 ? Math.floor(l) : 0,
             };
           }
-          if (["casual", "club", "master", "pvp"].includes(saved.mode)) mode = saved.mode;
+          if (typeof saved.playerName === "string" && saved.playerName.trim().length >= 2 && playerName === "Player") {
+            playerName = saved.playerName.trim().slice(0, 20);
+          }
+          if (["online", "ai", "pvp"].includes(saved.playMode)) playMode = saved.playMode;
+          else if (saved.mode === "pvp") playMode = "pvp";
+          if (saved.aiTier && AI_TIERS[saved.aiTier]) aiTier = saved.aiTier;
+          else if (saved.mode && AI_TIERS[saved.mode]) aiTier = saved.mode;
           if (saved.humanSide === "w" || saved.humanSide === "b") humanSide = saved.humanSide;
           if (BOARD_THEMES.has(saved.boardTheme)) boardTheme = saved.boardTheme;
-          if (typeof saved.clockBase === "number" && Number.isFinite(saved.clockBase) && [0, 180, 300, 600].includes(saved.clockBase)) {
-            clockBase = saved.clockBase;
-          }
+          if (typeof saved.clockBase === "number" && [0, 60, 180, 300, 600].includes(saved.clockBase)) clockBase = saved.clockBase;
           if (typeof saved.sfxEnabled === "boolean") sfxEnabled = saved.sfxEnabled;
+          if (typeof saved.showEvalBar === "boolean") showEvalBar = saved.showEvalBar;
           if (typeof saved.gameRecorded === "boolean") gameRecorded = saved.gameRecorded;
 
-          const replayed = Array.isArray(saved.uciMoves) && saved.uciMoves.length > 0 ? replayUciMoves(saved.uciMoves) : null;
-          if (replayed) {
-            state = replayed;
-          } else if (typeof saved.fen === "string") {
-            const parsed = parseFenStrict(saved.fen);
-            if (parsed) {
-              state = parsed;
-              state.san = Array.isArray(saved.san) ? saved.san.filter((x) => typeof x === "string").slice(-260) : [];
-              state.lastMove = saved.lastMove && Number.isInteger(saved.lastMove.from) && Number.isInteger(saved.lastMove.to) ? saved.lastMove : null;
-              state.posCounts[posKey(state)] = 1;
-            }
+          if (saved.activeOnlineMatch?.roomCode && saved.activeOnlineMatch?.seatToken && (saved.activeOnlineMatch.color === "w" || saved.activeOnlineMatch.color === "b")) {
+            savedMatch = saved.activeOnlineMatch;
           }
-          if (saved.clocks && clockBase > 0) {
-            const cw = Number(saved.clocks.w), cb = Number(saved.clocks.b);
-            clocks = {
-              w: Number.isFinite(cw) && cw >= 0 ? Math.floor(cw) : clockBase,
-              b: Number.isFinite(cb) && cb >= 0 ? Math.floor(cb) : clockBase,
-            };
-          } else {
-            clocks = { w: clockBase, b: clockBase };
+
+          if (playMode !== "online") {
+            const replayed = Array.isArray(saved.uciMoves) && saved.uciMoves.length > 0 ? replayUciMoves(saved.uciMoves) : null;
+            if (replayed) state = replayed;
+            else if (typeof saved.fen === "string") {
+              const parsed = parseFenStrict(saved.fen);
+              if (parsed) {
+                state = parsed;
+                state.san = Array.isArray(saved.san) ? saved.san.filter((x) => typeof x === "string").slice(-260) : [];
+                state.lastMove = saved.lastMove && Number.isInteger(saved.lastMove.from) && Number.isInteger(saved.lastMove.to) ? saved.lastMove : null;
+                state.posCounts[posKey(state)] = 1;
+              }
+            }
+            if (saved.clocksMs && clockBase > 0) {
+              clocksMs = {
+                w: Number.isFinite(Number(saved.clocksMs.w)) ? Math.max(0, Number(saved.clocksMs.w)) : clockBase * 1000,
+                b: Number.isFinite(Number(saved.clocksMs.b)) ? Math.max(0, Number(saved.clocksMs.b)) : clockBase * 1000,
+              };
+            } else {
+              clocksMs = { w: clockBase * 1000, b: clockBase * 1000 };
+            }
           }
         }
       } catch (_) {}
     }
+
+    document.getElementById("online-name").value = playerName;
     storageHydrated = true;
-    flipped = mode !== "pvp" && humanSide === "b";
+
+    if (savedMatch) {
+      // Seamless reconnect to an active 1v1 online match!
+      enterOnlineRoom(savedMatch.roomCode, savedMatch.color, savedMatch.seatToken, null);
+      return;
+    }
+
+    flipped = playMode === "ai" && humanSide === "b";
     syncControlPills();
-    // C-11: Do not re-record stats when restoring a finished game
-    evaluateEndConditions(false);
-    if (clockBase > 0 && !gameOver) startClock();
+    if (playMode === "online") {
+      void refreshLobbyHealth();
+    } else {
+      evaluateEndConditions(false);
+      if (clockBase > 0 && !gameOver) startClock();
+      if (!gameOver && playMode === "ai" && state.turn !== humanSide) scheduleBot();
+    }
     updateLiveEval();
     render();
     layoutBoardSize();
-    if (!gameOver && mode !== "pvp" && state.turn !== humanSide) scheduleBot();
   }
   void hydrate();
 })();

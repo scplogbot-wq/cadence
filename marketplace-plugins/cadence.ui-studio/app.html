@@ -280,6 +280,42 @@
     font-size: 11.5px;
     font-weight: 600;
   }
+  .wall-strip {
+    display: flex; align-items: center; gap: 8px; overflow-x: auto; padding-bottom: 2px;
+  }
+  .wall-mini {
+    display: flex; align-items: center; gap: 7px; padding: 4px 10px 4px 4px;
+    border-radius: 9999px; border: 1.5px solid var(--border-soft);
+    background: var(--surface-interactive); color: var(--ink);
+    font-size: 11.5px; font-weight: 600; cursor: pointer; white-space: nowrap; flex-shrink: 0;
+  }
+  .wall-mini.active { border-color: var(--accent); background: var(--accent-soft); }
+  .wall-mini img, .wall-mini .mini-swatch {
+    width: 24px; height: 24px; border-radius: 9999px; object-fit: cover; display: block;
+    background: linear-gradient(135deg, var(--accent), var(--bg-1));
+  }
+  .css-lint-banner {
+    display: none; padding: 8px 11px; border-radius: 10px;
+    font-size: 12px; font-weight: 600; line-height: 1.4;
+    border: 1px solid var(--border-soft);
+  }
+  .css-lint-banner.ok {
+    display: block; background: rgba(52, 211, 153, 0.12);
+    border-color: rgba(52, 211, 153, 0.35); color: #34d399;
+  }
+  [data-polarity="light"] .css-lint-banner.ok { color: #047857; }
+  .css-lint-banner.warn {
+    display: block; background: rgba(245, 158, 11, 0.14);
+    border-color: rgba(245, 158, 11, 0.45); color: #fbbf24;
+  }
+  [data-polarity="light"] .css-lint-banner.warn { color: #b45309; }
+  .safemode-ribbon {
+    display: none; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 8px 13px; border-radius: 12px;
+    background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.4);
+    font-size: 12px; font-weight: 600; color: var(--ink); flex-shrink: 0;
+  }
+  .safemode-ribbon.show { display: flex; }
 
   .skin-list {
     display: flex;
@@ -329,6 +365,11 @@
       <button type="button" class="btn accent" id="btn-quick-export">Export Skin</button>
     </div>
   </header>
+
+  <div class="safemode-ribbon" id="safemode-ribbon" role="status">
+    <span>Safe Mode is active — all skins, custom radii, wallpapers, and custom CSS are temporarily suspended (Ctrl+Shift+0).</span>
+    <button type="button" class="btn accent" id="btn-exit-safemode">Restore Overrides</button>
+  </div>
 
   <div class="studio-body">
     <nav class="nav-col" aria-label="Customization sections">
@@ -450,7 +491,13 @@
         <div class="group">
           <div class="group-head">
             <span class="group-title">Architectural Surfaces &amp; Custom Wallpaper</span>
-            <span class="group-desc">Blend a real photographed texture or pick any image from disk</span>
+            <span class="group-desc">Quick-preview strip &amp; full texture cards</span>
+          </div>
+          <div class="wall-strip" id="wall-strip" role="listbox" aria-label="Wallpaper quick strip">
+            <button type="button" class="wall-mini" data-wp=""><span class="mini-swatch"></span><span>Theme Shader</span></button>
+            <button type="button" class="wall-mini" data-wp="cadence.ui-studio:assets/wall-travertine.webp"><img src="./assets/wall-travertine.webp" alt="" /><span>Travertine</span></button>
+            <button type="button" class="wall-mini" data-wp="cadence.ui-studio:assets/wall-titanium.webp"><img src="./assets/wall-titanium.webp" alt="" /><span>Titanium</span></button>
+            <button type="button" class="wall-mini" data-wp="cadence.ui-studio:assets/wall-walnut.webp"><img src="./assets/wall-walnut.webp" alt="" /><span>Walnut</span></button>
           </div>
           <div class="wall-grid" id="wall-grid">
             <button type="button" class="wall-card" data-wp="">
@@ -516,6 +563,7 @@
             <button type="button" class="seg-btn" data-recipe="clear">Clear CSS</button>
           </div>
           <textarea id="css-editor" class="css-editor" spellcheck="false" placeholder="/* Write any CSS targeting Cadence's shell, cards, typography, or tokens */&#10;.track-row { padding-block: 10px; }"></textarea>
+          <div id="css-lint-banner" class="css-lint-banner" role="status"></div>
           <div class="bar-actions">
             <button type="button" class="btn accent" id="btn-apply-css">Apply CSS</button>
             <button type="button" class="btn" id="btn-revert-css">Revert Saved</button>
@@ -573,6 +621,51 @@
   };
 
   let applyTimer = 0;
+  let resetConfirmUntil = 0;
+  let resetConfirmTimer = 0;
+
+  function lintCssText(css) {
+    const src = String(css || "");
+    if (!src.trim()) return { ok: true, msg: "" };
+    const warnings = [];
+    let depth = 0, inComment = false, quote = "", line = 1, openLine = 1;
+    for (let i = 0; i < src.length; i++) {
+      const ch = src[i], nxt = src[i + 1];
+      if (ch === "\n") line++;
+      if (inComment) {
+        if (ch === "*" && nxt === "/") { inComment = false; i++; }
+        continue;
+      }
+      if (quote) {
+        if (ch === "\\") { i++; continue; }
+        if (ch === quote) quote = "";
+        continue;
+      }
+      if (ch === "/" && nxt === "*") { inComment = true; i++; continue; }
+      if (ch === "\"" || ch === "'") { quote = ch; continue; }
+      if (ch === "{") { if (depth === 0) openLine = line; depth++; }
+      else if (ch === "}") {
+        depth--;
+        if (depth < 0) { warnings.push(`Unexpected closing '}' at line ${line}`); depth = 0; }
+      }
+    }
+    if (inComment) warnings.push("Unclosed /* comment */ block");
+    if (quote) warnings.push(`Unclosed string literal (${quote})`);
+    if (depth > 0) warnings.push(`${depth} unclosed '{' brace${depth > 1 ? "s" : ""} (opened near line ${openLine})`);
+    if (/@import\b/i.test(src)) warnings.push("@import rules are stripped for local privacy");
+    if (/url\(\s*['"]?https?:/i.test(src)) warnings.push("External http(s) url() references are stripped by Cadence sanitizer");
+    if (warnings.length > 0) return { ok: false, msg: `CSS check: ${warnings.join(" · ")}` };
+    return { ok: true, msg: "CSS brace & syntax check passed — ready to apply." };
+  }
+
+  function updateCssLintBanner(css) {
+    const el = document.getElementById("css-lint-banner");
+    if (!el) return;
+    const res = lintCssText(css);
+    if (!res.msg) { el.className = "css-lint-banner"; el.textContent = ""; return; }
+    el.className = `css-lint-banner ${res.ok ? "ok" : "warn"}`;
+    el.textContent = res.msg;
+  }
 
   function switchTab(tab) {
     document.querySelectorAll(".nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
@@ -600,6 +693,7 @@
     const smBtn = document.getElementById("btn-safemode");
     smBtn.textContent = state.safeMode ? "Safe Mode: ON" : "Safe Mode: Off";
     smBtn.classList.toggle("danger", state.safeMode);
+    document.getElementById("safemode-ribbon").classList.toggle("show", Boolean(state.safeMode));
   }
 
   function syncControlsFromState() {
@@ -640,7 +734,7 @@
     });
 
     const curWp = sur.wallpaperDataUrl ? "__custom__" : (sur.wallpaper || "");
-    document.querySelectorAll("#wall-grid .wall-card").forEach((c) => {
+    document.querySelectorAll("#wall-grid .wall-card, #wall-strip .wall-mini").forEach((c) => {
       c.classList.toggle("active", (c.dataset.wp || "") === curWp);
     });
 
@@ -661,6 +755,7 @@
     if (document.activeElement !== editor) {
       editor.value = u.customCss || "";
     }
+    updateCssLintBanner(editor.value);
 
     renderSkinsList();
     updateSummary();
@@ -818,13 +913,38 @@
     try {
       await window.cadenceApp.ui.setSafeMode(!state.safeMode);
       await refreshState();
+      window.cadenceApp?.toast?.(state.safeMode ? "Safe Mode enabled — all overrides suspended" : "Safe Mode disabled — overrides restored");
+    } catch (_) {}
+  };
+  document.getElementById("btn-exit-safemode").onclick = async () => {
+    try {
+      await window.cadenceApp.ui.setSafeMode(false);
+      await refreshState();
+      window.cadenceApp?.toast?.("Safe Mode disabled — overrides restored");
     } catch (_) {}
   };
   document.getElementById("btn-reset").onclick = async () => {
+    const btn = document.getElementById("btn-reset");
+    if (Date.now() >= resetConfirmUntil) {
+      resetConfirmUntil = Date.now() + 4000;
+      btn.textContent = "Confirm Reset?";
+      btn.classList.add("danger");
+      if (resetConfirmTimer) clearTimeout(resetConfirmTimer);
+      resetConfirmTimer = setTimeout(() => {
+        resetConfirmUntil = 0;
+        btn.textContent = "Reset Overrides";
+        btn.classList.remove("danger");
+      }, 4100);
+      return;
+    }
+    resetConfirmUntil = 0;
+    if (resetConfirmTimer) clearTimeout(resetConfirmTimer);
+    btn.textContent = "Reset Overrides";
+    btn.classList.remove("danger");
     try {
       await window.cadenceApp.ui.resetOverrides();
       await refreshState();
-      window.cadenceApp?.toast?.("Reset personal UI overrides");
+      window.cadenceApp?.toast?.("Reset all UI overrides, radii, wallpapers, and custom CSS");
     } catch (_) {}
   };
   document.getElementById("btn-quick-export").onclick = () => {
@@ -898,8 +1018,8 @@
     };
   });
 
-  // Wire wallpaper tiles & local file picker
-  document.querySelectorAll("#wall-grid .wall-card").forEach((card) => {
+  // Wire wallpaper tiles, quick strip & local file picker
+  document.querySelectorAll("#wall-grid .wall-card, #wall-strip .wall-mini").forEach((card) => {
     card.onclick = () => {
       const wp = card.dataset.wp || undefined;
       state.userUiOverrides.surface = { ...(state.userUiOverrides.surface || {}), wallpaper: wp, wallpaperDataUrl: undefined };
@@ -963,22 +1083,32 @@
     };
   });
 
-  // Wire CSS editor
+  // Wire CSS editor + live syntax lint
+  document.getElementById("css-editor").addEventListener("input", (e) => {
+    updateCssLintBanner(e.target.value);
+  });
   document.querySelectorAll("#css-recipes .seg-btn").forEach((btn) => {
     btn.onclick = () => {
       const r = CSS_RECIPES[btn.dataset.recipe] ?? "";
       document.getElementById("css-editor").value = r;
+      updateCssLintBanner(r);
       state.userUiOverrides.customCss = r;
       void pushPatch({ customCss: r });
     };
   });
   document.getElementById("btn-apply-css").onclick = () => {
     const css = document.getElementById("css-editor").value;
+    const check = lintCssText(css);
+    updateCssLintBanner(css);
     state.userUiOverrides.customCss = css;
-    void pushPatch({ customCss: css }).then(() => window.cadenceApp?.toast?.("Applied custom CSS"));
+    void pushPatch({ customCss: css }).then(() => {
+      window.cadenceApp?.toast?.(check.ok ? "Applied custom CSS" : "Applied CSS (review syntax warning above)");
+    });
   };
   document.getElementById("btn-revert-css").onclick = () => {
-    document.getElementById("css-editor").value = state.userUiOverrides.customCss || "";
+    const val = state.userUiOverrides.customCss || "";
+    document.getElementById("css-editor").value = val;
+    updateCssLintBanner(val);
   };
   document.getElementById("css-editor").addEventListener("keydown", (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {

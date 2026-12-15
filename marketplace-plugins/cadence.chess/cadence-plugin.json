@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "cadence.chess",
   "name": "Cadence Chess",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "author": "Cadence Official",
-  "tagline": "Tournament Staunton pieces, real walnut & marble boards, Lichess wooden foley, and 3-tier AI",
-  "description": "Full FIDE-rules Chess inside Cadence with real walnut, slate, emerald, and marble boards, tournament Staunton pieces, recorded wooden foley audio, 3-tier alpha-beta AI with opening book, 2-player pass & play, blitz clocks, live evaluation bar, and SAN/PGN export.",
+  "tagline": "Live 1v1 online multiplayer, private invite rooms, tournament Staunton boards, foley audio, and 5-tier AI",
+  "description": "Play live 1v1 Online Chess with Quick Match matchmaking (1+0, 3+2, 5+0, 10+0) and 6-character private invite rooms, premoves, server clocks, takebacks, rematches, and preset quick chat — plus 5-tier alpha-beta AI, 2-player Pass & Play, real walnut & marble boards, recorded wooden foley, live eval bar, and PGN export.",
   "previewImage": "assets/preview.webp",
   "minAppVersion": "1.3.0",
   "official": true,
@@ -16,9 +16,12 @@
   "permissions": [
     "ui:app",
     "storage",
+    "network",
     "commands"
   ],
-  "allowedHosts": [],
+  "allowedHosts": [
+    "cadence-self-omega.vercel.app"
+  ],
   "contributions": {
     "themes": [],
     "shaders": [],
@@ -30,18 +33,18 @@
     "commands": [
       {
         "id": "launch-chess",
-        "title": "Launch Chess",
-        "hint": "Play Chess against AI or locally inside Cadence"
+        "title": "Launch Chess (1v1 & AI)",
+        "hint": "Play live 1v1 Online Chess, 5-tier AI, or Pass & Play inside Cadence"
       }
     ],
     "apps": [
       {
         "id": "chess",
         "title": "Chess",
-        "subtitle": "Walnut & Marble · Tournament AI",
+        "subtitle": "Live 1v1 Multiplayer · Tournament AI",
         "icon": "crown",
         "entryHtml": "app.html",
-        "badge": "GAME"
+        "badge": "1v1 LIVE"
       }
     ]
   },
