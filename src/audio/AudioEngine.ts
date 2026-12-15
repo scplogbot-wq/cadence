@@ -1140,6 +1140,17 @@ export class AudioEngine {
       sanitized.push(clean);
       if (sanitized.length >= 12) break;
     }
+    const prev = this.pluginDspSpecs;
+    if (
+      prev.length === sanitized.length &&
+      prev.every((p, i) => {
+        const n = sanitized[i];
+        return p.type === n.type && p.frequency === n.frequency && p.Q === n.Q && p.gain === n.gain;
+      }) &&
+      (!this.ctx || this.pluginDspNodes.length === sanitized.length)
+    ) {
+      return;
+    }
     this.pluginDspSpecs = sanitized;
     if (!this.ctx) return;
     this.rebuildPluginDspNodes();

@@ -1,9 +1,9 @@
 import vertSrc from "./glsl/quad.vert?raw";
 import { RgbTriple } from "../themes/themes";
 import { AudioAnalysisFrame } from "../audio/AudioEngine";
-import { getAllShaderPresets, SHADER_PRESETS } from "./presets";
+import { getShaderPresetById, SHADER_PRESETS } from "./presets";
 
-export { getAllShaderPresets, SHADER_PRESETS } from "./presets";
+export { getAllShaderPresets, getShaderPresetById, SHADER_PRESETS } from "./presets";
 export type { PerformanceMode, ShaderPreset } from "./presets";
 
 const UNIFORM_NAMES = [
@@ -36,7 +36,7 @@ uniform vec3 uColor3;
 uniform sampler2D uFftTex;
 `;
 
-const MAX_CACHED_PROGRAMS = 2;
+const MAX_CACHED_PROGRAMS = 12;
 const ART_TEX_DIM = 64;
 const BUILTIN_IDS = new Set(SHADER_PRESETS.map((p) => p.id));
 
@@ -229,7 +229,7 @@ export class ShaderEngine {
 
   private ensureSourceLoaded(id: string): void {
     if (this.sourceCache.has(id) || this.loadingIds.has(id) || this.failedIds.has(id)) return;
-    const preset = getAllShaderPresets().find((p) => p.id === id);
+    const preset = getShaderPresetById(id);
     if (!preset) { this.failedIds.add(id); return; }
     this.loadingIds.add(id);
     preset.loadSource()
@@ -282,11 +282,11 @@ export class ShaderEngine {
   }
 
   private getActiveFillScale(): number {
-    return getAllShaderPresets().find((p) => p.id === this.activeId)?.fillScale ?? 1.0;
+    return getShaderPresetById(this.activeId)?.fillScale ?? 1.0;
   }
 
   setActiveShader(id: string): void {
-    const resolved = getAllShaderPresets().some((p) => p.id === id) ? id : "liquid-glass";
+    const resolved = getShaderPresetById(id) ? id : "liquid-glass";
     const changed = this.activeId !== resolved;
     this.activeId = resolved;
     this.ensureSourceLoaded(resolved);

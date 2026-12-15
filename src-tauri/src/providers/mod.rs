@@ -23,9 +23,9 @@ pub(crate) const UA_WEB: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)
 pub(crate) const UA_WEB: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36";
 
 const STREAM_TTL_SECS: u64 = 7_200;
-const MAX_STREAM_CACHE_ENTRIES: usize = 8;
+const MAX_STREAM_CACHE_ENTRIES: usize = 64;
 const SEARCH_CACHE_TTL_SECS: u64 = 180;
-const MAX_SEARCH_CACHE_ENTRIES: usize = 10;
+const MAX_SEARCH_CACHE_ENTRIES: usize = 64;
 const FULL_CASCADE_BUDGET: Duration = Duration::from_secs(90);
 const YT_DIRECT_BUDGET: Duration = Duration::from_secs(30);
 const YT_PROVIDER_BUDGET: Duration = Duration::from_secs(42);
@@ -370,13 +370,13 @@ pub(crate) fn passes_candidate_match(clean_t: &str, pa_fold: &str, primary_raw_l
     true
 }
 
-fn merge_search_buckets(query: &str, buckets: &[(&[Track], i32)]) -> Vec<Track> {
+fn merge_search_buckets(pq: &youtube::PreparedQuery, buckets: &[(&[Track], i32)]) -> Vec<Track> {
     let cap: usize = buckets.iter().map(|(b, _)| b.len()).sum();
     let mut all = Vec::with_capacity(cap);
     let mut seq = 0usize;
     for (bucket, prov_tie) in buckets {
         for (idx, t) in bucket.iter().enumerate() {
-            let rel = youtube::query_relevance_score(query, t);
+            let rel = youtube::query_relevance_score_prepared(pq, t);
             let pos_bonus = (6i32 - idx as i32).max(0) * 2;
             let tie = if rel >= 40 { *prov_tie } else { 0 };
             all.push((rel + pos_bonus + tie, seq, t.clone()));
@@ -457,6 +457,7 @@ pub async fn search_streaming<F>(
             }
 
             let q_low = trimmed.to_lowercase();
+            let prepared_q = youtube::PreparedQuery::new(trimmed);
             let filter_non_yt = |list: Vec<Track>| -> Vec<Track> {
                 list.into_iter().filter(|t| {
                     let hay = format!("{} {}", t.title, t.artist).to_lowercase();
@@ -486,7 +487,7 @@ pub async fn search_streaming<F>(
                         "youtube" => {
                             yt = tracks;
                             if !yt.is_empty() && !set.is_empty() {
-                                let strong = yt.iter().filter(|t| youtube::query_relevance_score(trimmed, t) >= 60).count();
+                                let strong = yt.iter().filter(|t| youtube::query_relevance_score_prepared(&prepared_q, t) >= 60).count();
                                 grace = Some(tokio::time::Instant::now() + Duration::from_millis(if strong >= 2 && sc_done { 450 } else { 1400 }));
                             }
                             yt.len()
@@ -495,7 +496,7 @@ pub async fn search_streaming<F>(
                             sc_done = true;
                             sc = filter_non_yt(tracks);
                             if !yt.is_empty() && !set.is_empty() {
-                                let strong = yt.iter().chain(sc.iter()).filter(|t| youtube::query_relevance_score(trimmed, t) >= 60).count();
+                                let strong = yt.iter().chain(sc.iter()).filter(|t| youtube::query_relevance_score_prepared(&prepared_q, t) >= 60).count();
                                 if strong >= 2 {
                                     let tight = tokio::time::Instant::now() + Duration::from_millis(350);
                                     grace = Some(grace.map_or(tight, |g| g.min(tight)));
@@ -513,11 +514,11 @@ pub async fn search_streaming<F>(
                         if grace.is_none() && added >= 6 {
                             grace = Some(tokio::time::Instant::now() + Duration::from_millis(if sc_done { 500 } else { 1400 }));
                         }
-                        on_partial(merge_search_buckets(trimmed, &[(&yt, 12), (&sc, 10), (&js, 8), (&au, 6), (&dz, 4), (&jm, 2)]));
+                        on_partial(merge_search_buckets(&prepared_q, &[(&yt, 12), (&sc, 10), (&js, 8), (&au, 6), (&dz, 4), (&jm, 2)]));
                     }
                 }
             }
-            let out = merge_search_buckets(trimmed, &[(&yt, 12), (&sc, 10), (&js, 8), (&au, 6), (&dz, 4), (&jm, 2)]);
+            let out = merge_search_buckets(&prepared_q, &[(&yt, 12), (&sc, 10), (&js, 8), (&au, 6), (&dz, 4), (&jm, 2)]);
             if out.is_empty() && !any_provider_ok {
                 Err("No tracks returned by any enabled provider. Check Sources & Accounts or your connection.".into())
             } else { Ok(out) }
@@ -877,14 +878,100 @@ async fn resolve_track_stream_internal(
         }
     }
 
-    for prov in &order {
-        if skip.contains(&prov.to_ascii_lowercase()) { continue; }
+    let remaining_provs: Vec<String> = order
+        .iter()
+        .filter(|p| !skip.contains(&p.to_ascii_lowercase()))
+        .cloned()
+        .collect();
+    if remaining_provs.len() == 1 {
+        let prov = &remaining_provs[0];
         if is_superseded(generation) { return Err("Playback superseded by newer track".into()); }
         let r = rem();
-        if r.is_zero() { errors.push("cascade deadline reached".into()); break; }
-        match resolve_via_provider(client, media_client, prov, track, accounts, generation, r).await {
-            Ok(s) => { insert_stream_cache(cache, cache_key, s.clone(), now).await; return Ok(s); }
-            Err(e) => errors.push(format!("{prov}: {e}")),
+        if r.is_zero() {
+            errors.push("cascade deadline reached".into());
+        } else {
+            match resolve_via_provider(client, media_client, prov, track, accounts, generation, r).await {
+                Ok(s) => { insert_stream_cache(cache, cache_key, s.clone(), now).await; return Ok(s); }
+                Err(e) => errors.push(format!("{prov}: {e}")),
+            }
+        }
+    } else if remaining_provs.len() > 1 {
+        if is_superseded(generation) { return Err("Playback superseded by newer track".into()); }
+        let r = rem();
+        if r.is_zero() {
+            errors.push("cascade deadline reached".into());
+        } else {
+            let mut set: tokio::task::JoinSet<(usize, String, Result<ResolvedStream, String>)> = tokio::task::JoinSet::new();
+            let mut pending_mask: u32 = 0;
+            for (idx, prov) in remaining_provs.into_iter().enumerate() {
+                if idx < 32 { pending_mask |= 1u32 << idx; }
+                let (c, mc, tr, acc) = (client.clone(), media_client.clone(), track.clone(), accounts.clone());
+                set.spawn(async move {
+                    let res = resolve_via_provider(&c, &mc, &prov, &tr, &acc, generation, r).await;
+                    (idx, prov, res)
+                });
+            }
+            let mut best: Option<(usize, ResolvedStream)> = None;
+            let mut grace: Option<tokio::time::Instant> = None;
+            while !set.is_empty() {
+                let next = if let Some(gen) = generation {
+                    if let Some(dl) = grace {
+                        tokio::select! {
+                            biased;
+                            _ = wait_until_gen_changes(gen) => {
+                                set.abort_all();
+                                return Err("Playback superseded by newer track".into());
+                            }
+                            res = tokio::time::timeout_at(dl, set.join_next()) => match res {
+                                Ok(item) => item,
+                                Err(_) => { set.abort_all(); break; }
+                            }
+                        }
+                    } else {
+                        tokio::select! {
+                            biased;
+                            _ = wait_until_gen_changes(gen) => {
+                                set.abort_all();
+                                return Err("Playback superseded by newer track".into());
+                            }
+                            item = set.join_next() => item,
+                        }
+                    }
+                } else if let Some(dl) = grace {
+                    match tokio::time::timeout_at(dl, set.join_next()).await {
+                        Ok(item) => item,
+                        Err(_) => { set.abort_all(); break; }
+                    }
+                } else {
+                    set.join_next().await
+                };
+                let Some(joined) = next else { break; };
+                if let Ok((idx, prov, res)) = joined {
+                    if idx < 32 { pending_mask &= !(1u32 << idx); }
+                    match res {
+                        Ok(s) => {
+                            if best.as_ref().map(|(bi, _)| idx < *bi).unwrap_or(true) {
+                                best = Some((idx, s));
+                            }
+                        }
+                        Err(e) => errors.push(format!("{prov}: {e}")),
+                    }
+                    if let Some((best_idx, _)) = best {
+                        let higher_mask = if best_idx < 32 { (1u32 << best_idx) - 1 } else { u32::MAX };
+                        if (pending_mask & higher_mask) == 0 {
+                            set.abort_all();
+                            break;
+                        }
+                        if grace.is_none() {
+                            grace = Some(tokio::time::Instant::now() + Duration::from_millis(450));
+                        }
+                    }
+                }
+            }
+            if let Some((_, s)) = best {
+                insert_stream_cache(cache, cache_key, s.clone(), now).await;
+                return Ok(s);
+            }
         }
     }
 

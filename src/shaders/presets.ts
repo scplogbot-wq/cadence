@@ -40,7 +40,7 @@ const ROWS: PresetRow[] = [
   ["prism-dispersion", "Prism Dispersion", "Spectral chromatic dispersion bands refracting across the deck", "optical"],
   ["gradient-mesh", "Gradient Mesh", "Organic 5-node fluid color mesh with filmic anti-band dithering", "organic", 0.56],
   ["grain-gradient", "Grain Gradient", "Luminous slow-breathing studio washes with 35mm analog grain", "organic", 0.66],
-  ["orb-sphere", "Resonant Orb", "Raymarched translucent SDF sphere with audio-modulated Fresnel rim", "optical"],
+  ["orb-sphere", "Resonant Orb", "Raymarched translucent SDF sphere with audio-modulated Fresnel rim", "optical", 0.78],
   ["painterly-horizon", "Painterly Horizon", "Layered atmospheric ridges shifting luminance with track energy", "organic"],
   ["ridgeline-waves", "Harmonic Ridgelines", "Stacked studio spectrum ridgelines driven live by 64 FFT bins", "audio"],
   ["film-light-leak", "Film Light Leak", "Warm optical lens flares and soft bokeh discs drifting smoothly", "optical"],
@@ -54,6 +54,11 @@ export const SHADER_PRESETS: ShaderPreset[] = ROWS.map(([id, name, description, 
   return p;
 });
 
-let pluginShaderPresets: ShaderPreset[] = [];
-export function setPluginShaderPresets(presets: ShaderPreset[]): void { pluginShaderPresets = presets; }
-export function getAllShaderPresets(): ShaderPreset[] { return [...SHADER_PRESETS, ...pluginShaderPresets]; }
+let cachedAllPresets: ShaderPreset[] = SHADER_PRESETS;
+let cachedPresetById = new Map<string, ShaderPreset>(SHADER_PRESETS.map((p) => [p.id, p]));
+export function setPluginShaderPresets(presets: ShaderPreset[]): void {
+  cachedAllPresets = presets.length ? [...SHADER_PRESETS, ...presets] : SHADER_PRESETS;
+  cachedPresetById = new Map(cachedAllPresets.map((p) => [p.id, p]));
+}
+export function getAllShaderPresets(): ShaderPreset[] { return cachedAllPresets; }
+export function getShaderPresetById(id: string): ShaderPreset | undefined { return cachedPresetById.get(id); }

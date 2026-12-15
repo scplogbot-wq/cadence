@@ -8,17 +8,20 @@
 //!   + Local Score File Picker (.musicxml, .xml, .mxl, .gp3-.gp8, .mid, .midi, .abc)
 
 use base64::{engine::general_purpose::STANDARD as B64_STD, Engine as _};
+use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use regex::Regex;
 use reqwest::Client;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
-use std::sync::LazyLock;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex as StdMutex};
 use std::time::{Duration, Instant};
-use tokio::sync::RwLock;
+use tokio::sync::{watch, RwLock};
 
 use crate::abc_to_mxml::abc_to_musicxml;
+use crate::account_crypto::sha256_hex;
 use crate::chords::{clean_chord_title, strip_artist_qualifiers, token_similarity};
 use crate::midi_to_mxml::midi_bytes_to_musicxml;
 use crate::models::{SheetMusicData, SheetMusicTrackInfo, SheetMusicVersion};
@@ -27,12 +30,17 @@ use crate::tab_to_mxml::ascii_tab_to_musicxml;
 
 const SOURCE_TIMEOUT: Duration = Duration::from_secs(7);
 const CACHE_TTL: Duration = Duration::from_secs(60 * 60 * 24 * 7);
-const CACHE_MEM_MAX: usize = 12;
+const CACHE_MEM_MAX: usize = 24;
+const CACHE_DISK_MAX: usize = 32;
 const MAX_SCORE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SHARD_DECOMPRESSED_BYTES: u64 = 16 * 1024 * 1024;
 const SHEET_UA: &str = "Cadence/1.4 (https://cadence-self-omega.vercel.app)";
 
-static SHEET_CACHE: LazyLock<RwLock<Vec<(String, Instant, SheetMusicData)>>> =
-    LazyLock::new(|| RwLock::new(Vec::new()));
+static SHEET_CACHE: LazyLock<RwLock<HashMap<String, (Instant, SheetMusicData)>>> =
+    LazyLock::new(|| RwLock::new(HashMap::with_capacity(CACHE_MEM_MAX)));
+static SHEET_INFLIGHT: LazyLock<StdMutex<HashMap<String, watch::Sender<bool>>>> =
+    LazyLock::new(|| StdMutex::new(HashMap::new()));
+static SHEET_INDEX_LOCK: LazyLock<StdMutex<()>> = LazyLock::new(|| StdMutex::new(()));
 
 static MUTOPIA_MID_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)href="(https?://www\.mutopiaproject\.org/ftp/[^"]+\.mid|ftp/[^"]+\.mid)""#)
@@ -320,7 +328,10 @@ async fn materialize_candidate(
     match cand.kind {
         "bitmidi" | "mutopia" => {
             let bytes = fetch_bytes_capped(client, &cand.version.url, 2 * 1024 * 1024).await?;
-            let conv = midi_bytes_to_musicxml(&bytes, &cand.version.title, &cand.version.artist)?;
+            let (t, a) = (cand.version.title.clone(), cand.version.artist.clone());
+            let conv = tokio::task::spawn_blocking(move || midi_bytes_to_musicxml(&bytes, &t, &a))
+                .await
+                .map_err(|e| format!("MIDI conversion worker failed: {e}"))??;
             Ok(SheetMusicData {
                 title: cand.version.title.clone(),
                 artist: cand.version.artist.clone(),
@@ -354,7 +365,10 @@ async fn materialize_candidate(
                 _ => "4/4",
             }).unwrap_or("4/4");
             let full_abc = format!("X:1\nT:{}\nM:{meter}\nL:1/8\nK:{key}\n{abc_body}", cand.version.title);
-            let conv = abc_to_musicxml(&full_abc, &cand.version.title, "Traditional")?;
+            let t = cand.version.title.clone();
+            let conv = tokio::task::spawn_blocking(move || abc_to_musicxml(&full_abc, &t, "Traditional"))
+                .await
+                .map_err(|e| format!("ABC conversion worker failed: {e}"))??;
             Ok(SheetMusicData {
                 title: cand.version.title.clone(),
                 artist: "Traditional".into(),
@@ -375,12 +389,10 @@ async fn materialize_candidate(
         }
         "ug-tab" | "ug-bass" => {
             let raw_tab = crate::chords::fetch_ug_tab_raw_text(client, &cand.version.url).await?;
-            let conv = ascii_tab_to_musicxml(
-                &raw_tab,
-                &cand.version.title,
-                &cand.version.artist,
-                cand.kind == "ug-bass",
-            )?;
+            let (t, a, is_bass) = (cand.version.title.clone(), cand.version.artist.clone(), cand.kind == "ug-bass");
+            let conv = tokio::task::spawn_blocking(move || ascii_tab_to_musicxml(&raw_tab, &t, &a, is_bass))
+                .await
+                .map_err(|e| format!("Tab conversion worker failed: {e}"))??;
             Ok(SheetMusicData {
                 title: cand.version.title.clone(),
                 artist: cand.version.artist.clone(),
@@ -403,16 +415,97 @@ async fn materialize_candidate(
     }
 }
 
-fn disk_cache_path() -> PathBuf {
+fn legacy_disk_cache_path() -> PathBuf {
     data_dir().join("sheet_cache.json")
 }
 
+fn sheet_cache_dir() -> PathBuf {
+    data_dir().join("sheet_cache")
+}
+
+fn load_sharded_disk_cache_in(dir: &Path, key: &str) -> Option<SheetMusicData> {
+    let hash = sha256_hex(key.as_bytes());
+    let shard = dir.join(format!("{hash}.json.gz"));
+    let compressed = fs::read(&shard).ok()?;
+    let mut dec = GzDecoder::new(&compressed[..]).take(MAX_SHARD_DECOMPRESSED_BYTES + 1);
+    let mut raw = Vec::new();
+    dec.read_to_end(&mut raw).ok()?;
+    if raw.len() as u64 > MAX_SHARD_DECOMPRESSED_BYTES {
+        return None;
+    }
+    let (saved_at, data): (u64, SheetMusicData) = serde_json::from_slice(&raw).ok()?;
+    let now = crate::providers::epoch_now();
+    if now.saturating_sub(saved_at) <= CACHE_TTL.as_secs() {
+        Some(data)
+    } else {
+        let _ = fs::remove_file(&shard);
+        None
+    }
+}
+
+fn save_sharded_disk_cache_in(dir: &Path, key: &str, data: &SheetMusicData) {
+    let now = crate::providers::epoch_now();
+    let Ok(json_bytes) = serde_json::to_vec(&(now, data)) else { return; };
+    if json_bytes.len() > 12 * 1024 * 1024 {
+        return;
+    }
+    let mut enc = GzEncoder::new(Vec::with_capacity(json_bytes.len() / 4), Compression::fast());
+    if enc.write_all(&json_bytes).is_err() { return; }
+    let Ok(gz_bytes) = enc.finish() else { return; };
+    let _ = fs::create_dir_all(dir);
+    let hash = sha256_hex(key.as_bytes());
+    let _lock = SHEET_INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let shard = dir.join(format!("{hash}.json.gz"));
+    let tmp = dir.join(format!("{hash}.json.gz.tmp"));
+    if fs::write(&tmp, &gz_bytes).is_ok() {
+        let _ = atomic_replace_file(&tmp, &shard);
+    }
+    let idx_path = dir.join("index.json");
+    let mut idx: HashMap<String, u64> = fs::read_to_string(&idx_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let mut expired = Vec::new();
+    idx.retain(|k, ts| {
+        if now.saturating_sub(*ts) <= CACHE_TTL.as_secs() {
+            true
+        } else {
+            expired.push(k.clone());
+            false
+        }
+    });
+    for k in expired {
+        let _ = fs::remove_file(dir.join(format!("{k}.json.gz")));
+    }
+    idx.insert(hash, now);
+    while idx.len() > CACHE_DISK_MAX {
+        if let Some(oldest) = idx.iter().min_by_key(|(_, ts)| **ts).map(|(k, _)| k.clone()) {
+            idx.remove(&oldest);
+            let _ = fs::remove_file(dir.join(format!("{oldest}.json.gz")));
+        } else {
+            break;
+        }
+    }
+    if let Ok(idx_bytes) = serde_json::to_vec(&idx) {
+        let idx_tmp = dir.join("index.json.tmp");
+        if fs::write(&idx_tmp, &idx_bytes).is_ok() {
+            let _ = atomic_replace_file(&idx_tmp, &idx_path);
+        }
+    }
+}
+
 fn load_disk_cache(key: &str) -> Option<SheetMusicData> {
-    let raw = fs::read_to_string(disk_cache_path()).ok()?;
+    if let Some(hit) = load_sharded_disk_cache_in(&sheet_cache_dir(), key) {
+        return Some(hit);
+    }
+    // One-way legacy compatibility read if user upgrades from monolithic sheet_cache.json.
+    let legacy_path = legacy_disk_cache_path();
+    let raw = fs::read_to_string(&legacy_path).ok()?;
     let map: HashMap<String, (u64, SheetMusicData)> = serde_json::from_str(&raw).ok()?;
     let (saved_at, data) = map.get(key)?;
     let now = crate::providers::epoch_now();
     if now.saturating_sub(*saved_at) <= CACHE_TTL.as_secs() {
+        save_sharded_disk_cache_in(&sheet_cache_dir(), key, data);
         Some(data.clone())
     } else {
         None
@@ -420,43 +513,41 @@ fn load_disk_cache(key: &str) -> Option<SheetMusicData> {
 }
 
 fn save_disk_cache(key: &str, data: &SheetMusicData) {
-    let path = disk_cache_path();
-    let mut map: HashMap<String, (u64, SheetMusicData)> = fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    let now = crate::providers::epoch_now();
-    map.retain(|_, (ts, _)| now.saturating_sub(*ts) <= CACHE_TTL.as_secs());
-    // Cap disk cache entries to stay well under 25 MiB
-    while map.len() >= 24 {
-        if let Some(oldest) = map.iter().min_by_key(|(_, (ts, _))| *ts).map(|(k, _)| k.clone()) {
-            map.remove(&oldest);
-        } else {
-            break;
-        }
-    }
-    map.insert(key.to_string(), (now, data.clone()));
-    if let Ok(bytes) = serde_json::to_vec(&map) {
-        if bytes.len() <= 24 * 1024 * 1024 {
-            let _ = fs::create_dir_all(data_dir());
-            let tmp = path.with_extension("json.tmp");
-            if fs::write(&tmp, &bytes).is_ok() {
-                let _ = atomic_replace_file(&tmp, &path);
-            }
-        }
+    save_sharded_disk_cache_in(&sheet_cache_dir(), key, data);
+    let legacy = legacy_disk_cache_path();
+    if legacy.is_file() {
+        let _ = fs::remove_file(&legacy);
     }
 }
 
-async fn store_cache(key: String, data: SheetMusicData) {
-    {
-        let mut g = SHEET_CACHE.write().await;
-        g.retain(|(k, ts, _)| k != &key && ts.elapsed() < CACHE_TTL);
-        if g.len() >= CACHE_MEM_MAX {
-            g.remove(0);
+async fn insert_mem_cache(key: String, data: SheetMusicData) {
+    let mut g = SHEET_CACHE.write().await;
+    g.retain(|_, (ts, _)| ts.elapsed() < CACHE_TTL);
+    if !g.contains_key(&key) && g.len() >= CACHE_MEM_MAX {
+        if let Some(oldest) = g.iter().min_by_key(|(_, (ts, _))| *ts).map(|(k, _)| k.clone()) {
+            g.remove(&oldest);
         }
-        g.push((key.clone(), Instant::now(), data.clone()));
     }
+    g.insert(key, (Instant::now(), data));
+}
+
+async fn store_cache(key: String, data: SheetMusicData) {
+    insert_mem_cache(key.clone(), data.clone()).await;
     let _ = tokio::task::spawn_blocking(move || save_disk_cache(&key, &data)).await;
+}
+
+struct SheetFlightGuard {
+    key: String,
+    tx: watch::Sender<bool>,
+}
+
+impl Drop for SheetFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = SHEET_INFLIGHT.lock() {
+            g.remove(&self.key);
+        }
+        let _ = self.tx.send(true);
+    }
 }
 
 pub async fn fetch_sheet_music(
@@ -485,19 +576,45 @@ pub async fn fetch_sheet_music(
     if let Some(hit) = SHEET_CACHE
         .read()
         .await
-        .iter()
-        .find(|(k, ts, _)| k == &cache_key && ts.elapsed() < CACHE_TTL)
-        .map(|(_, _, d)| d.clone())
+        .get(&cache_key)
+        .filter(|(ts, _)| ts.elapsed() < CACHE_TTL)
+        .map(|(_, d)| d.clone())
     {
         return Ok(hit);
     }
     let key_clone = cache_key.clone();
     if let Ok(Some(disk_hit)) = tokio::task::spawn_blocking(move || load_disk_cache(&key_clone)).await {
-        let mut g = SHEET_CACHE.write().await;
-        if g.len() >= CACHE_MEM_MAX { g.remove(0); }
-        g.push((cache_key.clone(), Instant::now(), disk_hit.clone()));
+        insert_mem_cache(cache_key.clone(), disk_hit.clone()).await;
         return Ok(disk_hit);
     }
+
+    // Single-flight coalesce concurrent fetches for identical score keys.
+    let role = {
+        let mut g = SHEET_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = g.get(&cache_key) {
+            Err(tx.subscribe())
+        } else {
+            let (tx, _rx) = watch::channel(false);
+            g.insert(cache_key.clone(), tx.clone());
+            Ok(tx)
+        }
+    };
+    let _flight_guard = match role {
+        Err(mut rx) => {
+            let _ = tokio::time::timeout(Duration::from_secs(25), rx.wait_for(|&done| done)).await;
+            if let Some(hit) = SHEET_CACHE
+                .read()
+                .await
+                .get(&cache_key)
+                .filter(|(ts, _)| ts.elapsed() < CACHE_TTL)
+                .map(|(_, d)| d.clone())
+            {
+                return Ok(hit);
+            }
+            None
+        }
+        Ok(tx) => Some(SheetFlightGuard { key: cache_key.clone(), tx }),
+    };
 
     // Direct preferred version fetch
     if let Some(url_str) = pref_url {
@@ -505,9 +622,9 @@ pub async fn fetch_sheet_music(
         let inherited_versions: Vec<SheetMusicVersion> = SHEET_CACHE
             .read()
             .await
-            .iter()
-            .find(|(_, _, d)| d.versions.iter().any(|v| v.url == parsed.as_str()))
-            .map(|(_, _, d)| d.versions.clone())
+            .values()
+            .find(|(_, d)| d.versions.iter().any(|v| v.url == parsed.as_str()))
+            .map(|(_, d)| d.versions.clone())
             .unwrap_or_default();
         let host = parsed.host_str().unwrap_or("");
         let (kind, source, fmt) = if host.contains("bitmidi") {
@@ -720,5 +837,34 @@ mod tests {
         assert_eq!(loaded.title, "Moonlight");
         assert_eq!(loaded.format, "musicxml");
         assert!(load_local_score_bytes("script.exe", b"MZ").is_err());
+    }
+
+    #[test]
+    fn sharded_gzip_disk_cache_roundtrips_and_evicts() {
+        let dir = std::env::temp_dir().join(format!("cadence_sheet_shard_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sample = SheetMusicData {
+            title: "Canon".into(),
+            artist: "Pachelbel".into(),
+            source: "Test".into(),
+            source_url: "https://bitmidi.com/canon".into(),
+            format: "musicxml".into(),
+            data: "<score-partwise version=\"4.0\"><part id=\"P1\"/></score-partwise>".repeat(64),
+            is_base64: false,
+            key_signature: Some("D".into()),
+            time_signature: Some("4/4".into()),
+            tempo_bpm: Some(90),
+            match_confidence: "exact".into(),
+            has_tab: false,
+            has_grand_staff: true,
+            tracks: Vec::new(),
+            versions: Vec::new(),
+        };
+        save_sharded_disk_cache_in(&dir, "sheet|canon|pachelbel||", &sample);
+        let loaded = load_sharded_disk_cache_in(&dir, "sheet|canon|pachelbel||").expect("shard cache hit");
+        assert_eq!(loaded.title, "Canon");
+        assert_eq!(loaded.data, sample.data);
+        assert!(load_sharded_disk_cache_in(&dir, "sheet|missing|||").is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

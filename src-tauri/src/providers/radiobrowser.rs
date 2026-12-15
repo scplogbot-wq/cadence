@@ -1,6 +1,7 @@
 use reqwest::Client;
 use serde_json::Value;
-use std::time::Duration;
+use std::sync::{LazyLock, RwLock};
+use std::time::{Duration, Instant};
 
 use crate::models::{ProviderKind, ResolvedStream, Track};
 use crate::providers::{enc_q, epoch_now};
@@ -10,6 +11,8 @@ const RADIO_HOSTS: &[&str] = &[
     "https://fi1.api.radio-browser.info",
     "https://nl1.api.radio-browser.info",
 ];
+const BEST_HOST_TTL: Duration = Duration::from_secs(600);
+static BEST_RADIO_HOST: LazyLock<RwLock<Option<(&'static str, Instant)>>> = LazyLock::new(|| RwLock::new(None));
 
 fn parse_station(item: &Value) -> Option<Track> {
     let uuid = item.get("stationuuid").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
@@ -33,22 +36,67 @@ fn parse_station(item: &Value) -> Option<Track> {
     })
 }
 
+async fn query_single_mirror(client: &Client, host: &'static str, path: &str) -> Result<Vec<Track>, String> {
+    let resp = client
+        .get(format!("{host}{path}"))
+        .timeout(Duration::from_secs(8))
+        .header("User-Agent", "Cadence/1.0 (Desktop Music Player)")
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .map_err(|e| format!("Radio error: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Radio HTTP {}", resp.status().as_u16()));
+    }
+    let items = resp.json::<Vec<Value>>().await.map_err(|e| format!("Radio JSON error: {e}"))?;
+    let tracks: Vec<Track> = items
+        .iter()
+        .filter(|s| s.get("hls").and_then(Value::as_i64).unwrap_or(0) == 0)
+        .filter_map(parse_station)
+        .collect();
+    if tracks.is_empty() {
+        Err("Radio mirror returned no playable stations".into())
+    } else {
+        Ok(tracks)
+    }
+}
+
 async fn query_radio_endpoint(client: &Client, path: &str) -> Result<Vec<Track>, String> {
-    let mut last_err = "Radio-Browser mirrors unreachable".to_string();
-    for host in RADIO_HOSTS {
-        match client.get(format!("{host}{path}")).timeout(Duration::from_secs(8))
-            .header("User-Agent", "Cadence/1.0 (Desktop Music Player)").header("Accept", "application/json").send().await
-        {
-            Ok(resp) if resp.status().is_success() => {
-                if let Ok(items) = resp.json::<Vec<Value>>().await {
-                    let tracks: Vec<Track> = items.iter()
-                        .filter(|s| s.get("hls").and_then(Value::as_i64).unwrap_or(0) == 0)
-                        .filter_map(parse_station).collect();
-                    if !tracks.is_empty() { return Ok(tracks); }
-                }
+    // Fast path: try recently verified fastest mirror first.
+    let cached_host = BEST_RADIO_HOST
+        .read()
+        .ok()
+        .and_then(|g| g.filter(|(_, ts)| ts.elapsed() < BEST_HOST_TTL).map(|(h, _)| h));
+    if let Some(host) = cached_host {
+        if let Ok(tracks) = query_single_mirror(client, host, path).await {
+            return Ok(tracks);
+        }
+        if let Ok(mut g) = BEST_RADIO_HOST.write() {
+            if g.map(|(h, _)| h) == Some(host) {
+                *g = None;
             }
-            Ok(r) => last_err = format!("Radio HTTP {}", r.status().as_u16()),
-            Err(e) => last_err = format!("Radio error: {e}"),
+        }
+    }
+    // Race all remaining mirrors concurrently and remember the winner.
+    let mut set: tokio::task::JoinSet<(&'static str, Result<Vec<Track>, String>)> = tokio::task::JoinSet::new();
+    for &host in RADIO_HOSTS {
+        if cached_host == Some(host) { continue; }
+        let (c, p) = (client.clone(), path.to_string());
+        set.spawn(async move { (host, query_single_mirror(&c, host, &p).await) });
+    }
+    let mut last_err = "Radio-Browser mirrors unreachable".to_string();
+    while let Some(joined) = set.join_next().await {
+        if let Ok((host, res)) = joined {
+            match res {
+                Ok(tracks) => {
+                    set.abort_all();
+                    if let Ok(mut g) = BEST_RADIO_HOST.write() {
+                        *g = Some((host, Instant::now()));
+                    }
+                    return Ok(tracks);
+                }
+                Err(e) => last_err = e,
+            }
         }
     }
     Err(last_err)
@@ -57,8 +105,32 @@ async fn query_radio_endpoint(client: &Client, path: &str) -> Result<Vec<Track>,
 pub async fn search(client: &Client, query: &str, limit: usize) -> Result<Vec<Track>, String> {
     let enc = enc_q(query.trim());
     let by_tag = format!("/json/stations/search?tag={enc}&order=clickcount&reverse=true&hidebroken=true&limit={limit}");
-    if let Ok(list) = query_radio_endpoint(client, &by_tag).await { if !list.is_empty() { return Ok(list); } }
-    query_radio_endpoint(client, &format!("/json/stations/search?name={enc}&order=clickcount&reverse=true&hidebroken=true&limit={limit}")).await
+    let by_name = format!("/json/stations/search?name={enc}&order=clickcount&reverse=true&hidebroken=true&limit={limit}");
+    let tag_fut = query_radio_endpoint(client, &by_tag);
+    let name_fut = query_radio_endpoint(client, &by_name);
+    tokio::pin!(tag_fut, name_fut);
+    tokio::select! {
+        tag_res = &mut tag_fut => {
+            if let Ok(list) = tag_res {
+                if !list.is_empty() { return Ok(list); }
+            }
+            name_fut.await
+        }
+        name_res = &mut name_fut => {
+            match name_res {
+                Ok(name_list) if !name_list.is_empty() => {
+                    if let Ok(Ok(tag_list)) = tokio::time::timeout(Duration::from_millis(500), &mut tag_fut).await {
+                        if !tag_list.is_empty() { return Ok(tag_list); }
+                    }
+                    Ok(name_list)
+                }
+                err_or_empty => match tag_fut.await {
+                    Ok(tag_list) if !tag_list.is_empty() => Ok(tag_list),
+                    _ => err_or_empty,
+                }
+            }
+        }
+    }
 }
 
 pub async fn fetch_featured_stations(client: &Client, limit: usize) -> Result<Vec<Track>, String> {

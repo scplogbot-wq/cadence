@@ -1,7 +1,10 @@
 use reqwest::Client;
 use serde_json::Value;
 use std::cmp::Reverse;
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex as StdMutex};
 use std::time::{Duration, Instant};
+use tokio::sync::{watch, RwLock};
 
 use crate::models::LyricsData;
 
@@ -9,8 +12,15 @@ const LRCLIB_TIMEOUT: Duration = Duration::from_secs(18);
 const LRCLIB_GET_GRACE: Duration = Duration::from_millis(350);
 const LYRICS_OVH_TIMEOUT: Duration = Duration::from_secs(10);
 const LYRICS_TOTAL_BUDGET: Duration = Duration::from_secs(26);
+const LYRICS_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+const LYRICS_CACHE_MAX: usize = 64;
 const LRCLIB_UA: &str = "Cadence/2.0 (https://cadence.app)";
 pub const LYRICS_NOT_FOUND_PREFIX: &str = "LYRICS_NOT_FOUND:";
+
+static LYRICS_CACHE: LazyLock<RwLock<HashMap<String, (Instant, LyricsData)>>> =
+    LazyLock::new(|| RwLock::new(HashMap::with_capacity(LYRICS_CACHE_MAX)));
+static LYRICS_INFLIGHT: LazyLock<StdMutex<HashMap<String, watch::Sender<bool>>>> =
+    LazyLock::new(|| StdMutex::new(HashMap::new()));
 
 const CLEAN_MARKERS: &[&str] = &[
     "(official", "[official", "(lyrics", "[lyrics", "(lyric", "[lyric", "(audio", "[audio",
@@ -362,18 +372,38 @@ pub(crate) fn select_best_lrclib_candidate_opts<'a>(
     let distinct = is_distinct_title(clean_t);
     let alnum_target = norm_alnum(&norm_target);
 
+    let target_alnum_ok = alnum_target.chars().count() >= 3;
+
     items.iter()
-        .filter(|item| item_has_lyrics(item) && matches_title_item(item, &norm_target))
+        .filter(|item| item_has_lyrics(item))
         .filter_map(|item| {
+            let tn_raw = item.get("trackName").and_then(Value::as_str).unwrap_or("").trim();
+            if tn_raw.is_empty() {
+                return None;
+            }
+            let tn_low = fold_diacritics_lower(tn_raw);
+            if tn_low.contains("remix") && !wants_remix {
+                return None;
+            }
+            let clean_tn = fold_diacritics_lower(&clean_title(tn_raw));
+            let title_matches = tn_low == norm_target
+                || tn_low.contains(&norm_target)
+                || (!clean_tn.is_empty() && (clean_tn == norm_target || clean_tn.contains(&norm_target)))
+                || (target_alnum_ok && {
+                    let alnum_i = norm_alnum(&clean_tn);
+                    !alnum_i.is_empty() && (alnum_i == alnum_target || alnum_i.contains(&alnum_target))
+                });
+            if !title_matches {
+                return None;
+            }
             let artist_match = matches_artist_item_for(item, &artists_folded, wants_remix);
             let item_dur = item.get("duration").and_then(Value::as_f64).map(|d| d.round() as i64);
             let dur_diff = match (target_sec, item_dur) {
                 (Some(t), Some(d)) => (t - d).abs(),
                 _ => i64::MAX,
             };
-            let tn_low = fold_diacritics_lower(item.get("trackName").and_then(Value::as_str).unwrap_or("").trim());
             let exact_title = tn_low == norm_target
-                || fold_diacritics_lower(&clean_title(&tn_low)) == norm_target
+                || clean_tn == norm_target
                 || norm_alnum(&tn_low) == alnum_target;
             if !artists_folded.is_empty() && !artist_match {
                 if require_artist {
@@ -488,18 +518,32 @@ async fn fetch_lyrics_ovh_fallback(client: &Client, title: &str, primary_artist:
     })
 }
 
-pub async fn fetch_lyrics(
-    client: &Client, title: &str, artist: &str, album: Option<&str>, duration_ms: Option<u64>,
-) -> Result<LyricsData, String> {
-    tokio::time::timeout(
-        LYRICS_TOTAL_BUDGET,
-        fetch_lyrics_inner(client, title, artist, album, duration_ms),
-    )
-    .await
-    .unwrap_or_else(|_| Err("Lyrics lookup timed out.".into()))
+struct LyricsFlightGuard {
+    key: String,
+    tx: watch::Sender<bool>,
 }
 
-async fn fetch_lyrics_inner(
+impl Drop for LyricsFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = LYRICS_INFLIGHT.lock() {
+            g.remove(&self.key);
+        }
+        let _ = self.tx.send(true);
+    }
+}
+
+async fn store_lyrics_cache(key: String, data: LyricsData) {
+    let mut g = LYRICS_CACHE.write().await;
+    g.retain(|_, (ts, _)| ts.elapsed() < LYRICS_CACHE_TTL);
+    if !g.contains_key(&key) && g.len() >= LYRICS_CACHE_MAX {
+        if let Some(oldest) = g.iter().min_by_key(|(_, (ts, _))| *ts).map(|(k, _)| k.clone()) {
+            g.remove(&oldest);
+        }
+    }
+    g.insert(key, (Instant::now(), data));
+}
+
+pub async fn fetch_lyrics(
     client: &Client, title: &str, artist: &str, album: Option<&str>, duration_ms: Option<u64>,
 ) -> Result<LyricsData, String> {
     let clean_t = clean_title(title);
@@ -507,11 +551,74 @@ async fn fetch_lyrics_inner(
     if clean_t.is_empty() {
         return Err(format!("{LYRICS_NOT_FOUND_PREFIX} Empty track title."));
     }
-    let deadline = Instant::now() + LYRICS_TOTAL_BUDGET;
-    let q = if primary_artist.is_empty() { clean_t.clone() } else { format!("{clean_t} {primary_artist}") };
+    let album_norm = album.map(str::trim).unwrap_or("").to_ascii_lowercase();
+    let dur_key = match duration_ms {
+        Some(d) => ((d.saturating_add(2500)) / 5000).to_string(),
+        None => "none".to_string(),
+    };
+    let cache_key = format!(
+        "{}|{}|{}|{}",
+        clean_t.to_ascii_lowercase(),
+        primary_artist.to_ascii_lowercase(),
+        album_norm,
+        dur_key
+    );
+    if let Some(hit) = LYRICS_CACHE
+        .read()
+        .await
+        .get(&cache_key)
+        .filter(|(ts, _)| ts.elapsed() < LYRICS_CACHE_TTL)
+        .map(|(_, d)| d.clone())
+    {
+        return Ok(hit);
+    }
+    let role = {
+        let mut g = LYRICS_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = g.get(&cache_key) {
+            Err(tx.subscribe())
+        } else {
+            let (tx, _rx) = watch::channel(false);
+            g.insert(cache_key.clone(), tx.clone());
+            Ok(tx)
+        }
+    };
+    let _flight_guard = match role {
+        Err(mut rx) => {
+            let _ = tokio::time::timeout(LYRICS_TOTAL_BUDGET, rx.wait_for(|&done| done)).await;
+            if let Some(hit) = LYRICS_CACHE
+                .read()
+                .await
+                .get(&cache_key)
+                .filter(|(ts, _)| ts.elapsed() < LYRICS_CACHE_TTL)
+                .map(|(_, d)| d.clone())
+            {
+                return Ok(hit);
+            }
+            None
+        }
+        Ok(tx) => Some(LyricsFlightGuard { key: cache_key.clone(), tx }),
+    };
 
-    let get_fut = fetch_lrclib_get(client, &clean_t, &primary_artist, album, duration_ms);
-    let search_fut = fetch_lrclib_search(client, &q, &clean_t, artist, duration_ms, false);
+    let res = tokio::time::timeout(
+        LYRICS_TOTAL_BUDGET,
+        fetch_lyrics_inner(client, &clean_t, &primary_artist, artist, album, duration_ms),
+    )
+    .await
+    .unwrap_or_else(|_| Err("Lyrics lookup timed out.".into()));
+    if let Ok(ref data) = res {
+        store_lyrics_cache(cache_key, data.clone()).await;
+    }
+    res
+}
+
+async fn fetch_lyrics_inner(
+    client: &Client, clean_t: &str, primary_artist: &str, artist: &str, album: Option<&str>, duration_ms: Option<u64>,
+) -> Result<LyricsData, String> {
+    let deadline = Instant::now() + LYRICS_TOTAL_BUDGET;
+    let q = if primary_artist.is_empty() { clean_t.to_string() } else { format!("{clean_t} {primary_artist}") };
+
+    let get_fut = fetch_lrclib_get(client, clean_t, primary_artist, album, duration_ms);
+    let search_fut = fetch_lrclib_search(client, &q, clean_t, artist, duration_ms, false);
     tokio::pin!(get_fut, search_fut);
 
     let (get_res, search_res) = tokio::select! {
@@ -548,11 +655,11 @@ async fn fetch_lyrics_inner(
     let mut had_authoritative_ok = get_res.is_ok() || search_res.is_ok();
     let mut last_err = search_res.err().or_else(|| get_res.err()).unwrap_or_else(|| "Lyrics lookup failed".into());
 
-    let base_t = base_title_without_version(&clean_t);
-    if Instant::now() < deadline && !base_t.is_empty() && !base_t.eq_ignore_ascii_case(&clean_t) {
+    let base_t = base_title_without_version(clean_t);
+    if Instant::now() < deadline && !base_t.is_empty() && !base_t.eq_ignore_ascii_case(clean_t) {
         let base_q = if primary_artist.is_empty() { base_t.clone() } else { format!("{base_t} {primary_artist}") };
         let (base_get, base_search) = tokio::join!(
-            fetch_lrclib_get(client, &base_t, &primary_artist, None, None),
+            fetch_lrclib_get(client, &base_t, primary_artist, None, None),
             fetch_lrclib_search(client, &base_q, &base_t, artist, None, true),
         );
         match (base_get, base_search) {
@@ -566,19 +673,34 @@ async fn fetch_lyrics_inner(
         }
     }
 
-    if Instant::now() < deadline && !primary_artist.is_empty() && had_authoritative_ok {
-        match fetch_lrclib_search(client, &clean_t, &clean_t, artist, duration_ms, false).await {
-            Ok(Some((data, _))) => return Ok(data),
-            Ok(None) => had_authoritative_ok = true,
-            Err(e) => last_err = e,
+    if Instant::now() < deadline && !primary_artist.is_empty() {
+        let try_title_only = had_authoritative_ok;
+        let try_ovh = had_authoritative_ok || !last_err.to_ascii_lowercase().contains("refused");
+        let lookup_title = if !base_t.is_empty() { base_t.as_str() } else { clean_t };
+        let (title_res, ovh_res) = tokio::join!(
+            async {
+                if try_title_only {
+                    Some(fetch_lrclib_search(client, clean_t, clean_t, artist, duration_ms, false).await)
+                } else {
+                    None
+                }
+            },
+            async {
+                if try_ovh {
+                    fetch_lyrics_ovh_fallback(client, lookup_title, primary_artist).await
+                } else {
+                    None
+                }
+            },
+        );
+        if let Some(tr) = title_res {
+            match tr {
+                Ok(Some((data, _))) => return Ok(data),
+                Ok(None) => had_authoritative_ok = true,
+                Err(e) => last_err = e,
+            }
         }
-    }
-
-    if Instant::now() < deadline && !primary_artist.is_empty()
-        && (had_authoritative_ok || !last_err.to_ascii_lowercase().contains("refused"))
-    {
-        let lookup_title = if !base_t.is_empty() { &base_t } else { &clean_t };
-        if let Some(ovh) = fetch_lyrics_ovh_fallback(client, lookup_title, &primary_artist).await {
+        if let Some(ovh) = ovh_res {
             return Ok(ovh);
         }
     }
@@ -598,4 +720,10 @@ fn parse_lrclib_item(val: &Value) -> LyricsData {
         instrumental: val.get("instrumental").and_then(Value::as_bool).unwrap_or(false),
         source: "LRCLIB".into(),
     }
+}
+
+pub async fn purge_cache() {
+    let mut g = LYRICS_CACHE.write().await;
+    g.clear();
+    g.shrink_to_fit();
 }

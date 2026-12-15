@@ -8,7 +8,7 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use url::Url;
 
 use crate::account_crypto::{decrypt_secret_field, random_hex_128, sha256_hex, try_encrypt_secret_field, SECRET_FIELD_PREFIX};
@@ -477,13 +477,44 @@ pub fn extract_zip_package(zip_bytes: &[u8], dest_dir: &Path) -> Result<(), Stri
     Ok(())
 }
 
+struct CachedManifest {
+    mtime: Option<SystemTime>,
+    len: u64,
+    manifest: PluginManifest,
+}
+
+#[derive(Clone)]
+struct CachedLocalTrack {
+    mtime: Option<SystemTime>,
+    file_len: u64,
+    canonical_path: PathBuf,
+    mime: &'static str,
+    track: Track,
+    search_haystack: String,
+}
+
+struct LocalLibraryCache {
+    root: PathBuf,
+    dir_mtimes: Vec<(PathBuf, Option<SystemTime>)>,
+    recursive: bool,
+    read_tags: bool,
+    scanned_at: Instant,
+    entries: HashMap<PathBuf, CachedLocalTrack>,
+    sorted_tracks: Vec<(Track, String)>,
+}
+
+const LOCAL_LIBRARY_FAST_TTL_SECS: u64 = 3;
+
 pub struct PluginManager {
     data_dir: PathBuf,
     plugins_dir: PathBuf,
     bundled_dir: RwLock<Option<PathBuf>>,
+    bundled_catalog_cache: RwLock<Option<(PathBuf, Value)>>,
+    manifest_cache: RwLock<HashMap<PathBuf, CachedManifest>>,
     remote_cache: RwLock<Option<(Instant, Option<String>, Value)>>,
     registry: RwLock<PluginRegistryFile>,
     local_track_index: RwLock<HashMap<String, (PathBuf, String)>>,
+    local_library_cache: RwLock<Option<LocalLibraryCache>>,
     http_rate: Mutex<HashMap<String, VecDeque<Instant>>>,
     no_redirect_client: Client,
     allow_loopback_catalog: AtomicBool,
@@ -498,8 +529,12 @@ impl PluginManager {
         let no_redirect_client = Client::builder().redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(6)).timeout(Duration::from_secs(15)).build().unwrap_or_else(|_| Client::new());
         let pm = Self {
-            data_dir, plugins_dir, bundled_dir: RwLock::new(None), remote_cache: RwLock::new(None),
+            data_dir, plugins_dir, bundled_dir: RwLock::new(None),
+            bundled_catalog_cache: RwLock::new(None),
+            manifest_cache: RwLock::new(HashMap::new()),
+            remote_cache: RwLock::new(None),
             registry: RwLock::new(reg), local_track_index: RwLock::new(HashMap::new()),
+            local_library_cache: RwLock::new(None),
             http_rate: Mutex::new(HashMap::new()), no_redirect_client, allow_loopback_catalog: AtomicBool::new(false),
         };
         pm.migrate_plaintext_secret_settings();
@@ -510,6 +545,9 @@ impl PluginManager {
         if dir.is_dir() {
             if let Ok(mut g) = self.bundled_dir.write() {
                 *g = Some(dir);
+            }
+            if let Ok(mut c) = self.bundled_catalog_cache.write() {
+                *c = None;
             }
         }
     }
@@ -647,10 +685,53 @@ impl PluginManager {
     }
 
     fn read_manifest_at(&self, dir: &Path) -> Result<PluginManifest, String> {
-        let raw = fs::read_to_string(dir.join("cadence-plugin.json")).map_err(|e| format!("Could not read cadence-plugin.json: {e}"))?;
+        let manifest_path = dir.join("cadence-plugin.json");
+        let meta = fs::metadata(&manifest_path).ok();
+        let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+        let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        if meta.is_some() {
+            if let Ok(cache) = self.manifest_cache.read() {
+                if let Some(hit) = cache.get(dir) {
+                    if hit.mtime == mtime && hit.len == len {
+                        return Ok(hit.manifest.clone());
+                    }
+                }
+            }
+        }
+        let raw = fs::read_to_string(&manifest_path).map_err(|e| format!("Could not read cadence-plugin.json: {e}"))?;
         let m: PluginManifest = serde_json::from_str(&raw).map_err(|e| format!("Invalid cadence-plugin.json: {e}"))?;
         validate_manifest(&m)?;
+        if meta.is_some() {
+            if let Ok(mut cache) = self.manifest_cache.write() {
+                if cache.len() >= 64 { cache.clear(); }
+                cache.insert(dir.to_path_buf(), CachedManifest { mtime, len, manifest: m.clone() });
+            }
+        }
         Ok(m)
+    }
+
+    fn invalidate_manifest_cache(&self, dir: &Path) {
+        if let Ok(mut cache) = self.manifest_cache.write() {
+            cache.remove(dir);
+        }
+    }
+
+    fn invalidate_local_library_cache(&self) {
+        if let Ok(mut c) = self.local_library_cache.write() {
+            *c = None;
+        }
+    }
+
+    fn installed_versions_map(&self) -> HashMap<String, (bool, String)> {
+        let Ok(g) = self.registry.read() else { return HashMap::new(); };
+        let mut out = HashMap::with_capacity(g.installed.len());
+        for (id, meta) in &g.installed {
+            match self.read_manifest_at(Path::new(&meta.install_path)) {
+                Ok(manifest) => { out.insert(manifest.id, (meta.enabled, manifest.version)); }
+                Err(_) => { out.insert(id.clone(), (false, "0.0.0".into())); }
+            }
+        }
+        out
     }
 
     pub fn list_installed(&self) -> Vec<InstalledPluginRecord> {
@@ -679,8 +760,12 @@ impl PluginManager {
         out
     }
 
-    fn parse_catalog_value(&self, val: &Value, is_bundled_source: bool) -> Vec<OfficialCatalogEntry> {
-        let installed: HashMap<String, (bool, String)> = self.list_installed().into_iter().map(|r| (r.manifest.id, (r.enabled, r.manifest.version))).collect();
+    fn parse_catalog_value_with_installed(
+        &self,
+        val: &Value,
+        is_bundled_source: bool,
+        installed: &HashMap<String, (bool, String)>,
+    ) -> Vec<OfficialCatalogEntry> {
         let Some(arr) = val.get("plugins").and_then(Value::as_array) else { return Vec::new(); };
         let mut seen = HashSet::new();
         arr.iter().take(128).filter_map(|item| {
@@ -717,12 +802,28 @@ impl PluginManager {
 
     fn load_bundled_catalog_value(&self) -> Option<Value> {
         let dir = self.current_bundled_dir()?;
-        serde_json::from_str(&fs::read_to_string(dir.join("catalog.json")).ok()?).ok()
+        if let Ok(cache) = self.bundled_catalog_cache.read() {
+            if let Some((ref cached_dir, ref val)) = *cache {
+                if cached_dir == &dir {
+                    return Some(val.clone());
+                }
+            }
+        }
+        let val: Value = serde_json::from_str(&fs::read_to_string(dir.join("catalog.json")).ok()?).ok()?;
+        if let Ok(mut cache) = self.bundled_catalog_cache.write() {
+            *cache = Some((dir, val.clone()));
+        }
+        Some(val)
     }
 
-    fn merge_bundled_and_remote(&self, mut remote: Vec<OfficialCatalogEntry>) -> Vec<OfficialCatalogEntry> {
-        let bundled = self.load_bundled_catalog_value()
-            .map(|v| self.parse_catalog_value(&v, true))
+    fn merge_bundled_and_remote(
+        &self,
+        mut remote: Vec<OfficialCatalogEntry>,
+        bundled_val: Option<&Value>,
+        installed: &HashMap<String, (bool, String)>,
+    ) -> Vec<OfficialCatalogEntry> {
+        let bundled = bundled_val
+            .map(|v| self.parse_catalog_value_with_installed(v, true, installed))
             .unwrap_or_default();
         if bundled.is_empty() { return remote; }
         if remote.is_empty() { return bundled; }
@@ -752,12 +853,14 @@ impl PluginManager {
         out
     }
 
-    /// Instant (<5ms) zero-network catalog built from bundled desktop packages + disk cache.
+    /// Instant (<1ms) zero-network catalog built from bundled desktop packages + disk cache.
     pub fn get_cached_or_bundled_catalog(&self) -> OfficialCatalogResponse {
         let catalog_url = self.effective_catalog_url();
-        let cached = self.load_catalog_cache().map(|v| self.parse_catalog_value(&v, false)).unwrap_or_default();
-        let has_bundled = self.load_bundled_catalog_value().is_some();
-        let entries = self.merge_bundled_and_remote(cached);
+        let installed = self.installed_versions_map();
+        let cached = self.load_catalog_cache().map(|v| self.parse_catalog_value_with_installed(&v, false, &installed)).unwrap_or_default();
+        let bundled_val = self.load_bundled_catalog_value();
+        let has_bundled = bundled_val.is_some();
+        let entries = self.merge_bundled_and_remote(cached, bundled_val.as_ref(), &installed);
         let source = if has_bundled { "bundled" } else if !entries.is_empty() { "cache" } else { "offline" };
         OfficialCatalogResponse { entries, source: source.into(), catalog_url, error: None }
     }
@@ -767,7 +870,13 @@ impl PluginManager {
         let cached_etag = if let Ok(g) = self.remote_cache.read() {
             if let Some((at, ref etag, ref val)) = *g {
                 if !force && at.elapsed() < Duration::from_secs(CATALOG_CACHE_TTL_SECS) {
-                    let entries = self.merge_bundled_and_remote(self.parse_catalog_value(val, false));
+                    let installed = self.installed_versions_map();
+                    let bundled_val = self.load_bundled_catalog_value();
+                    let entries = self.merge_bundled_and_remote(
+                        self.parse_catalog_value_with_installed(val, false, &installed),
+                        bundled_val.as_ref(),
+                        &installed,
+                    );
                     return OfficialCatalogResponse { entries, source: "live".into(), catalog_url, error: None };
                 }
                 etag.clone()
@@ -775,9 +884,11 @@ impl PluginManager {
         } else { None };
 
         let fallback = |err: String, url: String| {
-            let cached = self.load_catalog_cache().map(|v| self.parse_catalog_value(&v, false)).unwrap_or_default();
-            let has_bundled = self.load_bundled_catalog_value().is_some();
-            let entries = self.merge_bundled_and_remote(cached);
+            let installed = self.installed_versions_map();
+            let cached = self.load_catalog_cache().map(|v| self.parse_catalog_value_with_installed(&v, false, &installed)).unwrap_or_default();
+            let bundled_val = self.load_bundled_catalog_value();
+            let has_bundled = bundled_val.is_some();
+            let entries = self.merge_bundled_and_remote(cached, bundled_val.as_ref(), &installed);
             if !entries.is_empty() {
                 let src = if has_bundled { "bundled" } else { "cache" };
                 return OfficialCatalogResponse { entries, source: src.into(), catalog_url: url, error: if has_bundled { None } else { Some(err) } };
@@ -795,7 +906,13 @@ impl PluginManager {
                 if let Ok(mut g) = self.remote_cache.write() {
                     if let Some((ref mut at, _, ref val)) = *g {
                         *at = Instant::now();
-                        let entries = self.merge_bundled_and_remote(self.parse_catalog_value(val, false));
+                        let installed = self.installed_versions_map();
+                        let bundled_val = self.load_bundled_catalog_value();
+                        let entries = self.merge_bundled_and_remote(
+                            self.parse_catalog_value_with_installed(val, false, &installed),
+                            bundled_val.as_ref(),
+                            &installed,
+                        );
                         return OfficialCatalogResponse { entries, source: "live".into(), catalog_url, error: None };
                     }
                 }
@@ -817,7 +934,13 @@ impl PluginManager {
                     Some(e) => e,
                     None => match serde_json::from_slice::<Value>(&bytes) {
                         Ok(val) => {
-                            let entries = self.merge_bundled_and_remote(self.parse_catalog_value(&val, false));
+                            let installed = self.installed_versions_map();
+                            let bundled_val = self.load_bundled_catalog_value();
+                            let entries = self.merge_bundled_and_remote(
+                                self.parse_catalog_value_with_installed(&val, false, &installed),
+                                bundled_val.as_ref(),
+                                &installed,
+                            );
                             if let Ok(mut g) = self.remote_cache.write() { *g = Some((Instant::now(), etag, val)); }
                             let _ = fs::create_dir_all(&self.plugins_dir);
                             let tmp = self.plugins_dir.join("catalog-cache.json.tmp");
@@ -1018,6 +1141,10 @@ impl PluginManager {
             self.save_registry(&g)?;
             settings
         };
+        self.invalidate_manifest_cache(&dir);
+        if manifest.id == "cadence.local-library" {
+            self.invalidate_local_library_cache();
+        }
         let entry_source = manifest.entry.as_deref().filter(|s| !s.trim().is_empty())
             .and_then(|e| validate_relative_subpath(e).ok()).and_then(|r| fs::read_to_string(dir.join(r)).ok());
         Ok(InstalledPluginRecord {
@@ -1034,12 +1161,16 @@ impl PluginManager {
             self.save_registry(&g)?;
             meta
         };
+        if let Some(ref meta) = removed {
+            self.invalidate_manifest_cache(Path::new(&meta.install_path));
+        }
         if removed.filter(|m| m.source != "local-folder").is_some() {
             let managed = self.plugins_dir.join(plugin_id);
             if managed.starts_with(&self.plugins_dir) && managed.exists() { let _ = fs::remove_dir_all(&managed); }
         }
         if plugin_id == "cadence.local-library" {
             if let Ok(mut idx) = self.local_track_index.write() { idx.clear(); }
+            self.invalidate_local_library_cache();
         }
         Ok(())
     }
@@ -1048,7 +1179,11 @@ impl PluginManager {
         validate_plugin_id(plugin_id)?;
         let mut g = self.registry.write().map_err(|_| "Plugin lock poisoned".to_string())?;
         g.installed.get_mut(plugin_id).ok_or_else(|| format!("Plugin '{plugin_id}' is not installed."))?.enabled = enabled;
-        self.save_registry(&g)
+        self.save_registry(&g)?;
+        if plugin_id == "cadence.local-library" && !enabled {
+            self.invalidate_local_library_cache();
+        }
+        Ok(())
     }
 
     /// CE-17 fix: fail closed if manifest is unreadable instead of writing plaintext secret settings.
@@ -1058,7 +1193,11 @@ impl PluginManager {
         let meta = g.installed.get_mut(plugin_id).ok_or_else(|| format!("Plugin '{plugin_id}' is not installed."))?;
         let manifest = self.read_manifest_at(Path::new(&meta.install_path))?;
         meta.settings = self.encrypt_settings_for_disk(&manifest, &settings)?;
-        self.save_registry(&g)
+        self.save_registry(&g)?;
+        if plugin_id == "cadence.local-library" {
+            self.invalidate_local_library_cache();
+        }
+        Ok(())
     }
 
     pub fn update_approved_permissions(&self, plugin_id: &str, approved: Vec<String>) -> Result<Vec<String>, String> {
@@ -1312,14 +1451,59 @@ impl PluginManager {
         if folder_raw.is_empty() { return Ok(Vec::new()); }
         let root = fs::canonicalize(&folder_raw).map_err(|e| format!("Configured music folder not accessible: {e}"))?;
         if !root.is_dir() { return Err("Configured music folder path is not a directory.".into()); }
-        let mut files = Vec::new();
-        collect_audio_files(&root, recursive, &mut files, MAX_LOCAL_SCAN_TRACKS, 0);
         let q_low = query.unwrap_or("").trim().to_ascii_lowercase();
-        let mut tracks = Vec::with_capacity(files.len().min(256));
+        let tokens: Vec<&str> = if q_low.is_empty() { Vec::new() } else { q_low.split_whitespace().collect() };
+
+        // Ultra-fast RAM hit when searching within short freshness window and all watched dir mtimes are unchanged.
+        if query.is_some() {
+            if let Ok(cache_guard) = self.local_library_cache.read() {
+                if let Some(ref cached) = *cache_guard {
+                    if cached.root == root
+                        && cached.recursive == recursive
+                        && cached.read_tags == read_tags
+                        && cached.scanned_at.elapsed() < Duration::from_secs(LOCAL_LIBRARY_FAST_TTL_SECS)
+                        && cached.dir_mtimes.iter().all(|(d, mt)| fs::metadata(d).and_then(|m| m.modified()).ok() == *mt)
+                    {
+                        return Ok(filter_cached_local_tracks(&cached.sorted_tracks, &tokens));
+                    }
+                }
+            }
+        }
+
+        // Snapshot previous entry metadata so unchanged files skip open(), canonicalize(), SHA-256, and tag parsing.
+        let prev_entries: HashMap<PathBuf, CachedLocalTrack> = self
+            .local_library_cache
+            .read()
+            .ok()
+            .and_then(|g| {
+                g.as_ref().and_then(|c| {
+                    if c.root == root && c.read_tags == read_tags {
+                        Some(c.entries.clone())
+                    } else {
+                        None
+                    }
+                })
+            })
+            .unwrap_or_default();
+
+        let mut files = Vec::with_capacity(prev_entries.len().max(64));
+        let mut dir_mtimes = Vec::with_capacity(16);
+        collect_audio_files_with_meta(&root, recursive, &mut files, &mut dir_mtimes, MAX_LOCAL_SCAN_TRACKS, 0);
+
+        let mut new_entries = HashMap::with_capacity(files.len());
         let mut new_index = HashMap::with_capacity(files.len());
-        for path in files {
-            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-            let Some((_, mime)) = AUDIO_EXTENSIONS.iter().find(|(e, _)| *e == ext) else { continue; };
+        let mut sorted_tracks = Vec::with_capacity(files.len());
+        let mut scratch = Vec::with_capacity(8192);
+
+        for (path, mtime, file_len, ext, mime) in files {
+            if let Some(prev) = prev_entries.get(&path) {
+                if prev.mtime == mtime && prev.file_len == file_len && prev.mtime.is_some() {
+                    new_index.insert(prev.track.source_id.clone(), (prev.canonical_path.clone(), prev.mime.to_string()));
+                    sorted_tracks.push((prev.track.clone(), prev.search_haystack.clone()));
+                    new_entries.insert(path, prev.clone());
+                    continue;
+                }
+            }
             let Ok(canon) = fs::canonicalize(&path) else { continue; };
             if !canon.starts_with(&root) { continue; }
             let key = sha256_hex(canon.to_string_lossy().as_bytes())[..16].to_string();
@@ -1328,27 +1512,40 @@ impl PluginManager {
             let mut album = canon.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or("Local Library").to_string();
             let mut duration_ms = 0u64;
             if read_tags {
-                if let Some(tags) = read_local_audio_tags(&canon, &ext) {
+                if let Some(tags) = read_local_audio_tags_buf(&canon, ext, file_len, &mut scratch) {
                     if let Some(t) = tags.title { title = t; }
                     if let Some(a) = tags.artist { artist = a; }
                     if let Some(al) = tags.album { album = al; }
                     duration_ms = tags.duration_ms;
                 }
             }
-            new_index.insert(key.clone(), (canon, (*mime).to_string()));
-            if !q_low.is_empty() {
-                let hay = format!("{title} {artist} {album}").to_ascii_lowercase();
-                if !q_low.split_whitespace().all(|tok| hay.contains(tok)) { continue; }
-            }
-            tracks.push(Track {
+            let hay = format!("{title} {artist} {album}").to_ascii_lowercase();
+            let track = Track {
                 id: format!("local:{key}"), title, artist, album, duration_ms, artwork_url: String::new(),
-                provider: ProviderKind::Local, source_id: key, external_url: String::new(),
+                provider: ProviderKind::Local, source_id: key.clone(), external_url: String::new(),
                 played_at: None, platform: Some(ext.to_ascii_uppercase()),
+            };
+            new_index.insert(key, (canon.clone(), mime.to_string()));
+            sorted_tracks.push((track.clone(), hay.clone()));
+            new_entries.insert(path, CachedLocalTrack {
+                mtime, file_len, canonical_path: canon, mime, track, search_haystack: hay,
             });
         }
+        sorted_tracks.sort_by(|a, b| a.0.title.to_ascii_lowercase().cmp(&b.0.title.to_ascii_lowercase()));
+        let filtered = filter_cached_local_tracks(&sorted_tracks, &tokens);
         if let Ok(mut idx) = self.local_track_index.write() { *idx = new_index; }
-        tracks.sort_by(|a, b| a.title.to_ascii_lowercase().cmp(&b.title.to_ascii_lowercase()));
-        Ok(tracks)
+        if let Ok(mut cache_guard) = self.local_library_cache.write() {
+            *cache_guard = Some(LocalLibraryCache {
+                root,
+                dir_mtimes,
+                recursive,
+                read_tags,
+                scanned_at: Instant::now(),
+                entries: new_entries,
+                sorted_tracks,
+            });
+        }
+        Ok(filtered)
     }
 
     pub fn resolve_local_track(&self, source_id: &str) -> Result<ResolvedStream, String> {
@@ -1375,8 +1572,29 @@ impl PluginManager {
     }
 }
 
-fn collect_audio_files(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>, max_files: usize, depth: usize) {
+fn filter_cached_local_tracks(sorted_tracks: &[(Track, String)], tokens: &[&str]) -> Vec<Track> {
+    if tokens.is_empty() {
+        return sorted_tracks.iter().map(|(t, _)| t.clone()).collect();
+    }
+    let mut out = Vec::with_capacity(sorted_tracks.len().min(64));
+    for (track, hay) in sorted_tracks {
+        if tokens.iter().all(|tok| hay.contains(*tok)) {
+            out.push(track.clone());
+        }
+    }
+    out
+}
+
+fn collect_audio_files_with_meta(
+    dir: &Path,
+    recursive: bool,
+    out: &mut Vec<(PathBuf, Option<SystemTime>, u64, &'static str, &'static str)>,
+    dir_mtimes: &mut Vec<(PathBuf, Option<SystemTime>)>,
+    max_files: usize,
+    depth: usize,
+) {
     if out.len() >= max_files || depth > MAX_LOCAL_SCAN_DEPTH { return; }
+    dir_mtimes.push((dir.to_path_buf(), fs::metadata(dir).and_then(|m| m.modified()).ok()));
     let Ok(entries) = fs::read_dir(dir) else { return; };
     for entry in entries.flatten() {
         if out.len() >= max_files { break; }
@@ -1384,11 +1602,15 @@ fn collect_audio_files(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>, max_
         if ft.is_symlink() { continue; }
         let p = entry.path();
         if ft.is_dir() {
-            if recursive && depth < MAX_LOCAL_SCAN_DEPTH { collect_audio_files(&p, true, out, max_files, depth + 1); }
+            if recursive && depth < MAX_LOCAL_SCAN_DEPTH { collect_audio_files_with_meta(&p, true, out, dir_mtimes, max_files, depth + 1); }
         } else if ft.is_file() {
-            if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
-                let low = ext.to_ascii_lowercase();
-                if AUDIO_EXTENSIONS.iter().any(|(e, _)| *e == low) { out.push(p); }
+            if let Some(ext_raw) = p.extension().and_then(|e| e.to_str()) {
+                if let Some(&(ext, mime)) = AUDIO_EXTENSIONS.iter().find(|(e, _)| e.eq_ignore_ascii_case(ext_raw)) {
+                    let meta = entry.metadata().ok();
+                    let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+                    let file_len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                    out.push((p, mtime, file_len, ext, mime));
+                }
             }
         }
     }
@@ -1435,14 +1657,36 @@ fn decode_id3_text(frame: &[u8]) -> Option<String> {
     clean_tag_str(&raw)
 }
 
-fn read_local_audio_tags(path: &Path, ext: &str) -> Option<LocalAudioTags> {
-    use std::io::Read;
+fn read_into_buf_up_to(f: &mut fs::File, buf: &mut Vec<u8>, target: usize) -> std::io::Result<()> {
+    if target <= buf.len() { return Ok(()); }
+    let old_len = buf.len();
+    buf.resize(target, 0);
+    let mut filled = old_len;
+    while filled < target {
+        match f.read(&mut buf[filled..target]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => { buf.truncate(filled); return Err(e); }
+        }
+    }
+    buf.truncate(filled);
+    Ok(())
+}
+
+fn read_local_audio_tags_buf(path: &Path, ext: &str, file_len_hint: u64, buf: &mut Vec<u8>) -> Option<LocalAudioTags> {
+    if !matches!(ext, "mp3" | "flac" | "wav") {
+        return None;
+    }
     let mut f = fs::File::open(path).ok()?;
-    let file_len = f.metadata().ok().map(|m| m.len()).unwrap_or(0);
-    let cap = (file_len as usize).min(262_144);
-    let mut buf = vec![0u8; cap];
-    let n = f.read(&mut buf).ok()?;
-    buf.truncate(n);
+    let file_len = if file_len_hint > 0 { file_len_hint } else { f.metadata().ok().map(|m| m.len()).unwrap_or(0) };
+    let max_cap = (file_len as usize).min(262_144);
+    let init_cap = match ext {
+        "wav" => max_cap.min(64),
+        _ => max_cap.min(8192),
+    };
+    buf.clear();
+    read_into_buf_up_to(&mut f, buf, init_cap).ok()?;
     let mut tags = LocalAudioTags { title: None, artist: None, album: None, duration_ms: 0 };
 
     match ext {
@@ -1453,7 +1697,11 @@ fn read_local_audio_tags(path: &Path, ext: &str) -> Option<LocalAudioTags> {
                     | (((buf[7] & 0x7f) as usize) << 14)
                     | (((buf[8] & 0x7f) as usize) << 7)
                     | ((buf[9] & 0x7f) as usize);
-                let end = (10 + tag_size).min(buf.len());
+                let needed = (10usize.saturating_add(tag_size)).min(max_cap);
+                if needed > buf.len() {
+                    let _ = read_into_buf_up_to(&mut f, buf, needed);
+                }
+                let end = (10usize.saturating_add(tag_size)).min(buf.len());
                 let mut pos = 10usize;
                 while pos + 10 <= end {
                     let fid = &buf[pos..pos + 4];
@@ -1487,13 +1735,20 @@ fn read_local_audio_tags(path: &Path, ext: &str) -> Option<LocalAudioTags> {
         "flac" => {
             if buf.len() >= 4 && &buf[0..4] == b"fLaC" {
                 let mut pos = 4usize;
+                let mut expanded = false;
                 while pos + 4 <= buf.len() {
                     let hdr = buf[pos];
                     let last = (hdr & 0x80) != 0;
                     let btype = hdr & 0x7f;
                     let blen = ((buf[pos + 1] as usize) << 16) | ((buf[pos + 2] as usize) << 8) | (buf[pos + 3] as usize);
                     pos += 4;
-                    if pos + blen > buf.len() { break; }
+                    if pos + blen > buf.len() {
+                        if !expanded && max_cap > buf.len() {
+                            expanded = true;
+                            let _ = read_into_buf_up_to(&mut f, buf, max_cap);
+                        }
+                        if pos + blen > buf.len() { break; }
+                    }
                     let block = &buf[pos..pos + blen];
                     if btype == 0 && block.len() >= 18 {
                         let sr = ((block[10] as u64) << 12) | ((block[11] as u64) << 4) | ((block[12] as u64) >> 4);
@@ -1529,6 +1784,10 @@ fn read_local_audio_tags(path: &Path, ext: &str) -> Option<LocalAudioTags> {
                     }
                     pos += blen;
                     if last { break; }
+                    if pos + 4 > buf.len() && !expanded && max_cap > buf.len() {
+                        expanded = true;
+                        let _ = read_into_buf_up_to(&mut f, buf, max_cap);
+                    }
                 }
             }
         }

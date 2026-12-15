@@ -3,20 +3,31 @@ float hash21(vec2 p) {
   p += dot(p, p + 34.23);
   return fract(p.x * p.y);
 }
-float smin(float a, float b, float k) {
-  float h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
-  return mix(b, a, h) - k * h * (1.0 - h);
+vec3 sminGrad(vec3 a, vec3 b, float k) {
+  float h = clamp(0.5 + 0.5 * (b.x - a.x) / k, 0.0, 1.0);
+  float val = mix(b.x, a.x, h) - k * h * (1.0 - h);
+  return vec3(val, mix(b.yz, a.yz, h));
 }
-float evalHeight(
+vec3 evalHeightGrad(
   vec2 p, vec2 c1, vec2 c2, vec2 c3, vec2 c4,
   float r1, float r2, float r3, float t, float rippleAmp
 ) {
-  float d1 = length(p - c1) - r1;
-  float d2 = length(p - c2) - r2;
-  float d3 = length(p - c3) - r3;
-  float d4 = length(p - c4) - 0.22;
-  float field = smin(smin(d1, d2, 0.42), smin(d3, d4, 0.38), 0.45);
-  return field + sin(p.x * 4.2 + t * 0.9) * cos(p.y * 3.8 - t * 0.7) * rippleAmp;
+  vec2 v1 = p - c1; float l1 = max(length(v1), 1e-4);
+  vec2 v2 = p - c2; float l2 = max(length(v2), 1e-4);
+  vec2 v3 = p - c3; float l3 = max(length(v3), 1e-4);
+  vec2 v4 = p - c4; float l4 = max(length(v4), 1e-4);
+  vec3 f12 = sminGrad(vec3(l1 - r1, v1 / l1), vec3(l2 - r2, v2 / l2), 0.42);
+  vec3 f34 = sminGrad(vec3(l3 - r3, v3 / l3), vec3(l4 - 0.22, v4 / l4), 0.38);
+  vec3 fld = sminGrad(f12, f34, 0.45);
+  float ax = p.x * 4.2 + t * 0.9;
+  float ay = p.y * 3.8 - t * 0.7;
+  float sx = sin(ax), cx = cos(ax);
+  float sy = sin(ay), cy = cos(ay);
+  return vec3(
+    fld.x + sx * cy * rippleAmp,
+    fld.y + 4.2 * cx * cy * rippleAmp,
+    fld.z - 3.8 * sx * sy * rippleAmp
+  );
 }
 void main() {
   vec2 aspect = vec2(uResolution.x / max(uResolution.y, 1.0), 1.0);
@@ -32,11 +43,9 @@ void main() {
   float r2 = 0.30 + uMid * react * 0.08;
   float r3 = 0.28 + uBeatPulse * react * 0.06;
   float rippleAmp = 0.025 + uTreble * react * 0.025;
-  const float eps = 0.012;
-  float h0 = evalHeight(p, c1, c2, c3, c4, r1, r2, r3, t, rippleAmp);
-  float hx = evalHeight(p + vec2(eps, 0.0), c1, c2, c3, c4, r1, r2, r3, t, rippleAmp) - h0;
-  float hy = evalHeight(p + vec2(0.0, eps), c1, c2, c3, c4, r1, r2, r3, t, rippleAmp) - h0;
-  vec3 n = normalize(vec3(-hx * 16.0, -hy * 16.0, 1.0));
+  vec3 hg = evalHeightGrad(p, c1, c2, c3, c4, r1, r2, r3, t, rippleAmp);
+  float h0 = hg.x;
+  vec3 n = normalize(vec3(-hg.y * 0.192, -hg.z * 0.192, 1.0));
   float phaseBase = (p.x + n.x * 0.14) * 2.4 + (p.y + n.y * 0.14) * 1.9 + t * 0.6;
   vec3 bands = 0.5 + 0.5 * sin(vec3(phaseBase, phaseBase + 0.16, phaseBase + 0.32));
   vec3 base = mix(uColor0, uColor1, smoothstep(-0.7, 0.7, p.x * 0.6 - p.y * 0.5 + h0 * 0.5));
@@ -45,8 +54,12 @@ void main() {
   float fresnel = oneMinusNz * oneMinusNz * sqrt(max(oneMinusNz, 0.0));
   vec3 lightDir1 = normalize(vec3(0.45 + ptr.x * 0.5, 0.65 + ptr.y * 0.4, 0.75));
   vec3 lightDir2 = normalize(vec3(-0.6, -0.35, 0.65));
-  float spec1 = pow(max(dot(n, lightDir1), 1e-4), 26.0);
-  float spec2 = pow(max(dot(n, lightDir2), 1e-4), 14.0);
+  float s1 = max(dot(n, lightDir1), 0.0);
+  float s1_2 = s1 * s1; float s1_4 = s1_2 * s1_2; float s1_8 = s1_4 * s1_4;
+  float spec1 = s1_8 * s1_8 * s1_8 * s1_2;
+  float s2 = max(dot(n, lightDir2), 0.0);
+  float s2_2 = s2 * s2; float s2_4 = s2_2 * s2_2; float s2_8 = s2_4 * s2_4;
+  float spec2 = s2_8 * s2_4 * s2_2;
   float lensMask = 1.0 - smoothstep(-0.18, 0.32, h0);
   vec3 col = mix(base, refracted, lensMask * (0.62 + uEnergy * react * 0.25));
   float rimGlow = fresnel * (0.58 + uBass * react * 0.45);

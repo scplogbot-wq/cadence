@@ -1,5 +1,7 @@
 //! Pure-Rust ABC Notation -> MusicXML 4.0 Converter (for TheSession.org & local .abc scores).
 
+use std::fmt::Write as _;
+
 use crate::models::SheetMusicTrackInfo;
 
 const DIVISIONS: u32 = 8; // 8 per quarter -> 32nd-note resolution
@@ -309,30 +311,32 @@ pub fn abc_to_musicxml(abc: &str, fallback_title: &str, fallback_artist: &str) -
 
     let mut prev_tie = false;
     for (m_idx, m) in measures.iter().enumerate() {
-        xml.push_str(&format!("    <measure number=\"{}\">\n", m_idx + 1));
+        let _ = writeln!(xml, "    <measure number=\"{}\">", m_idx + 1);
         if m_idx == 0 {
-            xml.push_str(&format!(
-                "      <attributes><divisions>{DIVISIONS}</divisions><key><fifths>{fifths}</fifths><mode>{}</mode></key><time><beats>{beats}</beats><beat-type>{beat_type}</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>\n",
+            let _ = writeln!(
+                xml,
+                "      <attributes><divisions>{DIVISIONS}</divisions><key><fifths>{fifths}</fifths><mode>{}</mode></key><time><beats>{beats}</beats><beat-type>{beat_type}</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>",
                 if is_minor { "minor" } else { "major" }
-            ));
-            xml.push_str(&format!(
-                "      <direction placement=\"above\"><direction-type><metronome><beat-unit>quarter</beat-unit><per-minute>{tempo_bpm}</per-minute></metronome></direction-type><sound tempo=\"{tempo_bpm}\"/></direction>\n"
-            ));
+            );
+            let _ = writeln!(
+                xml,
+                "      <direction placement=\"above\"><direction-type><metronome><beat-unit>quarter</beat-unit><per-minute>{tempo_bpm}</per-minute></metronome></direction-type><sound tempo=\"{tempo_bpm}\"/></direction>"
+            );
         }
         for n in m {
             let (typ, dot) = dur_to_type(n.units);
             xml.push_str("      <note>");
             if n.chord_cont { xml.push_str("<chord/>"); }
             if let Some(step) = n.step {
-                xml.push_str(&format!(
-                    "<pitch><step>{step}</step>{}<octave>{}</octave></pitch>",
-                    if n.alter != 0 { format!("<alter>{}</alter>", n.alter) } else { String::new() },
-                    n.octave
-                ));
+                let _ = write!(xml, "<pitch><step>{step}</step>");
+                if n.alter != 0 {
+                    let _ = write!(xml, "<alter>{}</alter>", n.alter);
+                }
+                let _ = write!(xml, "<octave>{}</octave></pitch>", n.octave);
             } else {
                 xml.push_str("<rest/>");
             }
-            xml.push_str(&format!("<duration>{}</duration><voice>1</voice><type>{typ}</type>", n.units));
+            let _ = write!(xml, "<duration>{}</duration><voice>1</voice><type>{typ}</type>", n.units);
             if dot { xml.push_str("<dot/>"); }
             if prev_tie || n.tie_start {
                 if prev_tie { xml.push_str("<tie type=\"stop\"/>"); }

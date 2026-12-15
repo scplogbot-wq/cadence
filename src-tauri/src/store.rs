@@ -213,11 +213,18 @@ fn load_state_file(path: &Path, dir: &Path) -> (PersistedState, bool, [Option<St
     (loaded, migrated, preserved)
 }
 
+struct IoLockState {
+    last_seq: u64,
+    last_disk_sig: Option<(u64, usize)>,
+    preserved_secrets: [Option<String>; 7],
+    last_guest_device_local: Option<(f32, bool, String)>,
+}
+
 pub struct Store {
     path: PathBuf,
     dir: PathBuf,
     state: RwLock<PersistedState>,
-    io_lock: Mutex<(u64, Option<(u64, usize)>, [Option<String>; 7])>,
+    io_lock: Mutex<IoLockState>,
     save_seq: AtomicU64,
     session_epoch: AtomicU64,
 }
@@ -233,10 +240,23 @@ impl Store {
         let dir = path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
         let tmp = path.with_extension("json.tmp");
         let (loaded, migrated, preserved) = load_state_file(&path, &dir);
-        let init_sig = if !migrated && path.exists() { Some(state_plaintext_sig(&loaded)) } else { None };
+        let exists = path.exists();
+        let init_sig = if !migrated && exists { Some(state_plaintext_sig(&loaded)) } else { None };
+        let init_device_local = if exists {
+            Some((loaded.volume, loaded.muted, loaded.appearance.performance_mode.clone()))
+        } else {
+            None
+        };
         let store = Self {
             path, dir, state: RwLock::new(loaded.clone()),
-            io_lock: Mutex::new((0, init_sig, preserved)), save_seq: AtomicU64::new(0), session_epoch: AtomicU64::new(0),
+            io_lock: Mutex::new(IoLockState {
+                last_seq: 0,
+                last_disk_sig: init_sig,
+                preserved_secrets: preserved,
+                last_guest_device_local: init_device_local,
+            }),
+            save_seq: AtomicU64::new(0),
+            session_epoch: AtomicU64::new(0),
         };
         if migrated && (store.path.exists() || tmp.exists()) {
             let _ = store.save(loaded);
@@ -253,7 +273,7 @@ impl Store {
     pub fn bump_session_epoch(&self) {
         let seq = self.next_save_seq();
         if let Ok(mut guard_io) = self.io_lock.lock() {
-            if seq > guard_io.0 { guard_io.0 = seq; }
+            if seq > guard_io.last_seq { guard_io.last_seq = seq; }
             self.session_epoch.fetch_add(1, Ordering::SeqCst);
         } else {
             self.session_epoch.fetch_add(1, Ordering::SeqCst);
@@ -269,7 +289,7 @@ impl Store {
         sanitize_state_secrets(&mut next);
         let seq = self.next_save_seq();
         if let Ok(mut guard_io) = self.io_lock.lock() {
-            if seq > guard_io.0 { guard_io.0 = seq; }
+            if seq > guard_io.last_seq { guard_io.last_seq = seq; }
             self.session_epoch.fetch_add(1, Ordering::SeqCst);
             if let Ok(mut g) = self.state.write() { *g = next; }
         } else {
@@ -292,21 +312,33 @@ impl Store {
 
     pub fn save_device_local_fields_checked(&self, seq: u64, expected_epoch: u64, active_next: &PersistedState) -> Result<(), String> {
         let mut guard_io = self.io_lock.lock().map_err(|_| "State persistence lock poisoned".to_string())?;
-        if self.session_epoch.load(Ordering::SeqCst) != expected_epoch || seq < guard_io.0 {
+        if self.session_epoch.load(Ordering::SeqCst) != expected_epoch || seq < guard_io.last_seq {
             return Ok(());
         }
-        let mut guest = self.read_guest_from_disk();
-        let next_vol = if active_next.volume.is_finite() { active_next.volume.clamp(0.0, 1.0) } else { guest.volume };
-        let changed = (guest.volume - next_vol).abs() > f32::EPSILON
-            || guest.muted != active_next.muted
-            || guest.appearance.performance_mode != active_next.appearance.performance_mode;
-        if changed {
-            guest.volume = next_vol;
-            guest.muted = active_next.muted;
-            guest.appearance.performance_mode = active_next.appearance.performance_mode.clone();
-            self.write_disk_locked(&mut guard_io, seq, &guest)?;
+        let unchanged_fast = guard_io.last_guest_device_local.as_ref().map(|(v, m, pm)| {
+            let next_vol = if active_next.volume.is_finite() { active_next.volume.clamp(0.0, 1.0) } else { *v };
+            (*v - next_vol).abs() <= f32::EPSILON
+                && *m == active_next.muted
+                && *pm == active_next.appearance.performance_mode
+        }).unwrap_or(false);
+
+        if unchanged_fast {
+            guard_io.last_seq = seq;
         } else {
-            guard_io.0 = seq;
+            let mut guest = self.read_guest_from_disk();
+            let next_vol = if active_next.volume.is_finite() { active_next.volume.clamp(0.0, 1.0) } else { guest.volume };
+            let changed = (guest.volume - next_vol).abs() > f32::EPSILON
+                || guest.muted != active_next.muted
+                || guest.appearance.performance_mode != active_next.appearance.performance_mode;
+            if changed {
+                guest.volume = next_vol;
+                guest.muted = active_next.muted;
+                guest.appearance.performance_mode = active_next.appearance.performance_mode.clone();
+                self.write_disk_locked(&mut guard_io, seq, &guest)?;
+            } else {
+                guard_io.last_seq = seq;
+                guard_io.last_guest_device_local = Some((guest.volume, guest.muted, guest.appearance.performance_mode));
+            }
         }
         let mut normalized = active_next.clone();
         sanitize_state_secrets(&mut normalized);
@@ -314,18 +346,22 @@ impl Store {
         Ok(())
     }
 
-    fn write_disk_locked(&self, guard_io: &mut (u64, Option<(u64, usize)>, [Option<String>; 7]), seq: u64, state_to_write: &PersistedState) -> Result<bool, String> {
-        if seq < guard_io.0 { return Ok(false); }
+    fn write_disk_locked(&self, guard_io: &mut IoLockState, seq: u64, state_to_write: &PersistedState) -> Result<bool, String> {
+        if seq < guard_io.last_seq { return Ok(false); }
         // Zero-clone canonical plaintext hash BEFORE DPAPI (DPAPI uses random salt per call!).
-        // guard_io.1 is only Some(sig) after open_at confirmed path.exists() or after atomic_replace_file succeeded.
+        // last_disk_sig is only Some(sig) after open_at confirmed path.exists() or after atomic_replace_file succeeded.
         let sig = state_plaintext_sig(state_to_write);
-        if guard_io.1 == Some(sig) {
-            guard_io.0 = seq;
+        if guard_io.last_disk_sig == Some(sig) {
+            guard_io.last_seq = seq;
+            guard_io.last_guest_device_local = Some((
+                state_to_write.volume,
+                state_to_write.muted,
+                state_to_write.appearance.performance_mode.clone(),
+            ));
             return Ok(true);
         }
-        let mut normalized = state_to_write.clone();
-        sanitize_state_secrets(&mut normalized);
-        let encrypted = encrypt_state_secrets(&self.dir, &normalized, &mut guard_io.2)?;
+        // encrypt_state_secrets clones once and sanitizes every secret field before encryption.
+        let encrypted = encrypt_state_secrets(&self.dir, state_to_write, &mut guard_io.preserved_secrets)?;
         let json = serde_json::to_vec(&encrypted).map_err(|e| format!("Failed serializing state: {e}"))?;
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("Failed creating data dir: {e}"))?;
@@ -337,8 +373,13 @@ impl Store {
             let _ = file.sync_all();
         }
         atomic_replace_file(&tmp, &self.path)?;
-        guard_io.0 = seq;
-        guard_io.1 = Some(sig);
+        guard_io.last_seq = seq;
+        guard_io.last_disk_sig = Some(sig);
+        guard_io.last_guest_device_local = Some((
+            state_to_write.volume,
+            state_to_write.muted,
+            state_to_write.appearance.performance_mode.clone(),
+        ));
         Ok(true)
     }
 
@@ -349,7 +390,7 @@ impl Store {
     pub fn save_with_seq_epoch(&self, seq: u64, expected_epoch: u64, mut next: PersistedState) -> Result<(), String> {
         sanitize_state_secrets(&mut next);
         let mut guard_io = self.io_lock.lock().map_err(|_| "State persistence lock poisoned".to_string())?;
-        if self.session_epoch.load(Ordering::SeqCst) != expected_epoch || seq < guard_io.0 {
+        if self.session_epoch.load(Ordering::SeqCst) != expected_epoch || seq < guard_io.last_seq {
             return Ok(());
         }
         let applied = self.write_disk_locked(&mut guard_io, seq, &next)?;

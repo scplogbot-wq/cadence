@@ -78,6 +78,16 @@ export const SheetMusicPane = memo(function SheetMusicPane({
 }: SheetMusicPaneProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const scrollWrapRef = useRef<HTMLDivElement | null>(null);
+  const cursorElRef = useRef<HTMLDivElement | null>(null);
+  const lastCursorRef = useRef<{ el: HTMLDivElement | null; x: number; y: number; w: number; h: number; visible: boolean }>({
+    el: null,
+    x: -1,
+    y: -1,
+    w: -1,
+    h: -1,
+    visible: false,
+  });
+  const lastAppliedSettingsRef = useRef("");
   const apiRef = useRef<InstanceType<AlphaTabModule["AlphaTabApi"]> | null>(null);
   const modRef = useRef<AlphaTabModule | null>(null);
   const barCountRef = useRef(0);
@@ -93,13 +103,13 @@ export const SheetMusicPane = memo(function SheetMusicPane({
   const [surface, setSurface] = useState<"paper" | "ink">("paper");
   const [syncOffsetSec, setSyncOffsetSec] = useState(0);
   const [activeBarIdx, setActiveBarIdx] = useState(-1);
-  const [cursorBox, setCursorBox] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [customQuery, setCustomQuery] = useState("");
   const [followPaused, setFollowPaused] = useState(false);
 
   const notationMode: NotationMode = config.notationMode || "sheet";
   const zoom = Math.max(75, Math.min(150, config.sheetZoom || 100));
+  const settingsSig = `${notationMode}|${zoom}|${surface}|${transpose}`;
 
   const effectiveSheet = useMemo<SheetMusicData | null>(() => {
     if (sheetData) return sheetData;
@@ -115,7 +125,8 @@ export const SheetMusicPane = memo(function SheetMusicPane({
     setTranspose(0);
     setSyncOffsetSec(0);
     setActiveBarIdx(-1);
-    setCursorBox(null);
+    lastCursorRef.current = { el: null, x: -1, y: -1, w: -1, h: -1, visible: false };
+    if (cursorElRef.current) cursorElRef.current.style.display = "none";
     setFollowPaused(false);
   }, [trackId]);
 
@@ -226,8 +237,10 @@ export const SheetMusicPane = memo(function SheetMusicPane({
           });
 
           apiRef.current = api;
-        } else {
+          lastAppliedSettingsRef.current = settingsSig;
+        } else if (lastAppliedSettingsRef.current !== settingsSig) {
           applyStaveAndTheme(apiRef.current, mod);
+          lastAppliedSettingsRef.current = settingsSig;
         }
 
         const bytes = decodeScoreBytes(effectiveSheet);
@@ -245,14 +258,15 @@ export const SheetMusicPane = memo(function SheetMusicPane({
     };
   }, [effectiveSheet, selectedTrackIdx]);
 
-  // Re-apply StaveProfile / Zoom / Paper-Ink / Transpose instantaneously without reloading bytes
+  // Re-apply StaveProfile / Zoom / Paper-Ink / Transpose instantaneously without double-rendering on score load
   useEffect(() => {
     const api = apiRef.current;
     const mod = modRef.current;
-    if (!api || !mod || !effectiveSheet) return;
+    if (!api || !mod || !effectiveSheet || lastAppliedSettingsRef.current === settingsSig) return;
+    lastAppliedSettingsRef.current = settingsSig;
     applyStaveAndTheme(api, mod);
     api.render();
-  }, [applyStaveAndTheme, effectiveSheet]);
+  }, [applyStaveAndTheme, settingsSig, effectiveSheet]);
 
   // Dispose alphaTab cleanly on unmount to preserve WebView2 RAM ceiling
   useEffect(() => {
@@ -285,7 +299,22 @@ export const SheetMusicPane = memo(function SheetMusicPane({
       const mb = lookup?.findMasterBarByIndex(barIdx);
       if (mb?.visualBounds) {
         const b = mb.visualBounds;
-        setCursorBox({ x: b.x, y: b.y, w: b.w, h: b.h });
+        const rx = Math.round(b.x);
+        const ry = Math.round(b.y);
+        const rw = Math.max(12, Math.round(b.w));
+        const rh = Math.max(24, Math.round(b.h));
+        const prev = lastCursorRef.current;
+        const el = cursorElRef.current;
+        const remounted = prev.el !== el;
+        if (el && (remounted || !prev.visible || prev.x !== rx || prev.y !== ry || prev.w !== rw || prev.h !== rh)) {
+          if (remounted || !prev.visible) el.style.display = "block";
+          if (remounted || !prev.visible || prev.x !== rx || prev.y !== ry) {
+            el.style.transform = `translate3d(${rx}px, ${ry}px, 0)`;
+          }
+          if (remounted || !prev.visible || prev.w !== rw) el.style.width = `${rw}px`;
+          if (remounted || !prev.visible || prev.h !== rh) el.style.height = `${rh}px`;
+          lastCursorRef.current = { el, x: rx, y: ry, w: rw, h: rh, visible: true };
+        }
         const scroller = scrollWrapRef.current;
         if (scroller && performance.now() >= userScrolledUntilRef.current) {
           const targetTop = Math.max(0, b.y - scroller.clientHeight * 0.32);
@@ -512,17 +541,12 @@ export const SheetMusicPane = memo(function SheetMusicPane({
 
         {effectiveSheet && (
           <div className="sheet-canvas-wrap">
-            {cursorBox && (
-              <div
-                className="sheet-bar-cursor"
-                aria-hidden="true"
-                style={{
-                  transform: `translate3d(${Math.round(cursorBox.x)}px, ${Math.round(cursorBox.y)}px, 0)`,
-                  width: `${Math.max(12, Math.round(cursorBox.w))}px`,
-                  height: `${Math.max(24, Math.round(cursorBox.h))}px`,
-                }}
-              />
-            )}
+            <div
+              ref={cursorElRef}
+              className="sheet-bar-cursor"
+              aria-hidden="true"
+              style={{ display: "none" }}
+            />
             <div ref={hostRef} className="sheet-alphatab-host" />
           </div>
         )}

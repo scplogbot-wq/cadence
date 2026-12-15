@@ -1,4 +1,4 @@
-use regex::Regex;
+use regex::{Regex, RegexSet};
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -153,6 +153,16 @@ const SEARCH_SPAM_TERMS: &[&str] = &[
     "walkthrough", "playthrough", "#shorts",
 ];
 
+static BANNED_NON_MUSIC_SET: LazyLock<RegexSet> = LazyLock::new(|| {
+    RegexSet::new(BANNED_NON_MUSIC_TERMS.iter().map(|t| regex::escape(t))).expect("banned terms set")
+});
+static BANNED_EXACT_SET: LazyLock<RegexSet> = LazyLock::new(|| {
+    RegexSet::new(BANNED_EXACT_WORDS.iter().map(|t| regex::escape(t))).expect("banned exact set")
+});
+static SEARCH_SPAM_SET: LazyLock<RegexSet> = LazyLock::new(|| {
+    RegexSet::new(SEARCH_SPAM_TERMS.iter().map(|t| regex::escape(t))).expect("search spam set")
+});
+
 fn extract_music_video_type(val: &Value) -> Option<&str> {
     let mut stack = vec![(val, 0usize)];
     while let Some((node, depth)) = stack.pop() {
@@ -195,13 +205,19 @@ pub fn is_official_music_track(
         if duration_ms < 30_000 || (!allow_long && duration_ms > 900_000) { return false; }
     }
     let hay = format!("{title} {artist} {album}").to_lowercase();
-    for term in BANNED_NON_MUSIC_TERMS {
+    for idx in BANNED_NON_MUSIC_SET.matches(&hay).iter() {
+        let term = BANNED_NON_MUSIC_TERMS[idx];
         if contains_term_boundary(&hay, term) {
             let core = term.trim_matches(|c: char| !c.is_alphanumeric()).trim();
             if core.is_empty() || !q_low.contains(core) { return false; }
         }
     }
-    !hay.split(|c: char| !c.is_alphanumeric()).any(|w| BANNED_EXACT_WORDS.contains(&w) && !q_low.contains(w))
+    if BANNED_EXACT_SET.is_match(&hay)
+        && hay.split(|c: char| !c.is_alphanumeric()).any(|w| BANNED_EXACT_WORDS.contains(&w) && !q_low.contains(w))
+    {
+        return false;
+    }
+    true
 }
 
 pub fn is_allowed_search_track(
@@ -214,7 +230,8 @@ pub fn is_allowed_search_track(
         if duration_ms < 10_000 || (!allow_long && duration_ms > 1_800_000) { return false; }
     }
     let hay = format!("{title} {artist} {album}").to_lowercase();
-    for term in SEARCH_SPAM_TERMS {
+    for idx in SEARCH_SPAM_SET.matches(&hay).iter() {
+        let term = SEARCH_SPAM_TERMS[idx];
         if contains_term_boundary(&hay, term) {
             let core = term.trim_matches(|c: char| !c.is_alphanumeric()).trim();
             if core.is_empty() || !q_low.contains(core) { return false; }
@@ -280,24 +297,44 @@ fn parse_music_item_with_type(
     Some((yt_track(video_id, title, artist, album, duration_ms, upgrade_artwork(art), true), is_official_type))
 }
 
-pub(crate) fn query_relevance_score(query: &str, track: &Track) -> i32 {
-    let q_fold = crate::lyrics::fold_diacritics_lower(query.trim());
-    let q_toks: Vec<&str> = q_fold.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    if q_toks.is_empty() { return 0; }
+pub(crate) struct PreparedQuery {
+    q_fold: String,
+    check_toks: Vec<(String, usize)>,
+}
+
+impl PreparedQuery {
+    pub(crate) fn new(query: &str) -> Self {
+        let q_fold = crate::lyrics::fold_diacritics_lower(query.trim());
+        let all_toks: Vec<(String, usize)> = q_fold
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(|w| (w.to_string(), w.chars().count()))
+            .collect();
+        let sig: Vec<(String, usize)> = all_toks.iter().filter(|(_, len)| *len >= 2).cloned().collect();
+        let check_toks = if sig.is_empty() { all_toks } else { sig };
+        Self { q_fold, check_toks }
+    }
+}
+
+pub(crate) fn query_relevance_score_prepared(pq: &PreparedQuery, track: &Track) -> i32 {
+    if pq.check_toks.is_empty() { return 0; }
     let hay = crate::lyrics::fold_diacritics_lower(&format!("{} {} {}", track.title, track.artist, track.album));
     let t_fold = crate::lyrics::fold_diacritics_lower(&track.title);
     let hay_toks: Vec<&str> = hay.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    let mut score = if t_fold == q_fold { 120 } else if t_fold.contains(&q_fold) || hay.contains(&q_fold) { 75 } else { 0 };
-    let sig: Vec<&str> = q_toks.iter().copied().filter(|w| w.chars().count() >= 2).collect();
-    let check = if sig.is_empty() { &q_toks } else { &sig };
+    let mut score = if t_fold == pq.q_fold { 120 } else if t_fold.contains(&pq.q_fold) || hay.contains(&pq.q_fold) { 75 } else { 0 };
     let mut matched = 0usize;
-    for &qt in check {
-        if hay_toks.iter().any(|&ht| ht == qt) { matched += 1; score += 22; }
-        else if qt.chars().count() >= 4 && hay.contains(qt) { matched += 1; score += 14; }
+    for (qt, q_char_len) in &pq.check_toks {
+        let qts = qt.as_str();
+        if hay_toks.iter().any(|&ht| ht == qts) { matched += 1; score += 22; }
+        else if *q_char_len >= 4 && hay.contains(qts) { matched += 1; score += 14; }
     }
-    let ratio = (matched * 100) / check.len().max(1);
+    let ratio = (matched * 100) / pq.check_toks.len().max(1);
     score += if ratio == 100 { 55 } else if ratio >= 75 { 30 } else if ratio >= 50 { 12 } else if matched == 0 { -40 } else { 0 };
     score
+}
+
+pub(crate) fn query_relevance_score(query: &str, track: &Track) -> i32 {
+    query_relevance_score_prepared(&PreparedQuery::new(query), track)
 }
 
 async fn query_ytm_search_raw(client: &Client, query: &str, params: &str) -> Result<Value, String> {
@@ -490,24 +527,30 @@ async fn fetch_playlist_with_title(client: &Client, list_id: &str, limit: usize)
 }
 
 pub async fn fetch_single_video_meta(client: &Client, video_id: &str) -> Result<Track, String> {
-    let parse_player = |body: &Value| -> Option<Track> {
-        let vd = body.get("videoDetails")?;
-        let title = vd.get("title").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?.to_string();
-        let artist = crate::lyrics::strip_artist_channel_suffix(vd.get("author").and_then(Value::as_str).unwrap_or("YouTube"));
-        let dur_ms = vd.get("lengthSeconds").and_then(Value::as_str).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0).saturating_mul(1000);
-        let art = vd.pointer("/thumbnail/thumbnails").and_then(Value::as_array).and_then(|a| a.last())
-            .and_then(|t| t.get("url")).and_then(Value::as_str).unwrap_or("").to_string();
-        Some(yt_track(video_id.into(), title, artist, String::new(), dur_ms, art, false))
-    };
-
+    let mut set: tokio::task::JoinSet<Option<Track>> = tokio::task::JoinSet::new();
     for (cname, cver, ua) in [
         ("IOS", "20.10.4", UA_IOS),
         ("ANDROID", "20.10.38", UA_ANDROID),
         ("WEB", "2.20250101.00.00", UA_WEB),
     ] {
-        let payload = json!({ "videoId": video_id, "context": yt_client_ctx(cname, cver) });
-        if let Ok(body) = post_yt_json(client, YT_PLAYER_ENDPOINT, None, ua, 10, &payload, "YouTube meta").await {
-            if let Some(track) = parse_player(&body) { return Ok(track); }
+        let c = client.clone();
+        let vid = video_id.to_string();
+        set.spawn(async move {
+            let body_req = json!({ "videoId": vid, "context": yt_client_ctx(cname, cver) });
+            let body = post_yt_json(&c, YT_PLAYER_ENDPOINT, None, ua, 10, &body_req, "YouTube meta").await.ok()?;
+            let vd = body.get("videoDetails")?;
+            let title = vd.get("title").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?.to_string();
+            let artist = crate::lyrics::strip_artist_channel_suffix(vd.get("author").and_then(Value::as_str).unwrap_or("YouTube"));
+            let dur_ms = vd.get("lengthSeconds").and_then(Value::as_str).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0).saturating_mul(1000);
+            let art = vd.pointer("/thumbnail/thumbnails").and_then(Value::as_array).and_then(|a| a.last())
+                .and_then(|t| t.get("url")).and_then(Value::as_str).unwrap_or("").to_string();
+            Some(yt_track(vid, title, artist, String::new(), dur_ms, art, false))
+        });
+    }
+    while let Some(joined) = set.join_next().await {
+        if let Ok(Some(track)) = joined {
+            set.abort_all();
+            return Ok(track);
         }
     }
 
@@ -557,31 +600,56 @@ pub(crate) async fn probe_and_warm_open_range(
     } else {
         resp.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<u64>().ok())
     };
-    let mut buf = Vec::with_capacity(WARM_HEAD_CHUNK_BYTES);
-    let mut hit_eof = false;
-    let dl = tokio::time::Instant::now() + Duration::from_secs(4);
-    while buf.len() < WARM_HEAD_CHUNK_BYTES {
-        let Some(rem) = dl.checked_duration_since(tokio::time::Instant::now()).filter(|d| !d.is_zero()) else { break; };
-        match tokio::time::timeout(rem, resp.chunk()).await {
-            Ok(Ok(Some(chunk))) => {
-                let take = chunk.len().min(WARM_HEAD_CHUNK_BYTES - buf.len());
-                buf.extend_from_slice(&chunk[..take]);
+    let overlap_tail_total = (code == 206).then(|| total_len.filter(|&t| t > WARM_HEAD_CHUNK_BYTES as u64)).flatten();
+    let tail_fut = async {
+        let Some(total) = overlap_tail_total else { return Some(true); };
+        let tail_resp = tokio::time::timeout(
+            header_timeout.min(Duration::from_secs(5)),
+            media_client.get(&final_url).header("User-Agent", user_agent).header("Range", format!("bytes={}-", total - 1)).send(),
+        ).await.ok()?.ok()?;
+        #[cfg(not(test))]
+        if !crate::stream_proxy::is_response_public_ip(&tail_resp) { return Some(false); }
+        #[cfg(test)]
+        if validate_public_http_url(tail_resp.url().as_str()).is_err() { return Some(false); }
+        let tc = tail_resp.status().as_u16();
+        let tct = tail_resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
+        Some((tc == 200 || tc == 206) && !tct.starts_with("text/") && !tct.starts_with("application/json"))
+    };
+    let head_fut = async {
+        let mut buf = Vec::with_capacity(WARM_HEAD_CHUNK_BYTES);
+        let mut hit_eof = false;
+        let dl = tokio::time::Instant::now() + Duration::from_secs(4);
+        while buf.len() < WARM_HEAD_CHUNK_BYTES {
+            let Some(rem) = dl.checked_duration_since(tokio::time::Instant::now()).filter(|d| !d.is_zero()) else { break; };
+            match tokio::time::timeout(rem, resp.chunk()).await {
+                Ok(Ok(Some(chunk))) => {
+                    let take = chunk.len().min(WARM_HEAD_CHUNK_BYTES - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+                Ok(Ok(None)) => { hit_eof = true; break; }
+                _ => break,
             }
-            Ok(Ok(None)) => { hit_eof = true; break; }
-            _ => break,
         }
-    }
+        (buf, hit_eof)
+    };
+    let ((buf, hit_eof), tail_ok_opt) = tokio::join!(head_fut, tail_fut);
     if buf.is_empty() { return None; }
     let head = String::from_utf8_lossy(&buf[..buf.len().min(256)]).trim_start().to_ascii_lowercase();
     if head.starts_with("<!doctype") || head.starts_with("<html") { return None; }
     let final_total = total_len.or((code == 200 && hit_eof).then_some(buf.len() as u64));
 
-    if code == 206 {
+    if overlap_tail_total.is_some() {
+        if tail_ok_opt != Some(true) { return None; }
+    } else if code == 206 {
         if let Some(total) = final_total.filter(|&t| t > buf.len() as u64) {
             let tail_resp = tokio::time::timeout(
                 header_timeout.min(Duration::from_secs(5)),
                 media_client.get(&final_url).header("User-Agent", user_agent).header("Range", format!("bytes={}-", total - 1)).send(),
             ).await.ok()?.ok()?;
+            #[cfg(not(test))]
+            if !crate::stream_proxy::is_response_public_ip(&tail_resp) { return None; }
+            #[cfg(test)]
+            if validate_public_http_url(tail_resp.url().as_str()).is_err() { return None; }
             let tc = tail_resp.status().as_u16();
             let tct = tail_resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
             if (tc != 200 && tc != 206) || tct.starts_with("text/") || tct.starts_with("application/json") { return None; }

@@ -4,10 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Cadence: desktop music player for Windows</title>
-<meta name="description" content="Play YouTube Music, SoundCloud, Audius, JioSaavn and more in one 6.40 MiB native Rust app for Windows — v1.3.7 introduces engraved SMuFL Bravura Sheet Music with instant Chords / Tabs / Sheet / Both switching, live 1v1 Multiplayer Chess, 26 core fixes, Liquid Glass UI polish, 10 upgraded offline-bundled plugins, 10-band preamp EQ, encrypted cloud sync, and 16 WebGL2 shaders.">
+<meta name="description" content="Play YouTube Music, SoundCloud, Audius, JioSaavn and more in one 7.33 MiB native Rust app for Windows — v1.3.7 introduces engraved SMuFL Bravura Sheet Music with instant Chords / Tabs / Sheet / Both switching, live 1v1 Multiplayer Chess, full-stack Turbo performance optimizations (fat LTO, indexed library/sheet/DNS caches, concurrent provider racing, V8 JIT), 26 core fixes, 10 upgraded offline-bundled plugins, 10-band preamp EQ, encrypted cloud sync, and 16 WebGL2 shaders.">
 <meta property="og:type" content="website">
 <meta property="og:title" content="Cadence 1.3.7: desktop music player for Windows">
-<meta property="og:description" content="Multi-source desktop music player with v1.3.7 engraved Sheet Music &amp; Guitar Tabs toggle, live 1v1 Multiplayer Chess, 10 upgraded offline-bundled plugins, Liquid Glass studio UI, 10-band preamp EQ, encrypted cloud sync, and 16 WebGL2 shaders.">
+<meta property="og:description" content="Multi-source desktop music player with v1.3.7 engraved Sheet Music &amp; Guitar Tabs toggle, live 1v1 Multiplayer Chess, full-stack performance optimizations, 10 upgraded offline-bundled plugins, Liquid Glass studio UI, 10-band preamp EQ, encrypted cloud sync, and 16 WebGL2 shaders.">
 <meta property="og:image" content="share.jpg">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="mark.svg" type="image/svg+xml">
@@ -111,7 +111,7 @@
       <div class="hero-text">
         <div class="hero__c">
           <h1 id="hero-h" aria-label="Desktop music player for Windows"><img class="cad-inline-mark" src="mark.svg" alt="" width="48" height="48"> Desktop music player for Windows</h1>
-          <p class="hero__lead">Play YouTube Music, SoundCloud, Audius, JioSaavn and more inside one 6.40 MiB Rust app. v1.3.7 adds engraved SMuFL Bravura Sheet Music with instant Chords, Guitar Tabs, Sheet, and Combined switching, live 1v1 Multiplayer Chess with Quick Match &amp; private invite rooms, 10 upgraded offline-bundled plugins, 26 verified core fixes, refined Liquid Glass UI, 10-band preamp EQ, and encrypted Cadence Cloud sync.</p>
+          <p class="hero__lead">Play YouTube Music, SoundCloud, Audius, JioSaavn and more inside one 7.33 MiB Rust app. v1.3.7 adds engraved SMuFL Bravura Sheet Music with instant Chords, Guitar Tabs, Sheet, and Combined switching, live 1v1 Multiplayer Chess, full-stack Rust/WebView2/WebGL2 speed optimizations (fat LTO, indexed caches, concurrent provider racing), 10 upgraded offline-bundled plugins, 26 verified core fixes, refined Liquid Glass UI, 10-band preamp EQ, and encrypted Cadence Cloud sync.</p>
           <div class="btn-row">
             <a class="btn btn--primary" href="downloads/Cadence-1.3.7-Setup.exe" download>Download v1.3.7 for Windows<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path class="m-arrow__stem" d="M1 6h8"/><path class="m-arrow__head" d="M4.5 2.5 8 6l-3.5 3.5"/></svg></a>
             <a class="btn btn--secondary" href="#releases">Browse releases</a>
@@ -464,7 +464,7 @@
 
       <div class="grid cad-proof-row" data-moment="counter-rolls">
         <div class="span-3 cad-metric">
-          <p class="t-stat">6.40 MiB</p>
+          <p class="t-stat">7.33 MiB</p>
           <p class="t-body muted">Single-file Windows installer</p>
         </div>
         <div class="span-3 cad-metric">
@@ -488,12 +488,12 @@
               <img data-icon="windows" src="assets/icons/windows.svg" alt="" width="24" height="24">
               <div>
                 <h3>Cadence-1.3.7-Setup.exe</h3>
-                <p class="t-small muted mono">Version 1.3.7 · 6,715,983 bytes · x86_64</p>
+                <p class="t-small muted mono">Version 1.3.7 · 7,687,959 bytes · x86_64</p>
               </div>
             </div>
             <div class="cad-hash-block">
               <span class="t-label muted">SHA-256 checksum</span>
-              <code class="cad-hash mono" id="installer-sha">CAC37EA7BF256329DBCDD02D1324F875B3403552A5379F8ED7B34D7E2261A70C</code>
+              <code class="cad-hash mono" id="installer-sha">332F3128577C7FEE906AF35796291CC293B94E097E359EEB945E869254E927D3</code>
             </div>
             <div class="btn-row">
               <a class="btn btn--secondary" href="downloads/Cadence-1.3.7-Setup.exe" download>Get Cadence-1.3.7-Setup.exe</a>
@@ -590,7 +590,7 @@
                     <img src="assets/icons/windows.svg" alt="" width="20" height="20">
                     <div class="cad-rel-asset__copy">
                       <b class="mono">Cadence-1.3.7-Setup.exe</b>
-                      <span>Windows Installer (NSIS) · 6.40 MiB</span>
+                      <span>Windows Installer (NSIS) · 7.33 MiB</span>
                     </div>
                   </div>
                   <a class="btn btn--primary btn--sm" href="downloads/Cadence-1.3.7-Setup.exe" download>Download</a>
@@ -600,7 +600,7 @@
                     <img src="assets/icons/windows.svg" alt="" width="20" height="20">
                     <div class="cad-rel-asset__copy">
                       <b class="mono">cadence.exe</b>
-                      <span>Windows Portable Binary · 9.71 MiB</span>
+                      <span>Windows Portable Binary · 12.11 MiB</span>
                     </div>
                   </div>
                   <a class="btn btn--secondary btn--sm" href="https://github.com/scplogbot-wq/cadence/releases/download/v1.3.7/cadence.exe" target="_blank" rel="noopener noreferrer">Download</a>
@@ -609,11 +609,11 @@
             </div>
 
             <div class="cad-rel-notes">
-              <h4>Engraved Sheet Music, Tabs ↔ Sheet Toggle, Live 1v1 Chess &amp; 26 Fixes</h4>
+              <h4>Engraved Sheet Music, Tabs ↔ Sheet Toggle, Live 1v1 Chess &amp; Full-Stack Turbo</h4>
               <ul>
                 <li><strong>Engraved Sheet Music &amp; Instant Tabs Switching:</strong> New lazy-loaded SMuFL Bravura notation engine (<code>@coderline/alphatab</code>) with one-click <strong>Chords | Tabs | Sheet | Both</strong> switching in Fullscreen Stage and Queue, multi-tier verified open score lookup (BitMidi, Mutopia Project, TheSession ABC, Ultimate Guitar Guitar/Bass Tabs), pure-Rust MIDI/ABC/ASCII-Tab → MusicXML 4.0 converters with grand-staff piano splitting, local <code>.musicxml/.mxl/.gp*/.mid/.abc</code> file loading, Paper/Ink surfaces, transposition, zoom, live bar cursor, and click-measure seek.</li>
                 <li><strong>Live 1v1 Multiplayer Chess (<code>cadence.chess</code> v3.0):</strong> Play real opponents worldwide via Quick Match (<code>1+0</code>, <code>3+2</code>, <code>5+0</code>, <code>10+0</code>) or Private 6-character invite rooms backed by a server-authoritative FIDE rules &amp; clock Edge API (<code>/api/chess/v1/*</code>), with premoves, draw/takeback/rematch handshakes, preset quick chat, and session reconnect.</li>
-                <li><strong>26 Core Fixes, Performance Optimization &amp; All 10 Official Plugins Upgraded:</strong> Isolated sleep timer store (eliminates 1 Hz root re-renders), unified DSP clamping &amp; pop-free crossfades, Safe Mode radius reset fix, offline-resilient search, zero-race FFT frame sharing, pure-Rust ID3v2/FLAC/WAV tag reading in Local Library, YouTube speed/chapters, Hi-Fi VU visibility pause + peak LEDs, Flappy Daily Seed, Vinyl beat RPM, Navidrome transcoding controls, and refined Apple Liquid Glass UI craft.</li>
+                <li><strong>Full-Stack Turbo Performance, 26 Core Fixes &amp; All 10 Plugins Upgraded:</strong> Fat LTO + single-codegen-unit release build, WebView2 V8 JIT + persistent GPU shader cache, indexed local library scanning, sharded gzipped sheet cache, TTL DNS &amp; 64-entry single-flight artwork/lyrics/chords caches, concurrent provider failover &amp; Radio mirror racing, zero-rerender sheet playback cursor + analytical WebGL2 shader gradients, plus 26 core bug fixes and upgrades across all 10 offline-bundled plugins.</li>
               </ul>
             </div>
 
@@ -624,7 +624,7 @@
               </div>
               <div class="cad-rel-hash-row">
                 <span class="cad-rel-hash-file mono">Cadence-1.3.7-Setup.exe</span>
-                <code class="cad-rel-hash-val mono">CAC37EA7BF256329DBCDD02D1324F875B3403552A5379F8ED7B34D7E2261A70C</code>
+                <code class="cad-rel-hash-val mono">332F3128577C7FEE906AF35796291CC293B94E097E359EEB945E869254E927D3</code>
               </div>
             </div>
           </article>
@@ -649,7 +649,7 @@
             </div>
             <div class="cad-faq-term__body mono">
               <div><span class="cad-faq-ps">&gt;</span> Get-FileHash Cadence-1.3.7-Setup.exe</div>
-              <div class="cad-faq-term__hash">CAC37EA7...2261A70C · 6.40 MiB</div>
+              <div class="cad-faq-term__hash">332F3128...54E927D3 · 7.33 MiB</div>
             </div>
           </div>
         </div>
@@ -685,7 +685,7 @@
       <div class="section-head--split">
         <div>
           <h2 id="close-h">Download Cadence 1.3.7 for Windows</h2>
-          <p class="t-lead muted">Free and open source. 6.40 MiB single-file Windows installer.</p>
+          <p class="t-lead muted">Free and open source. 7.33 MiB single-file Windows installer.</p>
         </div>
         <a class="btn btn--primary" href="downloads/Cadence-1.3.7-Setup.exe" download>Download for Windows<svg class="m-arrow" viewBox="0 0 12 12" aria-hidden="true"><path class="m-arrow__stem" d="M1 6h8"/><path class="m-arrow__head" d="M4.5 2.5 8 6l-3.5 3.5"/></svg></a>
       </div>

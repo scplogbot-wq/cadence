@@ -13,24 +13,17 @@ float vnoise(vec2 p) {
     u.y
   );
 }
+float fbm2(vec2 p) {
+  const mat2 rot202 = mat2(1.616, -1.212, 1.212, 1.616);
+  return 0.5 * vnoise(p) + 0.25 * vnoise(rot202 * p + vec2(13.1, 7.7));
+}
 float fbm3(vec2 p) {
   float acc = 0.0;
   float amp = 0.5;
-  const mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
+  const mat2 rot202 = mat2(1.616, -1.212, 1.212, 1.616);
   for (int i = 0; i < 3; i++) {
     acc += amp * vnoise(p);
-    p = rot * p * 2.02 + vec2(13.1, 7.7);
-    amp *= 0.5;
-  }
-  return acc;
-}
-float fbm4(vec2 p) {
-  float acc = 0.0;
-  float amp = 0.5;
-  const mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
-  for (int i = 0; i < 4; i++) {
-    acc += amp * vnoise(p);
-    p = rot * p * 2.02 + vec2(13.1, 7.7);
+    p = rot202 * p + vec2(13.1, 7.7);
     amp *= 0.5;
   }
   return acc;
@@ -43,14 +36,14 @@ void main() {
   float t = uTime * 0.22;
   float bassSwell = uBass * react * 0.45 + uBeatPulse * react * 0.16;
   vec2 q = vec2(
-    fbm3(p * 1.45 + vec2(t * 0.55, -t * 0.35) + ptr * 0.28),
-    fbm3(p * 1.45 + vec2(-t * 0.40, t * 0.50) + vec2(4.2, 1.9))
+    fbm2(p * 1.45 + vec2(t * 0.55, -t * 0.35) + ptr * 0.28),
+    fbm2(p * 1.45 + vec2(-t * 0.40, t * 0.50) + vec2(4.2, 1.9))
   );
   vec2 r = vec2(
     fbm3(p * 1.9 + q * (1.8 + bassSwell) + vec2(t * 0.3, 0.0)),
     fbm3(p * 1.9 + q * (1.6 + uMid * react * 0.4) + vec2(0.0, -t * 0.35))
   );
-  float fold = fbm4(p * 1.3 + r * 1.7);
+  float fold = fbm3(p * 1.3 + r * 1.7);
   float ridge = pow(clamp(1.0 - abs(fold * 2.0 - 1.0), 1e-4, 1.0), 1.75);
   float specular = smoothstep(0.55, 0.96, ridge) * (0.45 + uEnergy * react * 0.75);
   vec3 col = mix(uColor0, uColor1, smoothstep(0.18, 0.72, fold));

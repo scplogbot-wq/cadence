@@ -58,7 +58,7 @@ static WEBVIEW_LOW_MEM: AtomicBool = AtomicBool::new(false);
 static MEMORY_PRIORITY_LOWERED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_os = "windows")]
-const WEBVIEW_ARGS_LEAN_GPU: &str = r#"--enable-features=NetworkServiceInProcess --disable-features=msWebOOUI,msPdfOOUI,msEdgeShoppingAssistant,msEdgeCollections,msEdgeWorkspaces,msEdgeSidebarV2,msEdgeDiscover,msEdgeMiniMenu,InterestFeedContentSuggestions,PasswordManager,Translate,MediaRouter,OptimizationHints,AutofillServerCommunication,BackForwardCache,Prerender2,SpareRendererForSitePerProcess,OptimizationGuideModelDownloading,OptimizationGuideOnDeviceModel,AudioServiceOutOfProcess,MetricsReporting,WebRtcHideLocalIpsWithMdns,Spellcheck,CanvasOopRasterization --disable-breakpad --disable-crash-reporter --disable-gpu-shader-disk-cache --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-extensions --disable-speech-api --disable-notifications --disable-logging --no-pings --disable-default-apps --disable-spell-checking --disable-metrics --disable-metrics-reporting --disable-hang-monitor --disk-cache-size=4194304 --media-cache-size=67108864 --js-flags="--max-old-space-size=192 --max-semi-space-size=4 --optimize-for-size --memory-reducer""#;
+const WEBVIEW_ARGS_LEAN_GPU: &str = r#"--enable-features=NetworkServiceInProcess --disable-features=msWebOOUI,msPdfOOUI,msEdgeShoppingAssistant,msEdgeCollections,msEdgeWorkspaces,msEdgeSidebarV2,msEdgeDiscover,msEdgeMiniMenu,InterestFeedContentSuggestions,PasswordManager,Translate,MediaRouter,OptimizationHints,AutofillServerCommunication,BackForwardCache,Prerender2,SpareRendererForSitePerProcess,OptimizationGuideModelDownloading,OptimizationGuideOnDeviceModel,AudioServiceOutOfProcess,MetricsReporting,WebRtcHideLocalIpsWithMdns,Spellcheck --disable-breakpad --disable-crash-reporter --disable-background-networking --disable-component-update --disable-domain-reliability --disable-sync --disable-extensions --disable-speech-api --disable-notifications --disable-logging --no-pings --disable-default-apps --disable-spell-checking --disable-metrics --disable-metrics-reporting --disable-hang-monitor --disk-cache-size=4194304 --media-cache-size=67108864 --js-flags="--max-old-space-size=256 --max-semi-space-size=16 --memory-reducer""#;
 
 #[cfg(target_os = "windows")]
 fn webview_browser_args() -> String { WEBVIEW_ARGS_LEAN_GPU.to_string() }
@@ -274,18 +274,28 @@ async fn search_tracks(
         }
     }
     let accounts = runtime.store.get_accounts();
-    let mut results = providers::search_streaming(&runtime.client, &query, provider_filter.as_deref(), &accounts, move |partial| {
-        if let Some(sid) = search_id { let _ = app.emit("cadence://search-partial", serde_json::json!({ "searchId": sid, "tracks": partial })); }
-    }).await?;
-    if plugins::PLUGINS_ENABLED && provider_filter.as_deref().map(|f| f.is_empty() || f.eq_ignore_ascii_case("all")).unwrap_or(true) {
-        let rt = Arc::clone(&*runtime);
-        if let Ok(Ok(local_hits)) = tokio::task::spawn_blocking(move || rt.plugins.scan_local_library(Some(&query))).await {
-            if !local_hits.is_empty() {
-                let mut merged: Vec<Track> = local_hits.into_iter().take(12).collect();
-                merged.extend(results);
-                results = merged;
-            }
+    let include_local = plugins::PLUGINS_ENABLED
+        && provider_filter.as_deref().map(|f| f.is_empty() || f.eq_ignore_ascii_case("all")).unwrap_or(true);
+    let local_fut = async {
+        if !include_local {
+            return Vec::new();
         }
+        let (rt, q_local) = (Arc::clone(&*runtime), query.clone());
+        tokio::task::spawn_blocking(move || rt.plugins.scan_local_library(Some(&q_local)))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default()
+    };
+    let remote_fut = providers::search_streaming(&runtime.client, &query, provider_filter.as_deref(), &accounts, move |partial| {
+        if let Some(sid) = search_id { let _ = app.emit("cadence://search-partial", serde_json::json!({ "searchId": sid, "tracks": partial })); }
+    });
+    let (remote_res, local_hits) = tokio::join!(remote_fut, local_fut);
+    let mut results = remote_res?;
+    if !local_hits.is_empty() {
+        let mut merged: Vec<Track> = local_hits.into_iter().take(12).collect();
+        merged.extend(results);
+        results = merged;
     }
     Ok(results)
 }
@@ -660,6 +670,7 @@ fn wake_webview(app: &tauri::AppHandle) {
 async fn purge_runtime_caches(runtime: &Arc<AppRuntime>) {
     providers::purge_caches(&runtime.cache).await;
     chords::purge_cache().await;
+    lyrics::purge_cache().await;
     sheet_music::purge_cache().await;
     if let Some(p) = runtime.proxy.get() { p.purge_caches().await; }
 }
@@ -1162,21 +1173,28 @@ pub fn run() {
     let (event_rt, warm_rt, setup_rt) = (Arc::clone(&runtime), Arc::clone(&runtime), Arc::clone(&runtime));
 
     tauri::async_runtime::spawn(async move {
-        // Pre-warm local loopback proxy immediately so plugin previews & stages load with zero cold-start delay.
-        if plugins::PLUGINS_ENABLED {
-            let _ = warm_rt.get_proxy().await;
-        }
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        // Pre-warm loopback proxy, TLS pools, SoundCloud client_id, and local library index concurrently.
         let (accounts, c) = (warm_rt.store.get_accounts(), &warm_rt.client);
+        let proxy_fut = async {
+            if plugins::PLUGINS_ENABLED {
+                let _ = warm_rt.get_proxy().await;
+            }
+        };
+        let local_warm_fut = async {
+            if plugins::PLUGINS_ENABLED {
+                let rt = Arc::clone(&warm_rt);
+                let _ = tokio::task::spawn_blocking(move || { let _ = rt.plugins.scan_local_library(None); }).await;
+            }
+        };
         let _ = tokio::join!(
-            async { let _ = c.get("https://music.youtube.com/generate_204").timeout(Duration::from_secs(20)).send().await; },
-            async { let _ = c.get("https://www.youtube.com/generate_204").timeout(Duration::from_secs(20)).send().await; },
+            proxy_fut,
+            local_warm_fut,
+            async { let _ = c.get("https://music.youtube.com/generate_204").timeout(Duration::from_secs(12)).send().await; },
+            async { let _ = c.get("https://www.youtube.com/generate_204").timeout(Duration::from_secs(12)).send().await; },
+            async { let _ = c.head("https://api-v2.soundcloud.com/").timeout(Duration::from_secs(12)).send().await; },
+            async { let _ = c.head("https://lrclib.net/api/get").timeout(Duration::from_secs(12)).send().await; },
+            providers::soundcloud::warm_client_id(c, &accounts),
         );
-        let _ = tokio::join!(
-            async { let _ = c.head("https://api-v2.soundcloud.com/").timeout(Duration::from_secs(20)).send().await; },
-            async { let _ = c.head("https://lrclib.net/api/get").timeout(Duration::from_secs(20)).send().await; },
-        );
-        providers::soundcloud::warm_client_id(c, &accounts).await;
     });
 
     tauri::Builder::default()

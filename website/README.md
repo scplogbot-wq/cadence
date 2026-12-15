@@ -4,7 +4,7 @@ Standalone landing, download page, built-in zero-knowledge `/api/sync` Edge rela
 
 ## Included
 
-- Direct Windows installer download: `downloads/Cadence-1.3.7-Setup.exe` (`6,715,983` bytes / `6.40 MiB`, version `1.3.7`, SHA-256 `CAC37EA7BF256329DBCDD02D1324F875B3403552A5379F8ED7B34D7E2261A70C`).
+- Direct Windows installer download: `downloads/Cadence-1.3.7-Setup.exe` (`7,687,959` bytes / `7.33 MiB`, version `1.3.7`, SHA-256 `332F3128577C7FEE906AF35796291CC293B94E097E359EEB945E869254E927D3`).
 - Hardened static headers (`vercel.json` CSP, HSTS, `X-Frame-Options`, `X-Content-Type-Options`, `Permissions-Policy`) and exposed-file blocking (`.vercelignore`).
 - Interactive Cadence app preview (track switching, pointer-captured 10-band equalizer sliders, studio presets, and world swatch preview).
 - Multi-source audio routing diagram with local full-colour SVG marks (`assets/icons/`).

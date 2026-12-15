@@ -2,9 +2,10 @@ use regex::Regex;
 use reqwest::Client;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::{Duration, Instant};
-use tokio::sync::RwLock;
+use tokio::sync::{watch, RwLock};
 
 pub(crate) use crate::lyrics::decode_html_entities;
 use crate::lyrics::{ascii_lower_with, clean_title, primary_artist_name};
@@ -12,7 +13,7 @@ use crate::models::{ChordBarre, ChordChartData, ChordChartVersion, ChordVoicing}
 
 const CHORD_HTTP_TIMEOUT: Duration = Duration::from_secs(12);
 const CHORD_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
-const CHORD_CACHE_MAX: usize = 8;
+const CHORD_CACHE_MAX: usize = 64;
 const CHORD_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 const CHORD_TITLE_MARKERS: &[&str] = &[
@@ -21,8 +22,10 @@ const CHORD_TITLE_MARKERS: &[&str] = &[
     " - remaster", " - radio edit", " - single", " - acoustic", " - live",
 ];
 
-static CHORD_CACHE: LazyLock<RwLock<Vec<(String, Instant, ChordChartData)>>> =
-    LazyLock::new(|| RwLock::new(Vec::new()));
+static CHORD_CACHE: LazyLock<RwLock<HashMap<String, (Instant, ChordChartData)>>> =
+    LazyLock::new(|| RwLock::new(HashMap::with_capacity(CHORD_CACHE_MAX)));
+static CHORD_INFLIGHT: LazyLock<StdMutex<HashMap<String, watch::Sender<bool>>>> =
+    LazyLock::new(|| StdMutex::new(HashMap::new()));
 
 macro_rules! re { ($pat:expr) => { LazyLock::new(|| Regex::new($pat).unwrap()) }; }
 static DATA_CONTENT_RE: LazyLock<Regex> = re!(r#"class="js-store"[^>]*data-content="([^"]+)""#);
@@ -540,11 +543,11 @@ async fn search_ug_candidates(
 }
 
 async fn try_chordseasy(
-    client: &Client, clean_t: &str, raw_artist: &str, clean_a: &str, manual: bool, reachable: &mut usize,
+    client: &Client, clean_t: &str, raw_artist: &str, clean_a: &str, manual: bool, reachable: &AtomicUsize,
 ) -> Option<ChordChartData> {
     let primary_q = if manual || clean_a.is_empty() { clean_t.to_string() } else { format!("{clean_t} {clean_a}") };
     let html = fetch_url_text(client, &format!("https://chordseasy.com/search?q={}", enc_q(&primary_q))).await.ok()?;
-    *reachable += 1;
+    reachable.fetch_add(1, Ordering::Relaxed);
     let mut cands = rank_chordseasy_search_html(&html, clean_t, raw_artist, manual);
     if cands.is_empty() {
         let alts: Vec<String> = if !manual && !clean_a.is_empty() {
@@ -573,11 +576,11 @@ async fn try_chordseasy(
 }
 
 async fn try_gitagram(
-    client: &Client, clean_t: &str, raw_artist: &str, clean_a: &str, manual: bool, reachable: &mut usize,
+    client: &Client, clean_t: &str, raw_artist: &str, clean_a: &str, manual: bool, reachable: &AtomicUsize,
 ) -> Option<ChordChartData> {
     let primary_q = if manual || clean_a.is_empty() { clean_t.to_string() } else { format!("{clean_t} {clean_a}") };
     let html = fetch_url_text(client, &format!("https://www.gitagram.com/?s={}", enc_q(&primary_q))).await.ok()?;
-    *reachable += 1;
+    reachable.fetch_add(1, Ordering::Relaxed);
     let mut cands = rank_gitagram_search_html(&html, clean_t, raw_artist, manual);
     if cands.is_empty() && !manual && !clean_a.is_empty() {
         if let Ok(h) = fetch_url_text(client, &format!("https://www.gitagram.com/?s={}", enc_q(clean_t))).await {
@@ -596,11 +599,11 @@ async fn try_gitagram(
 }
 
 async fn try_guitaretab(
-    client: &Client, clean_t: &str, raw_artist: &str, clean_a: &str, manual: bool, reachable: &mut usize,
+    client: &Client, clean_t: &str, raw_artist: &str, clean_a: &str, manual: bool, reachable: &AtomicUsize,
 ) -> Option<ChordChartData> {
     let q = if manual || clean_a.is_empty() { clean_t.to_string() } else { format!("{clean_a} {clean_t}") };
     let html = fetch_url_text(client, &format!("https://www.guitaretab.com/fetch/?type=tab&query={}", enc_q(&q))).await.ok()?;
-    *reachable += 1;
+    reachable.fetch_add(1, Ordering::Relaxed);
     let mut ranked = Vec::new();
     let mut seen = HashSet::new();
     for caps in GT_LINK_RE.captures_iter(&html) {
@@ -629,6 +632,47 @@ async fn try_guitaretab(
     None
 }
 
+async fn try_ug_full(
+    client: &Client, primary_q: &str, clean_t: &str, raw_a: &str, clean_a: &str, is_manual: bool, reachable: &AtomicUsize,
+) -> Option<ChordChartData> {
+    let mut ug_ok = false;
+    let mut ug_cands = match search_ug_candidates(client, primary_q, clean_t, raw_a, is_manual).await {
+        Ok(list) => { reachable.fetch_add(1, Ordering::Relaxed); ug_ok = true; list }
+        Err(_) => Vec::new(),
+    };
+    if ug_cands.is_empty() && ug_ok && !is_manual && !clean_a.is_empty() {
+        if let Ok(list) = search_ug_candidates(client, clean_t, clean_t, raw_a, false).await {
+            ug_cands = list;
+        }
+    }
+    if ug_cands.is_empty() { return None; }
+    let versions: Vec<ChordChartVersion> = ug_cands.iter().take(5).map(|c| c.version.clone()).collect();
+    for c in ug_cands.iter().take(3) {
+        if let Ok(h) = fetch_url_text(client, &c.version.url).await {
+            if let Ok(store) = extract_ug_store_json(&h) {
+                if let Ok(parsed) = parse_ug_tab_page(&store, &c.version.url, c.match_confidence, versions.clone()) {
+                    return Some(parsed);
+                }
+            }
+        }
+    }
+    None
+}
+
+struct ChordFlightGuard {
+    key: String,
+    tx: watch::Sender<bool>,
+}
+
+impl Drop for ChordFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = CHORD_INFLIGHT.lock() {
+            g.remove(&self.key);
+        }
+        let _ = self.tx.send(true);
+    }
+}
+
 pub async fn fetch_chords(
     client: &Client, title: &str, artist: &str, preferred_url: Option<&str>, query_override: Option<&str>,
 ) -> Result<ChordChartData, String> {
@@ -640,15 +684,36 @@ pub async fn fetch_chords(
     if clean_t.is_empty() && pref_url.is_none() { return Err("Track title is empty.".into()); }
 
     let cache_key = format!("{}|{}|{}|{}", clean_t.to_ascii_lowercase(), raw_a.to_ascii_lowercase(), pref_url.unwrap_or(""), manual_q.unwrap_or("").to_ascii_lowercase());
-    if let Some(hit) = CHORD_CACHE.read().await.iter().find(|(k, ts, _)| k == &cache_key && ts.elapsed() < CHORD_CACHE_TTL).map(|(_, _, d)| d.clone()) {
+    if let Some(hit) = CHORD_CACHE.read().await.get(&cache_key).filter(|(ts, _)| ts.elapsed() < CHORD_CACHE_TTL).map(|(_, d)| d.clone()) {
         return Ok(hit);
     }
 
+    let role = {
+        let mut g = CHORD_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = g.get(&cache_key) {
+            Err(tx.subscribe())
+        } else {
+            let (tx, _rx) = watch::channel(false);
+            g.insert(cache_key.clone(), tx.clone());
+            Ok(tx)
+        }
+    };
+    let _flight_guard = match role {
+        Err(mut rx) => {
+            let _ = tokio::time::timeout(Duration::from_secs(25), rx.wait_for(|&done| done)).await;
+            if let Some(hit) = CHORD_CACHE.read().await.get(&cache_key).filter(|(ts, _)| ts.elapsed() < CHORD_CACHE_TTL).map(|(_, d)| d.clone()) {
+                return Ok(hit);
+            }
+            None
+        }
+        Ok(tx) => Some(ChordFlightGuard { key: cache_key.clone(), tx }),
+    };
+
     if let Some(url_str) = pref_url {
         let validated = validate_chord_url(url_str)?;
-        let inherited_versions: Vec<ChordChartVersion> = CHORD_CACHE.read().await.iter()
-            .find(|(_, ts, d)| ts.elapsed() < CHORD_CACHE_TTL && d.versions.iter().any(|v| v.url == validated.as_str()))
-            .map(|(_, _, d)| d.versions.clone())
+        let inherited_versions: Vec<ChordChartVersion> = CHORD_CACHE.read().await.values()
+            .find(|(ts, d)| ts.elapsed() < CHORD_CACHE_TTL && d.versions.iter().any(|v| v.url == validated.as_str()))
+            .map(|(_, d)| d.versions.clone())
             .unwrap_or_default();
         let html = fetch_url_text(client, validated.as_str()).await.map_err(|e| match e {
             FetchErr::Http(code) => format!("Chord source returned HTTP {code}."),
@@ -666,42 +731,77 @@ pub async fn fetch_chords(
 
     let is_manual = manual_q.is_some();
     let primary_q = if is_manual || clean_a.is_empty() { clean_t.clone() } else { format!("{clean_t} {clean_a}") };
-    let mut reachable = 0usize;
+    let reachable = Arc::new(AtomicUsize::new(0));
 
-    let mut ug_cands = match search_ug_candidates(client, &primary_q, &clean_t, raw_a, is_manual).await {
-        Ok(list) => { reachable += 1; list }
-        Err(_) => Vec::new(),
-    };
-    if ug_cands.is_empty() && reachable > 0 && !is_manual && !clean_a.is_empty() {
-        if let Ok(list) = search_ug_candidates(client, &clean_t, &clean_t, raw_a, false).await {
-            ug_cands = list;
+    // Give Ultimate Guitar a 900ms head-start (highest-quality charts + chord voicings).
+    // If UG misses the head-start or returns None, race fallbacks concurrently via JoinSet
+    // and cancel remaining slow providers as soon as the highest-priority winner settles.
+    let mut set: tokio::task::JoinSet<(usize, Option<ChordChartData>)> = tokio::task::JoinSet::new();
+    let mut pending_mask: u8 = 0b0001;
+    {
+        let (c, pq, ct, ra, ca, rch) = (client.clone(), primary_q, clean_t.clone(), raw_a.to_string(), clean_a.clone(), Arc::clone(&reachable));
+        set.spawn(async move { (0, try_ug_full(&c, &pq, &ct, &ra, &ca, is_manual, &rch).await) });
+    }
+    if let Ok(Some(Ok((0, ug_opt)))) = tokio::time::timeout(Duration::from_millis(900), set.join_next()).await {
+        pending_mask &= !0b0001;
+        if let Some(parsed) = ug_opt {
+            store_chord_cache(cache_key, parsed.clone()).await;
+            return Ok(parsed);
         }
     }
-    if !ug_cands.is_empty() {
-        let versions: Vec<ChordChartVersion> = ug_cands.iter().take(5).map(|c| c.version.clone()).collect();
-        for c in ug_cands.iter().take(3) {
-            if let Ok(h) = fetch_url_text(client, &c.version.url).await {
-                if let Ok(store) = extract_ug_store_json(&h) {
-                    if let Ok(parsed) = parse_ug_tab_page(&store, &c.version.url, c.match_confidence, versions.clone()) {
-                        store_chord_cache(cache_key, parsed.clone()).await;
-                        return Ok(parsed);
-                    }
+
+    // Spawn all 3 fallback providers concurrently while UG (if still pending) continues racing.
+    pending_mask |= 0b1110;
+    {
+        let (c, ct, ra, ca, rch) = (client.clone(), clean_t.clone(), raw_a.to_string(), clean_a.clone(), Arc::clone(&reachable));
+        set.spawn(async move { (1, try_chordseasy(&c, &ct, &ra, &ca, is_manual, &rch).await) });
+    }
+    {
+        let (c, ct, ra, ca, rch) = (client.clone(), clean_t.clone(), raw_a.to_string(), clean_a.clone(), Arc::clone(&reachable));
+        set.spawn(async move { (2, try_gitagram(&c, &ct, &ra, &ca, is_manual, &rch).await) });
+    }
+    {
+        let (c, ct, ra, ca, rch) = (client.clone(), clean_t.clone(), raw_a.to_string(), clean_a.clone(), Arc::clone(&reachable));
+        set.spawn(async move { (3, try_guitaretab(&c, &ct, &ra, &ca, is_manual, &rch).await) });
+    }
+
+    let mut best: Option<(usize, ChordChartData)> = None;
+    let mut grace: Option<tokio::time::Instant> = None;
+    while !set.is_empty() {
+        let next = if let Some(dl) = grace {
+            match tokio::time::timeout_at(dl, set.join_next()).await {
+                Ok(item) => item,
+                Err(_) => { set.abort_all(); break; }
+            }
+        } else {
+            set.join_next().await
+        };
+        let Some(joined) = next else { break; };
+        if let Ok((prio, opt)) = joined {
+            pending_mask &= !(1u8 << prio);
+            if let Some(data) = opt {
+                if best.as_ref().map(|(bp, _)| prio < *bp).unwrap_or(true) {
+                    best = Some((prio, data));
+                }
+            }
+            if let Some((best_prio, _)) = best {
+                let higher_mask = (1u8 << best_prio) - 1;
+                if (pending_mask & higher_mask) == 0 {
+                    set.abort_all();
+                    break;
+                }
+                if grace.is_none() {
+                    grace = Some(tokio::time::Instant::now() + Duration::from_millis(450));
                 }
             }
         }
     }
-
-    if let Some(p) = try_chordseasy(client, &clean_t, raw_a, &clean_a, is_manual, &mut reachable).await {
-        store_chord_cache(cache_key, p.clone()).await; return Ok(p);
-    }
-    if let Some(p) = try_gitagram(client, &clean_t, raw_a, &clean_a, is_manual, &mut reachable).await {
-        store_chord_cache(cache_key, p.clone()).await; return Ok(p);
-    }
-    if let Some(p) = try_guitaretab(client, &clean_t, raw_a, &clean_a, is_manual, &mut reachable).await {
-        store_chord_cache(cache_key, p.clone()).await; return Ok(p);
+    if let Some((_, p)) = best {
+        store_chord_cache(cache_key, p.clone()).await;
+        return Ok(p);
     }
 
-    Err(if reachable == 0 {
+    Err(if reachable.load(Ordering::Relaxed) == 0 {
         "Could not reach chord sources on this network. Check your connection or try again.".into()
     } else {
         "No verified chord chart found for this track.".into()
@@ -710,9 +810,13 @@ pub async fn fetch_chords(
 
 async fn store_chord_cache(key: String, data: ChordChartData) {
     let mut guard = CHORD_CACHE.write().await;
-    guard.retain(|(k, ts, _)| k != &key && ts.elapsed() < CHORD_CACHE_TTL);
-    if guard.len() >= CHORD_CACHE_MAX { guard.remove(0); }
-    guard.push((key, Instant::now(), data));
+    guard.retain(|_, (ts, _)| ts.elapsed() < CHORD_CACHE_TTL);
+    if !guard.contains_key(&key) && guard.len() >= CHORD_CACHE_MAX {
+        if let Some(oldest) = guard.iter().min_by_key(|(_, (ts, _))| *ts).map(|(k, _)| k.clone()) {
+            guard.remove(&oldest);
+        }
+    }
+    guard.insert(key, (Instant::now(), data));
 }
 
 pub(crate) struct UgTabCandidate {

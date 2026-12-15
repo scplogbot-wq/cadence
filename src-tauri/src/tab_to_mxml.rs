@@ -2,6 +2,8 @@
 //! Emits exact `<pitch>` AND `<notations><technical><string><fret>` tags so alphaTab
 //! toggles seamlessly between Tabs, Sheet Music (Standard Notation), and Score + Tab.
 
+use std::fmt::Write as _;
+
 use crate::models::SheetMusicTrackInfo;
 
 const DIVISIONS: u32 = 4; // 4 per quarter -> 16th-note grid
@@ -235,26 +237,27 @@ pub fn ascii_tab_to_musicxml(raw_tab: &str, title: &str, artist: &str, is_bass_h
     xml.push_str(&xml_escape(title));
     xml.push_str("</work-title></work>\n  <identification><creator type=\"composer\">");
     xml.push_str(&xml_escape(artist));
-    xml.push_str(&format!(
+    let _ = write!(
+        xml,
         "</creator></identification>\n  <part-list><score-part id=\"P1\"><part-name>{inst_name}</part-name><midi-instrument id=\"P1-I1\"><midi-channel>1</midi-channel><midi-program>{midi_prog}</midi-program></midi-instrument></score-part></part-list>\n  <part id=\"P1\">\n"
-    ));
+    );
 
     for (m_idx, slots) in measures.iter().enumerate() {
-        xml.push_str(&format!("    <measure number=\"{}\">\n", m_idx + 1));
+        let _ = writeln!(xml, "    <measure number=\"{}\">", m_idx + 1);
         if m_idx == 0 {
-            xml.push_str(&format!(
-                "      <attributes><divisions>{DIVISIONS}</divisions><key><fifths>0</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>{}</sign><line>{}</line>{}</clef><staff-details><staff-lines>{string_count}</staff-lines>",
+            let _ = write!(
+                xml,
+                "      <attributes><divisions>{DIVISIONS}</divisions><key><fifths>0</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>{}</sign><line>{}</line><clef-octave-change>-1</clef-octave-change></clef><staff-details><staff-lines>{string_count}</staff-lines>",
                 if is_bass { "F" } else { "G" },
                 if is_bass { "4" } else { "2" },
-                if is_bass { "<clef-octave-change>-1</clef-octave-change>" } else { "<clef-octave-change>-1</clef-octave-change>" }
-            ));
+            );
             for (si, &open_midi) in tuning.iter().rev().enumerate() {
                 let (step, alter, oct) = midi_to_pitch(open_midi);
-                xml.push_str(&format!(
-                    "<staff-tuning line=\"{}\"><tuning-step>{step}</tuning-step>{}<tuning-octave>{oct}</tuning-octave></staff-tuning>",
-                    si + 1,
-                    if alter != 0 { format!("<tuning-alter>{alter}</tuning-alter>") } else { String::new() }
-                ));
+                let _ = write!(xml, "<staff-tuning line=\"{}\"><tuning-step>{step}</tuning-step>", si + 1);
+                if alter != 0 {
+                    let _ = write!(xml, "<tuning-alter>{alter}</tuning-alter>");
+                }
+                let _ = write!(xml, "<tuning-octave>{oct}</tuning-octave></staff-tuning>");
             }
             xml.push_str("</staff-details></attributes>\n");
             xml.push_str("      <direction placement=\"above\"><direction-type><metronome><beat-unit>quarter</beat-unit><per-minute>120</per-minute></metronome></direction-type><sound tempo=\"120\"/></direction>\n");
@@ -276,12 +279,16 @@ pub fn ascii_tab_to_musicxml(raw_tab: &str, title: &str, artist: &str, is_bass_h
                 let (step, alter, oct) = midi_to_pitch(midi);
                 xml.push_str("      <note>");
                 if ci > 0 { xml.push_str("<chord/>"); }
-                xml.push_str(&format!(
-                    "<pitch><step>{step}</step>{}<octave>{oct}</octave></pitch><duration>{dur}</duration><voice>1</voice><type>{typ}</type><notations><technical><string>{}</string><fret>{}</fret>",
-                    if alter != 0 { format!("<alter>{alter}</alter>") } else { String::new() },
+                let _ = write!(xml, "<pitch><step>{step}</step>");
+                if alter != 0 {
+                    let _ = write!(xml, "<alter>{alter}</alter>");
+                }
+                let _ = write!(
+                    xml,
+                    "<octave>{oct}</octave></pitch><duration>{dur}</duration><voice>1</voice><type>{typ}</type><notations><technical><string>{}</string><fret>{}</fret>",
                     hit.string_idx + 1,
                     hit.fret
-                ));
+                );
                 match hit.technique {
                     Some('h') => xml.push_str("<hammer-on type=\"start\">H</hammer-on>"),
                     Some('p') => xml.push_str("<pull-off type=\"start\">P</pull-off>"),

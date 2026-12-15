@@ -8,15 +8,15 @@ float sphereMap(vec3 pos, float t, float react, float fftDisp, float baseRad) {
   float disp = ripple * (0.045 + uBass * react * 0.095) + fftDisp;
   return length(pos) - (baseRad + disp);
 }
-vec3 calcNormal(vec3 pos, float t, float react, float fftDisp, float baseRad) {
-  const vec2 k = vec2(1.0, -1.0);
-  const float e = 0.004;
-  return normalize(
-    k.xyy * sphereMap(pos + k.xyy * e, t, react, fftDisp, baseRad) +
-    k.yyx * sphereMap(pos + k.yyx * e, t, react, fftDisp, baseRad) +
-    k.yxy * sphereMap(pos + k.yxy * e, t, react, fftDisp, baseRad) +
-    k.xxx * sphereMap(pos + k.xxx * e, t, react, fftDisp, baseRad)
-  );
+vec3 calcNormal(vec3 pos, float t, float react) {
+  float amp = 0.045 + uBass * react * 0.095;
+  float ax = pos.x * 4.0 + t * 1.4;
+  float ay = pos.y * 4.0 - t * 1.1;
+  float az = pos.z * 4.0 + t * 0.9;
+  float sx = sin(ax), sy = sin(ay), sz = sin(az);
+  float cx = cos(ax), cy = cos(ay), cz = cos(az);
+  vec3 rippleGrad = vec3(cx * sy * sz, sx * cy * sz, sx * sy * cz) * (4.0 * amp);
+  return normalize(pos / max(length(pos), 1e-4) - rippleGrad);
 }
 void main() {
   vec2 aspect = vec2(uResolution.x / max(uResolution.y, 1.0), 1.0);
@@ -55,11 +55,13 @@ void main() {
   col += uColor2 * exp(-length(p) * 2.1) * (0.16 + uBass * react * 0.25);
   if (hit) {
     vec3 pos = ro + rd * dist;
-    vec3 nrm = calcNormal(pos, t, react, fftDisp, baseRad);
+    vec3 nrm = calcNormal(pos, t, react);
     vec3 lightDir = normalize(vec3(0.6, 0.75, 0.9));
     float diff = max(dot(nrm, lightDir), 0.0);
     float fresnel = pow(clamp(1.0 - max(dot(nrm, -rd), 0.0), 1e-4, 1.0), 2.4);
-    float spec = pow(max(dot(reflect(-lightDir, nrm), -rd), 1e-4), 24.0);
+    float sp = max(dot(reflect(-lightDir, nrm), -rd), 0.0);
+    float sp2 = sp * sp; float sp4 = sp2 * sp2; float sp8 = sp4 * sp4;
+    float spec = sp8 * sp8 * sp8;
     vec3 orbCol = mix(uColor1, uColor2, diff * 0.72 + 0.15);
     orbCol += uColor3 * fresnel * (0.85 + uTreble * react * 0.65);
     orbCol += vec3(1.0) * spec * 0.28;

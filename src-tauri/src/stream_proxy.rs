@@ -14,23 +14,29 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::{mpsc, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::{mpsc, watch, RwLock};
 use url::Url;
 
 use crate::account_crypto::random_hex_128;
 use crate::models::ResolvedStream;
 use crate::plugins::PluginManager;
 
-const MAX_PROXY_STREAMS: usize = 12;
+const MAX_PROXY_STREAMS: usize = 16;
 const MAX_HLS_HOSTS: usize = 32;
 pub(crate) const WARM_HEAD_CHUNK_BYTES: usize = 96 * 1024;
 const WARM_HEAD_MAX_BYTES: usize = 128 * 1024;
 const WARM_HEAD_TTL_SECS: u64 = 180;
-const MAX_ARTWORK_CACHE_ENTRIES: usize = 4;
-const MAX_ARTWORK_ENTRY_BYTES: usize = 48 * 1024;
+pub(crate) const MAX_ARTWORK_CACHE_ENTRIES: usize = 64;
+const MAX_ARTWORK_ENTRY_BYTES: usize = 128 * 1024;
+const MAX_ARTWORK_TOTAL_BYTES: usize = 6 * 1024 * 1024;
 const MAX_ARTWORK_STREAM_BYTES: usize = 5 * 1024 * 1024;
 pub(crate) const MAX_HLS_PLAYLIST_BYTES: usize = 1024 * 1024;
+const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
+const MAX_DNS_CACHE_ENTRIES: usize = 256;
+
+static DNS_PUBLIC_CACHE: LazyLock<std::sync::RwLock<HashMap<String, Instant>>> =
+    LazyLock::new(|| std::sync::RwLock::new(HashMap::with_capacity(64)));
 
 /// Reads an HTTP response body incrementally up to `max_bytes` within `timeout`, preventing unbounded OOM.
 pub(crate) async fn read_body_capped(mut resp: reqwest::Response, max_bytes: usize, timeout: Duration) -> Result<Vec<u8>, &'static str> {
@@ -132,18 +138,44 @@ impl HlsHostCache {
     pub fn len(&self) -> usize { self.0.len() }
 }
 
-pub struct ArtworkCache(BoundedLru<(String, Bytes)>);
+pub struct ArtworkCache {
+    inner: BoundedLru<(String, Bytes)>,
+    total_bytes: usize,
+}
 impl ArtworkCache {
-    pub(crate) fn new() -> Self { Self(BoundedLru::with_capacity(MAX_ARTWORK_CACHE_ENTRIES)) }
-    pub(crate) fn peek(&self, key: &str) -> Option<(String, Bytes)> { self.0.map.get(key).cloned() }
+    pub(crate) fn new() -> Self { Self { inner: BoundedLru::with_capacity(MAX_ARTWORK_CACHE_ENTRIES), total_bytes: 0 } }
+    pub(crate) fn peek(&self, key: &str) -> Option<(String, Bytes)> { self.inner.map.get(key).cloned() }
     #[cfg(test)]
-    pub(crate) fn get(&mut self, key: &str) -> Option<(String, Bytes)> { self.0.get_cloned(key) }
+    pub(crate) fn get(&mut self, key: &str) -> Option<(String, Bytes)> { self.inner.get_cloned(key) }
     pub(crate) fn insert(&mut self, key: String, ct: String, bytes: Bytes) {
-        if bytes.len() <= MAX_ARTWORK_ENTRY_BYTES { self.0.insert_val(key, (ct, bytes)); }
+        let len = bytes.len();
+        if len > MAX_ARTWORK_ENTRY_BYTES { return; }
+        if let Some((_, prev)) = self.inner.map.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.len());
+            self.inner.order.retain(|k| k != &key);
+        }
+        while self.inner.map.len() >= self.inner.cap || self.total_bytes.saturating_add(len) > MAX_ARTWORK_TOTAL_BYTES {
+            if let Some(oldest) = self.inner.order.pop_front() {
+                if let Some((_, old_b)) = self.inner.map.remove(&oldest) {
+                    self.total_bytes = self.total_bytes.saturating_sub(old_b.len());
+                }
+            } else {
+                self.inner.clear();
+                self.total_bytes = 0;
+                break;
+            }
+        }
+        self.inner.order.push_back(key.clone());
+        self.inner.map.insert(key, (ct, bytes));
+        self.total_bytes = self.total_bytes.saturating_add(len);
     }
-    pub(crate) fn clear_and_shrink(&mut self) { self.0.clear(); self.0.shrink_to_fit(); }
+    pub(crate) fn clear_and_shrink(&mut self) {
+        self.inner.clear();
+        self.inner.shrink_to_fit();
+        self.total_bytes = 0;
+    }
     #[cfg(test)]
-    pub(crate) fn len(&self) -> usize { self.0.len() }
+    pub(crate) fn len(&self) -> usize { self.inner.len() }
 }
 
 struct ChannelStream(mpsc::Receiver<Result<Bytes, std::io::Error>>);
@@ -209,6 +241,7 @@ pub struct ProxyState {
     pub plugins: Arc<RwLock<Option<Arc<PluginManager>>>>,
     warmed_head: Arc<RwLock<Option<StoredWarmedHead>>>,
     pub artwork_cache: Arc<RwLock<ArtworkCache>>,
+    artwork_inflight: Arc<std::sync::Mutex<HashMap<String, watch::Sender<bool>>>>,
     pub origin: Arc<str>,
     pub base_url: Arc<str>,
     pub allow_loopback_upstream: bool,
@@ -278,10 +311,14 @@ fn frame_ancestors_directive(proxy_origin: &str) -> String {
     { format!("http://tauri.localhost https://tauri.localhost tauri://localhost {proxy_origin}") }
 }
 
-fn check_redirect_safe(resp: &reqwest::Response, allow_local: bool) -> bool {
-    if allow_local { return true; }
+pub(crate) fn is_response_public_ip(resp: &reqwest::Response) -> bool {
     validate_public_http_url(resp.url().as_str()).is_ok()
         && resp.remote_addr().map(|a| !is_private_or_local_ip(a.ip())).unwrap_or(false)
+}
+
+fn check_redirect_safe(resp: &reqwest::Response, allow_local: bool) -> bool {
+    if allow_local { return true; }
+    is_response_public_ip(resp)
 }
 
 fn copy_header_str(dst: &mut HeaderMap, name: header::HeaderName, val: &str) {
@@ -308,6 +345,7 @@ impl StreamProxyHandle {
             allowed_plugin_hosts: Arc::new(RwLock::new(HashSet::new())),
             plugins: Arc::new(RwLock::new(None)), warmed_head: Arc::new(RwLock::new(None)),
             artwork_cache: Arc::new(RwLock::new(ArtworkCache::new())),
+            artwork_inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             origin: Arc::from(origin.as_str()), base_url: Arc::from(base_url.as_str()), allow_loopback_upstream,
         };
         let protected = Router::new()
@@ -451,12 +489,17 @@ async fn serve_local_file(state: &ProxyState, req_headers: &HeaderMap, local_pat
                 return;
             }
         }
-        let (mut rem, mut buf) = (content_len, vec![0u8; 64 * 1024]);
+        let mut rem = content_len;
         while rem > 0 {
-            let to_read = (rem as usize).min(buf.len());
-            match file.read(&mut buf[..to_read]) {
+            let to_read = (rem as usize).min(64 * 1024);
+            let mut chunk = vec![0u8; to_read];
+            match file.read(&mut chunk) {
                 Ok(0) => break,
-                Ok(n) => { rem = rem.saturating_sub(n as u64); if tx.blocking_send(Ok(Bytes::copy_from_slice(&buf[..n]))).is_err() { break; } }
+                Ok(n) => {
+                    chunk.truncate(n);
+                    rem = rem.saturating_sub(n as u64);
+                    if tx.blocking_send(Ok(Bytes::from(chunk))).is_err() { break; }
+                }
                 Err(e) => { let _ = tx.blocking_send(Err(e)); break; }
             }
         }
@@ -686,6 +729,24 @@ async fn serve_hls_playlist(State(state): State<ProxyState>, method: Method, Pat
         o
     };
     if method == Method::HEAD { return (StatusCode::OK, m3u8_headers(), Body::empty()).into_response(); }
+    // Serve warmed HLS playlist already fetched during SoundCloud/provider stream resolution (eliminates duplicate RTT).
+    let warmed_manifest = state.warmed_head.read().await.as_ref().and_then(|w| {
+        if w.url == spec.url
+            && w.content_type == "application/vnd.apple.mpegurl"
+            && epoch_secs().saturating_sub(w.cached_at_secs) < 90
+        {
+            std::str::from_utf8(&w.bytes).ok().map(str::to_string)
+        } else {
+            None
+        }
+    });
+    if let Some(manifest) = warmed_manifest {
+        if let Ok(final_url) = Url::parse(&spec.url) {
+            let (rewritten, hosts) = rewrite_hls_manifest(&manifest, &final_url, &state.base_url, &token);
+            register_discovered_hosts(&state, hosts).await;
+            return (StatusCode::OK, m3u8_headers(), rewritten).into_response();
+        }
+    }
     let upstream = match send_upstream_with_retry(|| {
         let mut req = state.client.get(&spec.url).header(reqwest::header::USER_AGENT, &spec.user_agent);
         if let Some(r) = &spec.referer { req = req.header(reqwest::header::REFERER, r); }
@@ -782,6 +843,14 @@ pub(crate) async fn validate_public_http_url_dns(raw: &str) -> Result<Url, Strin
     if let Ok(ip) = clean_host.parse::<IpAddr>() {
         return if is_private_or_local_ip(ip) { Err("Disallowed private or local IP".into()) } else { Ok(parsed) };
     }
+    let host_key = clean_host.to_ascii_lowercase();
+    if let Ok(cache) = DNS_PUBLIC_CACHE.read() {
+        if let Some(at) = cache.get(&host_key) {
+            if at.elapsed() < DNS_CACHE_TTL {
+                return Ok(parsed);
+            }
+        }
+    }
     let port = parsed.port_or_known_default().unwrap_or(443);
     let addrs: Vec<_> = tokio::net::lookup_host((clean_host, port))
         .await
@@ -792,6 +861,17 @@ pub(crate) async fn validate_public_http_url_dns(raw: &str) -> Result<Url, Strin
     }
     for a in addrs {
         if is_private_or_local_ip(a.ip()) { return Err("Resolved host points to a private or local IP".into()); }
+    }
+    if let Ok(mut cache) = DNS_PUBLIC_CACHE.write() {
+        if cache.len() >= MAX_DNS_CACHE_ENTRIES {
+            cache.retain(|_, ts| ts.elapsed() < DNS_CACHE_TTL);
+            if cache.len() >= MAX_DNS_CACHE_ENTRIES {
+                if let Some(oldest) = cache.iter().min_by_key(|(_, ts)| **ts).map(|(k, _)| k.clone()) {
+                    cache.remove(&oldest);
+                }
+            }
+        }
+        cache.insert(host_key, Instant::now());
     }
     Ok(parsed)
 }
@@ -1122,6 +1202,21 @@ fn is_allowed_raster_image_mime(ct: &str) -> bool {
         "image/jpeg" | "image/jpg" | "image/png" | "image/webp" | "image/gif" | "image/avif" | "image/bmp" | "image/x-icon" | "image/vnd.microsoft.icon")
 }
 
+struct ArtworkFlightGuard {
+    map: Arc<std::sync::Mutex<HashMap<String, watch::Sender<bool>>>>,
+    key: String,
+    tx: watch::Sender<bool>,
+}
+
+impl Drop for ArtworkFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.map.lock() {
+            g.remove(&self.key);
+        }
+        let _ = self.tx.send(true);
+    }
+}
+
 async fn serve_artwork(State(state): State<ProxyState>, method: Method, Query(q): Query<ArtworkQuery>, req_headers: HeaderMap) -> impl IntoResponse {
     let Ok(parsed) = Url::parse(&q.url) else { return cors_error(&state, &req_headers, StatusCode::BAD_REQUEST, "Invalid URL"); };
     let host = parsed.host_str().unwrap_or("");
@@ -1129,9 +1224,6 @@ async fn serve_artwork(State(state): State<ProxyState>, method: Method, Query(q)
     if (parsed.scheme() != "https" && parsed.scheme() != "http")
         || (!state.allow_loopback_upstream && !allow_plugin_local && (host.is_empty() || is_private_or_local_host(host)))
     {
-        return cors_error(&state, &req_headers, StatusCode::FORBIDDEN, "Disallowed artwork host");
-    }
-    if !state.allow_loopback_upstream && !allow_plugin_local && validate_public_http_url_dns(parsed.as_str()).await.is_err() {
         return cors_error(&state, &req_headers, StatusCode::FORBIDDEN, "Disallowed artwork host");
     }
     let art_headers = |ct: &str, len: Option<usize>| {
@@ -1143,10 +1235,44 @@ async fn serve_artwork(State(state): State<ProxyState>, method: Method, Query(q)
         o
     };
     let cache_key = parsed.as_str().to_string();
+    // Only validated URLs enter artwork_cache, so a cache hit skips DNS validation safely.
     if let Some((ct, bytes)) = state.artwork_cache.read().await.peek(&cache_key) {
         let out = art_headers(&ct, Some(bytes.len()));
         return (StatusCode::OK, out, if method == Method::HEAD { Body::empty() } else { Body::from(bytes) }).into_response();
     }
+    if !state.allow_loopback_upstream && !allow_plugin_local && validate_public_http_url_dns(parsed.as_str()).await.is_err() {
+        return cors_error(&state, &req_headers, StatusCode::FORBIDDEN, "Disallowed artwork host");
+    }
+    // Single-flight coalesce concurrent GETs for the same cover URL (sync mutex + level-triggered watch).
+    let _flight_guard = if method == Method::GET {
+        let role = {
+            let mut g = state.artwork_inflight.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(tx) = g.get(&cache_key) {
+                Err(tx.subscribe())
+            } else {
+                let (tx, _rx) = watch::channel(false);
+                g.insert(cache_key.clone(), tx.clone());
+                Ok(tx)
+            }
+        };
+        match role {
+            Err(mut rx) => {
+                let _ = tokio::time::timeout(Duration::from_secs(15), rx.wait_for(|&done| done)).await;
+                if let Some((ct, bytes)) = state.artwork_cache.read().await.peek(&cache_key) {
+                    let out = art_headers(&ct, Some(bytes.len()));
+                    return (StatusCode::OK, out, Body::from(bytes)).into_response();
+                }
+                None
+            }
+            Ok(tx) => Some(ArtworkFlightGuard {
+                map: Arc::clone(&state.artwork_inflight),
+                key: cache_key.clone(),
+                tx,
+            }),
+        }
+    } else {
+        None
+    };
     let req = if method == Method::HEAD { state.client.head(parsed.as_str()) } else { state.client.get(parsed.as_str()) };
     let Ok(mut upstream) = req.timeout(Duration::from_secs(14)).header(reqwest::header::USER_AGENT, "Cadence/1.0").send().await else {
         return cors_error(&state, &req_headers, StatusCode::BAD_GATEWAY, "Artwork fetch failed");
@@ -1195,7 +1321,12 @@ pub(crate) fn test_artwork_lru_helper() -> (usize, bool) {
     }
     let _ = cache.get("https://img.example/0.jpg");
     cache.insert("https://img.example/new.jpg".into(), "image/jpeg".into(), Bytes::from(vec![1u8; 1024]));
-    let lru_ok = cache.get("https://img.example/0.jpg").is_some() && cache.get("https://img.example/1.jpg").is_none();
+    // Overwriting an existing key at capacity must NOT evict an unrelated entry.
+    cache.insert("https://img.example/0.jpg".into(), "image/jpeg".into(), Bytes::from(vec![3u8; 2048]));
+    let lru_ok = cache.get("https://img.example/0.jpg").is_some()
+        && cache.get("https://img.example/1.jpg").is_none()
+        && cache.get("https://img.example/2.jpg").is_some()
+        && cache.total_bytes == (MAX_ARTWORK_CACHE_ENTRIES - 1) * 1024 + 2048;
     cache.insert("https://img.example/huge.jpg".into(), "image/jpeg".into(), Bytes::from(vec![2u8; MAX_ARTWORK_ENTRY_BYTES + 1]));
     (cache.len(), lru_ok && cache.get("https://img.example/huge.jpg").is_none())
 }

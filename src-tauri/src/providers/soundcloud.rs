@@ -263,20 +263,32 @@ pub async fn resolve_audio_stream_with_media(client: &Client, media_client: &Cli
         if is_hls {
             let Ok(m3u_resp) = media_client.get(surl).timeout(Duration::from_secs(18)).header("User-Agent", UA_WEB).send().await else { continue; };
             if !m3u_resp.status().is_success() { continue; }
+            if !crate::stream_proxy::is_response_public_ip(&m3u_resp) { continue; }
             let final_m3u_url = m3u_resp.url().to_string();
-            if crate::stream_proxy::validate_public_http_url(&final_m3u_url).is_err() { continue; }
             let send_auth = url::Url::parse(&final_m3u_url).ok()
                 .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case("soundcloud.com") || h.to_ascii_lowercase().ends_with(".soundcloud.com")))
                 .unwrap_or(false);
             let Ok(txt) = crate::stream_proxy::read_text_capped(m3u_resp, crate::stream_proxy::MAX_HLS_PLAYLIST_BYTES, Duration::from_secs(8)).await else { continue; };
             if txt.contains("#EXTM3U") && txt.lines().any(|l| { let t = l.trim(); !t.is_empty() && !t.starts_with('#') }) {
                 let aac = mime.contains("mp4");
+                let now = epoch_now();
+                let warmed_hls = (txt.len() <= 128 * 1024).then(|| {
+                    let bytes = txt.into_bytes();
+                    let len = bytes.len() as u64;
+                    crate::stream_proxy::WarmedHead {
+                        url: final_m3u_url.clone(),
+                        content_type: "application/vnd.apple.mpegurl".into(),
+                        bytes,
+                        total_len: Some(len),
+                        cached_at_secs: now,
+                    }
+                });
                 return Ok(ResolvedStream {
                     url: final_m3u_url, mime_type: "application/vnd.apple.mpegurl".into(),
                     bitrate: if aac { 160_000 } else { 128_000 }, is_hls: true,
                     quality_label: if aac { "SoundCloud · HLS AAC".into() } else { "SoundCloud · HLS MP3".into() },
                     user_agent: UA_WEB.into(), referer: Some("https://soundcloud.com/".into()),
-                    auth_header: if send_auth { auth_hdr } else { None }, provider: ProviderKind::Soundcloud, cached_at_epoch: epoch_now(), warmed_head: None,
+                    auth_header: if send_auth { auth_hdr } else { None }, provider: ProviderKind::Soundcloud, cached_at_epoch: now, warmed_head: warmed_hls,
                 });
             }
         } else {
@@ -289,7 +301,7 @@ pub async fn resolve_audio_stream_with_media(client: &Client, media_client: &Cli
                 let send_auth = url::Url::parse(&fu).ok()
                     .and_then(|u| u.host_str().map(|h| h.eq_ignore_ascii_case("soundcloud.com") || h.to_ascii_lowercase().ends_with(".soundcloud.com")))
                     .unwrap_or(false);
-                if (code == 200 || code == 206) && crate::stream_proxy::validate_public_http_url(&fu).is_ok() {
+                if (code == 200 || code == 206) && crate::stream_proxy::is_response_public_ip(&probe) {
                     if code == 206 { let _ = tokio::time::timeout(Duration::from_secs(6), probe.bytes()).await; }
                     return Ok(ResolvedStream {
                         url: fu, mime_type: "audio/mpeg".into(), bitrate: 128_000, is_hls: false,
@@ -315,27 +327,67 @@ async fn hydrate_track_stubs(client: &Client, cid: &str, raw_tracks: &[Value], a
             missing.push(id);
         }
     }
-    let mut fetched: std::collections::HashMap<u64, Track> = std::collections::HashMap::new();
-    let mut active_cid = cid.to_string();
-    for chunk in missing.chunks(45) {
-        let csv: String = chunk.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
-        for attempt in 0..2 {
-            let url = format!("https://api-v2.soundcloud.com/tracks?ids={csv}&client_id={active_cid}");
-            if let Ok(resp) = sc_request(client, &url, accounts).timeout(Duration::from_secs(18)).send().await {
-                if resp.status().as_u16() == 401 && attempt == 0 {
-                    if let Ok(fresh) = get_client_id(client, accounts, true).await { active_cid = fresh; continue; }
-                }
-                if resp.status().is_success() {
-                    if let Ok(arr) = resp.json::<Vec<Value>>().await {
-                        for item in &arr {
-                            if let (Some(id), Some(tr)) = (item.get("id").and_then(Value::as_u64), parse_track_item(item)) {
-                                fetched.insert(id, tr);
+    let mut fetched: std::collections::HashMap<u64, Track> = std::collections::HashMap::with_capacity(missing.len());
+    let chunks: Vec<String> = missing
+        .chunks(45)
+        .map(|chunk| chunk.iter().map(u64::to_string).collect::<Vec<_>>().join(","))
+        .collect();
+    if chunks.len() <= 1 {
+        let mut active_cid = cid.to_string();
+        for csv in chunks {
+            for attempt in 0..2 {
+                let url = format!("https://api-v2.soundcloud.com/tracks?ids={csv}&client_id={active_cid}");
+                if let Ok(resp) = sc_request(client, &url, accounts).timeout(Duration::from_secs(18)).send().await {
+                    if resp.status().as_u16() == 401 && attempt == 0 {
+                        if let Ok(fresh) = get_client_id(client, accounts, true).await { active_cid = fresh; continue; }
+                    }
+                    if resp.status().is_success() {
+                        if let Ok(arr) = resp.json::<Vec<Value>>().await {
+                            for item in &arr {
+                                if let (Some(id), Some(tr)) = (item.get("id").and_then(Value::as_u64), parse_track_item(item)) {
+                                    fetched.insert(id, tr);
+                                }
                             }
                         }
                     }
                 }
+                break;
             }
-            break;
+        }
+    } else {
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+        let mut set: tokio::task::JoinSet<Vec<(u64, Track)>> = tokio::task::JoinSet::new();
+        for csv in chunks {
+            let (c, acc, sem_c) = (client.clone(), accounts.clone(), std::sync::Arc::clone(&sem));
+            let mut active_cid = cid.to_string();
+            set.spawn(async move {
+                let _permit = sem_c.acquire().await.ok();
+                let mut local = Vec::new();
+                for attempt in 0..2 {
+                    let url = format!("https://api-v2.soundcloud.com/tracks?ids={csv}&client_id={active_cid}");
+                    if let Ok(resp) = sc_request(&c, &url, &acc).timeout(Duration::from_secs(18)).send().await {
+                        if resp.status().as_u16() == 401 && attempt == 0 {
+                            if let Ok(fresh) = get_client_id(&c, &acc, true).await { active_cid = fresh; continue; }
+                        }
+                        if resp.status().is_success() {
+                            if let Ok(arr) = resp.json::<Vec<Value>>().await {
+                                for item in &arr {
+                                    if let (Some(id), Some(tr)) = (item.get("id").and_then(Value::as_u64), parse_track_item(item)) {
+                                        local.push((id, tr));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+                local
+            });
+        }
+        while let Some(joined) = set.join_next().await {
+            if let Ok(pairs) = joined {
+                for (id, tr) in pairs { fetched.insert(id, tr); }
+            }
         }
     }
     let mut out = Vec::with_capacity(slots.len());
@@ -393,19 +445,36 @@ pub async fn fetch_user_library(client: &Client, handle_or_url: &str, accounts: 
     let mut playlists = Vec::new();
     if let Ok((r, _)) = sets_r {
         if let Ok(v) = r.json::<Value>().await {
-            for set in v.get("collection").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]) {
-                let raw = set.get("tracks").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
-                let hydrated = hydrate_track_stubs(client, &cid, raw, accounts).await;
-                if !hydrated.is_empty() {
-                    let art = set.get("artwork_url").and_then(Value::as_str).map(|x| x.replace("-large", "-t500x500")).unwrap_or_default();
-                    playlists.push(ImportedPlaylist {
-                        name: set.get("title").and_then(Value::as_str).unwrap_or("SoundCloud Set").into(),
-                        source: "SoundCloud".into(),
-                        artwork_url: if art.is_empty() { hydrated[0].artwork_url.clone() } else { art },
-                        tracks: hydrated,
-                    });
-                }
+            let raw_sets = v.get("collection").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
+            let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+            let mut set_tasks: tokio::task::JoinSet<(usize, Option<ImportedPlaylist>)> = tokio::task::JoinSet::new();
+            for (idx, set) in raw_sets.iter().enumerate() {
+                let raw = set.get("tracks").and_then(Value::as_array).cloned().unwrap_or_default();
+                let name = set.get("title").and_then(Value::as_str).unwrap_or("SoundCloud Set").to_string();
+                let art = set.get("artwork_url").and_then(Value::as_str).map(|x| x.replace("-large", "-t500x500")).unwrap_or_default();
+                let (c, cid_c, acc, sem_c) = (client.clone(), cid.clone(), accounts.clone(), std::sync::Arc::clone(&sem));
+                set_tasks.spawn(async move {
+                    let _permit = sem_c.acquire().await.ok();
+                    let hydrated = hydrate_track_stubs(&c, &cid_c, &raw, &acc).await;
+                    let pl = if !hydrated.is_empty() {
+                        Some(ImportedPlaylist {
+                            name,
+                            source: "SoundCloud".into(),
+                            artwork_url: if art.is_empty() { hydrated[0].artwork_url.clone() } else { art },
+                            tracks: hydrated,
+                        })
+                    } else {
+                        None
+                    };
+                    (idx, pl)
+                });
             }
+            let mut indexed = Vec::with_capacity(raw_sets.len());
+            while let Some(joined) = set_tasks.join_next().await {
+                if let Ok((idx, Some(pl))) = joined { indexed.push((idx, pl)); }
+            }
+            indexed.sort_by_key(|(idx, _)| *idx);
+            playlists.extend(indexed.into_iter().map(|(_, pl)| pl));
         }
     }
     Ok(SoundCloudLibrary {

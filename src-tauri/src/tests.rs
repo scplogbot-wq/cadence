@@ -499,9 +499,9 @@
         // 1. Single-flight coalescing must collapse 4 concurrent waiters into 1 leader execution
         assert_eq!(providers::test_coalesce_flight_count().await, 1);
 
-        // 2. Artwork LRU must cap entries at 4 and skip blobs > 48 KB
+        // 2. Artwork LRU must cap entries at MAX_ARTWORK_CACHE_ENTRIES and skip blobs > MAX_ARTWORK_ENTRY_BYTES
         let (lru_len, skipped_huge) = stream_proxy::test_artwork_lru_helper();
-        assert_eq!(lru_len, 4);
+        assert_eq!(lru_len, stream_proxy::MAX_ARTWORK_CACHE_ENTRIES);
         assert!(skipped_huge);
 
         // 3. Warm head buffer serves Range: bytes=0- from RAM with valid Content-Range,
@@ -802,7 +802,9 @@
             let gpu_args = webview_browser_args();
             assert!(gpu_args.contains("--enable-features=NetworkServiceInProcess"));
             assert!(!gpu_args.contains("--renderer-process-limit=1"));
-            assert!(gpu_args.contains("--max-old-space-size=192"));
+            assert!(gpu_args.contains("--max-old-space-size=256"));
+            assert!(!gpu_args.contains("--optimize-for-size"));
+            assert!(!gpu_args.contains("--disable-gpu-shader-disk-cache"));
             assert!(gpu_args.contains("--media-cache-size=67108864"));
             assert!(!gpu_args.contains("--single-process"));
             assert!(!gpu_args.contains("--in-process-gpu"));

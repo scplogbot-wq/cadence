@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { isTauriRuntime, PlaybackStream, Track } from "../api/bridge";
 import type { PluginDspFilterSpec } from "../audio/AudioEngine";
 import type { PluginEqPreset } from "../views/EqualizerView";
+export type { PluginEqPreset };
 import { setPluginShaderPresets, type ShaderPreset } from "../shaders/presets";
 import { setPluginThemes } from "../themes/themes";
 import { resolvePluginAssetUrl } from "./cssSanitizer";
@@ -352,16 +353,32 @@ export class PluginHost {
         }
       }
     }
-    setPluginShaderPresets(shaderPresets);
+    const prev = this.snapshot;
+    const reuseJson = <T,>(oldVal: T, nextVal: T): T =>
+      JSON.stringify(oldVal) === JSON.stringify(nextVal) ? oldVal : nextVal;
+    const sameShaderSources =
+      prev.shaderSources.size === shaderSources.size &&
+      Array.from(shaderSources.entries()).every(([k, v]) => prev.shaderSources.get(k) === v);
+    const stableShaderSources = sameShaderSources ? prev.shaderSources : shaderSources;
+    if (!sameShaderSources || shaderPresets.length > 0) {
+      setPluginShaderPresets(shaderPresets);
+    }
     this.snapshot = {
       revision: ++this.revisionSeq,
       installed: this.installed, catalog: this.catalog, catalogUrl: this.catalogUrl,
       effectiveCatalogUrl: this.effectiveCatalogUrl, catalogSource: this.catalogSource,
       catalogSyncing: this.catalogSyncing, catalogError: this.catalogError, proxyBase: this.proxyBase,
-      eqPresets, dspFilters, providers, commands, apps, uiSkins, widgets,
+      eqPresets: reuseJson(prev.eqPresets, eqPresets),
+      dspFilters: reuseJson(prev.dspFilters, dspFilters),
+      providers: reuseJson(prev.providers, providers),
+      commands: reuseJson(prev.commands, commands),
+      apps: reuseJson(prev.apps, apps),
+      uiSkins: reuseJson(prev.uiSkins, uiSkins),
+      widgets: reuseJson(prev.widgets, widgets),
       safeMode: this.uiPrefs.safeMode,
       userUiOverrides: this.uiPrefs.userUiOverrides,
-      shaderSources, enabledCount: enabled.length,
+      shaderSources: stableShaderSources,
+      enabledCount: enabled.length,
     };
     this.emit();
   }

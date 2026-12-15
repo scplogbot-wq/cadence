@@ -23,33 +23,8 @@ const STYLE_NODE_ID = "cadence-plugin-ui-overrides";
 const SAFE_FONT_FAMILY_RE = /^[a-zA-Z0-9\s,"'._-]{1,120}$/;
 const SAFE_BLEND_MODES = new Set(["normal", "multiply", "screen", "overlay", "soft-light", "luminosity"]);
 
-const LAYOUT_DATASET_KEYS = [
-  "sidebarPos",
-  "sidebarMode",
-  "dockStyle",
-  "dockPos",
-  "titlebarStyle",
-  "uiSkinActive",
-] as const;
-
-const MANAGED_ROOT_VARS = [
-  "--sidebar-width",
-  "--content-max-width",
-  "--font-scale",
-  "--ui-font-override",
-  "--mono-font-override",
-  "--track-display-override",
-  "--r-card-override",
-  "--r-card",
-  "--r-panel",
-  "--r-row",
-  "--cadence-wallpaper-url",
-  "--cadence-wallpaper-opacity",
-  "--cadence-wallpaper-blur",
-  "--cadence-wallpaper-blend",
-] as const;
-
-let appliedCustomTokenKeys: string[] = [];
+const appliedDataset = new Map<string, string>();
+const appliedRootVars = new Map<string, string>();
 
 function removeStyleNode(): void {
   const existing = document.getElementById(STYLE_NODE_ID);
@@ -57,11 +32,15 @@ function removeStyleNode(): void {
 }
 
 function clearManagedRootState(): void {
+  if (appliedDataset.size === 0 && appliedRootVars.size === 0) {
+    removeStyleNode();
+    return;
+  }
   const root = document.documentElement;
-  for (const k of LAYOUT_DATASET_KEYS) delete root.dataset[k];
-  for (const v of MANAGED_ROOT_VARS) root.style.removeProperty(v);
-  for (const v of appliedCustomTokenKeys) root.style.removeProperty(v);
-  appliedCustomTokenKeys = [];
+  for (const k of appliedDataset.keys()) delete root.dataset[k];
+  appliedDataset.clear();
+  for (const v of appliedRootVars.keys()) root.style.removeProperty(v);
+  appliedRootVars.clear();
   removeStyleNode();
 }
 
@@ -171,61 +150,82 @@ export function applyUiCustomizations({
     if (safeUserCss) cssParts.push(`/* user free customization */\n${safeUserCss}`);
   }
 
-  // Reset previously applied custom tokens before applying fresh merged set
-  for (const prev of appliedCustomTokenKeys) root.style.removeProperty(prev);
-  for (const k of LAYOUT_DATASET_KEYS) delete root.dataset[k];
-  for (const v of MANAGED_ROOT_VARS) root.style.removeProperty(v);
+  // Compute desired root dataset & CSS custom properties, then apply minimal DOM diffs.
+  const nextDataset = new Map<string, string>();
+  nextDataset.set("uiSkinActive", "true");
+  if (mergedLayout.sidebarPosition) nextDataset.set("sidebarPos", mergedLayout.sidebarPosition);
+  if (mergedLayout.sidebarMode) nextDataset.set("sidebarMode", mergedLayout.sidebarMode);
+  if (mergedLayout.dockStyle) nextDataset.set("dockStyle", mergedLayout.dockStyle);
+  if (mergedLayout.dockPosition) nextDataset.set("dockPos", mergedLayout.dockPosition);
+  if (mergedLayout.titlebarStyle) nextDataset.set("titlebarStyle", mergedLayout.titlebarStyle);
 
-  root.dataset.uiSkinActive = "true";
-  if (mergedLayout.sidebarPosition) root.dataset.sidebarPos = mergedLayout.sidebarPosition;
-  if (mergedLayout.sidebarMode) root.dataset.sidebarMode = mergedLayout.sidebarMode;
-  if (mergedLayout.dockStyle) root.dataset.dockStyle = mergedLayout.dockStyle;
-  if (mergedLayout.dockPosition) root.dataset.dockPos = mergedLayout.dockPosition;
-  if (mergedLayout.titlebarStyle) root.dataset.titlebarStyle = mergedLayout.titlebarStyle;
-
+  const nextVars = new Map<string, string>();
   if (typeof mergedLayout.sidebarWidthPx === "number") {
-    root.style.setProperty("--sidebar-width", `${Math.round(clamp(mergedLayout.sidebarWidthPx, 64, 340))}px`);
+    nextVars.set("--sidebar-width", `${Math.round(clamp(mergedLayout.sidebarWidthPx, 64, 340))}px`);
   }
   if (typeof mergedLayout.contentMaxWidthPx === "number") {
-    root.style.setProperty("--content-max-width", `${Math.round(clamp(mergedLayout.contentMaxWidthPx, 720, 2400))}px`);
+    nextVars.set("--content-max-width", `${Math.round(clamp(mergedLayout.contentMaxWidthPx, 720, 2400))}px`);
   }
   if (typeof mergedLayout.cardRadiusPx === "number") {
     const r = Math.round(clamp(mergedLayout.cardRadiusPx, 0, 36));
-    root.style.setProperty("--r-card-override", `${r}px`);
-    root.style.setProperty("--r-card", `${r}px`);
-    root.style.setProperty("--r-panel", `${Math.min(36, r + 4)}px`);
-    root.style.setProperty("--r-row", `${Math.max(2, r - 4)}px`);
+    nextVars.set("--r-card-override", `${r}px`);
+    nextVars.set("--r-card", `${r}px`);
+    nextVars.set("--r-panel", `${Math.min(36, r + 4)}px`);
+    nextVars.set("--r-row", `${Math.max(2, r - 4)}px`);
   }
 
   if (typeof mergedType.fontScale === "number") {
-    root.style.setProperty("--font-scale", clamp(mergedType.fontScale, 0.85, 1.2).toFixed(3));
+    nextVars.set("--font-scale", clamp(mergedType.fontScale, 0.85, 1.2).toFixed(3));
   }
   if (mergedType.uiFont && SAFE_FONT_FAMILY_RE.test(mergedType.uiFont)) {
-    root.style.setProperty("--ui-font-override", mergedType.uiFont);
+    nextVars.set("--ui-font-override", mergedType.uiFont);
   }
   if (mergedType.monoFont && SAFE_FONT_FAMILY_RE.test(mergedType.monoFont)) {
-    root.style.setProperty("--mono-font-override", mergedType.monoFont);
+    nextVars.set("--mono-font-override", mergedType.monoFont);
   }
   if (mergedType.displayTracking && /^-?0?\.\d{1,3}em$/.test(mergedType.displayTracking.trim())) {
-    root.style.setProperty("--track-display-override", mergedType.displayTracking.trim());
+    nextVars.set("--track-display-override", mergedType.displayTracking.trim());
   }
 
   if (wallpaperResolved) {
-    root.style.setProperty("--cadence-wallpaper-url", `url("${wallpaperResolved}")`);
-    root.style.setProperty("--cadence-wallpaper-opacity", clamp(mergedSurface.wallpaperOpacity ?? 0.34, 0, 1).toFixed(2));
-    root.style.setProperty("--cadence-wallpaper-blur", `${Math.round(clamp(mergedSurface.wallpaperBlurPx ?? 0, 0, 40))}px`);
+    nextVars.set("--cadence-wallpaper-url", `url("${wallpaperResolved}")`);
+    nextVars.set("--cadence-wallpaper-opacity", clamp(mergedSurface.wallpaperOpacity ?? 0.34, 0, 1).toFixed(2));
+    nextVars.set("--cadence-wallpaper-blur", `${Math.round(clamp(mergedSurface.wallpaperBlurPx ?? 0, 0, 40))}px`);
     const blend = mergedSurface.wallpaperBlend && SAFE_BLEND_MODES.has(mergedSurface.wallpaperBlend)
       ? mergedSurface.wallpaperBlend
       : "normal";
-    root.style.setProperty("--cadence-wallpaper-blend", blend);
+    nextVars.set("--cadence-wallpaper-blend", blend);
   }
 
-  const nextTokenKeys: string[] = [];
   for (const [k, v] of Object.entries(mergedTokens)) {
-    root.style.setProperty(k, v);
-    nextTokenKeys.push(k);
+    nextVars.set(k, v);
   }
-  appliedCustomTokenKeys = nextTokenKeys;
+
+  for (const k of Array.from(appliedDataset.keys())) {
+    if (!nextDataset.has(k)) {
+      delete root.dataset[k];
+      appliedDataset.delete(k);
+    }
+  }
+  for (const [k, v] of nextDataset) {
+    if (appliedDataset.get(k) !== v) {
+      root.dataset[k] = v;
+      appliedDataset.set(k, v);
+    }
+  }
+
+  for (const k of Array.from(appliedRootVars.keys())) {
+    if (!nextVars.has(k)) {
+      root.style.removeProperty(k);
+      appliedRootVars.delete(k);
+    }
+  }
+  for (const [k, v] of nextVars) {
+    if (appliedRootVars.get(k) !== v) {
+      root.style.setProperty(k, v);
+      appliedRootVars.set(k, v);
+    }
+  }
 
   const finalCss = [...cssParts, PROTECTED_HOST_SAFETY_CSS].join("\n\n");
   let styleEl = document.getElementById(STYLE_NODE_ID) as HTMLStyleElement | null;

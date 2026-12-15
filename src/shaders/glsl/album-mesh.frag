@@ -61,11 +61,13 @@ void main() {
   vec2 aspect = vec2(uResolution.x / max(uResolution.y, 1.0), 1.0);
   float t = uTime * 0.55;
   float react = uReactivity;
-  vec3 fallbackCol = sampleFallbackMesh(vUv, aspect, t, react);
-  vec3 col = fallbackCol;
-  if (uHasArt > 0.001) {
-    vec3 artCol = sampleFluidArtwork(vUv, t, react);
-    col = mix(fallbackCol, artCol, clamp(uHasArt, 0.0, 1.0));
+  vec3 col;
+  if (uHasArt >= 0.999) {
+    col = sampleFluidArtwork(vUv, t, react);
+  } else if (uHasArt <= 0.001) {
+    col = sampleFallbackMesh(vUv, aspect, t, react);
+  } else {
+    col = mix(sampleFallbackMesh(vUv, aspect, t, react), sampleFluidArtwork(vUv, t, react), uHasArt);
   }
   float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
   col = mix(vec3(luma), col, uPolarity > 0.5 ? 1.22 : 1.44);

@@ -66,8 +66,12 @@ const SingleWidgetFrame = memo(function SingleWidgetFrame({
   }, [proxyBase, iframeOrigin, widget.pluginId, widget.entryHtml, sessionToken]);
 
   const allowReactive = widget.approvedPermissions.includes("audio:reactive");
-  const latest = useRef({ isPlaying, currentTrack, occluded });
-  latest.current = { isPlaying, currentTrack, occluded };
+  const trackMeta = useMemo(
+    () => ({ title: currentTrack?.title || "", artist: currentTrack?.artist || "", album: currentTrack?.album || "" }),
+    [currentTrack?.id, currentTrack?.title, currentTrack?.artist, currentTrack?.album],
+  );
+  const latest = useRef({ isPlaying, trackMeta, occluded });
+  latest.current = { isPlaying, trackMeta, occluded };
 
   const post = useCallback((payload: Record<string, unknown>) => {
     const win = iframeRef.current?.contentWindow;
@@ -92,18 +96,18 @@ const SingleWidgetFrame = memo(function SingleWidgetFrame({
     if (!allowReactive || occluded) return;
     const push = () => {
       if (document.hidden || latest.current.occluded) return;
-      const { isPlaying: playing, currentTrack: tr } = latest.current;
+      const { isPlaying: playing, trackMeta: meta } = latest.current;
       const s = playing ? audio.getLastAudioFrame() : null;
       post({
         kind: "audio-energy",
-        frame: { playing, title: tr?.title || "", artist: tr?.artist || "", album: tr?.album || "", bass: s?.bass ?? 0, mid: s?.mid ?? 0, treble: s?.treble ?? 0, beatPulse: s?.beatPulse ?? 0 },
+        frame: { playing, ...meta, bass: s?.bass ?? 0, mid: s?.mid ?? 0, treble: s?.treble ?? 0, beatPulse: s?.beatPulse ?? 0 },
       });
     };
     push();
     if (!isPlaying) return;
     const id = window.setInterval(push, 66);
     return () => window.clearInterval(id);
-  }, [allowReactive, occluded, audio, isPlaying, currentTrack?.id, post]);
+  }, [allowReactive, occluded, audio, isPlaying, trackMeta, post]);
 
   useEffect(() => {
     const onMessage = (ev: MessageEvent) => {
@@ -111,20 +115,18 @@ const SingleWidgetFrame = memo(function SingleWidgetFrame({
       if (!iframeOrigin || ev.origin !== "null" || !d || d.source !== "cadence-plugin-app" || d.token !== sessionToken) return;
       if (!iframeRef.current?.contentWindow || ev.source !== iframeRef.current.contentWindow) return;
       if (d.kind === "ready") {
-        const tr = latest.current.currentTrack;
         post({
           kind: "ready-ack",
           theme: collectWidgetTheme(),
           visible: !document.hidden && !latest.current.occluded,
-          audio: { playing: latest.current.isPlaying, title: tr?.title || "", artist: tr?.artist || "", album: tr?.album || "", bass: 0, mid: 0, treble: 0, beatPulse: 0 },
+          audio: { playing: latest.current.isPlaying, ...latest.current.trackMeta, bass: 0, mid: 0, treble: 0, beatPulse: 0 },
         });
       } else if (d.kind === "widget-resize") {
-        const nw = Number(d.width) || dimsRef.current.w;
-        const nh = Number(d.height) || dimsRef.current.h;
-        setDims({
-          w: Math.max(36, Math.min(bounds.maxW, Math.round(nw))),
-          h: Math.max(20, Math.min(bounds.maxH, Math.round(nh))),
-        });
+        const nw = Math.max(36, Math.min(bounds.maxW, Math.round(Number(d.width) || dimsRef.current.w)));
+        const nh = Math.max(20, Math.min(bounds.maxH, Math.round(Number(d.height) || dimsRef.current.h)));
+        if (nw !== dimsRef.current.w || nh !== dimsRef.current.h) {
+          setDims({ w: nw, h: nh });
+        }
       }
     };
     window.addEventListener("message", onMessage);

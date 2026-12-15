@@ -65,6 +65,36 @@ pub async fn search(client: &Client, query: &str, limit: usize) -> Result<Vec<Tr
     Ok(tracks)
 }
 
+async fn probe_jiosaavn_candidate(
+    client: &Client, url: String, bitrate: u32, label: &'static str, timeout_secs: u64,
+) -> Option<ResolvedStream> {
+    let resp = client
+        .get(&url)
+        .timeout(Duration::from_secs(timeout_secs))
+        .header("User-Agent", UA_WEB)
+        .header("Range", "bytes=0-1")
+        .send()
+        .await
+        .ok()?;
+    let code = resp.status().as_u16();
+    let fu = resp.url().to_string();
+    let ct = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
+    if (code == 200 || code == 206)
+        && !ct.starts_with("text/")
+        && !ct.starts_with("application/json")
+        && crate::stream_proxy::is_response_public_ip(&resp)
+    {
+        if code == 206 { let _ = tokio::time::timeout(Duration::from_secs(4), resp.bytes()).await; }
+        return Some(ResolvedStream {
+            url: fu, mime_type: "audio/mp4".into(), bitrate, is_hls: false,
+            quality_label: label.into(), user_agent: UA_WEB.into(),
+            referer: None, auth_header: None, provider: ProviderKind::Jiosaavn,
+            cached_at_epoch: epoch_now(), warmed_head: None,
+        });
+    }
+    None
+}
+
 pub async fn resolve_audio_stream(client: &Client, source_url: &str) -> Result<ResolvedStream, String> {
     crate::stream_proxy::validate_public_http_url_dns(source_url).await?;
     let mut cands: Vec<(String, u32, &'static str)> = Vec::with_capacity(3);
@@ -75,27 +105,41 @@ pub async fn resolve_audio_stream(client: &Client, source_url: &str) -> Result<R
     ] {
         if !cands.iter().any(|(x, _, _)| x == &u) { cands.push((u, br, lbl)); }
     }
+    if cands.len() == 1 {
+        let (u, br, lbl) = cands.remove(0);
+        return probe_jiosaavn_candidate(client, u, br, lbl, 14).await
+            .ok_or_else(|| "JioSaavn stream unavailable in this region".into());
+    }
+    // Probe all bitrates concurrently (same host — DNS already validated & cached) and pick highest valid bitrate.
+    let mut set: tokio::task::JoinSet<(usize, Option<ResolvedStream>)> = tokio::task::JoinSet::new();
     for (idx, (url, bitrate, label)) in cands.into_iter().enumerate() {
-        if crate::stream_proxy::validate_public_http_url_dns(&url).await.is_err() { continue; }
-        let secs = if idx == 0 { 18 } else { 10 };
-        if let Ok(resp) = client.get(&url).timeout(Duration::from_secs(secs))
-            .header("User-Agent", UA_WEB).header("Range", "bytes=0-1").send().await
-        {
-            let code = resp.status().as_u16();
-            let fu = resp.url().to_string();
-            let ct = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
-            if (code == 200 || code == 206) && !ct.starts_with("text/") && !ct.starts_with("application/json")
-                && crate::stream_proxy::validate_public_http_url_dns(&fu).await.is_ok()
-            {
-                if code == 206 { let _ = tokio::time::timeout(Duration::from_secs(5), resp.bytes()).await; }
-                return Ok(ResolvedStream {
-                    url: fu, mime_type: "audio/mp4".into(), bitrate, is_hls: false,
-                    quality_label: label.into(), user_agent: UA_WEB.into(),
-                    referer: None, auth_header: None, provider: ProviderKind::Jiosaavn,
-                    cached_at_epoch: epoch_now(), warmed_head: None,
-                });
+        let c = client.clone();
+        set.spawn(async move { (idx, probe_jiosaavn_candidate(&c, url, bitrate, label, if idx == 0 { 12 } else { 9 }).await) });
+    }
+    let mut best: Option<(usize, ResolvedStream)> = None;
+    let mut grace: Option<tokio::time::Instant> = None;
+    while !set.is_empty() {
+        let next = if let Some(dl) = grace {
+            match tokio::time::timeout_at(dl, set.join_next()).await {
+                Ok(item) => item,
+                Err(_) => { set.abort_all(); break; }
+            }
+        } else {
+            set.join_next().await
+        };
+        let Some(joined) = next else { break; };
+        if let Ok((idx, Some(stream))) = joined {
+            if idx == 0 {
+                set.abort_all();
+                return Ok(stream);
+            }
+            if best.as_ref().map(|(bidx, _)| idx < *bidx).unwrap_or(true) {
+                best = Some((idx, stream));
+            }
+            if grace.is_none() {
+                grace = Some(tokio::time::Instant::now() + Duration::from_millis(350));
             }
         }
     }
-    Err("JioSaavn stream unavailable in this region".into())
+    best.map(|(_, s)| s).ok_or_else(|| "JioSaavn stream unavailable in this region".into())
 }

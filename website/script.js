@@ -183,7 +183,7 @@ initShaCopy();
 
 /* ------------------------------------------------------------------ Releases Hub */
 const RELEASES_API = "https://api.github.com/repos/scplogbot-wq/cadence/releases?per_page=30";
-const RELEASES_CACHE_KEY = "cadence_releases_cache_v7";
+const RELEASES_CACHE_KEY = "cadence_releases_cache_v8";
 const RELEASES_CACHE_TTL_MS = 5 * 60 * 1000;
 const LOCAL_ASSET_OVERRIDES = {
   "v1.3.7::Cadence-1.3.7-Setup.exe": "downloads/Cadence-1.3.7-Setup.exe",
@@ -193,23 +193,27 @@ const FALLBACK_RELEASES = [
   {
     tag_name: "v1.3.7",
     name: "Cadence v1.3.7",
-    published_at: "2026-12-15T01:35:00Z",
+    published_at: "2026-12-15T07:55:00Z",
     prerelease: false,
     html_url: "https://github.com/scplogbot-wq/cadence/releases/tag/v1.3.7",
     assets: [
       {
         name: "Cadence-1.3.7-Setup.exe",
-        size: 6715983,
+        size: 7687959,
         browser_download_url: "https://github.com/scplogbot-wq/cadence/releases/download/v1.3.7/Cadence-1.3.7-Setup.exe",
       },
       {
         name: "cadence.exe",
-        size: 10185216,
+        size: 12693504,
         browser_download_url: "https://github.com/scplogbot-wq/cadence/releases/download/v1.3.7/cadence.exe",
       },
     ],
     body: [
-      "## Cadence v1.3.7 (Engraved Sheet Music, Tabs ↔ Sheet Toggle, Live 1v1 Chess & 26 Core Fixes)",
+      "## Cadence v1.3.7 (Engraved Sheet Music, Tabs ↔ Sheet Toggle, Live 1v1 Chess & Full-Stack Turbo)",
+      "",
+      "### Full-Stack Performance Optimization Pass",
+      "- **Native & Runtime Turbo:** Switched Rust release profile to `opt-level = 3`, `lto = \"fat\"`, `codegen-units = 1`; tuned WebView2 V8 JIT (removed `--optimize-for-size`, raised nursery 4 → 16 MiB, restored GPU shader disk cache & OOP canvas rasterization); parallelized startup warmup, local/remote search, SoundCloud HLS hydration, Radio-Browser mirror racing, YouTube tail probes/metadata, JioSaavn bitrate probes, and chords/lyrics fallback lookup.",
+      "- **Zero-Stall Caching & GPU Shaders:** Incremental mtime-indexed Local Music Library scanner, sharded gzipped `sheet_cache` with `spawn_blocking` MusicXML serialization, 60s TTL DNS validation cache with post-connect public-IP guards, single-flight coalesced 64-entry Artwork/Lyrics/Chords caches, zero-rerender AlphaTab playback cursor + analytical WebGL2 shader gradients, and O(1) zero-allocation Edge sync vault validation.",
       "",
       "### Engraved SMuFL Sheet Music & Instant Tabs Switching",
       "- **Lazy SMuFL Bravura Engraving (`@coderline/alphatab`):** Switch seamlessly between **Chords**, **Guitar/Bass Tabs**, **Sheet Music (Grand Staff)**, and **Score + Tab** inside Fullscreen Stage (`B`) and Queue, with Paper/Ink surfaces, part selector, transposition, zoom, live playback measure cursor, click-measure seek, and MusicXML export.",
@@ -219,12 +223,12 @@ const FALLBACK_RELEASES = [
       "- **Cadence Chess v3.0.0 (`/api/chess/v1/*`):** Real-time 1v1 Quick Match (`1+0`, `3+2`, `5+0`, `10+0`) and Private 6-char invite rooms backed by a Vercel Edge + Upstash Redis server-authoritative FIDE engine & clock validator, with premoves, draw/takeback/rematch handshakes, preset quick chat, and automatic session reconnect.",
       "- **All 10 Official Plugins Upgraded & Re-Bundled:** Pure-Rust ID3v2/FLAC/WAV tag & duration reading in Local Library, YouTube speed/chapters/shortcuts, Hi-Fi VU visibility auto-pause + peak LEDs, Flappy Daily Seeded Run, Vinyl beat RPM & prestige milestones, Navidrome transcoding/search prefixes, UI Studio wallpaper strip & CSS linter, Shader Atelier polish, and 2 new Studio EQ curves.",
       "",
-      "### 26 Verified Bug Fixes, Performance & Liquid Glass UI Craft",
+      "### 26 Verified Bug Fixes, Audit & Liquid Glass UI Craft",
       "- **App & Engine Fixes:** Isolated 1 Hz sleep timer store, unified DSP bounds & pop-free crossfades, zero-race FFT frame sharing, offline-resilient search (`Promise.allSettled`), Safe Mode radius cleanup, active-queue removal continuity, interactive permission switches on plugin import, Windows GNU `windres` short-path build fix, and refined Apple Liquid Glass visual polish.",
       "",
       "### Windows Checksums (SHA-256)",
-      "- `Cadence-1.3.7-Setup.exe` (`6,715,983` bytes · `6.40 MiB`): `CAC37EA7BF256329DBCDD02D1324F875B3403552A5379F8ED7B34D7E2261A70C`",
-      "- `cadence.exe` (`10,185,216` bytes · `9.71 MiB`): `03F3DE85BE18D5A9AD9DD34D6B31A5A7F24D9D8416CF9FE9D7034B4FBE4BE39F`",
+      "- `Cadence-1.3.7-Setup.exe` (`7,687,959` bytes · `7.33 MiB`): `332F3128577C7FEE906AF35796291CC293B94E097E359EEB945E869254E927D3`",
+      "- `cadence.exe` (`12,693,504` bytes · `12.11 MiB`): `A84651CDB1347B6D9D22D61304459831EAD142D8E53CBF92FC9A645DC62CE63C`",
     ].join("\n"),
   },
   {

@@ -22,7 +22,7 @@ import type { StageBackdropMode } from "./components/FullscreenStage";
 import { NavSection, SidebarRail } from "./components/SidebarRail";
 import { TitleBar } from "./components/TitleBar";
 import { TransportDock } from "./components/TransportDock";
-import { pluginHost } from "./plugins/PluginHost";
+import { pluginHost, type PluginEqPreset, type RegisteredPluginApp } from "./plugins/PluginHost";
 import { applyUiCustomizations } from "./plugins/UiCustomizationEngine";
 import { PLUGINS_ENABLED } from "./plugins/types";
 import { PluginWidgetSlot } from "./components/PluginWidgetSlot";
@@ -60,6 +60,20 @@ const STATSFM_PROFILE_CACHE_KEY = "cadence.cache.sfm.profile.v1";
 const DISCOVER_FRESH_MS = 10 * 60_000;
 const DISCOVER_MAX_AGE_MS = 12 * 60 * 60_000;
 const DEFAULT_PROVIDERS = ["youtube", "soundcloud", "jiosaavn", "audius", "archive"];
+const EMPTY_PLUGIN_APPS: RegisteredPluginApp[] = [];
+const EMPTY_PLUGIN_EQ_PRESETS: PluginEqPreset[] = [];
+let sharedArtCanvas: HTMLCanvasElement | null = null;
+let sharedArtCtx: CanvasRenderingContext2D | null = null;
+
+function getSharedArtScratch(): { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D } | null {
+  if (!sharedArtCanvas && typeof document !== "undefined") {
+    sharedArtCanvas = document.createElement("canvas");
+    sharedArtCanvas.width = 64;
+    sharedArtCanvas.height = 64;
+    sharedArtCtx = sharedArtCanvas.getContext("2d", { willReadFrequently: true });
+  }
+  return sharedArtCanvas && sharedArtCtx ? { canvas: sharedArtCanvas, ctx: sharedArtCtx } : null;
+}
 
 interface CachedStatsFmProfile { handle: string; profile: StatsFmDashboard["profile"]; }
 interface DiscoverCachePayload { ts: number; charts: Track[]; ytShelves: FeedShelf[]; }
@@ -880,18 +894,11 @@ export default function App() {
         sharedImg = await loadCorsImageWithTimeout(url, 10000);
         if (cancelled) return;
         if (needArtTex && shaderEngineRef.current) {
-          const scratch = document.createElement("canvas");
-          scratch.width = 64;
-          scratch.height = 64;
-          try {
-            const ctx = scratch.getContext("2d");
-            if (ctx) {
-              ctx.drawImage(sharedImg, 0, 0, 64, 64);
-              shaderEngineRef.current.setArtworkSource(scratch, url);
-            }
-          } finally {
-            scratch.width = 0;
-            scratch.height = 0;
+          const scratch = getSharedArtScratch();
+          if (scratch) {
+            scratch.ctx.clearRect(0, 0, 64, 64);
+            scratch.ctx.drawImage(sharedImg, 0, 0, 64, 64);
+            shaderEngineRef.current.setArtworkSource(scratch.canvas, url);
           }
         }
         if (needChameleon && !cancelled) {
@@ -2451,7 +2458,7 @@ export default function App() {
         <SidebarRail
           active={activeNav} onSelect={setActiveNav} queueCount={queue.length} favoritesCount={state.favorites.length}
           linkedAccountsCount={linkedAccountsCount} pluginsCount={PLUGINS_ENABLED ? pluginSnap.enabledCount : 0}
-          pluginApps={PLUGINS_ENABLED ? pluginSnap.apps : []}
+          pluginApps={PLUGINS_ENABLED ? pluginSnap.apps : EMPTY_PLUGIN_APPS}
           activePluginAppKey={PLUGINS_ENABLED && activePluginApp ? `${activePluginApp.pluginId}:${activePluginApp.appId}` : null}
           onLaunchPluginApp={handleLaunchPluginApp}
           statsfmProfile={statsDashboard?.profile ?? (cachedStatsProfile && cachedStatsProfile.handle === state.statsfmHandle ? cachedStatsProfile.profile : null)}
@@ -2523,7 +2530,7 @@ export default function App() {
               {activeNav === "equalizer" && (
                 <EqualizerView
                   eq={state.eq} themeKey={themeKey} dspMode={audioSnap.dspMode} dspNote={audioSnap.dspNote}
-                  activeTrackTitle={currentTrack?.title ?? ""} extraPresets={PLUGINS_ENABLED ? pluginSnap.eqPresets : []} onChangeEq={handleChangeEq}
+                  activeTrackTitle={currentTrack?.title ?? ""} extraPresets={PLUGINS_ENABLED ? pluginSnap.eqPresets : EMPTY_PLUGIN_EQ_PRESETS} onChangeEq={handleChangeEq}
                   onFindAlternateSource={currentTrack ? handleFindAltSourceFromEq : undefined}
                   onOpenAccounts={handleOpenAccountsNav} onOpenPlugins={PLUGINS_ENABLED ? handleOpenPluginsNav : undefined}
                 />

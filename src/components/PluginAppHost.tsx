@@ -22,14 +22,13 @@ function collectThemeTokens(): Record<string, string> {
   return out;
 }
 
-function buildTrackPayload(tr: Track | null, playing: boolean, proxyBase: string) {
+function buildTrackMeta(tr: Track | null, proxyBase: string) {
   let artworkUrl = "";
   const rawArt = tr?.artworkUrl ? sanitizeSafeImageUrl(tr.artworkUrl) : "";
   if (rawArt && proxyBase) {
     artworkUrl = `${proxyBase.replace(/\/+$/, "")}/artwork?url=${encodeURIComponent(rawArt)}`;
   }
   return {
-    playing,
     title: tr?.title || "",
     artist: tr?.artist || "",
     album: tr?.album || "",
@@ -38,6 +37,7 @@ function buildTrackPayload(tr: Track | null, playing: boolean, proxyBase: string
 }
 
 interface SinglePluginStageProps {
+  stageKey: string;
   app: RegisteredPluginApp;
   visible: boolean;
   proxyBase: string;
@@ -49,11 +49,11 @@ interface SinglePluginStageProps {
   onPlayYouTubeVideoAudio: (video: { videoId: string; title: string; artist: string; durationMs: number; artworkUrl: string }) => void;
   onToast: (msg: string) => void;
   onBackToPlugins: () => void;
-  onCloseStage: () => void;
+  onCloseStage: (key: string) => void;
 }
 
 const SinglePluginStage = memo(function SinglePluginStage({
-  app, visible, proxyBase, themeKey, audio, isPlaying, currentTrack,
+  stageKey, app, visible, proxyBase, themeKey, audio, isPlaying, currentTrack,
   onPauseMusic, onPlayYouTubeVideoAudio, onToast, onBackToPlugins, onCloseStage,
 }: SinglePluginStageProps) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
@@ -62,8 +62,14 @@ const SinglePluginStage = memo(function SinglePluginStage({
   const [bootError, setBootError] = useState<string | null>(null);
   const [stageReady, setStageReady] = useState(false);
 
-  const latest = useRef({ visible, isPlaying, currentTrack, onPauseMusic, onPlayYouTubeVideoAudio, onToast });
-  latest.current = { visible, isPlaying, currentTrack, onPauseMusic, onPlayYouTubeVideoAudio, onToast };
+  const trackMeta = useMemo(
+    () => buildTrackMeta(currentTrack, resolvedProxy),
+    [currentTrack?.id, currentTrack?.title, currentTrack?.artist, currentTrack?.album, currentTrack?.artworkUrl, resolvedProxy],
+  );
+  const handleCloseSelf = useCallback(() => onCloseStage(stageKey), [onCloseStage, stageKey]);
+
+  const latest = useRef({ visible, isPlaying, trackMeta, onPauseMusic, onPlayYouTubeVideoAudio, onToast });
+  latest.current = { visible, isPlaying, trackMeta, onPauseMusic, onPlayYouTubeVideoAudio, onToast };
 
   useEffect(() => {
     if (proxyBase) { setResolvedProxy(proxyBase); setBootError(null); return; }
@@ -139,26 +145,25 @@ const SinglePluginStage = memo(function SinglePluginStage({
   // Sync active track + proxied cover art
   useEffect(() => {
     if (!allowReactive && !allowControl) return;
-    postToPlugin({ kind: "track", track: buildTrackPayload(currentTrack, isPlaying, resolvedProxy) });
-  }, [allowReactive, allowControl, currentTrack?.id, currentTrack?.artworkUrl, isPlaying, resolvedProxy, postToPlugin]);
+    postToPlugin({ kind: "track", track: { playing: isPlaying, ...trackMeta } });
+  }, [allowReactive, allowControl, trackMeta, isPlaying, postToPlugin]);
 
   // Live audio-reactive energy stream (only while stage is visible and music is playing)
   useEffect(() => {
     if (!allowReactive || !visible) return;
     const push = () => {
-      const { isPlaying: playing, currentTrack: tr } = latest.current;
+      const { isPlaying: playing, trackMeta: meta } = latest.current;
       const s = playing ? audio.getLastAudioFrame() : null;
-      const trackInfo = buildTrackPayload(tr, playing, resolvedProxy);
       postToPlugin({
         kind: "audio-energy",
-        frame: { ...trackInfo, bass: s?.bass ?? 0, mid: s?.mid ?? 0, treble: s?.treble ?? 0, beatPulse: s?.beatPulse ?? 0 },
+        frame: { playing, ...meta, bass: s?.bass ?? 0, mid: s?.mid ?? 0, treble: s?.treble ?? 0, beatPulse: s?.beatPulse ?? 0 },
       });
     };
     push();
     if (!isPlaying) return;
     const id = window.setInterval(push, 66);
     return () => window.clearInterval(id);
-  }, [allowReactive, visible, audio, isPlaying, currentTrack?.id, resolvedProxy, postToPlugin]);
+  }, [allowReactive, visible, audio, isPlaying, trackMeta, postToPlugin]);
 
   // RPC message bus
   useEffect(() => {
@@ -173,15 +178,14 @@ const SinglePluginStage = memo(function SinglePluginStage({
           stageRevealTimerRef.current = null;
         }
         setStageReady(true);
-        const tr = latest.current.currentTrack;
-        const trackPayload = buildTrackPayload(tr, latest.current.isPlaying, resolvedProxy);
+        const trackInfo = { playing: latest.current.isPlaying, ...latest.current.trackMeta };
         postToPlugin({
           kind: "ready-ack",
           theme: collectThemeTokens(),
           proxyBase: allowEmbed ? resolvedProxy : "",
           visible: latest.current.visible,
-          track: allowReactive || allowControl ? trackPayload : { playing: false, title: "", artist: "", album: "", artworkUrl: "" },
-          audio: { ...trackPayload, bass: 0, mid: 0, treble: 0, beatPulse: 0 },
+          track: allowReactive || allowControl ? trackInfo : { playing: false, title: "", artist: "", album: "", artworkUrl: "" },
+          audio: { ...trackInfo, bass: 0, mid: 0, treble: 0, beatPulse: 0 },
         });
         return;
       }
@@ -208,7 +212,7 @@ const SinglePluginStage = memo(function SinglePluginStage({
             const st = await getAccountStatus().catch(() => null);
             reply({ signedIn: Boolean(st?.signedIn), handle: st?.signedIn && st?.username ? st.username : null });
           } else if (m === "audio.getState") {
-            reply(buildTrackPayload(latest.current.currentTrack, latest.current.isPlaying, resolvedProxy));
+            reply({ playing: latest.current.isPlaying, ...latest.current.trackMeta });
           } else if (m === "audio.pause") {
             if (!allowControl) throw new Error("Plugin lacks 'audio:control' permission.");
             latest.current.onPauseMusic();
@@ -305,7 +309,7 @@ const SinglePluginStage = memo(function SinglePluginStage({
           <button type="button" className="pill-btn pill-btn--sm" onClick={() => setReloadSeq((n) => n + 1)} title="Reload plugin stage">
             <RefreshCw size={13} /><span>Reload</span>
           </button>
-          <button type="button" className="icon-circle icon-circle--sm" onClick={onCloseStage} aria-label={`Close ${app.title}`} title="Close stage (frees memory)">
+          <button type="button" className="icon-circle icon-circle--sm" onClick={handleCloseSelf} aria-label={`Close ${app.title}`} title="Close stage (frees memory)">
             <X size={14} />
           </button>
         </div>
@@ -383,6 +387,7 @@ export const PluginStagePool = memo(function PluginStagePool({
       {liveEntries.map(({ key, app }) => (
         <SinglePluginStage
           key={key}
+          stageKey={key}
           app={app}
           visible={isPluginAppView && activeAppKey === key}
           proxyBase={proxyBase}
@@ -394,7 +399,7 @@ export const PluginStagePool = memo(function PluginStagePool({
           onPlayYouTubeVideoAudio={onPlayYouTubeVideoAudio}
           onToast={onToast}
           onBackToPlugins={onBackToPlugins}
-          onCloseStage={() => onCloseStage(key)}
+          onCloseStage={onCloseStage}
         />
       ))}
     </div>

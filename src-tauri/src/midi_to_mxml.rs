@@ -6,6 +6,7 @@
 //!   so Score <-> Tab switching works cleanly on every score.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use crate::models::SheetMusicTrackInfo;
 
@@ -638,20 +639,21 @@ pub fn midi_bytes_to_musicxml(bytes: &[u8], title: &str, artist: &str) -> Result
             }
         }
 
-        xml.push_str(&format!("  <part id=\"{part_id}\">\n"));
+        let _ = writeln!(xml, "  <part id=\"{part_id}\">");
         let mut last_dyn: &str = "";
         let mut prev_fret: i32 = 3;
 
         for m_idx in 0..total_measures {
-            xml.push_str(&format!("    <measure number=\"{}\">\n", m_idx + 1));
+            let _ = writeln!(xml, "    <measure number=\"{}\">", m_idx + 1);
             if m_idx == 0 {
-                xml.push_str(&format!(
+                let _ = write!(
+                    xml,
                     "      <attributes>\n        <divisions>{DIVISIONS_PER_QUARTER}</divisions>\n        <key><fifths>{}</fifths><mode>{}</mode></key>\n        <time><beats>{}</beats><beat-type>{}</beat-type></time>\n",
                     init_ks.fifths,
                     if init_ks.minor { "minor" } else { "major" },
                     init_ts.num,
                     init_ts.den,
-                ));
+                );
                 if info.is_grand_staff {
                     xml.push_str("        <staves>2</staves>\n        <clef number=\"1\"><sign>G</sign><line>2</line></clef>\n        <clef number=\"2\"><sign>F</sign><line>4</line></clef>\n");
                 } else if is_bass {
@@ -660,28 +662,29 @@ pub fn midi_bytes_to_musicxml(bytes: &[u8], title: &str, artist: &str) -> Result
                     xml.push_str("        <clef><sign>G</sign><line>2</line></clef>\n");
                 }
                 if let Some(tun) = tuning {
-                    xml.push_str(&format!("        <staff-details><staff-lines>{}</staff-lines>", tun.len()));
+                    let _ = write!(xml, "        <staff-details><staff-lines>{}</staff-lines>", tun.len());
                     for (si, &open_midi) in tun.iter().rev().enumerate() {
                         let (step, alter, oct) = pitch_to_step_alter_octave(open_midi, false);
-                        xml.push_str(&format!(
-                            "<staff-tuning line=\"{}\"><tuning-step>{step}</tuning-step>{}<tuning-octave>{oct}</tuning-octave></staff-tuning>",
-                            si + 1,
-                            if alter != 0 { format!("<tuning-alter>{alter}</tuning-alter>") } else { String::new() }
-                        ));
+                        let _ = write!(xml, "<staff-tuning line=\"{}\"><tuning-step>{step}</tuning-step>", si + 1);
+                        if alter != 0 {
+                            let _ = write!(xml, "<tuning-alter>{alter}</tuning-alter>");
+                        }
+                        let _ = write!(xml, "<tuning-octave>{oct}</tuning-octave></staff-tuning>");
                     }
                     xml.push_str("</staff-details>\n");
                 }
                 xml.push_str("      </attributes>\n");
-                xml.push_str(&format!(
-                    "      <direction placement=\"above\"><direction-type><metronome><beat-unit>quarter</beat-unit><per-minute>{}</per-minute></metronome></direction-type><sound tempo=\"{}\"/></direction>\n",
+                let _ = writeln!(
+                    xml,
+                    "      <direction placement=\"above\"><direction-type><metronome><beat-unit>quarter</beat-unit><per-minute>{}</per-minute></metronome></direction-type><sound tempo=\"{}\"/></direction>",
                     init_tempo.bpm, init_tempo.bpm
-                ));
+                );
             }
 
             let staves: &[u8] = if info.is_grand_staff { &[1, 2] } else { &[1] };
             for (s_pos, &staff_num) in staves.iter().enumerate() {
                 if s_pos > 0 {
-                    xml.push_str(&format!("      <backup><duration>{measure_units}</duration></backup>\n"));
+                    let _ = writeln!(xml, "      <backup><duration>{measure_units}</duration></backup>");
                 }
                 // Group simultaneous note attacks on this staff into chords
                 let mut by_start: BTreeMap<u64, Vec<&QNote>> = BTreeMap::new();
@@ -695,11 +698,10 @@ pub fn midi_bytes_to_musicxml(bytes: &[u8], title: &str, artist: &str) -> Result
 
                 if by_start.is_empty() {
                     for (len, typ, dot) in split_duration_units(measure_units as u32) {
-                        xml.push_str(&format!(
-                            "      <note><rest/><duration>{len}</duration><voice>{voice_id}</voice><type>{typ}</type>{}{}</note>\n",
-                            if dot { "<dot/>" } else { "" },
-                            if info.is_grand_staff { format!("<staff>{staff_num}</staff>") } else { String::new() }
-                        ));
+                        let _ = write!(xml, "      <note><rest/><duration>{len}</duration><voice>{voice_id}</voice><type>{typ}</type>");
+                        if dot { xml.push_str("<dot/>"); }
+                        if info.is_grand_staff { let _ = write!(xml, "<staff>{staff_num}</staff>"); }
+                        xml.push_str("</note>\n");
                     }
                     continue;
                 }
@@ -708,11 +710,10 @@ pub fn midi_bytes_to_musicxml(bytes: &[u8], title: &str, artist: &str) -> Result
                 for (si, &start) in starts.iter().enumerate() {
                     if start > cursor {
                         for (len, typ, dot) in split_duration_units((start - cursor) as u32) {
-                            xml.push_str(&format!(
-                                "      <note><rest/><duration>{len}</duration><voice>{voice_id}</voice><type>{typ}</type>{}{}</note>\n",
-                                if dot { "<dot/>" } else { "" },
-                                if info.is_grand_staff { format!("<staff>{staff_num}</staff>") } else { String::new() }
-                            ));
+                            let _ = write!(xml, "      <note><rest/><duration>{len}</duration><voice>{voice_id}</voice><type>{typ}</type>");
+                            if dot { xml.push_str("<dot/>"); }
+                            if info.is_grand_staff { let _ = write!(xml, "<staff>{staff_num}</staff>"); }
+                            xml.push_str("</note>\n");
                         }
                         cursor = start;
                     }
@@ -727,15 +728,16 @@ pub fn midi_bytes_to_musicxml(bytes: &[u8], title: &str, artist: &str) -> Result
                         let dyn_str = velocity_dynamic(chord_notes[0].vel);
                         if dyn_str != last_dyn && (m_idx == 0 || si == 0) {
                             last_dyn = dyn_str;
-                            xml.push_str(&format!(
-                                "      <direction placement=\"below\"><direction-type><dynamics><{dyn_str}/></dynamics></direction-type>{}</direction>\n",
+                            let _ = writeln!(
+                                xml,
+                                "      <direction placement=\"below\"><direction-type><dynamics><{dyn_str}/></dynamics></direction-type>{}</direction>",
                                 if info.is_grand_staff { "<staff>1</staff>" } else { "" }
-                            ));
+                            );
                         }
                     }
 
                     // Deduplicate identical pitches in a chord and cap to 5 simultaneous voices
-                    let mut unique_chord: Vec<&QNote> = Vec::new();
+                    let mut unique_chord: Vec<&QNote> = Vec::with_capacity(chord_notes.len().min(5));
                     for &qn in chord_notes {
                         if !unique_chord.iter().any(|u| u.pitch == qn.pitch) && unique_chord.len() < 5 {
                             unique_chord.push(qn);
@@ -753,22 +755,23 @@ pub fn midi_bytes_to_musicxml(bytes: &[u8], title: &str, artist: &str) -> Result
                             if ci > 0 {
                                 xml.push_str("<chord/>");
                             }
-                            xml.push_str(&format!(
-                                "<pitch><step>{step}</step>{}<octave>{oct}</octave></pitch><duration>{len}</duration>",
-                                if alter != 0 { format!("<alter>{alter}</alter>") } else { String::new() }
-                            ));
+                            let _ = write!(xml, "<pitch><step>{step}</step>");
+                            if alter != 0 {
+                                let _ = write!(xml, "<alter>{alter}</alter>");
+                            }
+                            let _ = write!(xml, "<octave>{oct}</octave></pitch><duration>{len}</duration>");
                             if t_stop {
                                 xml.push_str("<tie type=\"stop\"/>");
                             }
                             if t_start {
                                 xml.push_str("<tie type=\"start\"/>");
                             }
-                            xml.push_str(&format!("<voice>{voice_id}</voice><type>{typ}</type>"));
+                            let _ = write!(xml, "<voice>{voice_id}</voice><type>{typ}</type>");
                             if dot {
                                 xml.push_str("<dot/>");
                             }
                             if info.is_grand_staff {
-                                xml.push_str(&format!("<staff>{staff_num}</staff>"));
+                                let _ = write!(xml, "<staff>{staff_num}</staff>");
                             }
                             let tech = tuning.and_then(|tun| {
                                 let chosen = choose_fret(qn.pitch, tun, prev_fret)?;
@@ -784,9 +787,10 @@ pub fn midi_bytes_to_musicxml(bytes: &[u8], title: &str, artist: &str) -> Result
                                     xml.push_str("<tied type=\"start\"/>");
                                 }
                                 if let Some((string_num, fret_num)) = tech {
-                                    xml.push_str(&format!(
+                                    let _ = write!(
+                                        xml,
                                         "<technical><string>{string_num}</string><fret>{fret_num}</fret></technical>"
-                                    ));
+                                    );
                                 }
                                 xml.push_str("</notations>");
                             }
@@ -798,11 +802,10 @@ pub fn midi_bytes_to_musicxml(bytes: &[u8], title: &str, artist: &str) -> Result
 
                 if cursor < measure_units {
                     for (len, typ, dot) in split_duration_units((measure_units - cursor) as u32) {
-                        xml.push_str(&format!(
-                            "      <note><rest/><duration>{len}</duration><voice>{voice_id}</voice><type>{typ}</type>{}{}</note>\n",
-                            if dot { "<dot/>" } else { "" },
-                            if info.is_grand_staff { format!("<staff>{staff_num}</staff>") } else { String::new() }
-                        ));
+                        let _ = write!(xml, "      <note><rest/><duration>{len}</duration><voice>{voice_id}</voice><type>{typ}</type>");
+                        if dot { xml.push_str("<dot/>"); }
+                        if info.is_grand_staff { let _ = write!(xml, "<staff>{staff_num}</staff>"); }
+                        xml.push_str("</note>\n");
                     }
                 }
             }
@@ -810,10 +813,11 @@ pub fn midi_bytes_to_musicxml(bytes: &[u8], title: &str, artist: &str) -> Result
             if info.is_grand_staff {
                 if let Some(peds) = pedal_by_measure.get(&m_idx) {
                     if let Some(&down) = peds.first() {
-                        xml.push_str(&format!(
-                            "      <direction placement=\"below\"><direction-type><pedal type=\"{}\" line=\"no\" sign=\"yes\"/></direction-type><staff>2</staff></direction>\n",
+                        let _ = writeln!(
+                            xml,
+                            "      <direction placement=\"below\"><direction-type><pedal type=\"{}\" line=\"no\" sign=\"yes\"/></direction-type><staff>2</staff></direction>",
                             if down { "start" } else { "stop" }
-                        ));
+                        );
                     }
                 }
             }

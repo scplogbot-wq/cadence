@@ -106,6 +106,13 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
   const volDragRef = useRef(false);
   const liveVolRef = useRef(muted ? 0 : volume);
   const lastSecRef = useRef(-1);
+  const wordCacheRef = useRef<{ wrap: HTMLElement | null; lines: unknown; idx: number; op: number[]; lift: number[] }>({
+    wrap: null,
+    lines: null,
+    idx: -1,
+    op: [],
+    lift: [],
+  });
   const progScrollUntilRef = useRef(0);
   const timersRef = useRef<{ resume: number | null; idle: number | null; copied: number | null }>({ resume: null, idle: null, copied: null });
   const manualModeRef = useRef(false);
@@ -236,13 +243,27 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
     const wrap = activeWordsWrapRef.current, idx = live.current.activeLyricIdx, lines = live.current.syncedLines;
     if (!wrap || idx < 0 || idx >= lines.length) return;
     const words = lines[idx].words, spans = wrap.children, t = timeSec + live.current.lyricOffsetSec;
+    const cache = wordCacheRef.current;
+    if (cache.wrap !== wrap || cache.lines !== lines || cache.idx !== idx) {
+      cache.wrap = wrap;
+      cache.lines = lines;
+      cache.idx = idx;
+      cache.op.length = 0;
+      cache.lift.length = 0;
+    }
     for (let i = 0, n = Math.min(words.length, spans.length); i < n; i++) {
       const w = words[i], span = spans[i] as HTMLElement;
       const prog = Math.min(1, Math.max(0, (t - w.startSec) / Math.max(0.08, w.endSec - w.startSec)));
-      const op = (0.36 + prog * 0.64).toFixed(2);
-      const lift = prog > 0.02 && prog < 0.98 ? (-1.6 * Math.sin(prog * Math.PI)).toFixed(2) : "0";
-      if (span.dataset.op !== op) { span.dataset.op = op; span.style.opacity = op; }
-      if (span.dataset.ly !== lift) { span.dataset.ly = lift; span.style.transform = lift === "0" ? "translate3d(0,0,0)" : `translate3d(0,${lift}px,0)`; }
+      const opInt = Math.round((0.36 + prog * 0.64) * 100);
+      const liftInt = prog > 0.02 && prog < 0.98 ? Math.round(-160 * Math.sin(prog * Math.PI)) : 0;
+      if (cache.op[i] !== opInt) {
+        cache.op[i] = opInt;
+        span.style.opacity = (opInt / 100).toFixed(2);
+      }
+      if (cache.lift[i] !== liftInt) {
+        cache.lift[i] = liftInt;
+        span.style.transform = liftInt === 0 ? "translate3d(0,0,0)" : `translate3d(0,${(liftInt / 100).toFixed(2)}px,0)`;
+      }
     }
   }, []);
 
