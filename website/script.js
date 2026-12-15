@@ -183,13 +183,50 @@ initShaCopy();
 
 /* ------------------------------------------------------------------ Releases Hub */
 const RELEASES_API = "https://api.github.com/repos/scplogbot-wq/cadence/releases?per_page=30";
-const RELEASES_CACHE_KEY = "cadence_releases_cache_v6";
+const RELEASES_CACHE_KEY = "cadence_releases_cache_v7";
 const RELEASES_CACHE_TTL_MS = 5 * 60 * 1000;
 const LOCAL_ASSET_OVERRIDES = {
-  "v1.3.6::Cadence-1.3.6-Setup.exe": "downloads/Cadence-1.3.6-Setup.exe",
+  "v1.3.7::Cadence-1.3.7-Setup.exe": "downloads/Cadence-1.3.7-Setup.exe",
 };
 
 const FALLBACK_RELEASES = [
+  {
+    tag_name: "v1.3.7",
+    name: "Cadence v1.3.7",
+    published_at: "2026-12-15T01:35:00Z",
+    prerelease: false,
+    html_url: "https://github.com/scplogbot-wq/cadence/releases/tag/v1.3.7",
+    assets: [
+      {
+        name: "Cadence-1.3.7-Setup.exe",
+        size: 6715983,
+        browser_download_url: "https://github.com/scplogbot-wq/cadence/releases/download/v1.3.7/Cadence-1.3.7-Setup.exe",
+      },
+      {
+        name: "cadence.exe",
+        size: 10185216,
+        browser_download_url: "https://github.com/scplogbot-wq/cadence/releases/download/v1.3.7/cadence.exe",
+      },
+    ],
+    body: [
+      "## Cadence v1.3.7 (Engraved Sheet Music, Tabs ↔ Sheet Toggle, Live 1v1 Chess & 26 Core Fixes)",
+      "",
+      "### Engraved SMuFL Sheet Music & Instant Tabs Switching",
+      "- **Lazy SMuFL Bravura Engraving (`@coderline/alphatab`):** Switch seamlessly between **Chords**, **Guitar/Bass Tabs**, **Sheet Music (Grand Staff)**, and **Score + Tab** inside Fullscreen Stage (`B`) and Queue, with Paper/Ink surfaces, part selector, transposition, zoom, live playback measure cursor, click-measure seek, and MusicXML export.",
+      "- **Verified Multi-Tier Open Sources & Converters:** Parallel Rust probes across **BitMidi**, **Mutopia Project**, **TheSession.org**, and **Ultimate Guitar Guitar/Bass Tabs**, plus pure-Rust deterministic MIDI/ABC/ASCII-Tab → MusicXML 4.0 converters, honest chord lead-sheet fallback, and native local `.musicxml`/`.mxl`/`.gp3`–`.gp8`/`.mid`/`.abc` loading.",
+      "",
+      "### Live 1v1 Multiplayer Chess & All 10 Official Plugins Upgraded",
+      "- **Cadence Chess v3.0.0 (`/api/chess/v1/*`):** Real-time 1v1 Quick Match (`1+0`, `3+2`, `5+0`, `10+0`) and Private 6-char invite rooms backed by a Vercel Edge + Upstash Redis server-authoritative FIDE engine & clock validator, with premoves, draw/takeback/rematch handshakes, preset quick chat, and automatic session reconnect.",
+      "- **All 10 Official Plugins Upgraded & Re-Bundled:** Pure-Rust ID3v2/FLAC/WAV tag & duration reading in Local Library, YouTube speed/chapters/shortcuts, Hi-Fi VU visibility auto-pause + peak LEDs, Flappy Daily Seeded Run, Vinyl beat RPM & prestige milestones, Navidrome transcoding/search prefixes, UI Studio wallpaper strip & CSS linter, Shader Atelier polish, and 2 new Studio EQ curves.",
+      "",
+      "### 26 Verified Bug Fixes, Performance & Liquid Glass UI Craft",
+      "- **App & Engine Fixes:** Isolated 1 Hz sleep timer store, unified DSP bounds & pop-free crossfades, zero-race FFT frame sharing, offline-resilient search (`Promise.allSettled`), Safe Mode radius cleanup, active-queue removal continuity, interactive permission switches on plugin import, Windows GNU `windres` short-path build fix, and refined Apple Liquid Glass visual polish.",
+      "",
+      "### Windows Checksums (SHA-256)",
+      "- `Cadence-1.3.7-Setup.exe` (`6,715,983` bytes · `6.40 MiB`): `CAC37EA7BF256329DBCDD02D1324F875B3403552A5379F8ED7B34D7E2261A70C`",
+      "- `cadence.exe` (`10,185,216` bytes · `9.71 MiB`): `03F3DE85BE18D5A9AD9DD34D6B31A5A7F24D9D8416CF9FE9D7034B4FBE4BE39F`",
+    ].join("\n"),
+  },
   {
     tag_name: "v1.3.6",
     name: "Cadence v1.3.6",

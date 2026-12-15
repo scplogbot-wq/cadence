@@ -74,6 +74,7 @@ fn state_plaintext_sig(s: &PersistedState) -> (u64, usize) {
     h.f32(s.eq.preamp_db); h.u32(s.eq.auto_headroom as u32);
     h.u32(s.lyrics_chords.enabled as u32); h.str(&s.lyrics_chords.instrument); h.str(&s.lyrics_chords.pitch_mode);
     h.u32(s.lyrics_chords.show_chord_bar as u32); h.str(&s.lyrics_chords.view_preference); h.u32(s.lyrics_chords.lookahead_clarity as u32);
+    h.str(&s.lyrics_chords.notation_mode); h.u32(s.lyrics_chords.sheet_zoom as u32);
     h.f32(s.volume); h.u32(((s.muted as u32) << 1) | (s.shuffle as u32)); h.str(&s.repeat);
     h.str(&s.statsfm_handle); h.secret_str(&s.statsfm_token);
     h.str(&s.accounts.soundcloud_handle); h.secret_str(&s.accounts.soundcloud_token);

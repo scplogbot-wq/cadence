@@ -953,31 +953,33 @@ const PLUGIN_APP_BRIDGE_JS_BODY: &str = r#"function okO(o){return !!o&&ALLOWED.i
 var rawH=String(params.get("hostOrigin")||"").trim().replace(/\/+$/,""),HOST_ORIGIN=okO(rawH)?rawH:"";
 var m=String(window.location.href||"").match(/^(https?:\/\/127\.0\.0\.1:\d+\/[a-f0-9]+)\/plugin-app\//i);
 var PROXY_BASE=(m&&m[1])||"";
-var seq=1,pending=new Map(),themeLs=new Set(),energyLs=new Set(),trackLs=new Set(),visLs=new Set(),curTheme={},curAudio={playing:false,title:"",artist:"",album:"",artworkUrl:"",bass:0,mid:0,treble:0,beatPulse:0},curTrack={playing:false,title:"",artist:"",album:"",artworkUrl:""},curVisible=true,readyRes=null,readyDone=false;
+var seq=1,pending=new Map(),themeLs=new Set(),energyLs=new Set(),trackLs=new Set(),visLs=new Set(),curTheme={},curAudio={playing:false,title:"",artist:"",album:"",artworkUrl:"",bass:0,mid:0,treble:0,beatPulse:0},curTrack={playing:false,title:"",artist:"",album:"",artworkUrl:""},curVisible=true,readyRes=null,readyDone=false,handshakeVerified=false;
 var readyPromise=new Promise(function(r){readyRes=r});
 function post(p){if(!TOKEN||!HOST_ORIGIN||!window.parent||window.parent===window)return;window.parent.postMessage(p,HOST_ORIGIN)}
 function applyTheme(t){if(!t||typeof t!=="object")return;curTheme=t;var root=document.documentElement,r=root.style;for(var k in t)if(Object.prototype.hasOwnProperty.call(t,k)&&k.indexOf("--")===0)r.setProperty(k,String(t[k]));if(t["--polarity"])root.dataset.polarity=String(t["--polarity"]);themeLs.forEach(function(fn){try{fn(t)}catch(_){}})}
 function applyTrack(tr){if(!tr||typeof tr!=="object")return;curTrack=tr;trackLs.forEach(function(fn){try{fn(tr)}catch(_){}})}
-function rpc(method,payload,ms){return new Promise(function(resolve,reject){if(!TOKEN){reject(new Error("Missing Cadence bridge session token"));return}var id=seq++,timer=setTimeout(function(){pending.delete(id);reject(new Error("Cadence bridge timeout: "+method))},ms||18000);pending.set(id,{resolve:resolve,reject:reject,timer:timer});post({source:"cadence-plugin-app",token:TOKEN,kind:"rpc",id:id,method:method,params:payload||{}})})}
+function rpc(method,payload,ms){return new Promise(function(resolve,reject){if(!TOKEN){reject(new Error("Missing Cadence bridge session token"));return}if(!HOST_ORIGIN){reject(new Error("Cadence host origin not verified yet"));return}var id=seq++,timer=setTimeout(function(){pending.delete(id);reject(new Error("Cadence bridge timeout: "+method))},ms||18000);pending.set(id,{resolve:resolve,reject:reject,timer:timer});post({source:"cadence-plugin-app",token:TOKEN,kind:"rpc",id:id,method:method,params:payload||{}})})}
 window.addEventListener("message",function(ev){
   if(!TOKEN||ev.source!==window.parent)return;if(HOST_ORIGIN&&ev.origin!==HOST_ORIGIN)return;if(!HOST_ORIGIN&&!okO(ev.origin))return;
   var msg=ev&&ev.data;if(!msg||msg.source!=="cadence-host"||msg.token!==TOKEN)return;if(!HOST_ORIGIN&&ev.origin)HOST_ORIGIN=ev.origin;
-  if(msg.kind==="host-hello"){if(!readyDone)post({source:"cadence-plugin-app",token:TOKEN,kind:"ready"});return}
+  if(msg.kind==="host-hello"){handshakeVerified=true;if(!readyDone)post({source:"cadence-plugin-app",token:TOKEN,kind:"ready"});return}
   if(msg.kind==="rpc-reply"){var e=pending.get(msg.id);if(!e)return;pending.delete(msg.id);clearTimeout(e.timer);if(msg.error)e.reject(new Error(String(msg.error)));else e.resolve(msg.result)}
-  else if(msg.kind==="ready-ack"){if(msg.theme)applyTheme(msg.theme);if(msg.audio)curAudio=msg.audio;if(msg.track)applyTrack(msg.track);if(typeof msg.visible==="boolean")curVisible=msg.visible;if(typeof msg.proxyBase==="string"){var nb=msg.proxyBase.trim().replace(/\/+$/,"");if(/^http:\/\/127\.0\.0\.1:\d+\/[a-f0-9]+$/i.test(nb))PROXY_BASE=nb}if(!readyDone){readyDone=true;readyRes({theme:curTheme,audio:curAudio,track:curTrack,visible:curVisible,proxyBase:PROXY_BASE})}}
+  else if(msg.kind==="ready-ack"){handshakeVerified=true;if(msg.theme)applyTheme(msg.theme);if(msg.audio)curAudio=msg.audio;if(msg.track)applyTrack(msg.track);if(typeof msg.visible==="boolean")curVisible=msg.visible;if(typeof msg.proxyBase==="string"){var nb=msg.proxyBase.trim().replace(/\/+$/,"");if(/^http:\/\/127\.0\.0\.1:\d+\/[a-f0-9]+$/i.test(nb))PROXY_BASE=nb}if(!readyDone){readyDone=true;readyRes({theme:curTheme,audio:curAudio,track:curTrack,visible:curVisible,proxyBase:PROXY_BASE,verified:true})}}
   else if(msg.kind==="theme")applyTheme(msg.theme);
   else if(msg.kind==="track")applyTrack(msg.track);
   else if(msg.kind==="visibility"){var nv=!!msg.visible;if(nv!==curVisible){curVisible=nv;visLs.forEach(function(fn){try{fn(curVisible)}catch(_){}})}}
   else if(msg.kind==="audio-energy"){curAudio=msg.frame||curAudio;energyLs.forEach(function(fn){try{fn(curAudio)}catch(_){}})}
 });
 var readyTries=0;
-function sendReady(){if(readyDone||!TOKEN)return;post({source:"cadence-plugin-app",token:TOKEN,kind:"ready"});if(++readyTries<8)setTimeout(sendReady,100)}
+function sendReady(){if(readyDone||!TOKEN)return;if(HOST_ORIGIN)post({source:"cadence-plugin-app",token:TOKEN,kind:"ready"});if(++readyTries<14)setTimeout(sendReady,110)}
 if(TOKEN)sendReady();
-setTimeout(function(){if(!readyDone){readyDone=true;readyRes({theme:curTheme,audio:curAudio,track:curTrack,visible:curVisible,proxyBase:PROXY_BASE})}},1200);
+setTimeout(function(){if(!readyDone){readyDone=true;readyRes({theme:curTheme,audio:curAudio,track:curTrack,visible:curVisible,proxyBase:PROXY_BASE,verified:handshakeVerified})}},1800);
+function normalizeHttpReq(a,b){if(typeof a==="string"){var o=b&&typeof b==="object"?Object.assign({},b):{};o.url=a;return o}return a&&typeof a==="object"?a:{}}
 window.cadenceApp=Object.freeze({
   ready:function(){return readyPromise},
   storage:Object.freeze({get:function(){return rpc("storage.get",{},5000)},set:function(d){return rpc("storage.set",{data:d},5000)}}),
-  http:Object.freeze({fetch:function(r){return rpc("http.fetch",r,22000)}}),
+  http:Object.freeze({fetch:function(a,b){var r=normalizeHttpReq(a,b);var t=Math.min(35000,Math.max(22000,(Number(r.timeoutMs)||15000)+6000));return rpc("http.fetch",r,t)}}),
+  account:Object.freeze({getPublicIdentity:function(){return rpc("account.getPublicIdentity",{},5000)}}),
   audio:Object.freeze({
     getState:function(){return rpc("audio.getState",{},5000)},
     getTrack:function(){return curTrack},

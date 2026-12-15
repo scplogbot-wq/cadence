@@ -174,7 +174,7 @@ export const DiscoverView = memo(function DiscoverView({
                       </button>
                     )}
                   </div>
-                  <TrackList tracks={preview} {...listProps} onPlayTrack={(track, idx) => onPlayTrack(track, idx, shelf.tracks)} />
+                  <TrackList tracks={preview} contextList={shelf.tracks} {...listProps} />
                 </section>
               ))}
               <section className="view-section">
@@ -186,7 +186,7 @@ export const DiscoverView = memo(function DiscoverView({
                     </button>
                   )}
                 </div>
-                <TrackList tracks={homeCharts} {...listProps} onPlayTrack={(track, idx) => onPlayTrack(track, idx, charts)} emptyTitle="Global charts unavailable" emptyHint="Check your connection or press Refresh above." />
+                <TrackList tracks={homeCharts} contextList={charts} {...listProps} emptyTitle="Global charts unavailable" emptyHint="Check your connection or press Refresh above." />
               </section>
             </>
           )}

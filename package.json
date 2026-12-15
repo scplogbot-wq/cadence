@@ -1,12 +1,13 @@
 {
   "name": "cadence",
   "private": true,
-  "version": "1.3.6",
+  "version": "1.3.7",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "test:chords": "node --experimental-strip-types --test src/chords/chords.test.ts",
+    "test:sheet": "node --experimental-strip-types --test src/sheet/sheet.test.ts",
     "test:dsp": "node --experimental-strip-types --test src/audio/dsp-plugins.test.ts",
     "test:props": "node --experimental-strip-types --test src/tests/properties.test.ts",
     "verify:formal": "node scripts/formal-verify.mjs",
@@ -15,6 +16,7 @@
     "bundle:setup": "tauri bundle --bundles nsis --target x86_64-pc-windows-gnu --no-binary-patching"
   },
   "dependencies": {
+    "@coderline/alphatab": "^1.9.0",
     "@tauri-apps/api": "^2.9.0",
     "hls.js": "^1.7.5",
     "lucide-react": "^0.562.0",

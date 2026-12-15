@@ -24,6 +24,7 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
+          if (id.includes("node_modules/@coderline/alphatab")) return "sheet-music";
           if (id.includes("node_modules/hls.js")) return "hls";
           if (id.includes("node_modules/react") || id.includes("node_modules/scheduler")) {
             return "react-vendor";

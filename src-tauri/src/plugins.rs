@@ -32,7 +32,9 @@ const MAX_ZIP_ENTRIES: usize = 128;
 const MAX_ZIP_FILE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_ZIP_TOTAL_BYTES: usize = 25 * 1024 * 1024;
 const MAX_PLUGIN_HTTP_BODY_BYTES: usize = 5 * 1024 * 1024;
-const MAX_PLUGIN_HTTP_REQ_PER_MIN: usize = 30;
+const MAX_PLUGIN_HTTP_REQ_PER_MIN: usize = 90;
+const MAX_PLUGIN_HTTP_TIMEOUT_MS: u64 = 28_000;
+const DEFAULT_PLUGIN_HTTP_TIMEOUT_MS: u64 = 15_000;
 const MAX_PLUGIN_HTTP_HEADERS: usize = 16;
 const MAX_PLUGIN_HTTP_HEADER_NAME_LEN: usize = 64;
 const MAX_PLUGIN_HTTP_HEADER_VAL_LEN: usize = 1024;
@@ -172,7 +174,12 @@ pub struct OfficialCatalogResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginHttpRequest {
-    pub url: String, pub method: Option<String>, pub headers: Option<HashMap<String, String>>, pub body: Option<String>,
+    pub url: String,
+    pub method: Option<String>,
+    pub headers: Option<HashMap<String, String>>,
+    pub body: Option<String>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1206,9 +1213,16 @@ impl PluginManager {
         let allow_local = Self::has_effective_perm(&manifest, &meta, "network:local");
         let allowed_hosts = self.plugin_allowed_hosts(&manifest, &meta);
         let mut method = match req.method.as_deref().unwrap_or("GET").to_ascii_uppercase().as_str() {
-            "GET" => reqwest::Method::GET, "POST" => reqwest::Method::POST, "HEAD" => reqwest::Method::HEAD,
+            "GET" => reqwest::Method::GET,
+            "POST" => reqwest::Method::POST,
+            "PUT" => reqwest::Method::PUT,
+            "DELETE" => reqwest::Method::DELETE,
+            "HEAD" => reqwest::Method::HEAD,
             other => return Err(format!("Unsupported plugin HTTP method: {other}")),
         };
+        let req_timeout = Duration::from_millis(
+            req.timeout_ms.unwrap_or(DEFAULT_PLUGIN_HTTP_TIMEOUT_MS).clamp(1_000, MAX_PLUGIN_HTTP_TIMEOUT_MS),
+        );
         let mut headers = Vec::new();
         if let Some(hdrs) = req.headers {
             if hdrs.len() > MAX_PLUGIN_HTTP_HEADERS { return Err(format!("Plugin HTTP request exceeds {MAX_PLUGIN_HTTP_HEADERS} header cap.")); }
@@ -1243,7 +1257,7 @@ impl PluginManager {
                     format!("Plugin '{plugin_id}' blocked from private/local host '{host}' (missing network:local approval).")
                 })?;
             }
-            let mut b = self.no_redirect_client.request(method.clone(), cur_url.as_str()).timeout(Duration::from_secs(15))
+            let mut b = self.no_redirect_client.request(method.clone(), cur_url.as_str()).timeout(req_timeout)
                 .header("User-Agent", crate::providers::UA_WEB);
             for (k, v) in &headers {
                 if host != init_host && k.eq_ignore_ascii_case("authorization") { continue; }
@@ -1294,6 +1308,7 @@ impl PluginManager {
         }
         let folder_raw = meta.settings.get("folderPath").and_then(Value::as_str).unwrap_or("").trim().to_string();
         let recursive = meta.settings.get("recursive").and_then(Value::as_bool).unwrap_or(true);
+        let read_tags = meta.settings.get("readEmbeddedTags").and_then(Value::as_bool).unwrap_or(true);
         if folder_raw.is_empty() { return Ok(Vec::new()); }
         let root = fs::canonicalize(&folder_raw).map_err(|e| format!("Configured music folder not accessible: {e}"))?;
         if !root.is_dir() { return Err("Configured music folder path is not a directory.".into()); }
@@ -1309,15 +1324,24 @@ impl PluginManager {
             if !canon.starts_with(&root) { continue; }
             let key = sha256_hex(canon.to_string_lossy().as_bytes())[..16].to_string();
             let stem = canon.file_stem().and_then(|s| s.to_str()).unwrap_or("Unknown Track").trim();
-            let (artist, title) = parse_local_filename(stem, canon.parent());
-            let album = canon.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or("Local Library").to_string();
+            let (mut artist, mut title) = parse_local_filename(stem, canon.parent());
+            let mut album = canon.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or("Local Library").to_string();
+            let mut duration_ms = 0u64;
+            if read_tags {
+                if let Some(tags) = read_local_audio_tags(&canon, &ext) {
+                    if let Some(t) = tags.title { title = t; }
+                    if let Some(a) = tags.artist { artist = a; }
+                    if let Some(al) = tags.album { album = al; }
+                    duration_ms = tags.duration_ms;
+                }
+            }
             new_index.insert(key.clone(), (canon, (*mime).to_string()));
             if !q_low.is_empty() {
                 let hay = format!("{title} {artist} {album}").to_ascii_lowercase();
                 if !q_low.split_whitespace().all(|tok| hay.contains(tok)) { continue; }
             }
             tracks.push(Track {
-                id: format!("local:{key}"), title, artist, album, duration_ms: 0, artwork_url: String::new(),
+                id: format!("local:{key}"), title, artist, album, duration_ms, artwork_url: String::new(),
                 provider: ProviderKind::Local, source_id: key, external_url: String::new(),
                 played_at: None, platform: Some(ext.to_ascii_uppercase()),
             });
@@ -1367,6 +1391,161 @@ fn collect_audio_files(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>, max_
                 if AUDIO_EXTENSIONS.iter().any(|(e, _)| *e == low) { out.push(p); }
             }
         }
+    }
+}
+
+struct LocalAudioTags {
+    title: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
+    duration_ms: u64,
+}
+
+fn clean_tag_str(raw: &str) -> Option<String> {
+    let s: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let t = s.trim();
+    if t.is_empty() { None } else { Some(t.chars().take(180).collect()) }
+}
+
+fn decode_id3_text(frame: &[u8]) -> Option<String> {
+    if frame.is_empty() { return None; }
+    let enc = frame[0];
+    let body = &frame[1..];
+    let raw = match enc {
+        0 => body.iter().take_while(|&&b| b != 0).map(|&b| b as char).collect::<String>(),
+        1 | 2 => {
+            let (le, slice) = if body.len() >= 2 && body[0] == 0xff && body[1] == 0xfe {
+                (true, &body[2..])
+            } else if body.len() >= 2 && body[0] == 0xfe && body[1] == 0xff {
+                (false, &body[2..])
+            } else {
+                (enc == 1, body)
+            };
+            let mut u16s = Vec::with_capacity(slice.len() / 2);
+            for chunk in slice.chunks_exact(2) {
+                let u = if le { u16::from_le_bytes([chunk[0], chunk[1]]) } else { u16::from_be_bytes([chunk[0], chunk[1]]) };
+                if u == 0 { break; }
+                u16s.push(u);
+            }
+            String::from_utf16_lossy(&u16s)
+        }
+        3 => String::from_utf8_lossy(body.split(|&b| b == 0).next().unwrap_or(body)).into_owned(),
+        _ => return None,
+    };
+    clean_tag_str(&raw)
+}
+
+fn read_local_audio_tags(path: &Path, ext: &str) -> Option<LocalAudioTags> {
+    use std::io::Read;
+    let mut f = fs::File::open(path).ok()?;
+    let file_len = f.metadata().ok().map(|m| m.len()).unwrap_or(0);
+    let cap = (file_len as usize).min(262_144);
+    let mut buf = vec![0u8; cap];
+    let n = f.read(&mut buf).ok()?;
+    buf.truncate(n);
+    let mut tags = LocalAudioTags { title: None, artist: None, album: None, duration_ms: 0 };
+
+    match ext {
+        "mp3" => {
+            if buf.len() >= 10 && &buf[0..3] == b"ID3" {
+                let ver = buf[3];
+                let tag_size = (((buf[6] & 0x7f) as usize) << 21)
+                    | (((buf[7] & 0x7f) as usize) << 14)
+                    | (((buf[8] & 0x7f) as usize) << 7)
+                    | ((buf[9] & 0x7f) as usize);
+                let end = (10 + tag_size).min(buf.len());
+                let mut pos = 10usize;
+                while pos + 10 <= end {
+                    let fid = &buf[pos..pos + 4];
+                    if fid.iter().all(|&b| b == 0) { break; }
+                    let fsize = if ver == 4 {
+                        (((buf[pos + 4] & 0x7f) as usize) << 21)
+                            | (((buf[pos + 5] & 0x7f) as usize) << 14)
+                            | (((buf[pos + 6] & 0x7f) as usize) << 7)
+                            | ((buf[pos + 7] & 0x7f) as usize)
+                    } else {
+                        u32::from_be_bytes([buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]]) as usize
+                    };
+                    pos += 10;
+                    if fsize == 0 || pos + fsize > end { break; }
+                    let body = &buf[pos..pos + fsize];
+                    match fid {
+                        b"TIT2" => tags.title = decode_id3_text(body),
+                        b"TPE1" => tags.artist = decode_id3_text(body),
+                        b"TALB" => tags.album = decode_id3_text(body),
+                        b"TLEN" => {
+                            if let Some(ms) = decode_id3_text(body).and_then(|s| s.parse::<u64>().ok()) {
+                                tags.duration_ms = ms;
+                            }
+                        }
+                        _ => {}
+                    }
+                    pos += fsize;
+                }
+            }
+        }
+        "flac" => {
+            if buf.len() >= 4 && &buf[0..4] == b"fLaC" {
+                let mut pos = 4usize;
+                while pos + 4 <= buf.len() {
+                    let hdr = buf[pos];
+                    let last = (hdr & 0x80) != 0;
+                    let btype = hdr & 0x7f;
+                    let blen = ((buf[pos + 1] as usize) << 16) | ((buf[pos + 2] as usize) << 8) | (buf[pos + 3] as usize);
+                    pos += 4;
+                    if pos + blen > buf.len() { break; }
+                    let block = &buf[pos..pos + blen];
+                    if btype == 0 && block.len() >= 18 {
+                        let sr = ((block[10] as u64) << 12) | ((block[11] as u64) << 4) | ((block[12] as u64) >> 4);
+                        let samples = (((block[13] & 0x0f) as u64) << 32)
+                            | ((block[14] as u64) << 24)
+                            | ((block[15] as u64) << 16)
+                            | ((block[16] as u64) << 8)
+                            | (block[17] as u64);
+                        if sr > 0 && samples > 0 {
+                            tags.duration_ms = samples.saturating_mul(1000) / sr;
+                        }
+                    } else if btype == 4 && block.len() >= 8 {
+                        let vlen = u32::from_le_bytes([block[0], block[1], block[2], block[3]]) as usize;
+                        let mut p = 4usize.saturating_add(vlen);
+                        if p + 4 <= block.len() {
+                            let count = u32::from_le_bytes([block[p], block[p + 1], block[p + 2], block[p + 3]]) as usize;
+                            p += 4;
+                            for _ in 0..count.min(64) {
+                                if p + 4 > block.len() { break; }
+                                let clen = u32::from_le_bytes([block[p], block[p + 1], block[p + 2], block[p + 3]]) as usize;
+                                p += 4;
+                                if p + clen > block.len() { break; }
+                                if let Ok(kv) = std::str::from_utf8(&block[p..p + clen]) {
+                                    if let Some((k, v)) = kv.split_once('=') {
+                                        if k.eq_ignore_ascii_case("TITLE") { tags.title = clean_tag_str(v); }
+                                        else if k.eq_ignore_ascii_case("ARTIST") { tags.artist = clean_tag_str(v); }
+                                        else if k.eq_ignore_ascii_case("ALBUM") { tags.album = clean_tag_str(v); }
+                                    }
+                                }
+                                p += clen;
+                            }
+                        }
+                    }
+                    pos += blen;
+                    if last { break; }
+                }
+            }
+        }
+        "wav" => {
+            if buf.len() >= 44 && &buf[0..4] == b"RIFF" && &buf[8..12] == b"WAVE" {
+                let byte_rate = u32::from_le_bytes([buf[28], buf[29], buf[30], buf[31]]) as u64;
+                if byte_rate > 0 && file_len > 44 {
+                    tags.duration_ms = (file_len - 44).saturating_mul(1000) / byte_rate;
+                }
+            }
+        }
+        _ => {}
+    }
+    if tags.title.is_some() || tags.artist.is_some() || tags.album.is_some() || tags.duration_ms > 0 {
+        Some(tags)
+    } else {
+        None
     }
 }
 

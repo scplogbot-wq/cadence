@@ -163,6 +163,49 @@ pub struct ChordChartData {
     pub versions: Vec<ChordChartVersion>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SheetMusicTrackInfo {
+    pub index: usize,
+    pub name: String,
+    pub instrument: String,
+    pub is_grand_staff: bool,
+    pub has_tab: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SheetMusicVersion {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub source: String,
+    pub url: String,
+    pub format: String,
+    pub has_tab: bool,
+    pub has_sheet: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SheetMusicData {
+    pub title: String,
+    pub artist: String,
+    pub source: String,
+    pub source_url: String,
+    pub format: String,
+    pub data: String,
+    pub is_base64: bool,
+    pub key_signature: Option<String>,
+    pub time_signature: Option<String>,
+    pub tempo_bpm: Option<u16>,
+    pub match_confidence: String,
+    pub has_tab: bool,
+    pub has_grand_staff: bool,
+    pub tracks: Vec<SheetMusicTrackInfo>,
+    pub versions: Vec<SheetMusicVersion>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct LyricsChordConfig {
@@ -172,6 +215,8 @@ pub struct LyricsChordConfig {
     pub show_chord_bar: bool,
     pub view_preference: String,
     pub lookahead_clarity: bool,
+    pub notation_mode: String,
+    pub sheet_zoom: u16,
 }
 
 impl Default for LyricsChordConfig {
@@ -183,6 +228,8 @@ impl Default for LyricsChordConfig {
             show_chord_bar: true,
             view_preference: "auto".into(),
             lookahead_clarity: true,
+            notation_mode: "chords".into(),
+            sheet_zoom: 100,
         }
     }
 }

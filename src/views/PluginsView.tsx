@@ -5,6 +5,7 @@ import {
   ShieldAlert, ShieldCheck, Sliders, Sparkles, Trash2, Upload, X,
 } from "lucide-react";
 import type { Track } from "../api/bridge";
+import { CadenceSwitch } from "../components/CadenceControls";
 import { PluginDetailSheet } from "../components/PluginDetailSheet";
 import { renderPluginAppIcon } from "../plugins/icons";
 import { DEFAULT_MARKETPLACE_CATALOG_URL, pluginHost, type PluginHostSnapshot } from "../plugins/PluginHost";
@@ -773,9 +774,25 @@ export const PluginsView = memo(function PluginsView({
                   </div>
                 ) : pendingImport.manifest.permissions.map((perm) => {
                   const info = PERMISSION_DESCRIPTIONS[perm];
+                  const isOptional = Boolean(info?.optional);
+                  const checked = importPerms.includes(perm);
                   return (
                     <div key={perm} className={`plugin-perm-card ${info?.sensitive ? "plugin-perm-card--sensitive" : ""}`}>
-                      <div className="plugin-perm-card__label">{info?.label ?? perm}</div>
+                      <div className="plugin-perm-card__head">
+                        <div className="plugin-perm-card__label">{info?.label ?? perm}</div>
+                        {isOptional ? (
+                          <CadenceSwitch
+                            size="sm"
+                            checked={checked}
+                            ariaLabel={`Allow ${info?.label ?? perm}`}
+                            onChange={(next) =>
+                              setImportPerms((prev) => (next ? (prev.includes(perm) ? prev : [...prev, perm]) : prev.filter((p) => p !== perm)))
+                            }
+                          />
+                        ) : (
+                          <span className="provider-pill">Required</span>
+                        )}
+                      </div>
                       <div className="plugin-perm-card__detail">{info?.detail ?? "Capability requested by plugin manifest."}</div>
                     </div>
                   );

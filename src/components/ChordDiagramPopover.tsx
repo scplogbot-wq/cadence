@@ -120,6 +120,7 @@ export const ChordDiagramPopover = memo(function ChordDiagramPopover({
     window.addEventListener("resize", onClose);
     window.addEventListener("wheel", onUserScroll, { capture: true, passive: true });
     window.addEventListener("touchmove", onUserScroll, { capture: true, passive: true });
+    window.addEventListener("scroll", onUserScroll, { capture: true, passive: true });
     window.addEventListener("cadence-close-popovers", onClose);
     return () => {
       window.removeEventListener("pointerdown", onDown, true);
@@ -127,6 +128,7 @@ export const ChordDiagramPopover = memo(function ChordDiagramPopover({
       window.removeEventListener("resize", onClose);
       window.removeEventListener("wheel", onUserScroll, true);
       window.removeEventListener("touchmove", onUserScroll, true);
+      window.removeEventListener("scroll", onUserScroll, true);
       window.removeEventListener("cadence-close-popovers", onClose);
     };
   }, [onClose]);

@@ -16,6 +16,10 @@
     {
       "source": "/api/marketplace/:path*",
       "destination": "/api/marketplace?__route=:path*"
+    },
+    {
+      "source": "/api/chess/:path*",
+      "destination": "/api/chess?__route=:path*"
     }
   ],
   "headers": [

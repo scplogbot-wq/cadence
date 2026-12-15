@@ -1,6 +1,6 @@
 import { memo, useEffect, useRef } from "react";
 import { AlertTriangle, AudioLines, Gauge, KeyRound, Puzzle, Radio, RefreshCw, RotateCcw, ShieldCheck, Sliders, Volume2 } from "lucide-react";
-import { EqConfig } from "../api/bridge";
+import { DSP_LIMITS, EqConfig } from "../api/bridge";
 import { computePreampGainDb, DspMode, EQ_FREQUENCIES, EQ_PRESETS } from "../audio/AudioEngine";
 import { CadenceSlider, CadenceSwitch } from "../components/CadenceControls";
 import { PLUGINS_ENABLED } from "../plugins/types";
@@ -237,7 +237,7 @@ export const EqualizerView = memo(function EqualizerView({
               {autoHeadroom && Math.abs(effPreamp - preampDb) > 0.05 ? ` (${effPreamp.toFixed(1)} eff)` : ""}
             </span>
           </div>
-          <CadenceSlider ariaLabel="Preamp gain in decibels" min={-12} max={6} step={0.5} defaultValue={0} value={preampDb}
+          <CadenceSlider ariaLabel="Preamp gain in decibels" min={DSP_LIMITS.preampMin} max={DSP_LIMITS.preampMax} step={0.5} defaultValue={0} value={preampDb}
             formatValue={(v) => `${v > 0 ? "+" : ""}${v.toFixed(1)} dB`} onChange={(v) => onChangeEq({ ...eq, preampDb: v })} />
           <div className="dsp-toggle-row">
             <span className="dsp-module__hint">Auto headroom compensation before peak limiter</span>
@@ -279,7 +279,7 @@ export const EqualizerView = memo(function EqualizerView({
             <span className="mono-num dsp-module__val">{(eq.crossfadeSec ?? 0) === 0 ? "Off" : `${eq.crossfadeSec}s`}</span>
           </div>
           <div className="dsp-pills-row">
-            {[0, 2, 4, 6].map((sec) => (
+            {[0, 2, 4, 6, 8, 12].map((sec) => (
               <button key={sec} type="button" className={`pill-btn pill-btn--sm ${(eq.crossfadeSec ?? 0) === sec ? "pill-btn--accent" : ""}`}
                 onClick={() => onChangeEq({ ...eq, crossfadeSec: sec })}>{sec === 0 ? "Off" : `${sec}s`}</button>
             ))}

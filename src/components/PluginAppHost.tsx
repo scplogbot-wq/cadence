@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, RefreshCw, ShieldCheck, X } from "lucide-react";
 import type { AudioEngine } from "../audio/AudioEngine";
-import type { Track } from "../api/bridge";
+import { getAccountStatus, type Track } from "../api/bridge";
 import { renderPluginAppIcon } from "../plugins/icons";
 import { pluginHost, type RegisteredPluginApp } from "../plugins/PluginHost";
 import type { PluginHttpRequest, UserUiCustomizationState } from "../plugins/types";
@@ -114,7 +114,16 @@ const SinglePluginStage = memo(function SinglePluginStage({
     }
   }, [sessionToken, iframeOrigin, allowEmbed]);
 
-  useEffect(() => { setStageReady(false); }, [iframeSrc]);
+  const stageRevealTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    setStageReady(false);
+    return () => {
+      if (stageRevealTimerRef.current !== null) {
+        window.clearTimeout(stageRevealTimerRef.current);
+        stageRevealTimerRef.current = null;
+      }
+    };
+  }, [iframeSrc]);
 
   // Sync theme updates into stage
   useEffect(() => {
@@ -138,7 +147,7 @@ const SinglePluginStage = memo(function SinglePluginStage({
     if (!allowReactive || !visible) return;
     const push = () => {
       const { isPlaying: playing, currentTrack: tr } = latest.current;
-      const s = playing ? audio.sampleAudioFrame(1 / 15) : null;
+      const s = playing ? audio.getLastAudioFrame() : null;
       const trackInfo = buildTrackPayload(tr, playing, resolvedProxy);
       postToPlugin({
         kind: "audio-energy",
@@ -159,6 +168,10 @@ const SinglePluginStage = memo(function SinglePluginStage({
       if (!iframeOrigin || ev.origin !== expectedOrigin || !d || d.source !== "cadence-plugin-app" || d.token !== sessionToken) return;
       if (!iframeRef.current?.contentWindow || ev.source !== iframeRef.current.contentWindow) return;
       if (d.kind === "ready") {
+        if (stageRevealTimerRef.current !== null) {
+          window.clearTimeout(stageRevealTimerRef.current);
+          stageRevealTimerRef.current = null;
+        }
         setStageReady(true);
         const tr = latest.current.currentTrack;
         const trackPayload = buildTrackPayload(tr, latest.current.isPlaying, resolvedProxy);
@@ -191,6 +204,9 @@ const SinglePluginStage = memo(function SinglePluginStage({
           } else if (m === "http.fetch") {
             if (!allowNetwork) throw new Error("Plugin lacks 'network' permission.");
             reply(await pluginHost.httpFetch(app.pluginId, p as unknown as PluginHttpRequest));
+          } else if (m === "account.getPublicIdentity") {
+            const st = await getAccountStatus().catch(() => null);
+            reply({ signedIn: Boolean(st?.signedIn), handle: st?.signedIn && st?.username ? st.username : null });
           } else if (m === "audio.getState") {
             reply(buildTrackPayload(latest.current.currentTrack, latest.current.isPlaying, resolvedProxy));
           } else if (m === "audio.pause") {
@@ -313,7 +329,11 @@ const SinglePluginStage = memo(function SinglePluginStage({
               className={`plugin-app-frame ${stageReady ? "plugin-app-frame--ready" : ""}`}
               onLoad={() => {
                 postToPlugin({ kind: "host-hello" });
-                setStageReady(true);
+                if (stageRevealTimerRef.current !== null) window.clearTimeout(stageRevealTimerRef.current);
+                stageRevealTimerRef.current = window.setTimeout(() => {
+                  stageRevealTimerRef.current = null;
+                  setStageReady(true);
+                }, 600);
               }}
               sandbox={allowEmbed ? "allow-scripts allow-same-origin allow-forms allow-presentation" : "allow-scripts allow-forms"}
               allow={allowEmbed ? "autoplay; encrypted-media; picture-in-picture; fullscreen" : undefined}

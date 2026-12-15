@@ -2996,6 +2996,7 @@
                     method: Some("GET".into()),
                     headers: None,
                     body: None,
+                    timeout_ms: None,
                 },
             )
             .await;

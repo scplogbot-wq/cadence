@@ -1,10 +1,11 @@
 import { memo, type ReactNode, useEffect, useRef, useState } from "react";
 import {
-  Heart, ListOrdered, Maximize2, Moon, Music, Pause, Play, Radio,
+  FileMusic, Heart, ListOrdered, Maximize2, Moon, Music, Pause, Play, Radio,
   Repeat, Repeat1, Shuffle, SkipBack, SkipForward, Sliders, Volume2, VolumeX,
 } from "lucide-react";
 import { Track } from "../api/bridge";
 import { AudioEngine } from "../audio/AudioEngine";
+import { useSleepRemainingSec } from "../hooks/useSleepTimer";
 import { ArtworkImg } from "./ArtworkImg";
 import type { NavSection } from "./SidebarRail";
 import { formatClock, providerLabel } from "../utils/format";
@@ -17,7 +18,8 @@ interface TransportDockProps {
   onSeek: (seconds: number) => void; onVolumeChange: (val: number) => void;
   onToggleMute: () => void; onToggleShuffle: () => void; onCycleRepeat: () => void;
   onToggleFavorite: () => void; onOpenSources: () => void; onOpenStage: () => void;
-  onOpenEq: () => void; onOpenQueue: () => void; sleepRemainingSec: number | null;
+  onOpenSheet?: () => void; sheetActive?: boolean;
+  onOpenEq: () => void; onOpenQueue: () => void;
   onCycleSleepTimer: () => void; activeNav?: NavSection; suspended?: boolean;
   transportWidgetSlot?: ReactNode;
 }
@@ -31,8 +33,9 @@ export const TransportDock = memo(function TransportDock({
   audio, currentTrack, activeQualityLabel, playing, buffering, duration, volume, muted,
   shuffle, repeat, isFavorite, onTogglePlay, onNext, onPrev, onSeek, onVolumeChange,
   onToggleMute, onToggleShuffle, onCycleRepeat, onToggleFavorite, onOpenSources,
-  onOpenStage, onOpenEq, onOpenQueue, sleepRemainingSec, onCycleSleepTimer, activeNav, suspended = false, transportWidgetSlot,
+  onOpenStage, onOpenSheet, sheetActive = false, onOpenEq, onOpenQueue, onCycleSleepTimer, activeNav, suspended = false, transportWidgetSlot,
 }: TransportDockProps) {
+  const sleepRemainingSec = useSleepRemainingSec();
   const scrubRef = useRef<HTMLDivElement | null>(null);
   const scrubFillRef = useRef<HTMLDivElement | null>(null);
   const scrubThumbRef = useRef<HTMLDivElement | null>(null);
@@ -230,6 +233,11 @@ export const TransportDock = memo(function TransportDock({
           title={sleepRemainingSec !== null ? `Sleep timer: ${formatClock(sleepRemainingSec, false)} remaining` : "Sleep Timer (Off / 15m / 30m / 45m / 60m)"}>
           <Moon size={15} />{sleepRemainingSec !== null && <span className="mono-num">{formatClock(sleepRemainingSec, false)}</span>}
         </button>
+        {onOpenSheet && (
+          <button type="button" className={`icon-circle ${sheetActive ? "icon-circle--active" : ""}`}
+            onClick={onOpenSheet} disabled={currentTrack?.provider === "radio"}
+            aria-label="Open Sheet Music & Tabs" title="Sheet Music & Tabs"><FileMusic size={16} /></button>
+        )}
         <button type="button" className={`icon-circle ${activeNav === "equalizer" ? "icon-circle--active" : ""}`}
           onClick={onOpenEq} aria-label="Open Equalizer" title="10-Band Equalizer"><Sliders size={16} /></button>
         <button type="button" className={`icon-circle ${activeNav === "queue" ? "icon-circle--active" : ""}`}

@@ -1,4 +1,5 @@
 import type HlsType from "hls.js";
+import { DSP_LIMITS } from "./dspLimits.ts";
 
 export interface AudioAnalysisFrame {
   bass: number;
@@ -180,8 +181,8 @@ export class AudioEngine {
         if (this.crossfadeSec > 0 && this.gainNode && this.ctx && this.ctx.state === "running") {
           const now = this.ctx.currentTime, target = this.effectiveVolume();
           this.gainNode.gain.cancelScheduledValues(now);
-          this.gainNode.gain.setValueAtTime(Math.min(0.02, target), now);
-          this.gainNode.gain.linearRampToValueAtTime(target, now + Math.min(this.crossfadeSec, 6) * 0.45);
+          this.gainNode.gain.setValueAtTime(Math.min(0.001, target), now);
+          this.gainNode.gain.linearRampToValueAtTime(target, now + Math.min(this.crossfadeSec, DSP_LIMITS.crossfadeMax) * 0.45);
         } else if (this.gainNode) {
           this.gainNode.gain.value = this.effectiveVolume();
         }
@@ -662,6 +663,15 @@ export class AudioEngine {
     this.destroyEmbed();
     this.destroyHls();
     this.resetVisualFft();
+    if (!isEmbed && this.crossfadeSec > 0 && !this.audio.paused && this.gainNode && this.ctx && this.ctx.state === "running") {
+      const now = this.ctx.currentTime;
+      const fadeOutSec = Math.min(0.16, this.crossfadeSec * 0.08);
+      this.gainNode.gain.cancelScheduledValues(now);
+      this.gainNode.gain.setValueAtTime(this.gainNode.gain.value, now);
+      this.gainNode.gain.linearRampToValueAtTime(0.001, now + fadeOutSec);
+      await new Promise((r) => window.setTimeout(r, Math.round(fadeOutSec * 1000)));
+      if (seq !== this._playSeq) return;
+    }
     this.audio.pause();
     this.cancelIdleSuspend();
     if (!isEmbed) {
@@ -674,6 +684,11 @@ export class AudioEngine {
       this.audio.muted = this.muted;
     }
     this._pendingFadeIn = !isEmbed && this.crossfadeSec > 0;
+    if (this._pendingFadeIn && this.gainNode && this.ctx) {
+      const now = this.ctx.currentTime;
+      this.gainNode.gain.cancelScheduledValues(now);
+      this.gainNode.gain.setValueAtTime(0.001, now);
+    }
     if (isHls || hadHls || isEmbed) { this.audio.removeAttribute("src"); this.audio.load(); }
     this.applyPlaybackRateToElement();
     this._hasActiveSrc = true;
@@ -1150,7 +1165,7 @@ export class AudioEngine {
     preservesPitch?: boolean; crossfadeSec?: number; preampDb?: number; autoHeadroom?: boolean;
   }): void {
     if (typeof opts.preampDb === "number" && Number.isFinite(opts.preampDb)) {
-      this.preampDb = clamp(opts.preampDb, -12, 6); this.syncPreampGain();
+      this.preampDb = clamp(opts.preampDb, DSP_LIMITS.preampMin, DSP_LIMITS.preampMax); this.syncPreampGain();
     }
     if (typeof opts.autoHeadroom === "boolean") { this.autoHeadroom = opts.autoHeadroom; this.syncPreampGain(); }
     if (typeof opts.limiter === "boolean") {
@@ -1177,14 +1192,19 @@ export class AudioEngine {
       }
     }
     if (typeof opts.playbackRate === "number") {
-      this.playbackRate = clamp(opts.playbackRate, 0.65, 1.5, 1.0);
+      this.playbackRate = clamp(opts.playbackRate, DSP_LIMITS.playbackRateMin, DSP_LIMITS.playbackRateMax, 1.0);
       if (this.embedActive) this.postEmbed({ action: "rate", rate: this.playbackRate });
       else this.applyPlaybackRateToElement();
       this.syncPositionState(true);
     }
     if (typeof opts.preservesPitch === "boolean") { this.preservesPitch = opts.preservesPitch; this.applyPlaybackRateToElement(); }
-    if (typeof opts.crossfadeSec === "number") this.crossfadeSec = clamp(Math.round(opts.crossfadeSec), 0, 6);
+    if (typeof opts.crossfadeSec === "number") this.crossfadeSec = clamp(Math.round(opts.crossfadeSec), DSP_LIMITS.crossfadeMin, DSP_LIMITS.crossfadeMax);
     this.notify();
+  }
+
+  /** Read-only snapshot of the most recent FFT frame (avoids concurrent rAF sampler races). */
+  getLastAudioFrame(): AudioAnalysisFrame {
+    return this._lastFrame;
   }
 
   getDspMode(): { mode: DspMode; note: string } {

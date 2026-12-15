@@ -108,14 +108,14 @@ const TrackRow = memo(function TrackRow({
 });
 
 interface TrackListProps {
-  tracks: Track[]; currentTrackId?: string; isPlaying?: boolean; favoriteIds: Set<string>; proxyBase?: string;
+  tracks: Track[]; contextList?: Track[]; currentTrackId?: string; isPlaying?: boolean; favoriteIds: Set<string>; proxyBase?: string;
   onPlayTrack: (track: Track, index: number, list: Track[]) => void; onAddToQueue: (track: Track) => void;
   onToggleFavorite: (track: Track) => void; onAddToPlaylist?: (track: Track) => void;
   onRemoveTrack?: (track: Track, index: number) => void; emptyTitle?: string; emptyHint?: string;
 }
 
 export const TrackList = memo(function TrackList({
-  tracks, currentTrackId, isPlaying = false, favoriteIds, onPlayTrack, onAddToQueue, onToggleFavorite,
+  tracks, contextList, currentTrackId, isPlaying = false, favoriteIds, onPlayTrack, onAddToQueue, onToggleFavorite,
   onAddToPlaylist, onRemoveTrack, emptyTitle = "No tracks loaded yet",
   emptyHint = "Search any artist, paste a playlist link, or connect stats.fm.",
 }: TrackListProps) {
@@ -125,13 +125,14 @@ export const TrackList = memo(function TrackList({
     return <div className="empty-capsule"><div className="empty-capsule__title">{emptyTitle}</div><div className="empty-capsule__hint">{emptyHint}</div></div>;
   }
   const visible = start === 0 && end === tracks.length ? tracks : tracks.slice(start, end);
+  const playbackList = contextList ?? tracks;
   return (
     <div ref={listRef} className="track-list" role="list"
       style={padTop || padBottom ? { paddingTop: padTop, paddingBottom: padBottom } : undefined}>
       {visible.map((track, off) => {
         const idx = start + off, isCurrent = currentTrackId === track.id;
         return (
-          <TrackRow key={`${track.id}-${idx}`} track={track} idx={idx} tracks={tracks} isCurrent={isCurrent}
+          <TrackRow key={`${track.id}-${idx}`} track={track} idx={idx} tracks={playbackList} isCurrent={isCurrent}
             isPlaying={isCurrent && isPlaying} isFav={favoriteIds.has(track.id)} onPlayTrack={onPlayTrack}
             onAddToQueue={onAddToQueue} onToggleFavorite={onToggleFavorite} onAddToPlaylist={onAddToPlaylist}
             onRemoveTrack={onRemoveTrack} />

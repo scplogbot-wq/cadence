@@ -1,4 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
+import { DSP_LIMITS } from "../audio/dspLimits";
+export { DSP_LIMITS };
 
 export type ProviderKind =
   | "youtube" | "soundcloud" | "audius" | "jiosaavn" | "deezer" | "radio"
@@ -28,13 +30,30 @@ export interface LyricsData { syncedLyrics: string | null; plainLyrics: string |
 export type ChordInstrument = "guitar" | "piano" | "ukulele";
 export type ChordPitchMode = "capo" | "concert";
 export type ChordViewPreference = "auto" | "sheet";
+export type NotationMode = "chords" | "tabs" | "sheet" | "scoreTab";
 export interface LyricsChordConfig {
   enabled: boolean; instrument: ChordInstrument; pitchMode: ChordPitchMode;
   showChordBar: boolean; viewPreference: ChordViewPreference; lookaheadClarity: boolean;
+  notationMode: NotationMode; sheetZoom: number;
 }
 export const DEFAULT_LYRICS_CHORDS: LyricsChordConfig = {
-  enabled: false, instrument: "guitar", pitchMode: "capo", showChordBar: true, viewPreference: "auto", lookaheadClarity: true,
+  enabled: false, instrument: "guitar", pitchMode: "capo", showChordBar: true,
+  viewPreference: "auto", lookaheadClarity: true, notationMode: "chords", sheetZoom: 100,
 };
+export interface SheetMusicTrackInfo {
+  index: number; name: string; instrument: string; isGrandStaff: boolean; hasTab: boolean;
+}
+export interface SheetMusicVersion {
+  id: string; title: string; artist: string; source: string; url: string;
+  format: string; hasTab: boolean; hasSheet: boolean;
+}
+export interface SheetMusicData {
+  title: string; artist: string; source: string; sourceUrl: string;
+  format: "musicxml" | "mxl" | "gp" | string; data: string; isBase64: boolean;
+  keySignature: string | null; timeSignature: string | null; tempoBpm: number | null;
+  matchConfidence: string; hasTab: boolean; hasGrandStaff: boolean;
+  tracks: SheetMusicTrackInfo[]; versions: SheetMusicVersion[];
+}
 export interface ChordBarre { fret: number; fromString: number; toString: number; finger: number; }
 export interface ChordVoicing { frets: number[]; fingers: number[]; baseFret: number; barres: ChordBarre[]; }
 export interface ChordChartVersion { id: string; artist: string; title: string; rating: number; votes: number; url: string; source: string; }
@@ -298,14 +317,14 @@ function mergePersisted(src: Partial<PersistedState>): PersistedState {
     ...DEFAULT_PERSISTED_STATE.eq,
     ...rawEq,
     preset: typeof rawEq.preset === "string" && rawEq.preset ? rawEq.preset : "Flat",
-    bands: bandsSrc.map((b) => finiteOr(b, 0, -12, 12)),
+    bands: bandsSrc.map((b) => finiteOr(b, 0, DSP_LIMITS.bandMin, DSP_LIMITS.bandMax)),
     enabled: typeof rawEq.enabled === "boolean" ? rawEq.enabled : DEFAULT_PERSISTED_STATE.eq.enabled,
     limiter: typeof rawEq.limiter === "boolean" ? rawEq.limiter : DEFAULT_PERSISTED_STATE.eq.limiter,
     spatialWidth: finiteOr(rawEq.spatialWidth, 0, 0, 1),
-    playbackRate: finiteOr(rawEq.playbackRate, 1.0, 0.5, 2.0),
+    playbackRate: finiteOr(rawEq.playbackRate, 1.0, DSP_LIMITS.playbackRateMin, DSP_LIMITS.playbackRateMax),
     preservesPitch: typeof rawEq.preservesPitch === "boolean" ? rawEq.preservesPitch : true,
-    crossfadeSec: finiteOr(rawEq.crossfadeSec, 0, 0, 12),
-    preampDb: finiteOr(rawEq.preampDb, 0, -12, 12),
+    crossfadeSec: finiteOr(rawEq.crossfadeSec, 0, DSP_LIMITS.crossfadeMin, DSP_LIMITS.crossfadeMax),
+    preampDb: finiteOr(rawEq.preampDb, 0, DSP_LIMITS.preampMin, DSP_LIMITS.preampMax),
     autoHeadroom: typeof rawEq.autoHeadroom === "boolean" ? rawEq.autoHeadroom : true,
   };
 
@@ -320,6 +339,9 @@ function mergePersisted(src: Partial<PersistedState>): PersistedState {
     showChordBar: typeof rawLc.showChordBar === "boolean" ? rawLc.showChordBar : DEFAULT_LYRICS_CHORDS.showChordBar,
     viewPreference: rawLc.viewPreference === "sheet" ? "sheet" : "auto",
     lookaheadClarity: typeof rawLc.lookaheadClarity === "boolean" ? rawLc.lookaheadClarity : DEFAULT_LYRICS_CHORDS.lookaheadClarity,
+    notationMode: (rawLc.notationMode === "tabs" || rawLc.notationMode === "sheet" || rawLc.notationMode === "scoreTab")
+      ? rawLc.notationMode : "chords",
+    sheetZoom: Math.round(finiteOr(rawLc.sheetZoom, 100, 75, 150)),
   };
 
   const rawAcc = (src.accounts && typeof src.accounts === "object" ? src.accounts : {}) as Partial<LinkedAccounts>;
@@ -558,6 +580,30 @@ export async function changeAccountPassword(currentPassword: string, newPassword
   if (!isTauriRuntime()) throw new Error(DESKTOP_ACC_ERR);
   return invoke<AccountStatus>("change_account_password", { currentPassword, newPassword });
 }
+export async function fetchSheetMusic(
+  title: string,
+  artist: string,
+  preferredUrl?: string,
+  queryOverride?: string,
+): Promise<SheetMusicData> {
+  if (!isTauriRuntime()) {
+    throw new Error("Sheet music lookup requires the Cadence desktop app.");
+  }
+  return invoke<SheetMusicData>("fetch_sheet_music", {
+    title,
+    artist,
+    preferredUrl: trimOrNull(preferredUrl),
+    queryOverride: trimOrNull(queryOverride),
+  });
+}
+
+export async function pickLocalScoreFile(): Promise<SheetMusicData | null> {
+  if (!isTauriRuntime()) {
+    throw new Error("Opening local score files requires the Cadence desktop app.");
+  }
+  return invoke<SheetMusicData | null>("pick_local_score_file");
+}
+
 export async function deleteAccount(password: string): Promise<AccountAuthResponse> {
   if (!isTauriRuntime()) throw new Error(DESKTOP_ACC_ERR);
   return normalizeAuthResponse(await invoke<AccountAuthResponse>("delete_account", { password }));

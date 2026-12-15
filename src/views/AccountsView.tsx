@@ -58,10 +58,12 @@ export const AccountsView = memo(function AccountsView({
   const spReqIdRef = useRef(0);
   const healthReqIdRef = useRef(0);
 
-  const lastJsonRef = useRef(JSON.stringify(accounts));
+  const lastAccountsRef = useRef(accounts);
   useEffect(() => {
-    const s = JSON.stringify(accounts);
-    if (s !== lastJsonRef.current) { lastJsonRef.current = s; setDraft(accounts); }
+    if (lastAccountsRef.current !== accounts) {
+      lastAccountsRef.current = accounts;
+      setDraft(accounts);
+    }
   }, [accounts]);
 
   const listProps = { currentTrackId, isPlaying, favoriteIds, onPlayTrack, onAddToQueue, onToggleFavorite, onAddToPlaylist };

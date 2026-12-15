@@ -30,10 +30,11 @@ interface SingleWidgetFrameProps {
   audio: AudioEngine;
   isPlaying: boolean;
   currentTrack: Track | null;
+  occluded: boolean;
 }
 
 const SingleWidgetFrame = memo(function SingleWidgetFrame({
-  widget, proxyBase, themeKey, audio, isPlaying, currentTrack,
+  widget, proxyBase, themeKey, audio, isPlaying, currentTrack, occluded,
 }: SingleWidgetFrameProps) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const bounds = SLOT_BOUNDS[widget.slot];
@@ -41,6 +42,8 @@ const SingleWidgetFrame = memo(function SingleWidgetFrame({
     w: Math.max(36, Math.min(bounds.maxW, widget.widthPx || 120)),
     h: Math.max(20, Math.min(bounds.maxH, widget.heightPx || 32)),
   });
+  const dimsRef = useRef(dims);
+  dimsRef.current = dims;
 
   const sessionToken = useMemo(() => {
     const b = new Uint8Array(16); crypto.getRandomValues(b);
@@ -63,8 +66,8 @@ const SingleWidgetFrame = memo(function SingleWidgetFrame({
   }, [proxyBase, iframeOrigin, widget.pluginId, widget.entryHtml, sessionToken]);
 
   const allowReactive = widget.approvedPermissions.includes("audio:reactive");
-  const latest = useRef({ isPlaying, currentTrack });
-  latest.current = { isPlaying, currentTrack };
+  const latest = useRef({ isPlaying, currentTrack, occluded });
+  latest.current = { isPlaying, currentTrack, occluded };
 
   const post = useCallback((payload: Record<string, unknown>) => {
     const win = iframeRef.current?.contentWindow;
@@ -77,11 +80,20 @@ const SingleWidgetFrame = memo(function SingleWidgetFrame({
   }, [themeKey, post]);
 
   useEffect(() => {
-    if (!allowReactive) return;
+    const syncVisibility = () => {
+      post({ kind: "visibility", visible: !document.hidden && !latest.current.occluded });
+    };
+    syncVisibility();
+    document.addEventListener("visibilitychange", syncVisibility);
+    return () => document.removeEventListener("visibilitychange", syncVisibility);
+  }, [occluded, post]);
+
+  useEffect(() => {
+    if (!allowReactive || occluded) return;
     const push = () => {
-      if (document.hidden) return;
+      if (document.hidden || latest.current.occluded) return;
       const { isPlaying: playing, currentTrack: tr } = latest.current;
-      const s = playing ? audio.sampleAudioFrame(1 / 15) : null;
+      const s = playing ? audio.getLastAudioFrame() : null;
       post({
         kind: "audio-energy",
         frame: { playing, title: tr?.title || "", artist: tr?.artist || "", album: tr?.album || "", bass: s?.bass ?? 0, mid: s?.mid ?? 0, treble: s?.treble ?? 0, beatPulse: s?.beatPulse ?? 0 },
@@ -91,7 +103,7 @@ const SingleWidgetFrame = memo(function SingleWidgetFrame({
     if (!isPlaying) return;
     const id = window.setInterval(push, 66);
     return () => window.clearInterval(id);
-  }, [allowReactive, audio, isPlaying, currentTrack?.id, post]);
+  }, [allowReactive, occluded, audio, isPlaying, currentTrack?.id, post]);
 
   useEffect(() => {
     const onMessage = (ev: MessageEvent) => {
@@ -103,12 +115,12 @@ const SingleWidgetFrame = memo(function SingleWidgetFrame({
         post({
           kind: "ready-ack",
           theme: collectWidgetTheme(),
-          visible: !document.hidden,
+          visible: !document.hidden && !latest.current.occluded,
           audio: { playing: latest.current.isPlaying, title: tr?.title || "", artist: tr?.artist || "", album: tr?.album || "", bass: 0, mid: 0, treble: 0, beatPulse: 0 },
         });
       } else if (d.kind === "widget-resize") {
-        const nw = Number(d.width) || dims.w;
-        const nh = Number(d.height) || dims.h;
+        const nw = Number(d.width) || dimsRef.current.w;
+        const nh = Number(d.height) || dimsRef.current.h;
         setDims({
           w: Math.max(36, Math.min(bounds.maxW, Math.round(nw))),
           h: Math.max(20, Math.min(bounds.maxH, Math.round(nh))),
@@ -117,7 +129,7 @@ const SingleWidgetFrame = memo(function SingleWidgetFrame({
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [iframeOrigin, sessionToken, bounds.maxW, bounds.maxH, dims.w, dims.h, post]);
+  }, [iframeOrigin, sessionToken, bounds.maxW, bounds.maxH, post]);
 
   if (!iframeSrc) return null;
 
@@ -145,10 +157,11 @@ export interface PluginWidgetSlotProps {
   audio: AudioEngine;
   isPlaying: boolean;
   currentTrack: Track | null;
+  occluded?: boolean;
 }
 
 export const PluginWidgetSlot = memo(function PluginWidgetSlot({
-  slot, widgets, safeMode, proxyBase, themeKey, audio, isPlaying, currentTrack,
+  slot, widgets, safeMode, proxyBase, themeKey, audio, isPlaying, currentTrack, occluded = false,
 }: PluginWidgetSlotProps) {
   const slotWidgets = useMemo(
     () => (safeMode || !proxyBase ? [] : widgets.filter((w) => w.active && w.slot === slot).slice(0, 2)),
@@ -167,6 +180,7 @@ export const PluginWidgetSlot = memo(function PluginWidgetSlot({
           audio={audio}
           isPlaying={isPlaying}
           currentTrack={currentTrack}
+          occluded={occluded}
         />
       ))}
     </div>

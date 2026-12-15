@@ -1,30 +1,37 @@
-import { memo, RefObject, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, ArrowUp, Guitar, ListPlus, Music, Play, Radio, RotateCcw, Trash2 } from "lucide-react";
-import { ChordChartData, LyricsChordConfig, LyricsData, Track } from "../api/bridge";
+import { lazy, memo, RefObject, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { ArrowDown, ArrowUp, FileMusic, Guitar, ListPlus, Music, Play, Radio, RotateCcw, Trash2 } from "lucide-react";
+import { ChordChartData, LyricsChordConfig, LyricsData, NotationMode, SheetMusicData, Track } from "../api/bridge";
 import { AudioEngine } from "../audio/AudioEngine";
 import { ArtworkImg } from "../components/ArtworkImg";
 import { ChordLyricsPane } from "../components/ChordLyricsPane";
 import { useVirtualWindow } from "../components/TrackList";
 import { findActiveLyricIndex, formatClock, parseSyncedLyrics, providerLabel, readSavedLyricOffset } from "../utils/format";
 
+const SheetMusicPane = lazy(() => import("../components/SheetMusicPane").then((m) => ({ default: m.SheetMusicPane })));
+
 interface QueueViewProps {
   audio: AudioEngine; queue: Track[]; currentIndex: number; currentTrack: Track | null; history: Track[];
   proxyBase?: string; autoRadio: boolean; autoRadioLoading: boolean; lyrics: LyricsData | null;
   lyricsLoading: boolean; lyricsError?: string | null; lyricsChords: LyricsChordConfig;
   chordChart: ChordChartData | null; chordLoading: boolean; chordError: string | null;
+  sheetData?: SheetMusicData | null; sheetLoading?: boolean; sheetError?: string | null;
   onToggleAutoRadio: () => void; onLoadUpNextNow: () => void; onSeek: (seconds: number) => void;
   onPlayQueueIndex: (index: number) => void; onMoveQueueItem: (from: number, to: number) => void;
   onRemoveQueueItem: (index: number) => void; onClearQueue: () => void;
   onPlayHistoryTrack: (track: Track) => void; onRetryLyrics?: () => void;
   onChangeLyricsChords: (next: LyricsChordConfig) => void; onSelectChordVersion: (url: string) => void;
   onSearchCustomChordChart: (query: string) => void;
+  onSelectSheetVersion?: (url: string) => void; onSearchCustomSheet?: (query: string) => void;
+  onOpenLocalScore?: () => Promise<void>; onRetrySheet?: () => void;
 }
 
 export const QueueView = memo(function QueueView({
   audio, queue, currentIndex, currentTrack, history, autoRadio, autoRadioLoading,
   lyrics, lyricsLoading, lyricsError = null, lyricsChords, chordChart, chordLoading, chordError,
+  sheetData = null, sheetLoading = false, sheetError = null,
   onToggleAutoRadio, onLoadUpNextNow, onSeek, onPlayQueueIndex, onMoveQueueItem, onRemoveQueueItem,
   onClearQueue, onPlayHistoryTrack, onRetryLyrics, onChangeLyricsChords, onSelectChordVersion, onSearchCustomChordChart,
+  onSelectSheetVersion, onSearchCustomSheet, onOpenLocalScore, onRetrySheet,
 }: QueueViewProps) {
   const [tab, setTab] = useState<"upnext" | "lyrics" | "history">("upnext");
   const [activeLyricIdx, setActiveLyricIdx] = useState(-1);
@@ -109,8 +116,8 @@ export const QueueView = memo(function QueueView({
     <div className="view-stack">
       <div className="view-header">
         <div className="view-header__copy">
-          <h1 className="view-title">Up Next &amp; Lyrics</h1>
-          <p className="view-subtitle">Playback queue, time-synced lyrics, and recent plays</p>
+          <h1 className="view-title">Up Next &amp; Notation</h1>
+          <p className="view-subtitle">Playback queue, synced lyrics, guitar tabs, and engraved sheet music</p>
         </div>
         <div className="view-header__actions">
           <button type="button" className={`pill-btn pill-btn--sm ${autoRadio ? "pill-btn--accent" : ""}`} onClick={onToggleAutoRadio}>
@@ -129,7 +136,7 @@ export const QueueView = memo(function QueueView({
 
       <div className="toolbar-row">
         <div className="pill-tabs" role="tablist" aria-label="Queue sections">
-          {([["upnext", `Up Next (${queue.length})`], ["lyrics", `Lyrics ${syncedLines.length > 0 ? "· Synced" : ""}`], ["history", `History (${history.length})`]] as const).map(([id, label]) => (
+          {([["upnext", `Up Next (${queue.length})`], ["lyrics", `Lyrics & Sheet ${syncedLines.length > 0 ? "· Synced" : ""}`], ["history", `History (${history.length})`]] as const).map(([id, label]) => (
             <button key={id} type="button" role="tab" aria-selected={tab === id}
               className={`pill-tab ${tab === id ? "pill-tab--active" : ""}`} onClick={() => setTab(id)}>{label}</button>
           ))}
@@ -174,15 +181,55 @@ export const QueueView = memo(function QueueView({
       {tab === "lyrics" && (
         <div ref={lyricsPanelRef} className="glass-raised lyrics-panel">
           <div className="queue-lyrics-bar">
-            <div className="queue-lyrics-bar__track">{currentTrack ? `${currentTrack.title} — ${currentTrack.artist}` : "Play any song to load lyrics and chords"}</div>
-            <button type="button" className={`pill-btn pill-btn--sm ${lyricsChords.enabled && currentTrack?.provider !== "radio" ? "pill-btn--accent" : ""}`}
-              disabled={currentTrack?.provider === "radio"}
-              title={currentTrack?.provider === "radio" ? "Chord Mode unavailable for live radio" : "Toggle Chord Mode in Lyrics"}
-              onClick={() => onChangeLyricsChords({ ...lyricsChords, enabled: !lyricsChords.enabled })}>
-              <Guitar size={13} /><span>Chord Mode {lyricsChords.enabled && currentTrack?.provider !== "radio" ? "On" : "Off"}</span>
-            </button>
+            <div className="queue-lyrics-bar__track">{currentTrack ? `${currentTrack.title} — ${currentTrack.artist}` : "Play any song to load lyrics, tabs, and sheet music"}</div>
+            <div className="pill-tabs" role="tablist" aria-label="Notation mode">
+              <button type="button" role="tab" aria-selected={!lyricsChords.enabled}
+                className={`pill-tab ${!lyricsChords.enabled ? "pill-tab--active" : ""}`}
+                onClick={() => onChangeLyricsChords({ ...lyricsChords, enabled: false })}>Lyrics</button>
+              {([
+                ["chords", "Chords"],
+                ["tabs", "Tabs"],
+                ["sheet", "Sheet"],
+                ["scoreTab", "Both"],
+              ] as Array<[NotationMode, string]>).map(([modeId, label]) => (
+                <button
+                  key={modeId}
+                  type="button"
+                  role="tab"
+                  disabled={currentTrack?.provider === "radio"}
+                  aria-selected={lyricsChords.enabled && (lyricsChords.notationMode || "chords") === modeId}
+                  className={`pill-tab ${lyricsChords.enabled && (lyricsChords.notationMode || "chords") === modeId ? "pill-tab--active" : ""}`}
+                  onClick={() => onChangeLyricsChords({ ...lyricsChords, enabled: true, notationMode: modeId })}
+                >
+                  {modeId === "tabs" ? <Guitar size={12} /> : modeId === "sheet" ? <FileMusic size={12} /> : null}
+                  <span>{label}</span>
+                </button>
+              ))}
+            </div>
           </div>
-          {lyricsChords.enabled && currentTrack && currentTrack.provider !== "radio" ? (
+          {lyricsChords.enabled && currentTrack && currentTrack.provider !== "radio" && (lyricsChords.notationMode || "chords") !== "chords" ? (
+            <Suspense fallback={<div className="chord-skeleton" aria-label="Loading notation engine"><div className="chord-skeleton__row" /><div className="chord-skeleton__row chord-skeleton__row--med" /></div>}>
+              <SheetMusicPane
+                variant="panel"
+                audio={audio}
+                trackId={currentTrack.id}
+                trackTitle={currentTrack.title}
+                trackArtist={currentTrack.artist}
+                trackDurationSec={currentTrack.durationMs > 0 ? currentTrack.durationMs / 1000 : audio.getDuration()}
+                config={lyricsChords}
+                sheetData={sheetData}
+                sheetLoading={sheetLoading}
+                sheetError={sheetError}
+                chordChart={chordChart}
+                onSeek={onSeek}
+                onChangeConfig={onChangeLyricsChords}
+                onSelectVersion={(url) => onSelectSheetVersion?.(url)}
+                onSearchCustom={(q) => onSearchCustomSheet?.(q)}
+                onOpenLocalScore={() => (onOpenLocalScore ? onOpenLocalScore() : Promise.resolve())}
+                onRetry={() => onRetrySheet?.()}
+              />
+            </Suspense>
+          ) : lyricsChords.enabled && currentTrack && currentTrack.provider !== "radio" ? (
             <ChordLyricsPane variant="panel" trackId={currentTrack.id} trackTitle={currentTrack.title} trackArtist={currentTrack.artist}
               config={lyricsChords} chordChart={chordChart} chordLoading={chordLoading} chordError={chordError}
               lyrics={lyrics} lyricsLoading={lyricsLoading} syncedLines={syncedLines} activeLyricIdx={activeLyricIdx}

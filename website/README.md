@@ -1,10 +1,10 @@
-# Cadence 1.3.6 Website
+# Cadence 1.3.7 Website
 
-Standalone landing, download page, built-in zero-knowledge `/api/sync` Edge relay, and Upstash-backed `/api/marketplace` Official Plugin Marketplace for Cadence (`player/website/`).
+Standalone landing, download page, built-in zero-knowledge `/api/sync` Edge relay, Upstash-backed `/api/marketplace` Official Plugin Marketplace, and server-authoritative `/api/chess` 1v1 Multiplayer Chess API (`player/website/`).
 
 ## Included
 
-- Direct Windows installer download: `downloads/Cadence-1.3.6-Setup.exe` (`6,020,429` bytes / `5.74 MiB`, version `1.3.6`, SHA-256 `D7C0322B99FE85489827B61A1A5714E56DDC5A26924915823CB45AB4C31E160D`).
+- Direct Windows installer download: `downloads/Cadence-1.3.7-Setup.exe` (`6,715,983` bytes / `6.40 MiB`, version `1.3.7`, SHA-256 `CAC37EA7BF256329DBCDD02D1324F875B3403552A5379F8ED7B34D7E2261A70C`).
 - Hardened static headers (`vercel.json` CSP, HSTS, `X-Frame-Options`, `X-Content-Type-Options`, `Permissions-Policy`) and exposed-file blocking (`.vercelignore`).
 - Interactive Cadence app preview (track switching, pointer-captured 10-band equalizer sliders, studio presets, and world swatch preview).
 - Multi-source audio routing diagram with local full-colour SVG marks (`assets/icons/`).
@@ -31,6 +31,14 @@ Cadence ships with built-in zero-knowledge cloud sync pointing to `https://caden
 1. Attach an **Upstash for Redis** database in Vercel Dashboard → Storage (injects `KV_REST_API_URL` & `KV_REST_API_TOKEN`).
 2. Set strong `>= 32`-character random secrets in Vercel (`Production` & `Preview`): `SYNC_PEPPER` (for `/api/sync`) and `MARKETPLACE_ADMIN_TOKEN` (for `/api/marketplace/v1/admin/*`). Both endpoints fail closed (`503`) if missing or weak.
 3. Redeploy (`npx vercel deploy --prod`) and check `/api/sync/v1/health` returns `{"ok":true,"version":1,"zeroKnowledge":true,"storageConfigured":true}`.
+
+## Live 1v1 Multiplayer Chess (`/api/chess`)
+
+Server-authoritative FIDE rules & clock matchmaking API backed by Upstash Redis:
+
+- `GET /api/chess/v1/health` — live Redis readiness, online players, and active room counters
+- `POST /api/chess/v1/matchmaking/join`, `GET /api/chess/v1/matchmaking/poll`, `DELETE /api/chess/v1/matchmaking/leave` — atomic Quick Match pairing (`1+0`, `3+2`, `5+0`, `10+0`)
+- `POST /api/chess/v1/rooms`, `POST /api/chess/v1/rooms/:code/join`, `GET /api/chess/v1/rooms/:code/poll`, `POST /api/chess/v1/rooms/:code/move`, `POST /api/chess/v1/rooms/:code/action` — Private 6-char invite rooms, live long-poll move push, premoves, draw/takeback/rematch handshakes, and preset quick chat
 
 ## Official Plugin Marketplace (`/api/marketplace`)
 

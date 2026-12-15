@@ -247,7 +247,7 @@ export const ThemesShadersView = memo(function ThemesShadersView({
           {filteredThemes.map((theme) => {
             const active = theme.id === activeThemeId;
             return (
-              <div key={theme.id} tabIndex={0} aria-label={`Select theme ${theme.name}`}
+              <div key={theme.id} role="button" tabIndex={0} aria-pressed={active} aria-label={`Select theme ${theme.name}`}
                 className={`theme-card ${active ? "theme-card--active" : ""}`}
                 onClick={() => onSelectTheme(theme.id)}
                 onKeyDown={(e) => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); e.stopPropagation(); onSelectTheme(theme.id); } }}>

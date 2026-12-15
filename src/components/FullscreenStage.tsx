@@ -1,11 +1,12 @@
-import { memo, RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, memo, RefObject, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  AlignLeft, Check, ChevronDown, Copy, Disc3, Droplets, Eye, Guitar, Heart, ListOrdered,
+  AlignLeft, Check, ChevronDown, Copy, Disc3, Droplets, Eye, FileMusic, Guitar, Heart, ListOrdered,
   Maximize2, Minus, Music, Palette, Pause, Play, Plus, Radio, Repeat, Repeat1, RotateCcw,
   Shuffle, SkipBack, SkipForward, SlidersHorizontal, Sparkles, Volume2, VolumeX,
 } from "lucide-react";
-import { ChordChartData, LyricsChordConfig, LyricsData, Track } from "../api/bridge";
+import { ChordChartData, LyricsChordConfig, LyricsData, SheetMusicData, Track } from "../api/bridge";
 import { AudioAnalysisFrame, AudioEngine } from "../audio/AudioEngine";
+import { useSleepRemainingSec } from "../hooks/useSleepTimer";
 import { ArtworkImg } from "./ArtworkImg";
 import { ChordLyricsPane } from "./ChordLyricsPane";
 import {
@@ -14,7 +15,9 @@ import {
 } from "../motion/spring";
 import { findActiveLyricIndex, formatClock, parseSyncedLyrics, providerLabel, readSavedLyricOffset, writeSavedLyricOffset } from "../utils/format";
 
-export type StageMode = "lyrics" | "sing" | "queue" | "cinema";
+const SheetMusicPane = lazy(() => import("./SheetMusicPane").then((m) => ({ default: m.SheetMusicPane })));
+
+export type StageMode = "lyrics" | "sheet" | "sing" | "queue" | "cinema";
 export type StageBackdropMode = "album-mesh" | "shader";
 
 interface FullscreenStageProps {
@@ -25,8 +28,9 @@ interface FullscreenStageProps {
   shaderPaused: boolean; stageBackdropMode: StageBackdropMode; stageMatchCover: boolean;
   lyrics: LyricsData | null; lyricsLoading?: boolean; lyricsSettled?: boolean; lyricsError?: string | null;
   lyricsChords: LyricsChordConfig; chordChart: ChordChartData | null; chordLoading: boolean;
-  chordError: string | null; queue: Track[]; queueIndex: number; autoRadio: boolean;
-  sleepRemainingSec: number | null; registerVisualTick: (cb: ((frame: AudioAnalysisFrame) => void) | null) => void;
+  chordError: string | null; sheetData?: SheetMusicData | null; sheetLoading?: boolean; sheetError?: string | null;
+  queue: Track[]; queueIndex: number; autoRadio: boolean;
+  registerVisualTick: (cb: ((frame: AudioAnalysisFrame) => void) | null) => void;
   getAudioFrame: () => AudioAnalysisFrame; onTogglePlay: () => void; onNext: () => void; onPrev: () => void;
   onSeek: (seconds: number) => void; onVolumeChange: (val: number) => void; onToggleMute: () => void;
   onToggleShuffle: () => void; onCycleRepeat: () => void; onToggleFavorite: () => void;
@@ -35,7 +39,10 @@ interface FullscreenStageProps {
   onToggleShaderPause: () => void; onSetStageBackdropMode: (mode: StageBackdropMode) => void;
   onToggleStageMatchCover: () => void; onRetryLyrics?: () => void;
   onChangeLyricsChords: (next: LyricsChordConfig) => void; onSelectChordVersion: (url: string) => void;
-  onSearchCustomChordChart: (query: string) => void; modalOpen?: boolean;
+  onSearchCustomChordChart: (query: string) => void;
+  onSelectSheetVersion?: (url: string) => void; onSearchCustomSheet?: (query: string) => void;
+  onOpenLocalScore?: () => Promise<void>; onRetrySheet?: () => void;
+  modalOpen?: boolean;
 }
 
 const SPRING_LYRIC_SCROLL: SpringConfig = { dampingRatio: 0.95, response: 0.46 };
@@ -45,7 +52,8 @@ const readOffset = readSavedLyricOffset;
 const writeOffset = writeSavedLyricOffset;
 
 const STAGE_TABS: Array<{ id: StageMode; title: string; aria: string; icon: typeof AlignLeft; size: number }> = [
-  { id: "lyrics", title: "Synced Lyrics Split (L)", aria: "Lyrics Split", icon: AlignLeft, size: 15 },
+  { id: "lyrics", title: "Synced Lyrics & Chords (L)", aria: "Lyrics & Chords", icon: AlignLeft, size: 15 },
+  { id: "sheet", title: "Sheet Music & Guitar Tabs (B)", aria: "Sheet Music & Tabs", icon: FileMusic, size: 15 },
   { id: "sing", title: "Sing Fullscreen Lyrics Focus (S)", aria: "Sing Lyrics Focus", icon: Maximize2, size: 14 },
   { id: "queue", title: "Up Next Queue (Q)", aria: "Up Next Queue", icon: ListOrdered, size: 15 },
   { id: "cinema", title: "Cinema Artwork Focus (C)", aria: "Cinema Artwork Focus", icon: Disc3, size: 15 },
@@ -56,13 +64,18 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
     audio, open, onClose, currentTrack, activeQualityLabel, playing, buffering, duration,
     volume, muted, shuffle, repeat, isFavorite, activeThemeName, activeShaderName, shaderPaused,
     stageBackdropMode, stageMatchCover, lyrics, lyricsLoading = false, lyricsSettled = !lyricsLoading,
-    lyricsError = null, lyricsChords, chordChart, chordLoading, chordError, queue, queueIndex, autoRadio,
-    sleepRemainingSec, registerVisualTick, onTogglePlay, onNext, onPrev, onSeek, onVolumeChange,
+    lyricsError = null, lyricsChords, chordChart, chordLoading, chordError,
+    sheetData = null, sheetLoading = false, sheetError = null,
+    queue, queueIndex, autoRadio,
+    registerVisualTick, onTogglePlay, onNext, onPrev, onSeek, onVolumeChange,
     onToggleMute, onToggleShuffle, onCycleRepeat, onToggleFavorite, onOpenSources, onPlayQueueIndex,
     onToggleAutoRadio, onCycleSleepTimer, onCycleTheme, onCycleShader, onToggleShaderPause,
     onSetStageBackdropMode, onToggleStageMatchCover, onRetryLyrics, onChangeLyricsChords,
-    onSelectChordVersion, onSearchCustomChordChart, modalOpen = false,
+    onSelectChordVersion, onSearchCustomChordChart,
+    onSelectSheetVersion, onSearchCustomSheet, onOpenLocalScore, onRetrySheet,
+    modalOpen = false,
   } = p;
+  const sleepRemainingSec = useSleepRemainingSec();
 
   const sheetRef = useRef<HTMLDivElement | null>(null);
   const artPulseRef = useRef<HTMLDivElement | null>(null);
@@ -119,7 +132,8 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
   live.current = { open, showRemaining, lyricOffsetSec, activeLyricIdx, stageMode, totalSec, syncedLines };
 
   const isLyricsVisible = stageMode === "lyrics" || stageMode === "sing";
-  const isSplitMode = stageMode === "lyrics" || stageMode === "queue";
+  const isSheetVisible = stageMode === "sheet" || (stageMode === "lyrics" && lyricsChords.enabled && (lyricsChords.notationMode || "chords") !== "chords");
+  const isSplitMode = stageMode === "lyrics" || stageMode === "sheet" || stageMode === "queue";
 
   useEffect(() => {
     setLyricOffsetSec(readOffset(currentTrack?.id));
@@ -149,15 +163,28 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
 
   useEffect(() => {
     if (!open || lyricsLoading || manualModeRef.current) return;
+    if (lyricsChords.enabled && (lyricsChords.notationMode || "chords") !== "chords") {
+      setStageMode("sheet");
+      return;
+    }
     const hasPlain = Boolean(lyrics?.plainLyrics?.trim());
     if (syncedLines.length > 0 || (hasPlain && !lyrics?.instrumental) || lyricsChords.enabled) {
       setStageMode((m) => (m === "cinema" ? "lyrics" : m));
     } else if (lyricsSettled && !lyricsError && (!hasPlain || lyrics?.instrumental)) {
       setStageMode((m) => (m === "lyrics" || m === "sing" ? "cinema" : m));
     }
-  }, [open, lyricsLoading, lyricsSettled, lyricsError, syncedLines.length, lyrics?.plainLyrics, lyrics?.instrumental, lyricsChords.enabled, chordChart, chordLoading]);
+  }, [open, lyricsLoading, lyricsSettled, lyricsError, syncedLines.length, lyrics?.plainLyrics, lyrics?.instrumental, lyricsChords.enabled, lyricsChords.notationMode]);
 
-  const selectMode = useCallback((next: StageMode) => { manualModeRef.current = true; setStageMode(next); }, []);
+  const selectMode = useCallback((next: StageMode) => {
+    manualModeRef.current = true;
+    setStageMode(next);
+    if (next === "sheet") {
+      const curMode = lyricsChords.notationMode || "chords";
+      onChangeLyricsChords({ ...lyricsChords, enabled: true, notationMode: curMode === "chords" ? "sheet" : curMode });
+    } else if (next === "lyrics" && lyricsChords.enabled && lyricsChords.notationMode !== "chords") {
+      onChangeLyricsChords({ ...lyricsChords, notationMode: "chords" });
+    }
+  }, [lyricsChords, onChangeLyricsChords]);
   const nudgeOffset = useCallback((delta: number) => {
     setLyricOffsetSec((prev) => {
       const next = Math.max(-2.5, Math.min(2.5, Math.round((prev + delta) * 4) / 4));
@@ -418,6 +445,7 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
       const k = e.key.toLowerCase();
       const act: Record<string, () => void> = {
         l: () => selectMode(live.current.stageMode === "lyrics" ? "cinema" : "lyrics"),
+        b: () => selectMode(live.current.stageMode === "sheet" ? "lyrics" : "sheet"),
         s: () => selectMode(live.current.stageMode === "sing" ? "lyrics" : "sing"),
         q: () => selectMode(live.current.stageMode === "queue" ? "cinema" : "queue"),
         c: () => selectMode("cinema"),
@@ -726,8 +754,36 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
         )}
 
         {stageMode !== "cinema" && (
-          <section className={`stage-side-pane ${stageMode === "sing" ? "stage-side-pane--sing" : ""}`} aria-label={stageMode === "queue" ? "Up Next Queue" : "Synced Lyrics"}>
-            {stageMode !== "queue" ? (
+          <section className={`stage-side-pane ${stageMode === "sing" ? "stage-side-pane--sing" : ""} ${isSheetVisible ? "stage-side-pane--sheet" : ""}`} aria-label={stageMode === "queue" ? "Up Next Queue" : isSheetVisible ? "Sheet Music & Tabs" : "Synced Lyrics"}>
+            {isSheetVisible && currentTrack && currentTrack.provider !== "radio" ? (
+              <div className="stage-sheet-wrap stage-interactive">
+                <Suspense fallback={<div className="stage-pane-empty"><div className="stage-lyric-dots" aria-label="Loading sheet music"><span /><span /><span /></div><div style={{ marginTop: 10 }}>Loading engraving engine…</div></div>}>
+                  <SheetMusicPane
+                    variant="stage"
+                    audio={audio}
+                    trackId={currentTrack.id}
+                    trackTitle={currentTrack.title}
+                    trackArtist={currentTrack.artist}
+                    trackDurationSec={totalSec}
+                    config={lyricsChords}
+                    sheetData={sheetData}
+                    sheetLoading={sheetLoading}
+                    sheetError={sheetError}
+                    chordChart={chordChart}
+                    onSeek={onSeek}
+                    onChangeConfig={(next) => {
+                      onChangeLyricsChords(next);
+                      if (next.notationMode === "chords") setStageMode("lyrics");
+                      else setStageMode("sheet");
+                    }}
+                    onSelectVersion={(url) => onSelectSheetVersion?.(url)}
+                    onSearchCustom={(q) => onSearchCustomSheet?.(q)}
+                    onOpenLocalScore={() => (onOpenLocalScore ? onOpenLocalScore() : Promise.resolve())}
+                    onRetry={() => onRetrySheet?.()}
+                  />
+                </Suspense>
+              </div>
+            ) : stageMode !== "queue" ? (
               <div className="stage-lyrics-wrap">
                 <div ref={lyricsScrollRef} className={`stage-lyrics-scroll ${userScrolledLyrics ? "stage-lyrics-scroll--clear" : ""}`}
                   onScroll={() => { if (performance.now() >= progScrollUntilRef.current) pauseAutoScroll(); }}

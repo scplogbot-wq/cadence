@@ -1,14 +1,18 @@
+pub mod abc_to_mxml;
 pub mod account_crypto;
 pub mod account_sync;
 pub mod chords;
 pub mod listenbrainz;
 pub mod lyrics;
+pub mod midi_to_mxml;
 pub mod models;
 pub mod plugins;
 pub mod providers;
+pub mod sheet_music;
 pub mod statsfm;
 pub mod store;
 pub mod stream_proxy;
+pub mod tab_to_mxml;
 pub mod win_loopback_fft;
 #[cfg(test)]
 mod prop_tests;
@@ -28,8 +32,8 @@ use crate::account_sync::{AccountManager, SyncMode};
 use crate::models::{
     AccountAuthResponse, AccountStatus, AudiusLibrary, ChordChartData, ImportedPlaylist,
     LyricsData, PersistedState, PlaybackStream, ProcessMemoryEntry, ProviderHealth, ProviderKind,
-    ResolvedStream, RuntimeMemoryStats, SoundCloudLibrary, StatsFmDashboard, SyncResult,
-    SyncServerHealth, Track, YouTubeHomeFeed,
+    ResolvedStream, RuntimeMemoryStats, SheetMusicData, SoundCloudLibrary, StatsFmDashboard,
+    SyncResult, SyncServerHealth, Track, YouTubeHomeFeed,
 };
 use crate::plugins::{
     InstalledPluginRecord, OfficialCatalogResponse, PluginHttpRequest, PluginHttpResponse,
@@ -331,6 +335,25 @@ async fn resolve_track_stream(
 #[tauri::command] async fn spotify_user_playlists(runtime: State<'_, Arc<AppRuntime>>, token: Option<String>) -> Result<Vec<ImportedPlaylist>, String> { providers::spotify::fetch_user_playlists(&runtime.client, &token.unwrap_or_else(|| runtime.store.get_spotify_token())).await }
 #[tauri::command] async fn fetch_lyrics(runtime: State<'_, Arc<AppRuntime>>, title: String, artist: String, album: Option<String>, duration_ms: Option<u64>) -> Result<LyricsData, String> { lyrics::fetch_lyrics(&runtime.client, &title, &artist, album.as_deref(), duration_ms).await }
 #[tauri::command] async fn fetch_chords(runtime: State<'_, Arc<AppRuntime>>, title: String, artist: String, preferred_url: Option<String>, query_override: Option<String>) -> Result<ChordChartData, String> { chords::fetch_chords(&runtime.client, &title, &artist, preferred_url.as_deref(), query_override.as_deref()).await }
+#[tauri::command] async fn fetch_sheet_music(runtime: State<'_, Arc<AppRuntime>>, title: String, artist: String, preferred_url: Option<String>, query_override: Option<String>) -> Result<SheetMusicData, String> { sheet_music::fetch_sheet_music(&runtime.client, &title, &artist, preferred_url.as_deref(), query_override.as_deref()).await }
+#[tauri::command]
+async fn pick_local_score_file() -> Result<Option<SheetMusicData>, String> {
+    let handle = rfd::AsyncFileDialog::new()
+        .set_title("Open Sheet Music or Tablature File")
+        .add_filter("Music Scores", &["musicxml", "xml", "mxl", "gp", "gp3", "gp4", "gp5", "gpx", "gp7", "gp8", "mid", "midi", "abc"])
+        .pick_file()
+        .await;
+    let Some(file) = handle else { return Ok(None); };
+    let path = file.path().to_path_buf();
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("score.xml").to_string();
+    let loaded = tokio::task::spawn_blocking(move || {
+        let bytes = std::fs::read(&path).map_err(|e| format!("Failed reading score file: {e}"))?;
+        sheet_music::load_local_score_bytes(&name, &bytes)
+    })
+    .await
+    .map_err(|e| format!("Local score load task failed: {e}"))??;
+    Ok(Some(loaded))
+}
 #[tauri::command] async fn check_providers_health(runtime: State<'_, Arc<AppRuntime>>) -> Result<Vec<ProviderHealth>, String> { Ok(providers::check_providers_health(&runtime.client, &runtime.store.get_accounts()).await) }
 #[tauri::command] async fn statsfm_charts(runtime: State<'_, Arc<AppRuntime>>, limit: Option<usize>) -> Result<Vec<Track>, String> { statsfm::fetch_global_charts(&runtime.client, limit.unwrap_or(30)).await }
 
@@ -637,6 +660,7 @@ fn wake_webview(app: &tauri::AppHandle) {
 async fn purge_runtime_caches(runtime: &Arc<AppRuntime>) {
     providers::purge_caches(&runtime.cache).await;
     chords::purge_cache().await;
+    sheet_music::purge_cache().await;
     if let Some(p) = runtime.proxy.get() { p.purge_caches().await; }
 }
 
@@ -1279,7 +1303,7 @@ pub fn run() {
             search_tracks, resolve_track_stream, find_alternate_sources, import_playlist_url,
             youtube_home_feed, youtube_up_next, audius_trending, audius_user_library,
             radio_featured, soundcloud_user_library, spotify_user_playlists,
-            fetch_lyrics, fetch_chords, check_providers_health, statsfm_charts, statsfm_dashboard,
+            fetch_lyrics, fetch_chords, fetch_sheet_music, pick_local_score_file, check_providers_health, statsfm_charts, statsfm_dashboard,
             open_auth_window, open_statsfm_auth_window, prefetch_track_stream,
             get_memory_stats, trim_runtime_memory,
             list_installed_plugins, get_plugin_catalog_fast, sync_official_plugin_catalog,

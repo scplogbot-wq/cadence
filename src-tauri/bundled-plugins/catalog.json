@@ -1,16 +1,16 @@
 {
   "schemaVersion": 1,
-  "updatedAt": "2026-12-14T09:14:24.504Z",
+  "updatedAt": "2026-12-15T00:55:01.434Z",
   "plugins": [
     {
       "manifest": {
         "schemaVersion": 1,
         "id": "cadence.ui-studio",
         "name": "UI Studio — Live Customizer",
-        "version": "1.0.0",
+        "version": "1.1.0",
         "author": "Cadence Official",
-        "tagline": "Reshape Cadence's layout, typography, wallpaper, and live custom CSS — and export your setup as a shareable skin",
-        "description": "Full live UI customization studio for Cadence. Move or hide the sidebar, restyle the transport dock and titlebar, scale typography, apply real architectural textures or your own local wallpaper, write live sanitized CSS, manage skins, and export a standalone .cadence-plugin skin package.",
+        "tagline": "Reshape Cadence's layout, typography, architectural wallpapers, and live linted CSS — and export shareable skins",
+        "description": "Full live UI customization studio for Cadence. Move or hide the sidebar, restyle the transport dock and titlebar, scale typography, preview architectural wallpaper strips or pick local images, write live syntax-checked sanitized CSS, verify Safe Mode recovery, manage skins, and export a standalone .cadence-plugin skin package.",
         "previewImage": "assets/preview.webp",
         "minAppVersion": "1.3.0",
         "official": true,
@@ -52,14 +52,14 @@
           ]
         },
         "settingsSchema": [],
-        "sha256": "e6279a57e73de42f877ec85ac3367b88956f173dd981cda749e3763d27bc3379"
+        "sha256": "924a48df1f83b0fcdbd9bb7b5820aece92f5ce548590fad548dcfc696d99831d"
       },
       "downloadUrl": "https://cadence-self-omega.vercel.app/api/marketplace/v1/packages/cadence.ui-studio",
-      "sha256": "e6279a57e73de42f877ec85ac3367b88956f173dd981cda749e3763d27bc3379",
-      "packageSize": 206851,
+      "sha256": "924a48df1f83b0fcdbd9bb7b5820aece92f5ce548590fad548dcfc696d99831d",
+      "packageSize": 208316,
       "downloads": 0,
-      "publishedAt": "2026-12-14T09:14:24.504Z",
-      "updatedAt": "2026-12-14T09:14:24.504Z",
+      "publishedAt": "2026-12-15T00:55:01.434Z",
+      "updatedAt": "2026-12-15T00:55:01.434Z",
       "featured": true,
       "tags": [
         "ui",
@@ -71,10 +71,10 @@
         "schemaVersion": 1,
         "id": "cadence.hifi-console-skin",
         "name": "Hi-Fi Studio Console",
-        "version": "1.0.0",
+        "version": "1.2.0",
         "author": "Cadence Official",
-        "tagline": "Machined aluminum & anodized graphite hardware skin with a live ballistic Analog VU Meter dock widget",
-        "description": "Transforms Cadence into a Dieter Rams-inspired machined hi-fi studio console with real brushed aluminum & anodized chassis textures, tight 8px precision geometry, flush titlebar, attached console dock, and a live dual-needle Analog VU Meter widget.",
+        "tagline": "Machined aluminum & anodized graphite hardware skin with a peak-hold ballistic Analog VU Meter dock widget",
+        "description": "Transforms Cadence into a Dieter Rams-inspired machined hi-fi studio console with real brushed aluminum & anodized chassis textures, refined light/dark legibility, tight 8px precision geometry, flush titlebar, attached console dock, and a visibility-aware dual-needle Analog VU Meter with peak-hold LEDs and stereo balance bar.",
         "previewImage": "assets/preview.webp",
         "minAppVersion": "1.3.0",
         "official": true,
@@ -146,14 +146,14 @@
           "apps": []
         },
         "settingsSchema": [],
-        "sha256": "701afba8dcc921bc445838aa0c3e77e514fa6a9228582ad0fa0276f3e32fccb6"
+        "sha256": "f746badfbb88cea48d14ef275593af94d4fc1f83642fdef5055c13deddff9f1b"
       },
       "downloadUrl": "https://cadence-self-omega.vercel.app/api/marketplace/v1/packages/cadence.hifi-console-skin",
-      "sha256": "701afba8dcc921bc445838aa0c3e77e514fa6a9228582ad0fa0276f3e32fccb6",
-      "packageSize": 155640,
+      "sha256": "f746badfbb88cea48d14ef275593af94d4fc1f83642fdef5055c13deddff9f1b",
+      "packageSize": 156583,
       "downloads": 0,
-      "publishedAt": "2026-12-14T09:14:24.504Z",
-      "updatedAt": "2026-12-14T09:14:24.504Z",
+      "publishedAt": "2026-12-15T00:55:01.434Z",
+      "updatedAt": "2026-12-15T00:55:01.434Z",
       "featured": true,
       "tags": [
         "ui"
@@ -164,10 +164,10 @@
         "schemaVersion": 1,
         "id": "cadence.vinyl-clicker",
         "name": "Vinyl Clicker",
-        "version": "2.0.0",
+        "version": "2.1.0",
         "author": "Cadence Official",
-        "tagline": "Direct-drive brushed aluminum turntable, spinning live album art on the vinyl label, articulated tonearm, and analog foley.",
-        "description": "Tactile analog idle studio built with real CC0 brushed aluminum & American walnut plinth textures, photorealistic 180g microgroove LP platter that displays your live playing Cadence album art on the center label, articulated brushed-chrome S-tonearm cutout, real needle-drop & vinyl crackle foley, offline earnings, and Platinum prestige.",
+        "tagline": "Direct-drive brushed aluminum turntable, beat-synced RPM, prestige milestones, offline summary, and groove sparkles.",
+        "description": "Tactile analog idle studio built with real CC0 brushed aluminum & American walnut plinth textures, beat-synced direct-drive platter displaying live Cadence album art, muted-friendly groove sparkle motes, prestige milestone progress meters, offline earnings welcome banner, articulated S-tonearm, and analog foley.",
         "minAppVersion": "1.3.5",
         "official": true,
         "category": "apps",
@@ -209,14 +209,14 @@
           "widgets": []
         },
         "settingsSchema": [],
-        "sha256": "23070f357b85870a24ebef880aa1484dbe11887079e21184d58a46d4d585dfce"
+        "sha256": "c37a8da07fec75f1c0d4cce03c3d54e399b7dc74dce2b2e995eae45a54c53c18"
       },
       "downloadUrl": "https://cadence-self-omega.vercel.app/api/marketplace/v1/packages/cadence.vinyl-clicker",
-      "sha256": "23070f357b85870a24ebef880aa1484dbe11887079e21184d58a46d4d585dfce",
-      "packageSize": 279606,
+      "sha256": "c37a8da07fec75f1c0d4cce03c3d54e399b7dc74dce2b2e995eae45a54c53c18",
+      "packageSize": 280658,
       "downloads": 0,
-      "publishedAt": "2026-12-14T09:14:24.504Z",
-      "updatedAt": "2026-12-14T09:14:24.504Z",
+      "publishedAt": "2026-12-15T00:55:01.434Z",
+      "updatedAt": "2026-12-15T00:55:01.434Z",
       "featured": true,
       "tags": [
         "apps",
@@ -228,10 +228,10 @@
         "schemaVersion": 1,
         "id": "cadence.flappy-bird",
         "name": "Flappy Cadence",
-        "version": "2.0.0",
+        "version": "2.1.0",
         "author": "Cadence Official",
-        "tagline": "Photographic sky panoramas, studio-crafted bird cutouts, brushed titanium pipes, and beat-reactive horizons.",
-        "description": "Beat-reactive studio arcade built with real CC0 sky photography (Dawn, Golden Hour, Velvet Dusk, Starlit Night), brushed titanium & satin brass pipes, crisp 3-frame enameled bird sprites, real foley audio, fixed-timestep physics, and instant keep-alive pause/resume.",
+        "tagline": "Photographic sky panoramas, Daily Seeded Runs, beat-drop ring telegraphs, brushed titanium pipes, and instant R restart.",
+        "description": "Beat-reactive studio arcade built with real CC0 sky photography (Dawn, Golden Hour, Velvet Dusk, Starlit Night), deterministic Daily Seeded Runs, beat-drop visual ring telegraphs, brushed titanium & satin brass pipes, crisp 3-frame enameled bird sprites, high-refresh DPR clamping, instant R quick-restart, and real foley audio.",
         "minAppVersion": "1.3.5",
         "official": true,
         "category": "apps",
@@ -273,14 +273,14 @@
           "widgets": []
         },
         "settingsSchema": [],
-        "sha256": "3b30cc61bd35cfe50e570793f14159c29a31b20835520a6e34acc01bf06b8dcd"
+        "sha256": "d9c28c5a57e1ef8e1993926fa6a63a38a6adf91242e3fa716ce220b585b8ba38"
       },
       "downloadUrl": "https://cadence-self-omega.vercel.app/api/marketplace/v1/packages/cadence.flappy-bird",
-      "sha256": "3b30cc61bd35cfe50e570793f14159c29a31b20835520a6e34acc01bf06b8dcd",
-      "packageSize": 214692,
+      "sha256": "d9c28c5a57e1ef8e1993926fa6a63a38a6adf91242e3fa716ce220b585b8ba38",
+      "packageSize": 215782,
       "downloads": 0,
-      "publishedAt": "2026-12-14T09:14:24.504Z",
-      "updatedAt": "2026-12-14T09:14:24.504Z",
+      "publishedAt": "2026-12-15T00:55:01.434Z",
+      "updatedAt": "2026-12-15T00:55:01.434Z",
       "featured": true,
       "tags": [
         "apps",
@@ -292,10 +292,10 @@
         "schemaVersion": 1,
         "id": "cadence.chess",
         "name": "Cadence Chess",
-        "version": "2.0.0",
+        "version": "3.0.0",
         "author": "Cadence Official",
-        "tagline": "Tournament Staunton pieces, real walnut & marble boards, Lichess wooden foley, and 3-tier AI",
-        "description": "Full FIDE-rules Chess inside Cadence with real walnut, slate, emerald, and marble boards, tournament Staunton pieces, recorded wooden foley audio, 3-tier alpha-beta AI with opening book, 2-player pass & play, blitz clocks, live evaluation bar, and SAN/PGN export.",
+        "tagline": "Live 1v1 online multiplayer, private invite rooms, tournament Staunton boards, foley audio, and 5-tier AI",
+        "description": "Play live 1v1 Online Chess with Quick Match matchmaking (1+0, 3+2, 5+0, 10+0) and 6-character private invite rooms, premoves, server clocks, takebacks, rematches, and preset quick chat — plus 5-tier alpha-beta AI, 2-player Pass & Play, real walnut & marble boards, recorded wooden foley, live eval bar, and PGN export.",
         "previewImage": "assets/preview.webp",
         "minAppVersion": "1.3.0",
         "official": true,
@@ -306,9 +306,12 @@
         "permissions": [
           "ui:app",
           "storage",
+          "network",
           "commands"
         ],
-        "allowedHosts": [],
+        "allowedHosts": [
+          "cadence-self-omega.vercel.app"
+        ],
         "contributions": {
           "themes": [],
           "shaders": [],
@@ -320,30 +323,30 @@
           "commands": [
             {
               "id": "launch-chess",
-              "title": "Launch Chess",
-              "hint": "Play Chess against AI or locally inside Cadence"
+              "title": "Launch Chess (1v1 & AI)",
+              "hint": "Play live 1v1 Online Chess, 5-tier AI, or Pass & Play inside Cadence"
             }
           ],
           "apps": [
             {
               "id": "chess",
               "title": "Chess",
-              "subtitle": "Walnut & Marble · Tournament AI",
+              "subtitle": "Live 1v1 Multiplayer · Tournament AI",
               "icon": "crown",
               "entryHtml": "app.html",
-              "badge": "GAME"
+              "badge": "1v1 LIVE"
             }
           ]
         },
         "settingsSchema": [],
-        "sha256": "bac7c2a91a5be01e7df20d6b458fbb63b630de357878ca5cc459583251bcd187"
+        "sha256": "2b914cfa6d9543d3bee3ac06f7044ba71980ed69a2faa8582afe39f44ef4f9bb"
       },
       "downloadUrl": "https://cadence-self-omega.vercel.app/api/marketplace/v1/packages/cadence.chess",
-      "sha256": "bac7c2a91a5be01e7df20d6b458fbb63b630de357878ca5cc459583251bcd187",
-      "packageSize": 177364,
+      "sha256": "2b914cfa6d9543d3bee3ac06f7044ba71980ed69a2faa8582afe39f44ef4f9bb",
+      "packageSize": 188084,
       "downloads": 0,
-      "publishedAt": "2026-12-14T09:14:24.504Z",
-      "updatedAt": "2026-12-14T09:14:24.504Z",
+      "publishedAt": "2026-12-15T00:55:01.434Z",
+      "updatedAt": "2026-12-15T00:55:01.434Z",
       "featured": true,
       "tags": [
         "apps",
@@ -355,10 +358,10 @@
         "schemaVersion": 1,
         "id": "cadence.youtube-player",
         "name": "YouTube Video Player",
-        "version": "2.0.0",
+        "version": "2.1.0",
         "author": "Cadence Official",
-        "tagline": "In-app cinema player with search, queue, theater mode, keyboard shortcuts, and 10-band EQ handoff",
-        "description": "Search any YouTube video or paste a link to watch directly inside Cadence with theater mode, Up Next queue, bookmarks, automatic music pause, keyboard shortcuts, and one-click handoff to Cadence's 10-band EQ.",
+        "tagline": "In-app cinema player with search, reorderable queue, playback speed, chapters, shortcuts modal, and 10-band EQ handoff",
+        "description": "Search any YouTube video or paste a link to watch directly inside Cadence with theater mode, reorderable Up Next queue, persistent playback speed (0.5x–2x), auto-parsed chapter timestamps, bookmarks, automatic music pause, keyboard shortcuts cheat-sheet (?), and one-click handoff to Cadence's 10-band EQ.",
         "previewImage": "assets/preview.webp",
         "minAppVersion": "1.3.0",
         "official": true,
@@ -404,14 +407,14 @@
           ]
         },
         "settingsSchema": [],
-        "sha256": "75425da08bfec33dc68e510eaec33ef6508080108cd3fe13b0d94d5c4e2e1823"
+        "sha256": "889474e8b3f2d4a759fdfcdb4171c356a4e9729c3cdc577151262edc265b0596"
       },
       "downloadUrl": "https://cadence-self-omega.vercel.app/api/marketplace/v1/packages/cadence.youtube-player",
-      "sha256": "75425da08bfec33dc68e510eaec33ef6508080108cd3fe13b0d94d5c4e2e1823",
-      "packageSize": 70583,
+      "sha256": "889474e8b3f2d4a759fdfcdb4171c356a4e9729c3cdc577151262edc265b0596",
+      "packageSize": 72993,
       "downloads": 0,
-      "publishedAt": "2026-12-14T09:14:24.504Z",
-      "updatedAt": "2026-12-14T09:14:24.504Z",
+      "publishedAt": "2026-12-15T00:55:01.434Z",
+      "updatedAt": "2026-12-15T00:55:01.434Z",
       "featured": false,
       "tags": [
         "apps",
@@ -423,7 +426,7 @@
         "schemaVersion": 1,
         "id": "cadence.shader-atelier",
         "name": "Shader & Theme Atelier",
-        "version": "1.2.0",
+        "version": "1.3.0",
         "author": "Cadence Official",
         "tagline": "Prism Caustics & Velvet Ribbon WebGL2 shaders paired with obsidian gold themes and subtle atelier glass skin",
         "description": "Adds two curated WebGL2 shaders (Prism Caustics & Velvet Ribbon) paired with Obsidian Gold and Kyoto Cedar theme worlds plus an optional Velvet Atelier Glass UI skin with refined gallery spacing.",
@@ -508,14 +511,14 @@
           "apps": []
         },
         "settingsSchema": [],
-        "sha256": "c3da78f4667c827218fe28265c20e551cbfe2c0831e6a529a82d70765d0a53dc"
+        "sha256": "e4fa31a6e7359028147b4171274769ddec79ffdd8c5ac45ed88afa0dcafe4dca"
       },
       "downloadUrl": "https://cadence-self-omega.vercel.app/api/marketplace/v1/packages/cadence.shader-atelier",
-      "sha256": "c3da78f4667c827218fe28265c20e551cbfe2c0831e6a529a82d70765d0a53dc",
-      "packageSize": 53489,
+      "sha256": "e4fa31a6e7359028147b4171274769ddec79ffdd8c5ac45ed88afa0dcafe4dca",
+      "packageSize": 53663,
       "downloads": 0,
-      "publishedAt": "2026-12-14T09:14:24.504Z",
-      "updatedAt": "2026-12-14T09:14:24.504Z",
+      "publishedAt": "2026-12-15T00:55:01.434Z",
+      "updatedAt": "2026-12-15T00:55:01.434Z",
       "featured": false,
       "tags": [
         "visuals"
@@ -526,10 +529,10 @@
         "schemaVersion": 1,
         "id": "cadence.audiophile-eq-pack",
         "name": "Studio & Headphone EQ Pack",
-        "version": "1.1.0",
+        "version": "1.2.0",
         "author": "Cadence Official",
-        "tagline": "8 calibrated Harman, studio reference, vinyl warmth, and vocal presence 10-band curves",
-        "description": "8 calibrated reference curves (Harman Over-Ear, Harman IEM, Studio Reference, Vinyl Warmth, Acoustic Intimate, Vocal Presence, Club Sub-Bass, Broadcast Clarity). Pure declarative audio pack.",
+        "tagline": "10 calibrated Harman, studio reference, classical hall, late-night loudness, vinyl warmth, and vocal curves",
+        "description": "10 calibrated reference curves (Harman Over-Ear, Harman IEM, Studio Reference, Vinyl Warmth, Acoustic Intimate, Vocal Presence, Club Sub-Bass, Broadcast Clarity, Late Night Loudness, and Classical Concert Hall) with headroom-aligned preamp compensation. Pure declarative audio pack.",
         "previewImage": "assets/preview.webp",
         "minAppVersion": "1.3.0",
         "official": true,
@@ -672,6 +675,38 @@
                 -1
               ],
               "preampDb": 0
+            },
+            {
+              "name": "Late Night Loudness",
+              "bands": [
+                4,
+                3,
+                1.5,
+                0,
+                -0.5,
+                0,
+                1,
+                2,
+                2.5,
+                2
+              ],
+              "preampDb": -1.5
+            },
+            {
+              "name": "Classical Concert Hall",
+              "bands": [
+                1.5,
+                1,
+                0.5,
+                0,
+                0.5,
+                1,
+                1.5,
+                2,
+                2.5,
+                3
+              ],
+              "preampDb": -1
             }
           ],
           "audioDsp": [],
@@ -682,14 +717,14 @@
           "apps": []
         },
         "settingsSchema": [],
-        "sha256": "c8e2ce95d537b4a3e93e168bd1eef1758a6a19dfc167110637ea74b0cdba4a8b"
+        "sha256": "33fd7d6533e7c490b890cd9bfdf318196255b10d31ef5ba2662ac50f11a99814"
       },
       "downloadUrl": "https://cadence-self-omega.vercel.app/api/marketplace/v1/packages/cadence.audiophile-eq-pack",
-      "sha256": "c8e2ce95d537b4a3e93e168bd1eef1758a6a19dfc167110637ea74b0cdba4a8b",
-      "packageSize": 67849,
+      "sha256": "33fd7d6533e7c490b890cd9bfdf318196255b10d31ef5ba2662ac50f11a99814",
+      "packageSize": 67953,
       "downloads": 0,
-      "publishedAt": "2026-12-14T09:14:24.504Z",
-      "updatedAt": "2026-12-14T09:14:24.504Z",
+      "publishedAt": "2026-12-15T00:55:01.434Z",
+      "updatedAt": "2026-12-15T00:55:01.434Z",
       "featured": false,
       "tags": [
         "audio"
@@ -702,8 +737,8 @@
         "name": "Local Music Library",
         "version": "1.2.0",
         "author": "Cadence Official",
-        "tagline": "Browse and play local FLAC, MP3, WAV, OGG, M4A, and Opus folders through Cadence's 10-band EQ",
-        "description": "Index and play local MP3, FLAC, WAV, OGG, M4A, and Opus music folders directly through Cadence's 10-band Web Audio EQ with native Windows folder browsing and recursive subfolder scanning.",
+        "tagline": "Browse and play local FLAC, MP3, WAV, OGG, M4A, and Opus folders with embedded tag & folder artwork support",
+        "description": "Index and play local MP3, FLAC, WAV, OGG, M4A, and Opus music folders directly through Cadence's 10-band Web Audio EQ with native folder browsing, recursive subfolder scanning, embedded ID3v2/FLAC/MP4 metadata & duration parsing, and automatic cover.jpg/folder.jpg artwork detection.",
         "previewImage": "assets/preview.webp",
         "minAppVersion": "1.3.0",
         "official": true,
@@ -760,16 +795,25 @@
             "default": true,
             "placeholder": null,
             "secret": false
+          },
+          {
+            "key": "readEmbeddedTags",
+            "type": "boolean",
+            "label": "Read Embedded Audio Tags",
+            "description": "Parse ID3v2, FLAC Vorbis, and MP4 title/artist/album/duration tags and local folder cover art during indexing.",
+            "default": true,
+            "placeholder": null,
+            "secret": false
           }
         ],
-        "sha256": "3b1154b5864612a201ea5b589a00981470edc91003e05477ec25636ca882a13a"
+        "sha256": "f7446d3f6093b5fed72fce46dbd7ed95032bd32f6d66913d9062ccfc9ac966b1"
       },
       "downloadUrl": "https://cadence-self-omega.vercel.app/api/marketplace/v1/packages/cadence.local-library",
-      "sha256": "3b1154b5864612a201ea5b589a00981470edc91003e05477ec25636ca882a13a",
-      "packageSize": 14375,
+      "sha256": "f7446d3f6093b5fed72fce46dbd7ed95032bd32f6d66913d9062ccfc9ac966b1",
+      "packageSize": 14521,
       "downloads": 0,
-      "publishedAt": "2026-12-14T09:14:24.504Z",
-      "updatedAt": "2026-12-14T09:14:24.504Z",
+      "publishedAt": "2026-12-15T00:55:01.434Z",
+      "updatedAt": "2026-12-15T00:55:01.434Z",
       "featured": false,
       "tags": [
         "providers"
@@ -780,10 +824,10 @@
         "schemaVersion": 1,
         "id": "cadence.subsonic-navidrome",
         "name": "Subsonic / Navidrome",
-        "version": "1.2.0",
+        "version": "1.3.0",
         "author": "Cadence Official",
-        "tagline": "Self-hosted Navidrome & OpenSubsonic streaming with DPAPI token auth and 1-click connection test",
-        "description": "Stream your self-hosted Navidrome, Subsonic, or OpenSubsonic music library directly through Cadence's 10-band Web Audio EQ with DPAPI-encrypted credentials and salted 1.16.1 token authentication.",
+        "tagline": "Self-hosted Navidrome & OpenSubsonic streaming with DPAPI token auth, bitrate transcoding, and album:/starred: search",
+        "description": "Stream your self-hosted Navidrome, Subsonic, or OpenSubsonic music library directly through Cadence's 10-band Web Audio EQ with DPAPI-encrypted credentials, salted 1.16.1 token auth, configurable search limit & transcoding (raw/opus/mp3), album: & starred: search prefixes, and server latency diagnostics.",
         "previewImage": "assets/preview.webp",
         "minAppVersion": "1.3.0",
         "official": true,
@@ -843,16 +887,43 @@
             "default": "",
             "placeholder": "••••••••",
             "secret": true
+          },
+          {
+            "key": "songCount",
+            "type": "text",
+            "label": "Search Results Limit (20–100)",
+            "description": "Maximum tracks returned per search query (supports album: and starred: prefixes).",
+            "default": "40",
+            "placeholder": "40",
+            "secret": false
+          },
+          {
+            "key": "maxBitRate",
+            "type": "text",
+            "label": "Max Bitrate kbps (0 = Original)",
+            "description": "Optional server-side bitrate cap (e.g. 0 for lossless/original, 192, or 320).",
+            "default": "0",
+            "placeholder": "0",
+            "secret": false
+          },
+          {
+            "key": "transcodeFormat",
+            "type": "text",
+            "label": "Stream Format (raw, opus, or mp3)",
+            "description": "Use raw for direct original files, or opus / mp3 for server transcoding.",
+            "default": "raw",
+            "placeholder": "raw",
+            "secret": false
           }
         ],
-        "sha256": "56d24b6cde9a2a51059ec4ceccfa80bc8597e67e05ae7b6adcfae21cde5712ad"
+        "sha256": "dc29b2cce180bc597f6f1cca4806facf03696993e586958ee9348080e886593b"
       },
       "downloadUrl": "https://cadence-self-omega.vercel.app/api/marketplace/v1/packages/cadence.subsonic-navidrome",
-      "sha256": "56d24b6cde9a2a51059ec4ceccfa80bc8597e67e05ae7b6adcfae21cde5712ad",
-      "packageSize": 38569,
+      "sha256": "dc29b2cce180bc597f6f1cca4806facf03696993e586958ee9348080e886593b",
+      "packageSize": 39711,
       "downloads": 0,
-      "publishedAt": "2026-12-14T09:14:24.504Z",
-      "updatedAt": "2026-12-14T09:14:24.504Z",
+      "publishedAt": "2026-12-15T00:55:01.434Z",
+      "updatedAt": "2026-12-15T00:55:01.434Z",
       "featured": false,
       "tags": [
         "providers"

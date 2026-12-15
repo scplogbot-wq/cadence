@@ -143,7 +143,13 @@ export interface OfficialCatalogResponse {
   catalogUrl: string; error?: string | null;
 }
 
-export interface PluginHttpRequest { url: string; method?: "GET" | "POST" | "HEAD"; headers?: Record<string, string>; body?: string; }
+export interface PluginHttpRequest {
+  url: string;
+  method?: "GET" | "POST" | "PUT" | "DELETE" | "HEAD";
+  headers?: Record<string, string>;
+  body?: string;
+  timeoutMs?: number;
+}
 export interface PluginHttpResponse { status: number; contentType: string; body: string; }
 export interface PluginDspSummary { filters: PluginDspFilterSpec[]; }
 

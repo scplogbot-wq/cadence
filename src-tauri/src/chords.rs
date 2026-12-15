@@ -491,7 +491,7 @@ pub(crate) fn parse_guitaretab_html(
     let mut lines_out = Vec::new();
     let mut cursor = 0usize;
     for pair in GT_PAIR_RE.captures_iter(&pre_inner) {
-        let whole = pair.get(0).unwrap();
+        let Some(whole) = pair.get(0) else { continue };
         if whole.start() > cursor {
             for r in GT_ROW_RE.captures_iter(&pre_inner[cursor..whole.start()]) { lines_out.push(conv(&r[1])); }
         }
@@ -713,6 +713,90 @@ async fn store_chord_cache(key: String, data: ChordChartData) {
     guard.retain(|(k, ts, _)| k != &key && ts.elapsed() < CHORD_CACHE_TTL);
     if guard.len() >= CHORD_CACHE_MAX { guard.remove(0); }
     guard.push((key, Instant::now(), data));
+}
+
+pub(crate) struct UgTabCandidate {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub url: String,
+    pub is_bass: bool,
+    pub score: f64,
+    pub confidence: &'static str,
+}
+
+pub(crate) async fn fetch_ug_guitar_tab_candidates(
+    client: &Client,
+    target_title: &str,
+    target_artist: &str,
+    manual_query: Option<&str>,
+) -> Result<Vec<UgTabCandidate>, String> {
+    let is_manual = manual_query.is_some();
+    let clean_t = clean_chord_title(manual_query.unwrap_or(target_title));
+    let clean_a = if is_manual { String::new() } else { strip_artist_qualifiers(target_artist) };
+    let q = if is_manual || clean_a.is_empty() { clean_t.clone() } else { format!("{clean_t} {clean_a}") };
+    let html = fetch_url_text(
+        client,
+        &format!("https://www.ultimate-guitar.com/search.php?search_type=title&value={}", enc_q(&q)),
+    ).await.map_err(|_| "UG tab search failed".to_string())?;
+    let store = extract_ug_store_json(&html)?;
+    let Some(results) = store.pointer("/store/page/data/results").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in results {
+        let tab_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+        let marketing = item.get("marketing_type").and_then(Value::as_str).unwrap_or("");
+        let tab_url = item.get("tab_url").and_then(Value::as_str).unwrap_or("").trim();
+        let is_tabs = tab_type.eq_ignore_ascii_case("Tabs");
+        let is_bass = tab_type.eq_ignore_ascii_case("Bass Tabs");
+        if (!is_tabs && !is_bass)
+            || marketing.eq_ignore_ascii_case("official")
+            || marketing.eq_ignore_ascii_case("pro")
+            || !tab_url.starts_with("https://tabs.ultimate-guitar.com/")
+            || !seen.insert(tab_url.to_string())
+        {
+            continue;
+        }
+        let song_name = item.get("song_name").and_then(Value::as_str).unwrap_or("").trim();
+        let artist_name = item.get("artist_name").and_then(Value::as_str).unwrap_or("").trim();
+        if song_name.is_empty() { continue; }
+        let rating = item.get("rating").and_then(Value::as_f64).unwrap_or(0.0);
+        let votes = item.get("votes").and_then(Value::as_u64).unwrap_or(0);
+        let id = item.get("id").and_then(Value::as_u64).map(|n| n.to_string()).unwrap_or_else(|| tab_url.to_string());
+        let Some((ts, asim, conf)) = classify_chord_match(&clean_t, target_artist, song_name, artist_name, is_manual) else { continue };
+        let score = ts * 5.0 + asim * 4.5 + rating * ((votes as f64) + 2.0).ln() * 0.5 + if conf == "exact" { 2.0 } else { 0.0 };
+        out.push(UgTabCandidate {
+            id,
+            title: song_name.into(),
+            artist: artist_name.into(),
+            url: tab_url.into(),
+            is_bass,
+            score,
+            confidence: conf,
+        });
+    }
+    out.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    Ok(out)
+}
+
+pub(crate) async fn fetch_ug_tab_raw_text(client: &Client, url: &str) -> Result<String, String> {
+    let validated = validate_chord_url(url)?;
+    if validated.host_str() != Some("tabs.ultimate-guitar.com") {
+        return Err("Unsupported tab host".into());
+    }
+    let html = fetch_url_text(client, validated.as_str()).await.map_err(|_| "UG tab fetch failed".to_string())?;
+    let store = extract_ug_store_json(&html)?;
+    let content = store
+        .pointer("/store/page/data/tab_view/wiki_tab/content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .replace("\r\n", "\n");
+    if content.trim().is_empty() {
+        return Err("UG tab content empty".into());
+    }
+    Ok(content)
 }
 
 pub async fn purge_cache() {

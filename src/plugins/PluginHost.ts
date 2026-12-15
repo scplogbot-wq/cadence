@@ -181,7 +181,8 @@ export class PluginHost {
   async syncRemoteCatalog(force = false): Promise<PluginHostSnapshot> {
     if (!PLUGINS_ENABLED) return this.snapshot;
     if (this.remoteSyncPromise && !force) return this.remoteSyncPromise;
-    const task = (async () => {
+    let task!: Promise<PluginHostSnapshot>;
+    task = (async () => {
       this.catalogSyncing = true;
       this.rebuildSnapshot();
       try {
@@ -208,8 +209,10 @@ export class PluginHost {
           this.catalogError = err instanceof Error ? err.message : String(err);
         }
       } finally {
-        this.catalogSyncing = false;
-        this.remoteSyncPromise = null;
+        if (this.remoteSyncPromise === task) {
+          this.catalogSyncing = false;
+          this.remoteSyncPromise = null;
+        }
         this.rebuildSnapshot();
       }
       return this.snapshot;
@@ -481,8 +484,9 @@ export class PluginHost {
     if (!PLUGINS_ENABLED || !isTauriRuntime()) return;
     this.sandboxes.get(pluginId)?.terminate(); this.sandboxes.delete(pluginId); this.sandboxSources.delete(pluginId);
     const filteredSkins = this.uiPrefs.activeSkins.filter((k) => !k.startsWith(`${pluginId}:`));
-    if (filteredSkins.length !== this.uiPrefs.activeSkins.length) {
-      this.uiPrefs = { ...this.uiPrefs, activeSkins: filteredSkins };
+    const filteredWidgets = this.uiPrefs.disabledWidgets.filter((k) => !k.startsWith(`${pluginId}:`));
+    if (filteredSkins.length !== this.uiPrefs.activeSkins.length || filteredWidgets.length !== this.uiPrefs.disabledWidgets.length) {
+      this.uiPrefs = { ...this.uiPrefs, activeSkins: filteredSkins, disabledWidgets: filteredWidgets };
       saveUiPrefs(this.uiPrefs);
     }
     await this.mutateLocal("uninstall_plugin", { pluginId });

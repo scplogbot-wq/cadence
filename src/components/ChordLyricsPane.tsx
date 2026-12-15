@@ -1,7 +1,7 @@
 import { FormEvent, memo, RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Check, ChevronDown, Copy, Minus, Plus, RotateCcw, Search, Star } from "lucide-react";
-import type { ChordChartData, ChordInstrument, LyricsChordConfig, LyricsData } from "../api/bridge";
+import { Check, ChevronDown, Copy, FileMusic, Guitar, Minus, Plus, RotateCcw, Search, Star } from "lucide-react";
+import type { ChordChartData, ChordInstrument, LyricsChordConfig, LyricsData, NotationMode } from "../api/bridge";
 import { formatClock, SyncedLyricLine } from "../utils/format";
 import { alignChordsToSyncedLyrics } from "../chords/align";
 import { ChordLyricSegment, groupSegmentsIntoWords, parseChordSheet } from "../chords/parser";
@@ -161,6 +161,27 @@ export const ChordLyricsPane = memo(function ChordLyricsPane({
     <div className={`chord-pane chord-pane--${variant}`}>
       <div className="chord-toolbar stage-interactive">
         <div className="chord-toolbar__group">
+          <div className="chord-view-toggle" role="tablist" aria-label="Switch notation mode">
+            {([
+              ["chords", "Chords"],
+              ["tabs", "Tabs"],
+              ["sheet", "Sheet"],
+              ["scoreTab", "Both"],
+            ] as Array<[NotationMode, string]>).map(([modeId, label]) => (
+              <button
+                key={modeId}
+                type="button"
+                role="tab"
+                aria-selected={(config.notationMode || "chords") === modeId}
+                className={`chord-view-btn ${(config.notationMode || "chords") === modeId ? "chord-view-btn--active" : ""}`}
+                onClick={() => onChangeConfig({ ...config, enabled: true, notationMode: modeId })}
+                title={modeId === "tabs" ? "Switch to Guitar / Bass Tabs" : modeId === "sheet" ? "Switch to Engraved Sheet Music" : modeId === "scoreTab" ? "Show Sheet Music + Tabs together" : "Lyrics & Chords"}
+              >
+                {modeId === "tabs" ? <Guitar size={11} /> : modeId === "sheet" ? <FileMusic size={11} /> : null}
+                <span>{label}</span>
+              </button>
+            ))}
+          </div>
           {chordChart && (
             <>
               {(displayKey || chordChart.capo > 0) && (
