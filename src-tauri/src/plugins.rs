@@ -918,21 +918,11 @@ impl PluginManager {
                 }
                 "Received 304 Not Modified without cached catalog.".into()
             }
-            Ok(mut resp) if resp.status().is_success() => {
+            Ok(resp) if resp.status().is_success() => {
                 let etag = resp.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_string);
-                let mut bytes = Vec::new();
-                let mut read_err = None;
-                loop {
-                    match resp.chunk().await {
-                        Ok(Some(c)) if bytes.len() + c.len() > MAX_CATALOG_BYTES => { read_err = Some("Marketplace catalog exceeds 2 MiB size cap.".into()); break; }
-                        Ok(Some(c)) => bytes.extend_from_slice(&c),
-                        Ok(None) => break,
-                        Err(e) => { read_err = Some(format!("Failed reading marketplace catalog body: {e}")); break; }
-                    }
-                }
-                match read_err {
-                    Some(e) => e,
-                    None => match serde_json::from_slice::<Value>(&bytes) {
+                match crate::http_util::read_body_capped(resp, MAX_CATALOG_BYTES, Duration::from_secs(12)).await {
+                    Err(e) => if e.contains("size limit") { "Marketplace catalog exceeds 2 MiB size cap.".into() } else { format!("Failed reading marketplace catalog body: {e}") },
+                    Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
                         Ok(val) => {
                             let installed = self.installed_versions_map();
                             let bundled_val = self.load_bundled_catalog_value();
@@ -993,19 +983,12 @@ impl PluginManager {
         let parsed = self.validate_catalog_endpoint(entry.download_url.as_deref().ok_or("Marketplace entry missing downloadUrl.")?)?;
         let expected_sha = entry.manifest.sha256.as_deref().map(str::trim).filter(|s| s.len() == 64)
             .ok_or_else(|| format!("Marketplace entry '{plugin_id}' is missing a valid SHA-256 checksum."))?;
-        let mut resp = client.get(parsed.as_str()).timeout(Duration::from_secs(25)).header("User-Agent", "Cadence/1.4")
+        let resp = client.get(parsed.as_str()).timeout(Duration::from_secs(25)).header("User-Agent", "Cadence/1.4")
             .send().await.map_err(|e| format!("Failed downloading official plugin package: {e}"))?;
         if !resp.status().is_success() { return Err(format!("Plugin download returned HTTP {}", resp.status().as_u16())); }
-        if resp.content_length().map(|cl| cl as usize > MAX_ZIP_TOTAL_BYTES).unwrap_or(false) {
-            return Err("Downloaded plugin package exceeds 25 MiB limit.".into());
-        }
-        let mut bytes = Vec::with_capacity(resp.content_length().map(|n| (n as usize).min(MAX_ZIP_TOTAL_BYTES)).unwrap_or(16 * 1024));
-        while let Some(chunk) = resp.chunk().await.map_err(|e| format!("Failed reading plugin package: {e}"))? {
-            if bytes.len().saturating_add(chunk.len()) > MAX_ZIP_TOTAL_BYTES {
-                return Err("Downloaded plugin package exceeds 25 MiB limit.".into());
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = crate::http_util::read_body_capped(resp, MAX_ZIP_TOTAL_BYTES, Duration::from_secs(25))
+            .await
+            .map_err(|e| if e.contains("size limit") { "Downloaded plugin package exceeds 25 MiB limit.".into() } else { format!("Failed reading plugin package: {e}") })?;
         if !sha256_hex(&bytes).eq_ignore_ascii_case(expected_sha) {
             return Err("SHA-256 integrity mismatch for downloaded official plugin package.".into());
         }
@@ -1420,19 +1403,12 @@ impl PluginManager {
             final_resp = Some(resp);
             break;
         }
-        let mut resp = final_resp.ok_or("Plugin HTTP request produced no response.")?;
+        let resp = final_resp.ok_or("Plugin HTTP request produced no response.")?;
         let status = resp.status().as_u16();
         let content_type = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("text/plain").into();
-        if resp.headers().get(reqwest::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<usize>().ok())
-            .map(|cl| cl > MAX_PLUGIN_HTTP_BODY_BYTES).unwrap_or(false)
-        {
-            return Err("Plugin HTTP response exceeds 5 MiB cap.".into());
-        }
-        let mut out = Vec::new();
-        while let Some(c) = resp.chunk().await.map_err(|e| format!("Failed reading plugin HTTP response: {e}"))? {
-            if out.len() + c.len() > MAX_PLUGIN_HTTP_BODY_BYTES { return Err("Plugin HTTP response exceeds 5 MiB cap.".into()); }
-            out.extend_from_slice(&c);
-        }
+        let out = crate::http_util::read_body_capped(resp, MAX_PLUGIN_HTTP_BODY_BYTES, Duration::from_millis(MAX_PLUGIN_HTTP_TIMEOUT_MS))
+            .await
+            .map_err(|e| if e.contains("size limit") { "Plugin HTTP response exceeds 5 MiB cap.".into() } else { format!("Failed reading plugin HTTP response: {e}") })?;
         Ok(PluginHttpResponse { status, content_type, body: String::from_utf8_lossy(&out).into_owned() })
     }
 

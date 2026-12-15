@@ -1,6 +1,19 @@
 // Zero-knowledge encrypted account sync API core (Web Standards Request/Response).
 // Runs identically on Cloudflare Workers, Vercel Functions, and Node 22+.
 
+import {
+  buildAllowedOriginSet,
+  buildBaseSecurityHeaders,
+  createRateLimiter,
+  DEFAULT_ALLOWED_ORIGINS,
+  extractClientIp,
+  normalizeOrigin,
+  readJsonObjectWithLimit,
+  safeJsonParse,
+  sha256Hex,
+} from "../_shared/edge.ts";
+import { UpstashClient, type UpstashClientOptions } from "../_shared/upstash.ts";
+
 export interface KdfParams {
   alg: "argon2id";
   m: number;
@@ -53,7 +66,8 @@ export interface SyncStorage {
 }
 
 export interface SyncHandlerOptions {
-  storage: SyncStorage;
+  storage?: SyncStorage | null;
+  storageConfigured?: boolean;
   pepper?: string;
   rateLimitDisabled?: boolean;
   allowedOrigins?: string[];
@@ -68,15 +82,9 @@ const USERNAME_RE = /^[a-z0-9_.-]{3,32}$/;
 const LOCKOUT_MAX_FAILURES = 8;
 const LOCKOUT_WINDOW_SEC = 15 * 60;
 
-export const DEFAULT_SYNC_ALLOWED_ORIGINS = [
-  "https://cadence-self-omega.vercel.app",
-  "http://tauri.localhost",
-  "https://tauri.localhost",
-  "tauri://localhost",
-];
+export const DEFAULT_SYNC_ALLOWED_ORIGINS = [...DEFAULT_ALLOWED_ORIGINS];
 
 const te = new TextEncoder();
-const td = new TextDecoder();
 const B64_CHARS_RE = /^[A-Za-z0-9+/_-]+={0,2}$/;
 const hmacKeyCache = new Map<string, Promise<CryptoKey>>();
 
@@ -139,11 +147,6 @@ function timingSafeEqual(a: Uint8Array, b: Uint8Array): boolean {
   let diff = 0;
   for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
   return diff === 0;
-}
-
-async function sha256Hex(input: string): Promise<string> {
-  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", te.encode(input)));
-  return Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 async function hashAuthSecretV1(secretBytes: Uint8Array, salt: Uint8Array): Promise<Uint8Array> {
@@ -219,56 +222,24 @@ function validateVaultBlob(raw: unknown): EncryptedVaultBlob | null {
   return { nonceB64: o.nonceB64.trim(), ciphertextB64: o.ciphertextB64.trim(), contentHash: hash };
 }
 
-function extractClientIp(req: Request): string {
-  const cfIp = req.headers.get("cf-connecting-ip")?.trim();
-  if (cfIp) return cfIp;
-  const vercelIp = req.headers.get("x-vercel-forwarded-for")?.split(",")[0]?.trim();
-  if (vercelIp) return vercelIp;
-  const realIp = req.headers.get("x-real-ip")?.trim();
-  if (realIp) return realIp;
-  const xff = req.headers.get("x-forwarded-for");
-  if (xff) {
-    const parts = xff
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (parts.length > 0) return parts[parts.length - 1];
-  }
-  return "local";
-}
-
-function normalizeOrigin(origin: string): string {
-  return origin.trim().replace(/\/+$/, "").toLowerCase();
-}
-
 export function buildSyncSecurityHeaders(
   reqOrigin: string | null,
   allowedOriginsSet: Set<string>,
   extra?: Record<string, string>,
 ): Headers {
-  const h = new Headers({
-    "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "no-store",
-    "Strict-Transport-Security": "max-age=63072000; includeSubDomains; preload",
-    "X-Content-Type-Options": "nosniff",
-    "X-Frame-Options": "DENY",
-    "Referrer-Policy": "no-referrer",
-    "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
-    Vary: "Origin",
+  return buildBaseSecurityHeaders({
+    reqOrigin,
+    allowedOriginsSet,
+    allowCors: true,
+    methods: "GET, POST, PUT, DELETE, OPTIONS",
+    allowHeaders: "Authorization, Content-Type, If-None-Match",
+    exposeHeaders: "ETag",
+    defaultHeaders: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+    },
+    extra,
   });
-  if (reqOrigin) {
-    const norm = normalizeOrigin(reqOrigin);
-    if (allowedOriginsSet.has(norm)) {
-      h.set("Access-Control-Allow-Origin", reqOrigin.trim());
-      h.set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
-      h.set("Access-Control-Allow-Headers", "Authorization, Content-Type, If-None-Match");
-      h.set("Access-Control-Expose-Headers", "ETag");
-    }
-  }
-  if (extra) {
-    for (const [k, v] of Object.entries(extra)) h.set(k, v);
-  }
-  return h;
 }
 
 export class MemorySyncStorage implements SyncStorage {
@@ -373,99 +344,111 @@ export class MemorySyncStorage implements SyncStorage {
   }
 }
 
+const SYNC_CAS_SCRIPT = `
+  local cur = redis.call('GET', KEYS[1])
+  if not cur then return {0, ''} end
+  local ok, decoded = pcall(cjson.decode, cur)
+  if not ok or tonumber(decoded.revision) ~= tonumber(ARGV[1]) then
+    return {0, cur}
+  end
+  redis.call('SET', KEYS[1], ARGV[2])
+  return {1, ''}
+`;
+
+export class UpstashSyncStorage implements SyncStorage {
+  private readonly client: UpstashClient;
+
+  constructor(baseUrl: string, token: string, opts: UpstashClientOptions = {}) {
+    this.client = new UpstashClient(baseUrl, token, { label: "Sync", ...opts });
+  }
+
+  async getAccount(usernameNorm: string): Promise<StoredAccount | null> {
+    const raw = await this.client.cmd(["GET", `cadence:acc:${usernameNorm}`]);
+    return safeJsonParse<StoredAccount>(raw);
+  }
+
+  async createAccountIfAbsent(usernameNorm: string, record: StoredAccount): Promise<boolean> {
+    const res = await this.client.cmd(["SET", `cadence:acc:${usernameNorm}`, JSON.stringify(record), "NX"]);
+    return res === "OK";
+  }
+
+  async updateAccount(
+    usernameNorm: string,
+    expectedRevision: number,
+    next: StoredAccount,
+  ): Promise<{ ok: true } | { ok: false; current: StoredAccount | null }> {
+    const res = (await this.client.evalScript(
+      SYNC_CAS_SCRIPT,
+      [`cadence:acc:${usernameNorm}`],
+      [String(expectedRevision), JSON.stringify(next)],
+    )) as [number, string];
+    if (Array.isArray(res) && Number(res[0]) === 1) return { ok: true };
+    const current = Array.isArray(res) ? safeJsonParse<StoredAccount>(res[1]) : null;
+    return { ok: false, current };
+  }
+
+  async deleteAccount(usernameNorm: string): Promise<void> {
+    await this.client.cmd(["DEL", `cadence:acc:${usernameNorm}`]);
+  }
+
+  async getSession(tokenHash: string): Promise<StoredSession | null> {
+    const raw = await this.client.cmd(["GET", `cadence:sess:${tokenHash}`]);
+    return safeJsonParse<StoredSession>(raw);
+  }
+
+  async putSession(tokenHash: string, session: StoredSession, ttlSec: number): Promise<void> {
+    await this.client.cmd(["SET", `cadence:sess:${tokenHash}`, JSON.stringify(session), "EX", ttlSec]);
+  }
+
+  async deleteSession(tokenHash: string): Promise<void> {
+    await this.client.cmd(["DEL", `cadence:sess:${tokenHash}`]);
+  }
+
+  async incrementRateLimit(key: string, windowSec: number): Promise<number> {
+    return this.client.incrementRateLimit(`cadence:sync:rl:${key}`, windowSec);
+  }
+
+  async getRateLimitCount(key: string): Promise<number> {
+    return this.client.getRateLimitCount(`cadence:sync:rl:${key}`);
+  }
+
+  async clearRateLimit(key: string): Promise<void> {
+    await this.client.clearRateLimit(`cadence:sync:rl:${key}`);
+  }
+}
+
 export function createSyncHandler(opts: SyncHandlerOptions): (req: Request) => Promise<Response> {
   const {
-    storage,
+    storage = null,
     pepper = "cadence-sync-pepper-v1",
     rateLimitDisabled = false,
     requireStrongPepper = false,
   } = opts;
-  const allowedOriginsSet = new Set(
-    (opts.allowedOrigins && opts.allowedOrigins.length > 0 ? opts.allowedOrigins : DEFAULT_SYNC_ALLOWED_ORIGINS).map(
-      normalizeOrigin,
-    ),
-  );
-  const localBuckets = new Map<string, { count: number; resetAt: number }>();
+  const isStorageConfigured = (opts.storageConfigured ?? true) && Boolean(storage);
+  const allowedOriginsSet = buildAllowedOriginSet(opts.allowedOrigins, DEFAULT_SYNC_ALLOWED_ORIGINS);
+  const rateLimiter = createRateLimiter({ storage, disabled: rateLimitDisabled });
+  const checkRate = (key: string, limit: number, windowSec = 60): Promise<boolean> =>
+    rateLimiter.checkRate(key, limit, windowSec);
 
-  const localIncrement = (key: string, windowSec: number): number => {
-    const now = Date.now();
-    if (localBuckets.size > 4096) {
-      for (const [k, v] of localBuckets) {
-        if (v.resetAt <= now) localBuckets.delete(k);
-      }
-    }
-    const cur = localBuckets.get(key);
-    if (!cur || cur.resetAt <= now) {
-      localBuckets.set(key, { count: 1, resetAt: now + windowSec * 1000 });
-      return 1;
-    }
-    cur.count += 1;
-    return cur.count;
-  };
-
-  const localCount = (key: string): number => {
-    const cur = localBuckets.get(key);
-    if (!cur || cur.resetAt <= Date.now()) {
-      localBuckets.delete(key);
-      return 0;
-    }
-    return cur.count;
-  };
-
-  const checkRate = async (key: string, limit: number, windowSec = 60): Promise<boolean> => {
-    if (rateLimitDisabled) return true;
-    try {
-      const count = storage.incrementRateLimit
-        ? await storage.incrementRateLimit(key, windowSec)
-        : localIncrement(key, windowSec);
-      return count <= limit;
-    } catch {
-      return localIncrement(key, windowSec) <= limit;
-    }
-  };
-
-  const isAccountLocked = async (username: string): Promise<boolean> => {
-    if (rateLimitDisabled) return false;
-    const key = `lock:login:${username}`;
-    try {
-      const count = storage.getRateLimitCount ? await storage.getRateLimitCount(key) : localCount(key);
-      return count >= LOCKOUT_MAX_FAILURES;
-    } catch {
-      return localCount(key) >= LOCKOUT_MAX_FAILURES;
-    }
-  };
+  const isAccountLocked = async (username: string): Promise<boolean> =>
+    (await rateLimiter.getCount(`lock:login:${username}`)) >= LOCKOUT_MAX_FAILURES;
 
   const recordLoginFailure = async (username: string): Promise<void> => {
-    if (rateLimitDisabled) return;
-    const key = `lock:login:${username}`;
-    try {
-      if (storage.incrementRateLimit) {
-        await storage.incrementRateLimit(key, LOCKOUT_WINDOW_SEC);
-      } else {
-        localIncrement(key, LOCKOUT_WINDOW_SEC);
-      }
-    } catch {
-      localIncrement(key, LOCKOUT_WINDOW_SEC);
-    }
+    await rateLimiter.increment(`lock:login:${username}`, LOCKOUT_WINDOW_SEC);
   };
 
   const clearLoginFailures = async (username: string): Promise<void> => {
-    const key = `lock:login:${username}`;
-    localBuckets.delete(key);
-    if (storage.clearRateLimit) {
-      try {
-        await storage.clearRateLimit(key);
-      } catch {
-        // Ignore non-critical cleanup failure
-      }
-    }
+    await rateLimiter.clear(`lock:login:${username}`);
   };
 
-  const mintSession = async (account: StoredAccount): Promise<{ sessionToken: string; expiresAt: string }> => {
+  const mintSession = async (
+    activeStorage: SyncStorage,
+    account: StoredAccount,
+  ): Promise<{ sessionToken: string; expiresAt: string }> => {
     const sessionToken = toB64Url(randomBytes(32));
     const tokenHash = await sha256Hex(sessionToken);
     const expiresAtMs = Date.now() + SESSION_TTL_SEC * 1000;
-    await storage.putSession(
+    await activeStorage.putSession(
       tokenHash,
       {
         accountId: account.accountId,
@@ -495,73 +478,13 @@ export function createSyncHandler(opts: SyncHandlerOptions): (req: Request) => P
     const readJsonBody = async (): Promise<
       { ok: true; data: Record<string, unknown> } | { ok: false; resp: Response }
     > => {
-      const cl = Number(req.headers.get("content-length") || "0");
-      if (Number.isFinite(cl) && cl > MAX_BODY_BYTES) {
-        return { ok: false, resp: jsonResp(413, { error: "Vault payload exceeds 2 MiB limit" }) };
-      }
-      let buf: Uint8Array;
-      if (req.body && typeof req.body.getReader === "function") {
-        const reader = req.body.getReader();
-        const chunks: Uint8Array[] = [];
-        let total = 0;
-        try {
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (!value || value.byteLength === 0) continue;
-            total += value.byteLength;
-            if (total > MAX_BODY_BYTES) {
-              void reader.cancel().catch(() => {});
-              return { ok: false, resp: jsonResp(413, { error: "Vault payload exceeds 2 MiB limit" }) };
-            }
-            chunks.push(value);
-          }
-        } finally {
-          reader.releaseLock();
-        }
-        buf = new Uint8Array(total);
-        let offset = 0;
-        for (const c of chunks) {
-          buf.set(c, offset);
-          offset += c.byteLength;
-        }
-      } else {
-        buf = new Uint8Array(await req.arrayBuffer());
-        if (buf.byteLength > MAX_BODY_BYTES) {
-          return { ok: false, resp: jsonResp(413, { error: "Vault payload exceeds 2 MiB limit" }) };
-        }
-      }
-      try {
-        const parsed = JSON.parse(td.decode(buf));
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-          return { ok: false, resp: jsonResp(400, { error: "Invalid JSON object" }) };
-        }
-        return { ok: true, data: parsed as Record<string, unknown> };
-      } catch {
-        return { ok: false, resp: jsonResp(400, { error: "Malformed JSON body" }) };
-      }
-    };
-
-    const authenticate = async (): Promise<
-      { ok: true; account: StoredAccount; tokenHash: string } | { ok: false; resp: Response }
-    > => {
-      const auth = req.headers.get("authorization") || "";
-      const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
-      if (!token || token.length < 32 || token.length > 256) {
-        return { ok: false, resp: jsonResp(401, { error: "Missing or invalid session token" }) };
-      }
-      const tokenHash = await sha256Hex(token);
-      const session = await storage.getSession(tokenHash);
-      if (!session || Date.now() > session.expiresAt) {
-        if (session) await storage.deleteSession(tokenHash);
-        return { ok: false, resp: jsonResp(401, { error: "Session expired" }) };
-      }
-      const account = await storage.getAccount(session.username);
-      if (!account || account.accountId !== session.accountId || account.sessionGeneration !== session.generation) {
-        await storage.deleteSession(tokenHash);
-        return { ok: false, resp: jsonResp(401, { error: "Session invalidated" }) };
-      }
-      return { ok: true, account, tokenHash };
+      const res = await readJsonObjectWithLimit(req, MAX_BODY_BYTES, {
+        tooLargeError: "Vault payload exceeds 2 MiB limit",
+        invalidObjectError: "Invalid JSON object",
+        malformedError: "Malformed JSON body",
+      });
+      if (!res.ok) return { ok: false, resp: jsonResp(res.status, { error: res.error }) };
+      return res;
     };
 
     try {
@@ -575,17 +498,46 @@ export function createSyncHandler(opts: SyncHandlerOptions): (req: Request) => P
           ok: true,
           version: 1,
           zeroKnowledge: true,
-          storageConfigured: true,
+          storageConfigured: isStorageConfigured,
           pepperConfigured: !requireStrongPepper || pepper.trim().length >= 32,
+        });
+      }
+
+      if (!isStorageConfigured || !storage) {
+        return jsonResp(503, {
+          error: "Cadence Cloud Sync is temporarily unavailable (storage setup pending).",
+          code: "STORAGE_NOT_CONFIGURED",
         });
       }
 
       if (requireStrongPepper && pepper.trim().length < 32) {
         return jsonResp(503, {
-          error: "Cadence Cloud Sync is temporarily unavailable (configuration pending).",
+          error: "Cadence Cloud Sync is temporarily unavailable (security configuration pending).",
           code: "PEPPER_NOT_CONFIGURED",
         });
       }
+
+      const authenticate = async (): Promise<
+        { ok: true; account: StoredAccount; tokenHash: string } | { ok: false; resp: Response }
+      > => {
+        const auth = req.headers.get("authorization") || "";
+        const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+        if (!token || token.length < 32 || token.length > 256) {
+          return { ok: false, resp: jsonResp(401, { error: "Missing or invalid session token" }) };
+        }
+        const tokenHash = await sha256Hex(token);
+        const session = await storage.getSession(tokenHash);
+        if (!session || Date.now() > session.expiresAt) {
+          if (session) await storage.deleteSession(tokenHash);
+          return { ok: false, resp: jsonResp(401, { error: "Session expired" }) };
+        }
+        const account = await storage.getAccount(session.username);
+        if (!account || account.accountId !== session.accountId || account.sessionGeneration !== session.generation) {
+          await storage.deleteSession(tokenHash);
+          return { ok: false, resp: jsonResp(401, { error: "Session invalidated" }) };
+        }
+        return { ok: true, account, tokenHash };
+      };
 
       if (req.method === "POST" && path === "/v1/auth/params") {
         if (!(await checkRate(`params:${ip}`, 40, 60))) {
@@ -643,7 +595,7 @@ export function createSyncHandler(opts: SyncHandlerOptions): (req: Request) => P
         if (!created) {
           return jsonResp(409, { error: "That username is already taken" });
         }
-        const { sessionToken, expiresAt } = await mintSession(record);
+        const { sessionToken, expiresAt } = await mintSession(storage, record);
         return jsonResp(
           201,
           {
@@ -705,7 +657,7 @@ export function createSyncHandler(opts: SyncHandlerOptions): (req: Request) => P
             // Non-fatal: will retry on next sign-in
           }
         }
-        const { sessionToken, expiresAt } = await mintSession(account);
+        const { sessionToken, expiresAt } = await mintSession(storage, account);
         return jsonResp(
           200,
           {
@@ -856,7 +808,7 @@ export function createSyncHandler(opts: SyncHandlerOptions): (req: Request) => P
           });
         }
         await storage.deleteSession(auth.tokenHash);
-        const { sessionToken, expiresAt } = await mintSession(updated);
+        const { sessionToken, expiresAt } = await mintSession(storage, updated);
         return jsonResp(200, { sessionToken, expiresAt, revision: nextRev, updatedAt: nowIso });
       }
 

@@ -17,12 +17,13 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex as StdMutex};
-use std::time::{Duration, Instant};
-use tokio::sync::{watch, RwLock};
+use std::time::Duration;
 
 use crate::abc_to_mxml::abc_to_musicxml;
 use crate::account_crypto::sha256_hex;
+use crate::cache::SingleFlightCache;
 use crate::chords::{clean_chord_title, strip_artist_qualifiers, token_similarity};
+use crate::http_util::{enc_query as enc_q, read_body_capped};
 use crate::midi_to_mxml::midi_bytes_to_musicxml;
 use crate::models::{SheetMusicData, SheetMusicTrackInfo, SheetMusicVersion};
 use crate::store::{atomic_replace_file, data_dir};
@@ -30,26 +31,17 @@ use crate::tab_to_mxml::ascii_tab_to_musicxml;
 
 const SOURCE_TIMEOUT: Duration = Duration::from_secs(7);
 const CACHE_TTL: Duration = Duration::from_secs(60 * 60 * 24 * 7);
-const CACHE_MEM_MAX: usize = 24;
 const CACHE_DISK_MAX: usize = 32;
 const MAX_SCORE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SHARD_DECOMPRESSED_BYTES: u64 = 16 * 1024 * 1024;
 const SHEET_UA: &str = "Cadence/1.4 (https://cadence-self-omega.vercel.app)";
 
-static SHEET_CACHE: LazyLock<RwLock<HashMap<String, (Instant, SheetMusicData)>>> =
-    LazyLock::new(|| RwLock::new(HashMap::with_capacity(CACHE_MEM_MAX)));
-static SHEET_INFLIGHT: LazyLock<StdMutex<HashMap<String, watch::Sender<bool>>>> =
-    LazyLock::new(|| StdMutex::new(HashMap::new()));
 static SHEET_INDEX_LOCK: LazyLock<StdMutex<()>> = LazyLock::new(|| StdMutex::new(()));
 
 static MUTOPIA_MID_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)href="(https?://www\.mutopiaproject\.org/ftp/[^"]+\.mid|ftp/[^"]+\.mid)""#)
         .expect("mutopia regex")
 });
-
-fn enc_q(q: &str) -> String {
-    url::form_urlencoded::byte_serialize(q.trim().as_bytes()).collect()
-}
 
 fn validate_sheet_url(raw: &str) -> Result<url::Url, String> {
     let parsed = url::Url::parse(raw.trim()).map_err(|_| "Invalid sheet music URL".to_string())?;
@@ -73,7 +65,7 @@ fn validate_sheet_url(raw: &str) -> Result<url::Url, String> {
 }
 
 async fn fetch_bytes_capped(client: &Client, url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
-    let mut resp = client
+    let resp = client
         .get(url)
         .timeout(SOURCE_TIMEOUT)
         .header("User-Agent", SHEET_UA)
@@ -83,17 +75,9 @@ async fn fetch_bytes_capped(client: &Client, url: &str, max_bytes: usize) -> Res
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status().as_u16()));
     }
-    if resp.content_length().map(|n| n as usize > max_bytes).unwrap_or(false) {
-        return Err("Remote score exceeds size cap.".into());
-    }
-    let mut buf = Vec::with_capacity(32 * 1024);
-    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("Read error: {e}"))? {
-        if buf.len().saturating_add(chunk.len()) > max_bytes {
-            return Err("Remote score exceeds size cap.".into());
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    Ok(buf)
+    read_body_capped(resp, max_bytes, SOURCE_TIMEOUT)
+        .await
+        .map_err(str::to_string)
 }
 
 async fn fetch_json_capped(client: &Client, url: &str) -> Result<Value, String> {
@@ -520,38 +504,9 @@ fn save_disk_cache(key: &str, data: &SheetMusicData) {
     }
 }
 
-async fn insert_mem_cache(key: String, data: SheetMusicData) {
-    let mut g = SHEET_CACHE.write().await;
-    g.retain(|_, (ts, _)| ts.elapsed() < CACHE_TTL);
-    if !g.contains_key(&key) && g.len() >= CACHE_MEM_MAX {
-        if let Some(oldest) = g.iter().min_by_key(|(_, (ts, _))| *ts).map(|(k, _)| k.clone()) {
-            g.remove(&oldest);
-        }
-    }
-    g.insert(key, (Instant::now(), data));
-}
-
-async fn store_cache(key: String, data: SheetMusicData) {
-    insert_mem_cache(key.clone(), data.clone()).await;
-    let _ = tokio::task::spawn_blocking(move || save_disk_cache(&key, &data)).await;
-}
-
-struct SheetFlightGuard {
-    key: String,
-    tx: watch::Sender<bool>,
-}
-
-impl Drop for SheetFlightGuard {
-    fn drop(&mut self) {
-        if let Ok(mut g) = SHEET_INFLIGHT.lock() {
-            g.remove(&self.key);
-        }
-        let _ = self.tx.send(true);
-    }
-}
-
 pub async fn fetch_sheet_music(
     client: &Client,
+    cache: &SingleFlightCache<SheetMusicData>,
     title: &str,
     artist: &str,
     preferred_url: Option<&str>,
@@ -573,58 +528,34 @@ pub async fn fetch_sheet_music(
         manual_q.unwrap_or("").to_ascii_lowercase()
     );
 
-    if let Some(hit) = SHEET_CACHE
-        .read()
-        .await
-        .get(&cache_key)
-        .filter(|(ts, _)| ts.elapsed() < CACHE_TTL)
-        .map(|(_, d)| d.clone())
-    {
-        return Ok(hit);
-    }
-    let key_clone = cache_key.clone();
-    if let Ok(Some(disk_hit)) = tokio::task::spawn_blocking(move || load_disk_cache(&key_clone)).await {
-        insert_mem_cache(cache_key.clone(), disk_hit.clone()).await;
-        return Ok(disk_hit);
-    }
-
-    // Single-flight coalesce concurrent fetches for identical score keys.
-    let role = {
-        let mut g = SHEET_INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(tx) = g.get(&cache_key) {
-            Err(tx.subscribe())
-        } else {
-            let (tx, _rx) = watch::channel(false);
-            g.insert(cache_key.clone(), tx.clone());
-            Ok(tx)
-        }
-    };
-    let _flight_guard = match role {
-        Err(mut rx) => {
-            let _ = tokio::time::timeout(Duration::from_secs(25), rx.wait_for(|&done| done)).await;
-            if let Some(hit) = SHEET_CACHE
-                .read()
-                .await
-                .get(&cache_key)
-                .filter(|(ts, _)| ts.elapsed() < CACHE_TTL)
-                .map(|(_, d)| d.clone())
-            {
-                return Ok(hit);
+    cache
+        .get_or_try_load(&cache_key, Duration::from_secs(25), || async {
+            let key_for_disk = cache_key.clone();
+            if let Ok(Some(disk_hit)) = tokio::task::spawn_blocking(move || load_disk_cache(&key_for_disk)).await {
+                return Ok(disk_hit);
             }
-            None
-        }
-        Ok(tx) => Some(SheetFlightGuard { key: cache_key.clone(), tx }),
-    };
+            let data = fetch_sheet_music_uncached(client, cache, &clean_t, &clean_a, pref_url, manual_q).await?;
+            let (k_save, d_save) = (cache_key.clone(), data.clone());
+            let _ = tokio::task::spawn_blocking(move || save_disk_cache(&k_save, &d_save)).await;
+            Ok(data)
+        })
+        .await
+}
 
+async fn fetch_sheet_music_uncached(
+    client: &Client,
+    cache: &SingleFlightCache<SheetMusicData>,
+    clean_t: &str,
+    clean_a: &str,
+    pref_url: Option<&str>,
+    manual_q: Option<&str>,
+) -> Result<SheetMusicData, String> {
     // Direct preferred version fetch
     if let Some(url_str) = pref_url {
         let parsed = validate_sheet_url(url_str)?;
-        let inherited_versions: Vec<SheetMusicVersion> = SHEET_CACHE
-            .read()
+        let inherited_versions: Vec<SheetMusicVersion> = cache
+            .find_fresh(|d| d.versions.iter().any(|v| v.url == parsed.as_str()).then(|| d.versions.clone()))
             .await
-            .values()
-            .find(|(_, d)| d.versions.iter().any(|v| v.url == parsed.as_str()))
-            .map(|(_, d)| d.versions.clone())
             .unwrap_or_default();
         let host = parsed.host_str().unwrap_or("");
         let (kind, source, fmt) = if host.contains("bitmidi") {
@@ -639,8 +570,8 @@ pub async fn fetch_sheet_music(
         let cand = Candidate {
             version: SheetMusicVersion {
                 id: parsed.as_str().to_string(),
-                title: clean_t.clone(),
-                artist: clean_a.clone(),
+                title: clean_t.to_string(),
+                artist: clean_a.to_string(),
                 source: source.into(),
                 url: parsed.as_str().to_string(),
                 format: fmt.into(),
@@ -651,31 +582,29 @@ pub async fn fetch_sheet_music(
             confidence: "exact",
             kind,
         };
-        let data = materialize_candidate(client, &cand, inherited_versions).await?;
-        store_cache(cache_key, data.clone()).await;
-        return Ok(data);
+        return materialize_candidate(client, &cand, inherited_versions).await;
     }
 
     let is_manual = manual_q.is_some();
     let primary_q = if is_manual || clean_a.is_empty() {
-        clean_t.clone()
+        clean_t.to_string()
     } else {
         format!("{clean_t} {clean_a}")
     };
 
     // Probe all verified open sources in parallel (bounded 7s timeout each)
     let (bm_a, bm_t, mutopia, session, ug_tabs) = tokio::join!(
-        probe_bitmidi(client, &primary_q, &clean_t, &clean_a, is_manual),
+        probe_bitmidi(client, &primary_q, clean_t, clean_a, is_manual),
         async {
             if !is_manual && !clean_a.is_empty() {
-                probe_bitmidi(client, &clean_t, &clean_t, &clean_a, false).await
+                probe_bitmidi(client, clean_t, clean_t, clean_a, false).await
             } else {
                 Vec::new()
             }
         },
-        probe_mutopia(client, &primary_q, &clean_t, &clean_a, is_manual),
-        probe_thesession(client, &clean_t, &clean_t, &clean_a, is_manual),
-        probe_ug_tabs(client, &clean_t, &clean_a, manual_q),
+        probe_mutopia(client, &primary_q, clean_t, clean_a, is_manual),
+        probe_thesession(client, clean_t, clean_t, clean_a, is_manual),
+        probe_ug_tabs(client, clean_t, clean_a, manual_q),
     );
 
     let mut all = Vec::new();
@@ -690,7 +619,6 @@ pub async fn fetch_sheet_music(
     let versions: Vec<SheetMusicVersion> = all.iter().take(8).map(|c| c.version.clone()).collect();
     for cand in all.iter().take(4) {
         if let Ok(data) = materialize_candidate(client, cand, versions.clone()).await {
-            store_cache(cache_key, data.clone()).await;
             return Ok(data);
         }
     }
@@ -809,12 +737,6 @@ pub fn load_local_score_bytes(file_name: &str, bytes: &[u8]) -> Result<SheetMusi
         }
         _ => Err(format!("Unsupported score extension '.{ext}'. Use .musicxml, .mxl, .gp3-.gp8, .mid, or .abc.")),
     }
-}
-
-pub async fn purge_cache() {
-    let mut g = SHEET_CACHE.write().await;
-    g.clear();
-    g.shrink_to_fit();
 }
 
 #[cfg(test)]

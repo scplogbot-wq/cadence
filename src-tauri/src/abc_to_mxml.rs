@@ -3,6 +3,7 @@
 use std::fmt::Write as _;
 
 use crate::models::SheetMusicTrackInfo;
+use crate::text_util::xml_escape;
 
 const DIVISIONS: u32 = 8; // 8 per quarter -> 32nd-note resolution
 
@@ -13,22 +14,6 @@ pub struct ConvertedAbc {
     pub time_signature: String,
     pub tempo_bpm: u16,
     pub tracks: Vec<SheetMusicTrackInfo>,
-}
-
-fn xml_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            c if c.is_control() => {}
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 fn parse_abc_key(raw: &str) -> (i8, bool, String) {

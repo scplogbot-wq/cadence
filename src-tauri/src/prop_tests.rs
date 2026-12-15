@@ -18,10 +18,10 @@ use crate::account_sync::{
 use crate::chords::{
     clean_chord_title, decode_html_entities, normalize_tokens, token_similarity, validate_chord_url,
 };
-use crate::listenbrainz::unix_secs_to_iso8601;
-use crate::lyrics::{
-    base_title_without_version, clean_title, fold_diacritics_lower, matches_title_item,
-    percent_encode_path_segment, primary_artist_name, split_artists, strip_artist_channel_suffix,
+use crate::lyrics::{matches_title_item, split_artists};
+use crate::text_util::{
+    base_title_without_version, clean_title, fold_diacritics_lower, percent_encode_path_segment,
+    primary_artist_name, strip_artist_channel_suffix, unix_secs_to_iso8601,
 };
 use crate::models::{PersistedState, Playlist, ProviderKind, Track};
 use crate::plugins::{

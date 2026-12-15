@@ -144,6 +144,37 @@ fn sanitize_secret_header_value(raw: &str) -> String {
         .to_string()
 }
 
+/// Machine-local settings that stay per installation and are never overwritten by Portable Profile sync.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DevicePrefs {
+    pub volume: f32,
+    pub muted: bool,
+    pub performance_mode: String,
+}
+
+impl DevicePrefs {
+    pub fn from_state(s: &PersistedState) -> Self {
+        Self {
+            volume: if s.volume.is_finite() { s.volume.clamp(0.0, 1.0) } else { 0.85 },
+            muted: s.muted,
+            performance_mode: s.appearance.performance_mode.clone(),
+        }
+    }
+
+    pub fn apply_onto(&self, s: &mut PersistedState) {
+        s.volume = self.volume;
+        s.muted = self.muted;
+        s.appearance.performance_mode = self.performance_mode.clone();
+    }
+
+    pub fn matches_state(&self, s: &PersistedState) -> bool {
+        let next_vol = if s.volume.is_finite() { s.volume.clamp(0.0, 1.0) } else { self.volume };
+        (self.volume - next_vol).abs() <= f32::EPSILON
+            && self.muted == s.muted
+            && self.performance_mode == s.appearance.performance_mode
+    }
+}
+
 fn secret_fields_mut(s: &mut PersistedState) -> [&mut String; 7] {
     [
         &mut s.statsfm_token, &mut s.accounts.soundcloud_token, &mut s.accounts.soundcloud_client_id,
@@ -153,11 +184,11 @@ fn secret_fields_mut(s: &mut PersistedState) -> [&mut String; 7] {
 }
 
 fn has_plaintext_secrets(s: &PersistedState) -> bool {
-    [
-        s.statsfm_token.as_str(), s.accounts.soundcloud_token.as_str(), s.accounts.soundcloud_client_id.as_str(),
-        s.accounts.spotify_token.as_str(), s.accounts.youtube_cookie.as_str(),
-        s.accounts.youtube_po_token.as_str(), s.accounts.jamendo_client_id.as_str(),
-    ].iter().any(|v| !v.trim().is_empty() && !v.starts_with(SECRET_FIELD_PREFIX))
+    let mut probe = s.clone();
+    let found = secret_fields_mut(&mut probe)
+        .into_iter()
+        .any(|v| !v.trim().is_empty() && !v.starts_with(SECRET_FIELD_PREFIX));
+    found
 }
 
 fn sanitize_state_secrets(state: &mut PersistedState) {
@@ -217,7 +248,7 @@ struct IoLockState {
     last_seq: u64,
     last_disk_sig: Option<(u64, usize)>,
     preserved_secrets: [Option<String>; 7],
-    last_guest_device_local: Option<(f32, bool, String)>,
+    last_guest_device_local: Option<DevicePrefs>,
 }
 
 pub struct Store {
@@ -242,11 +273,7 @@ impl Store {
         let (loaded, migrated, preserved) = load_state_file(&path, &dir);
         let exists = path.exists();
         let init_sig = if !migrated && exists { Some(state_plaintext_sig(&loaded)) } else { None };
-        let init_device_local = if exists {
-            Some((loaded.volume, loaded.muted, loaded.appearance.performance_mode.clone()))
-        } else {
-            None
-        };
+        let init_device_local = exists.then(|| DevicePrefs::from_state(&loaded));
         let store = Self {
             path, dir, state: RwLock::new(loaded.clone()),
             io_lock: Mutex::new(IoLockState {
@@ -280,9 +307,14 @@ impl Store {
         }
     }
 
+    pub fn device_prefs(&self) -> DevicePrefs {
+        self.state.read().map(|g| DevicePrefs::from_state(&g))
+            .unwrap_or_else(|_| DevicePrefs { volume: 0.85, muted: false, performance_mode: "balanced".into() })
+    }
+
     pub fn device_local_snapshot(&self) -> (f32, bool, String) {
-        self.state.read().map(|g| (g.volume, g.muted, g.appearance.performance_mode.clone()))
-            .unwrap_or_else(|_| (0.85, false, "balanced".into()))
+        let p = self.device_prefs();
+        (p.volume, p.muted, p.performance_mode)
     }
 
     pub fn set_active_in_memory(&self, mut next: PersistedState) {
@@ -315,29 +347,21 @@ impl Store {
         if self.session_epoch.load(Ordering::SeqCst) != expected_epoch || seq < guard_io.last_seq {
             return Ok(());
         }
-        let unchanged_fast = guard_io.last_guest_device_local.as_ref().map(|(v, m, pm)| {
-            let next_vol = if active_next.volume.is_finite() { active_next.volume.clamp(0.0, 1.0) } else { *v };
-            (*v - next_vol).abs() <= f32::EPSILON
-                && *m == active_next.muted
-                && *pm == active_next.appearance.performance_mode
-        }).unwrap_or(false);
+        let unchanged_fast = guard_io.last_guest_device_local.as_ref()
+            .map(|cached| cached.matches_state(active_next))
+            .unwrap_or(false);
 
         if unchanged_fast {
             guard_io.last_seq = seq;
         } else {
             let mut guest = self.read_guest_from_disk();
-            let next_vol = if active_next.volume.is_finite() { active_next.volume.clamp(0.0, 1.0) } else { guest.volume };
-            let changed = (guest.volume - next_vol).abs() > f32::EPSILON
-                || guest.muted != active_next.muted
-                || guest.appearance.performance_mode != active_next.appearance.performance_mode;
-            if changed {
-                guest.volume = next_vol;
-                guest.muted = active_next.muted;
-                guest.appearance.performance_mode = active_next.appearance.performance_mode.clone();
+            let guest_prefs = DevicePrefs::from_state(&guest);
+            if !guest_prefs.matches_state(active_next) {
+                DevicePrefs::from_state(active_next).apply_onto(&mut guest);
                 self.write_disk_locked(&mut guard_io, seq, &guest)?;
             } else {
                 guard_io.last_seq = seq;
-                guard_io.last_guest_device_local = Some((guest.volume, guest.muted, guest.appearance.performance_mode));
+                guard_io.last_guest_device_local = Some(guest_prefs);
             }
         }
         let mut normalized = active_next.clone();
@@ -353,11 +377,7 @@ impl Store {
         let sig = state_plaintext_sig(state_to_write);
         if guard_io.last_disk_sig == Some(sig) {
             guard_io.last_seq = seq;
-            guard_io.last_guest_device_local = Some((
-                state_to_write.volume,
-                state_to_write.muted,
-                state_to_write.appearance.performance_mode.clone(),
-            ));
+            guard_io.last_guest_device_local = Some(DevicePrefs::from_state(state_to_write));
             return Ok(true);
         }
         // encrypt_state_secrets clones once and sanitizes every secret field before encryption.
@@ -375,11 +395,7 @@ impl Store {
         atomic_replace_file(&tmp, &self.path)?;
         guard_io.last_seq = seq;
         guard_io.last_disk_sig = Some(sig);
-        guard_io.last_guest_device_local = Some((
-            state_to_write.volume,
-            state_to_write.muted,
-            state_to_write.appearance.performance_mode.clone(),
-        ));
+        guard_io.last_guest_device_local = Some(DevicePrefs::from_state(state_to_write));
         Ok(true)
     }
 

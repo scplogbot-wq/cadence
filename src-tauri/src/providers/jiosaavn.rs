@@ -4,7 +4,7 @@ use reqwest::Client;
 use serde_json::Value;
 use std::time::Duration;
 
-use crate::lyrics::decode_html_entities;
+use crate::text_util::decode_html_entities;
 use crate::models::{ProviderKind, ResolvedStream, Track};
 use crate::providers::{enc_q, epoch_now, UA_WEB};
 

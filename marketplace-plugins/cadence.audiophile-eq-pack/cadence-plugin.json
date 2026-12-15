@@ -1,0 +1,41 @@
+{
+  "schemaVersion": 1,
+  "id": "cadence.audiophile-eq-pack",
+  "name": "Studio & Headphone EQ Pack",
+  "version": "1.2.0",
+  "author": "Cadence Official",
+  "tagline": "10 calibrated Harman, studio reference, classical hall, late-night loudness, vinyl warmth, and vocal curves",
+  "description": "10 calibrated reference curves (Harman Over-Ear, Harman IEM, Studio Reference, Vinyl Warmth, Acoustic Intimate, Vocal Presence, Club Sub-Bass, Broadcast Clarity, Late Night Loudness, and Classical Concert Hall) with headroom-aligned preamp compensation. Pure declarative audio pack.",
+  "previewImage": "assets/preview.webp",
+  "minAppVersion": "1.3.0",
+  "official": true,
+  "category": "audio",
+  "license": "MIT",
+  "homepage": "https://cadence-self-omega.vercel.app/#plugins",
+  "entry": null,
+  "permissions": ["eq-presets"],
+  "allowedHosts": [],
+  "contributions": {
+    "themes": [],
+    "shaders": [],
+    "eqPresets": [
+      { "name": "Harman Over-Ear", "bands": [3.5, 2.5, 1.0, -0.5, 0.0, 0.5, 1.5, 2.5, 1.5, 0.5], "preampDb": -1.0 },
+      { "name": "Harman IEM", "bands": [4.5, 3.0, 0.5, -1.0, 0.0, 1.0, 2.5, 3.0, 1.0, 0.0], "preampDb": -1.5 },
+      { "name": "Studio Reference", "bands": [0.5, 0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 0.5], "preampDb": 0.0 },
+      { "name": "Vinyl Warmth", "bands": [2.5, 3.0, 2.0, 1.0, 0.0, -0.5, -1.0, -1.5, -2.5, -3.5], "preampDb": -0.5 },
+      { "name": "Acoustic Intimate", "bands": [1.0, 1.5, 1.0, 0.5, 1.0, 1.5, 2.0, 2.5, 2.0, 1.5], "preampDb": -0.5 },
+      { "name": "Vocal Presence", "bands": [-1.5, -1.0, -0.5, 0.5, 2.0, 3.5, 4.0, 2.5, 1.0, 0.5], "preampDb": -1.0 },
+      { "name": "Club Sub-Bass", "bands": [6.5, 5.5, 3.5, 1.0, -0.5, -0.5, 1.0, 2.0, 2.5, 2.0], "preampDb": -2.0 },
+      { "name": "Broadcast Clarity", "bands": [-3.0, -1.5, 0.0, 1.0, 2.5, 3.0, 2.5, 1.5, 0.5, -1.0], "preampDb": 0.0 },
+      { "name": "Late Night Loudness", "bands": [4.0, 3.0, 1.5, 0.0, -0.5, 0.0, 1.0, 2.0, 2.5, 2.0], "preampDb": -1.5 },
+      { "name": "Classical Concert Hall", "bands": [1.5, 1.0, 0.5, 0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0], "preampDb": -1.0 }
+    ],
+    "audioDsp": [],
+    "providers": [],
+    "uiSkins": [],
+    "widgets": [],
+    "commands": [],
+    "apps": []
+  },
+  "settingsSchema": []
+}

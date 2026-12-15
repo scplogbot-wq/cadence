@@ -4,19 +4,95 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
+use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{atomic::{AtomicU64, Ordering}, Mutex as StdMutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex as AsyncMutex;
 use zeroize::Zeroizing;
+
+/// Transport response returned by a `VaultSyncPort` adapter.
+#[derive(Debug, Clone)]
+pub struct SyncHttpResponse {
+    pub status: u16,
+    pub body: Value,
+    pub is_json: bool,
+}
+
+pub type SyncFuture<'a> = Pin<Box<dyn Future<Output = Result<SyncHttpResponse, String>> + Send + 'a>>;
+
+/// Port at the Sync Core transport seam: implemented by `ReqwestVaultSync` in production
+/// and an in-memory adapter in deterministic tests.
+pub trait VaultSyncPort: Send + Sync {
+    fn request<'a>(
+        &'a self,
+        method: &'static str,
+        url: String,
+        bearer: Option<String>,
+        if_none_match: Option<String>,
+        body: Option<Value>,
+        timeout: Duration,
+    ) -> SyncFuture<'a>;
+}
+
+/// Production HTTP adapter over `reqwest::Client`.
+#[derive(Clone)]
+pub struct ReqwestVaultSync {
+    client: Client,
+}
+
+impl ReqwestVaultSync {
+    pub fn new(client: Client) -> Self {
+        Self { client }
+    }
+}
+
+impl VaultSyncPort for ReqwestVaultSync {
+    fn request<'a>(
+        &'a self,
+        method: &'static str,
+        url: String,
+        bearer: Option<String>,
+        if_none_match: Option<String>,
+        body: Option<Value>,
+        timeout: Duration,
+    ) -> SyncFuture<'a> {
+        Box::pin(async move {
+            let mut req = match method {
+                "GET" => self.client.get(&url),
+                "POST" => self.client.post(&url),
+                "PUT" => self.client.put(&url),
+                "DELETE" => self.client.delete(&url),
+                other => return Err(format!("Unsupported HTTP method: {other}")),
+            }
+            .timeout(timeout);
+            if let Some(tok) = bearer {
+                req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {tok}"));
+            }
+            if let Some(etag) = if_none_match {
+                req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+            }
+            if let Some(val) = body {
+                req = req.json(&val);
+            }
+            let resp = req.send().await.map_err(|e| e.to_string())?;
+            let status = resp.status().as_u16();
+            match resp.json::<Value>().await {
+                Ok(v) => Ok(SyncHttpResponse { status, body: v, is_json: true }),
+                Err(_) => Ok(SyncHttpResponse { status, body: Value::Null, is_json: false }),
+            }
+        })
+    }
+}
 
 use crate::account_crypto::{
     b64url_decode, b64url_encode, bytes_to_hex, derive_keys, normalize_username, open_device_secret,
     open_vault_bytes, random_salt_16, seal_device_secret, seal_vault_bytes, sha256_hex,
     validate_new_password, validate_password, DerivedKeys, KdfParams,
 };
-use crate::listenbrainz::unix_secs_to_iso8601;
+use crate::text_util::unix_secs_to_iso8601;
 use crate::models::{
     AccountAuthResponse, AccountStatus, AppearanceConfig, CustomThemePreset, EqConfig,
     LinkedAccounts, LyricsChordConfig, PersistedState, Playlist, PluginStateEntry, ShaderConfig,
@@ -389,6 +465,7 @@ impl PortableProfileV1 {
         h.f32(self.eq.preamp_db); h.u32(self.eq.auto_headroom as u32);
         h.u32(self.lyrics_chords.enabled as u32); h.str(&self.lyrics_chords.instrument); h.str(&self.lyrics_chords.pitch_mode);
         h.u32(self.lyrics_chords.show_chord_bar as u32); h.str(&self.lyrics_chords.view_preference); h.u32(self.lyrics_chords.lookahead_clarity as u32);
+        h.str(&self.lyrics_chords.notation_mode); h.u32(self.lyrics_chords.sheet_zoom as u32);
         h.u32(self.shuffle as u32); h.str(&self.repeat);
         h.str(&self.statsfm_handle); h.str(&self.statsfm_token);
         h.str(&self.accounts.soundcloud_handle); h.str(&self.accounts.soundcloud_token);
@@ -971,6 +1048,10 @@ impl AccountManager {
     }
 
     pub async fn check_sync_health(&self, client: &Client, override_url: Option<&str>) -> SyncServerHealth {
+        self.check_sync_health_with_port(&ReqwestVaultSync::new(client.clone()), override_url).await
+    }
+
+    pub async fn check_sync_health_with_port(&self, port: &dyn VaultSyncPort, override_url: Option<&str>) -> SyncServerHealth {
         let fail = |url: String, zk: bool, msg: String| SyncServerHealth {
             ok: false, storage_configured: false, zero_knowledge: zk, url, message: msg,
         };
@@ -982,14 +1063,15 @@ impl AccountManager {
             None => self.get_sync_server_url(),
         };
         if target_url.is_empty() { return fail(String::new(), true, "This Device Only — cloud sync is disabled.".into()); }
-        let resp = match client.get(format!("{target_url}/v1/health")).timeout(HEALTH_HTTP_TIMEOUT).send().await {
+        let resp = match port.request("GET", format!("{target_url}/v1/health"), None, None, None, HEALTH_HTTP_TIMEOUT).await {
             Ok(r) => r,
             Err(e) => return fail(target_url, true, format!("Could not reach sync server: {e}")),
         };
-        let code = resp.status().as_u16();
-        let Ok(val) = resp.json::<Value>().await else {
+        let code = resp.status;
+        if !resp.is_json {
             return fail(target_url, false, format!("Sync server returned non-JSON health response (HTTP {code})."));
-        };
+        }
+        let val = resp.body;
         let ok = code == 200 && val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
         let zero_knowledge = val.get("zeroKnowledge").and_then(|v| v.as_bool()).unwrap_or(false);
         let storage_configured = val.get("storageConfigured").and_then(|v| v.as_bool()).unwrap_or(ok);
@@ -1079,7 +1161,7 @@ impl AccountManager {
     }
 
     async fn register_remote_vault(
-        &self, client: &Client, server_url: &str, username: &str, kdf_salt: &[u8; 16],
+        &self, port: &dyn VaultSyncPort, server_url: &str, username: &str, kdf_salt: &[u8; 16],
         kdf_params: &KdfParams, auth_secret: &[u8; 32], nonce_b64: &str, ciphertext_b64: &str, content_hash: &str,
     ) -> Result<RemoteRegisterData, RemoteRegisterError> {
         let is_cloud = is_cloud_sync_url(server_url);
@@ -1088,10 +1170,10 @@ impl AccountManager {
             "authSecretB64": b64url_encode(auth_secret),
             "initialVault": { "nonceB64": nonce_b64, "ciphertextB64": ciphertext_b64, "contentHash": content_hash }
         });
-        let resp = client.post(format!("{server_url}/v1/auth/register")).timeout(SYNC_HTTP_TIMEOUT).json(&body).send().await
+        let resp = port.request("POST", format!("{server_url}/v1/auth/register"), None, None, Some(body), SYNC_HTTP_TIMEOUT).await
             .map_err(|e| RemoteRegisterError::Unavailable(format!("{}: {e}", net_err_prefix(server_url))))?;
-        let code = resp.status().as_u16();
-        let val: Value = resp.json().await.unwrap_or(Value::Null);
+        let code = resp.status;
+        let val = resp.body;
         if code == 409 { return Err(RemoteRegisterError::UsernameTaken); }
         if code >= 500 || code == 429 {
             return Err(RemoteRegisterError::Unavailable(format_sync_http_error(code, &val, is_cloud, "Sync server temporarily unavailable")));
@@ -1112,6 +1194,13 @@ impl AccountManager {
         &self, client: &Client, raw_username: &str, password: &str, guest_state: &PersistedState,
         include_guest_data: bool, remember_device: bool, sync_mode_override: Option<&str>, sync_server_override: Option<&str>,
     ) -> Result<AccountAuthResponse, String> {
+        self.register_with_port(&ReqwestVaultSync::new(client.clone()), raw_username, password, guest_state, include_guest_data, remember_device, sync_mode_override, sync_server_override).await
+    }
+
+    pub async fn register_with_port(
+        &self, port: &dyn VaultSyncPort, raw_username: &str, password: &str, guest_state: &PersistedState,
+        include_guest_data: bool, remember_device: bool, sync_mode_override: Option<&str>, sync_server_override: Option<&str>,
+    ) -> Result<AccountAuthResponse, String> {
         let username = normalize_username(raw_username)?;
         validate_new_password(&username, password)?;
         let _sync_guard = self.sync_lock.lock().await;
@@ -1129,7 +1218,7 @@ impl AccountManager {
         let (nonce_b64, ciphertext_b64) = seal_profile(&keys.vault_key, &username, 1, &initial_profile)?;
 
         let (account_id, session_token, expires_at, revision, pending_sync, synced_at) = if !server_url.is_empty() {
-            match self.register_remote_vault(client, &server_url, &username, &salt, &kdf_params, &keys.auth_secret, &nonce_b64, &ciphertext_b64, &content_hash).await {
+            match self.register_remote_vault(port, &server_url, &username, &salt, &kdf_params, &keys.auth_secret, &nonce_b64, &ciphertext_b64, &content_hash).await {
                 Ok(r) => (r.account_id, r.session_token.to_string(), r.expires_at, r.revision, false, Some(r.updated_at)),
                 Err(RemoteRegisterError::UsernameTaken) => return Err("That username is already taken".into()),
                 Err(RemoteRegisterError::Unavailable(m)) | Err(RemoteRegisterError::Rejected(m)) => return Err(m),
@@ -1161,6 +1250,13 @@ impl AccountManager {
         &self, client: &Client, raw_username: &str, password: &str, guest_state: &PersistedState,
         merge_guest_data: bool, remember_device: bool, sync_mode_override: Option<&str>, sync_server_override: Option<&str>,
     ) -> Result<AccountAuthResponse, String> {
+        self.sign_in_with_port(&ReqwestVaultSync::new(client.clone()), raw_username, password, guest_state, merge_guest_data, remember_device, sync_mode_override, sync_server_override).await
+    }
+
+    pub async fn sign_in_with_port(
+        &self, port: &dyn VaultSyncPort, raw_username: &str, password: &str, guest_state: &PersistedState,
+        merge_guest_data: bool, remember_device: bool, sync_mode_override: Option<&str>, sync_server_override: Option<&str>,
+    ) -> Result<AccountAuthResponse, String> {
         let username = normalize_username(raw_username)?;
         // Keep >= 8 char check on sign-in so legacy pre-v1.3.3 accounts are never locked out
         validate_password(password)?;
@@ -1171,7 +1267,7 @@ impl AccountManager {
             .and_then(|r| serde_json::from_str(&r).ok());
 
         let remote_attempt = if !server_url.is_empty() {
-            Some(self.sign_in_remote(client, &server_url, &username, password).await)
+            Some(self.sign_in_remote(port, &server_url, &username, password).await)
         } else { None };
 
         let now_ms = now_epoch_ms();
@@ -1206,7 +1302,7 @@ impl AccountManager {
                     return Err(msg);
                 };
                 let (nonce_b64, ct_b64) = seal_profile(&unlocked.vault_key, &username, 1, &unlocked.profile)?;
-                match self.register_remote_vault(client, &server_url, &username, &unlocked.kdf_salt, &unlocked.kdf_params, &auth_secret, &nonce_b64, &ct_b64, &unlocked.content_hash).await {
+                match self.register_remote_vault(port, &server_url, &username, &unlocked.kdf_salt, &unlocked.kdf_params, &auth_secret, &nonce_b64, &ct_b64, &unlocked.content_hash).await {
                     Ok(reg) => {
                         unlocked.account_id = reg.account_id;
                         unlocked.session_token_server_url = if reg.session_token.is_empty() { String::new() } else { server_url.clone() };
@@ -1241,7 +1337,7 @@ impl AccountManager {
             *self.active.write().map_err(|_| "Account lock poisoned".to_string())? = Some(sess);
         }
         if need_push {
-            if let Ok(sr) = self.sync_now_locked(&sync_guard, client, &next_state).await {
+            if let Ok(sr) = self.sync_now_locked(&sync_guard, port, &next_state).await {
                 return Ok(AccountAuthResponse { status: sr.status, state: sr.state.unwrap_or(next_state) });
             }
         }
@@ -1249,6 +1345,10 @@ impl AccountManager {
     }
 
     pub async fn connect_active_account_to_sync(&self, client: &Client, password: &str, cur_dev: &PersistedState) -> Result<AccountAuthResponse, String> {
+        self.connect_active_account_to_sync_with_port(&ReqwestVaultSync::new(client.clone()), password, cur_dev).await
+    }
+
+    pub async fn connect_active_account_to_sync_with_port(&self, port: &dyn VaultSyncPort, password: &str, cur_dev: &PersistedState) -> Result<AccountAuthResponse, String> {
         validate_password(password)?;
         let sync_guard = self.sync_lock.lock().await;
         let server_url = self.get_sync_server_url();
@@ -1268,7 +1368,7 @@ impl AccountManager {
             (s.profile.clone(), s.content_hash.clone())
         };
         let (nonce_b64, ct_b64) = seal_profile(&keys.vault_key, &username, 1, &local_prof)?;
-        match self.register_remote_vault(client, &server_url, &username, &salt, &kdf_params, &keys.auth_secret, &nonce_b64, &ct_b64, &local_hash).await {
+        match self.register_remote_vault(port, &server_url, &username, &salt, &kdf_params, &keys.auth_secret, &nonce_b64, &ct_b64, &local_hash).await {
             Ok(reg) => {
                 let (next_state, snap) = {
                     let mut g = self.active.write().map_err(|_| "Account lock poisoned".to_string())?;
@@ -1287,7 +1387,7 @@ impl AccountManager {
                 Ok(AccountAuthResponse { status: self.status(), state: next_state })
             }
             Err(RemoteRegisterError::UsernameTaken) => {
-                let remote = match self.sign_in_remote(client, &server_url, &username, password).await {
+                let remote = match self.sign_in_remote(port, &server_url, &username, password).await {
                     Ok(r) => r,
                     Err(RemoteSignInError::Auth(_)) => return Err(format!("@{username} is already registered on this sync server with a different password.")),
                     Err(RemoteSignInError::Network(e)) => return Err(e),
@@ -1312,7 +1412,7 @@ impl AccountManager {
                     self.persist_session_envelope_checked(&snap)?;
                 }
                 if need_push {
-                    if let Ok(sr) = self.sync_now_locked(&sync_guard, client, &next_state).await {
+                    if let Ok(sr) = self.sync_now_locked(&sync_guard, port, &next_state).await {
                         return Ok(AccountAuthResponse { status: sr.status, state: sr.state.unwrap_or(next_state) });
                     }
                 }
@@ -1348,13 +1448,11 @@ impl AccountManager {
         }, keys.auth_secret))
     }
 
-    async fn sign_in_remote(&self, client: &Client, server_url: &str, username: &str, password: &str) -> Result<RemoteLoginData, RemoteSignInError> {
+    async fn sign_in_remote(&self, port: &dyn VaultSyncPort, server_url: &str, username: &str, password: &str) -> Result<RemoteLoginData, RemoteSignInError> {
         let is_cloud = is_cloud_sync_url(server_url);
-        let p_resp = client.post(format!("{server_url}/v1/auth/params")).timeout(SYNC_HTTP_TIMEOUT)
-            .json(&json!({ "username": username })).send().await
+        let p_resp = port.request("POST", format!("{server_url}/v1/auth/params"), None, None, Some(json!({ "username": username })), SYNC_HTTP_TIMEOUT).await
             .map_err(|e| RemoteSignInError::Network(format!("{}: {e}", net_err_prefix(server_url))))?;
-        let p_code = p_resp.status().as_u16();
-        let p_val: Value = p_resp.json().await.unwrap_or(Value::Null);
+        let (p_code, p_val) = (p_resp.status, p_resp.body);
         if p_code >= 500 || p_code == 429 {
             return Err(RemoteSignInError::Network(format_sync_http_error(p_code, &p_val, is_cloud, "Sync server temporarily unavailable")));
         }
@@ -1370,11 +1468,11 @@ impl AccountManager {
             .map_err(|e| RemoteSignInError::Network(format!("Invalid KDF params: {e}")))?;
         let keys = derive_keys_async(username, password, salt, kdf_params.clone()).await.map_err(RemoteSignInError::Auth)?;
 
-        let l_resp = client.post(format!("{server_url}/v1/auth/login")).timeout(SYNC_HTTP_TIMEOUT)
-            .json(&json!({ "username": username, "authSecretB64": b64url_encode(&*keys.auth_secret) })).send().await
-            .map_err(|e| RemoteSignInError::Network(format!("{}: {e}", net_err_prefix(server_url))))?;
-        let l_code = l_resp.status().as_u16();
-        let l_val: Value = l_resp.json().await.unwrap_or(Value::Null);
+        let l_resp = port.request(
+            "POST", format!("{server_url}/v1/auth/login"), None, None,
+            Some(json!({ "username": username, "authSecretB64": b64url_encode(&*keys.auth_secret) })), SYNC_HTTP_TIMEOUT,
+        ).await.map_err(|e| RemoteSignInError::Network(format!("{}: {e}", net_err_prefix(server_url))))?;
+        let (l_code, l_val) = (l_resp.status, l_resp.body);
         if l_code >= 500 || l_code == 429 {
             return Err(RemoteSignInError::Network(format_sync_http_error(l_code, &l_val, is_cloud, "Sync server temporarily unavailable")));
         }
@@ -1394,12 +1492,16 @@ impl AccountManager {
     }
 
     pub async fn sync_now(&self, client: &Client, cur_dev: &PersistedState) -> Result<SyncResult, String> {
+        self.sync_now_with_port(&ReqwestVaultSync::new(client.clone()), cur_dev).await
+    }
+
+    pub async fn sync_now_with_port(&self, port: &dyn VaultSyncPort, cur_dev: &PersistedState) -> Result<SyncResult, String> {
         let guard = self.sync_lock.lock().await;
-        self.sync_now_locked(&guard, client, cur_dev).await
+        self.sync_now_locked(&guard, port, cur_dev).await
     }
 
     async fn sync_now_locked(
-        &self, _sync_guard: &tokio::sync::MutexGuard<'_, ()>, client: &Client, cur_dev: &PersistedState,
+        &self, _sync_guard: &tokio::sync::MutexGuard<'_, ()>, port: &dyn VaultSyncPort, cur_dev: &PersistedState,
     ) -> Result<SyncResult, String> {
         let noop = || SyncResult { status: self.status(), state: None, changed: false };
         let server_url = self.get_sync_server_url();
@@ -1414,30 +1516,29 @@ impl AccountManager {
             (s.session_id, s.username.clone(), Zeroizing::new(*s.vault_key), Zeroizing::new(s.session_token.to_string()),
              s.revision, s.pending_sync, s.profile.clone(), s.content_hash.clone())
         };
-        let auth_hdr = format!("Bearer {}", &*session_token);
         let mut merged_from_remote = false;
 
         if !pending_push {
-            let resp = match client.get(format!("{server_url}/v1/vault")).timeout(SYNC_HTTP_TIMEOUT)
-                .header(reqwest::header::AUTHORIZATION, &auth_hdr)
-                .header(reqwest::header::IF_NONE_MATCH, format!("\"{rev}\"")).send().await
-            {
+            let resp = match port.request(
+                "GET", format!("{server_url}/v1/vault"), Some(session_token.to_string()),
+                Some(format!("\"{rev}\"")), None, SYNC_HTTP_TIMEOUT,
+            ).await {
                 Ok(r) => r,
                 Err(e) => { self.set_sync_error(sid, Some(format!("Offline: {e}"))); return Ok(noop()); }
             };
-            let code = resp.status().as_u16();
+            let code = resp.status;
             if code == 304 { self.mark_synced_clean(sid, &username, start_gen, rev, now_iso_utc(), None); return Ok(noop()); }
             if code == 401 {
                 self.set_sync_error(sid, Some("Session expired — sign in again to resume sync".into()));
                 return Err("Session expired — please sign in again.".into());
             }
             if code != 200 {
-                let err_val: Value = resp.json().await.unwrap_or(Value::Null);
-                let msg = format_sync_http_error(code, &err_val, is_cloud_sync_url(&server_url), &format!("Sync server returned HTTP {code}"));
+                let msg = format_sync_http_error(code, &resp.body, is_cloud_sync_url(&server_url), &format!("Sync server returned HTTP {code}"));
                 self.set_sync_error(sid, Some(msg.clone()));
                 return if code >= 500 { Ok(noop()) } else { Err(msg) };
             }
-            let val: Value = resp.json().await.map_err(|e| format!("Invalid sync payload: {e}"))?;
+            if !resp.is_json { return Err("Invalid sync response body".into()); }
+            let val = resp.body;
             let remote_rev = val.get("revision").and_then(|v| v.as_u64()).unwrap_or(rev);
             let remote_upd = val.get("updatedAt").and_then(|v| v.as_str()).map(str::to_string).unwrap_or_else(now_iso_utc);
             let remote_vault: EncryptedVaultWire = serde_json::from_value(val.get("vault").cloned().unwrap_or(Value::Null))
@@ -1463,15 +1564,15 @@ impl AccountManager {
                     "baseRevision": rev,
                     "vault": { "nonceB64": nonce_b64, "ciphertextB64": ciphertext_b64, "contentHash": local_hash }
                 });
-                let resp = match client.put(format!("{server_url}/v1/vault")).timeout(SYNC_HTTP_TIMEOUT)
-                    .header(reqwest::header::AUTHORIZATION, &auth_hdr).json(&body).send().await
-                {
+                let resp = match port.request(
+                    "PUT", format!("{server_url}/v1/vault"), Some(session_token.to_string()), None, Some(body), SYNC_HTTP_TIMEOUT,
+                ).await {
                     Ok(r) => r,
                     Err(e) => { self.set_sync_error(sid, Some(format!("Offline: {e}"))); return Ok(noop()); }
                 };
-                let code = resp.status().as_u16();
+                let code = resp.status;
                 if code == 200 {
-                    let val: Value = resp.json().await.unwrap_or(Value::Null);
+                    let val = resp.body;
                     let final_rev = val.get("revision").and_then(|v| v.as_u64()).unwrap_or(target_rev);
                     let upd = val.get("updatedAt").and_then(|v| v.as_str()).map(str::to_string).unwrap_or_else(now_iso_utc);
                     let final_prof = self.commit_synced_profile(sid, &username, start_gen, final_rev, upd, local_prof, local_hash, false)?;
@@ -1479,7 +1580,8 @@ impl AccountManager {
                     return Ok(SyncResult { status: self.status(), changed: merged_from_remote && applied.is_some(), state: applied });
                 }
                 if code == 409 {
-                    let val: Value = resp.json().await.map_err(|e| format!("Invalid conflict response: {e}"))?;
+                    if !resp.is_json { return Err("Invalid conflict response".into()); }
+                    let val = resp.body;
                     let remote_rev = val.get("revision").and_then(|v| v.as_u64()).unwrap_or(rev + 1);
                     let remote_vault: EncryptedVaultWire = serde_json::from_value(val.get("vault").cloned().unwrap_or(Value::Null))
                         .map_err(|e| format!("Invalid conflict vault: {e}"))?;
@@ -1493,8 +1595,7 @@ impl AccountManager {
                     self.set_sync_error(sid, Some("Session expired — sign in again".into()));
                     return Err("Session expired — please sign in again.".into());
                 }
-                let err_val: Value = resp.json().await.unwrap_or(Value::Null);
-                let msg = format_sync_http_error(code, &err_val, is_cloud_sync_url(&server_url), &format!("Sync push failed with HTTP {code}"));
+                let msg = format_sync_http_error(code, &resp.body, is_cloud_sync_url(&server_url), &format!("Sync push failed with HTTP {code}"));
                 self.set_sync_error(sid, Some(msg.clone()));
                 return if code >= 500 { Ok(noop()) } else { Err(msg) };
             }
@@ -1540,6 +1641,10 @@ impl AccountManager {
     }
 
     pub async fn sign_out(&self, client: &Client, guest_state: PersistedState) -> Result<AccountAuthResponse, String> {
+        self.sign_out_with_port(&ReqwestVaultSync::new(client.clone()), guest_state).await
+    }
+
+    pub async fn sign_out_with_port(&self, port: &dyn VaultSyncPort, guest_state: PersistedState) -> Result<AccountAuthResponse, String> {
         let _sync_guard = self.sync_lock.lock().await;
         let (token_opt, token_url) = {
             let _io = self.vault_io_lock.lock().map_err(|_| "Vault I/O lock poisoned".to_string())?;
@@ -1551,13 +1656,16 @@ impl AccountManager {
             }
         };
         if let Some(tok) = token_opt.filter(|t| !token_url.is_empty() && !t.is_empty()) {
-            let _ = client.post(format!("{token_url}/v1/auth/logout")).timeout(Duration::from_secs(3))
-                .header(reqwest::header::AUTHORIZATION, format!("Bearer {}", &*tok)).send().await;
+            let _ = port.request("POST", format!("{token_url}/v1/auth/logout"), Some(tok.to_string()), None, None, Duration::from_secs(3)).await;
         }
         Ok(AccountAuthResponse { status: self.status(), state: guest_state })
     }
 
     pub async fn change_password(&self, client: &Client, cur_pw: &str, new_pw: &str) -> Result<AccountStatus, String> {
+        self.change_password_with_port(&ReqwestVaultSync::new(client.clone()), cur_pw, new_pw).await
+    }
+
+    pub async fn change_password_with_port(&self, port: &dyn VaultSyncPort, cur_pw: &str, new_pw: &str) -> Result<AccountStatus, String> {
         validate_password(cur_pw)?;
         validate_new_password("", new_pw)?;
         let _sync_guard = self.sync_lock.lock().await;
@@ -1587,20 +1695,21 @@ impl AccountManager {
             return Err("Connect your account to the sync server while online before changing your password so cloud sync stays in sync.".into());
         }
         let (next_token, next_token_srv, next_exp, final_rev, upd_iso, mut pending) = if can_remote {
-            let resp = client.post(format!("{server_url}/v1/auth/password")).timeout(SYNC_HTTP_TIMEOUT)
-                .header(reqwest::header::AUTHORIZATION, format!("Bearer {}", &*cur_token))
-                .json(&json!({
+            let resp = port.request(
+                "POST", format!("{server_url}/v1/auth/password"), Some(cur_token.to_string()), None,
+                Some(json!({
                     "oldAuthSecretB64": b64url_encode(&*old_keys.auth_secret),
                     "newAuthSecretB64": b64url_encode(&*new_keys.auth_secret),
                     "newKdfSaltB64": b64url_encode(&new_salt), "newKdfParams": new_kdf, "baseRevision": cur_rev,
                     "vault": { "nonceB64": nonce_b64, "ciphertextB64": ciphertext_b64, "contentHash": cur_hash }
-                })).send().await.map_err(|e| format!("Could not reach sync server: {e}"))?;
-            let code = resp.status().as_u16();
+                })), SYNC_HTTP_TIMEOUT,
+            ).await.map_err(|e| format!("Could not reach sync server: {e}"))?;
+            let code = resp.status;
             if code != 200 {
-                let err_val: Value = resp.json().await.unwrap_or(Value::Null);
-                return Err(format_sync_http_error(code, &err_val, is_cloud_sync_url(&server_url), "Password update failed"));
+                return Err(format_sync_http_error(code, &resp.body, is_cloud_sync_url(&server_url), "Password update failed"));
             }
-            let val: Value = resp.json().await.map_err(|e| format!("Invalid server response: {e}"))?;
+            if !resp.is_json { return Err("Invalid server response".into()); }
+            let val = resp.body;
             let tok = json_str(&val, "sessionToken");
             let t_srv = if tok.is_empty() { String::new() } else { server_url.clone() };
             (tok, t_srv, json_str(&val, "expiresAt"),
@@ -1628,6 +1737,10 @@ impl AccountManager {
     }
 
     pub async fn delete_account(&self, client: &Client, password: &str, guest_state: PersistedState) -> Result<AccountAuthResponse, String> {
+        self.delete_account_with_port(&ReqwestVaultSync::new(client.clone()), password, guest_state).await
+    }
+
+    pub async fn delete_account_with_port(&self, port: &dyn VaultSyncPort, password: &str, guest_state: PersistedState) -> Result<AccountAuthResponse, String> {
         validate_password(password)?;
         let _sync_guard = self.sync_lock.lock().await;
         let server_url = self.get_sync_server_url();
@@ -1645,7 +1758,7 @@ impl AccountManager {
                 token
             } else {
                 // Re-authenticate with the verified password if session token is missing/expired so remote deletion is never silently skipped.
-                match self.sign_in_remote(client, &server_url, &username, password).await {
+                match self.sign_in_remote(port, &server_url, &username, password).await {
                     Ok(r) if !r.session_token.is_empty() => r.session_token,
                     Ok(_) => return Err("Could not obtain remote session token to delete cloud account.".into()),
                     Err(RemoteSignInError::Auth(m)) | Err(RemoteSignInError::Network(m)) => {
@@ -1653,14 +1766,12 @@ impl AccountManager {
                     }
                 }
             };
-            let resp = client.delete(format!("{server_url}/v1/account")).timeout(SYNC_HTTP_TIMEOUT)
-                .header(reqwest::header::AUTHORIZATION, format!("Bearer {}", &*delete_token))
-                .json(&json!({ "authSecretB64": b64url_encode(&*keys.auth_secret) })).send().await
-                .map_err(|e| format!("Could not reach sync server: {e}"))?;
-            if !resp.status().is_success() {
-                let code = resp.status().as_u16();
-                let val: Value = resp.json().await.unwrap_or(Value::Null);
-                return Err(format_sync_http_error(code, &val, is_cloud_sync_url(&server_url), "Failed deleting remote account"));
+            let resp = port.request(
+                "DELETE", format!("{server_url}/v1/account"), Some(delete_token.to_string()), None,
+                Some(json!({ "authSecretB64": b64url_encode(&*keys.auth_secret) })), SYNC_HTTP_TIMEOUT,
+            ).await.map_err(|e| format!("Could not reach sync server: {e}"))?;
+            if resp.status < 200 || resp.status >= 300 {
+                return Err(format_sync_http_error(resp.status, &resp.body, is_cloud_sync_url(&server_url), "Failed deleting remote account"));
             }
         }
         {

@@ -2,25 +2,9 @@ use reqwest::Client;
 use serde_json::Value;
 
 use crate::models::{ProviderKind, Track};
+use crate::text_util::{percent_encode_path_segment, unix_secs_to_iso8601};
 
 const BASE_URL: &str = "https://api.listenbrainz.org/1";
-
-pub(crate) fn unix_secs_to_iso8601(secs: i64) -> String {
-    let days = secs.div_euclid(86_400);
-    let sod = secs.rem_euclid(86_400);
-    let (hour, minute, second) = (sod / 3600, (sod % 3600) / 60, sod % 60);
-    let z = days.saturating_add(719_468);
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if month <= 2 { y + 1 } else { y };
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
-}
 
 pub async fn fetch_recent_listens(client: &Client, username: &str, count: usize) -> Result<Vec<Track>, String> {
     let raw_u = username.trim();
@@ -30,7 +14,7 @@ pub async fn fetch_recent_listens(client: &Client, username: &str, count: usize)
     let user = stripped.trim().trim_start_matches('@');
     if user.is_empty() { return Err("ListenBrainz username is empty.".into()); }
     let clamped_count = count.clamp(1, 100);
-    let url = format!("{BASE_URL}/user/{}/listens?count={clamped_count}", crate::lyrics::percent_encode_path_segment(user));
+    let url = format!("{BASE_URL}/user/{}/listens?count={clamped_count}", percent_encode_path_segment(user));
     let resp = client.get(&url).timeout(std::time::Duration::from_secs(14))
         .header("User-Agent", "Cadence/1.0 (ListenBrainz reader)")
         .header("Accept", "application/json")

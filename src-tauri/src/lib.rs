@@ -1,18 +1,22 @@
 pub mod abc_to_mxml;
 pub mod account_crypto;
 pub mod account_sync;
+pub mod cache;
 pub mod chords;
+pub mod http_util;
 pub mod listenbrainz;
 pub mod lyrics;
 pub mod midi_to_mxml;
 pub mod models;
 pub mod plugins;
 pub mod providers;
+pub mod session_vault;
 pub mod sheet_music;
 pub mod statsfm;
 pub mod store;
 pub mod stream_proxy;
 pub mod tab_to_mxml;
+pub mod text_util;
 pub mod win_loopback_fft;
 #[cfg(test)]
 mod prop_tests;
@@ -26,9 +30,9 @@ use std::time::Duration;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, State, WindowEvent};
-use tokio::sync::{OnceCell, RwLock as AsyncRwLock};
+use tokio::sync::OnceCell;
 
-use crate::account_sync::{AccountManager, SyncMode};
+use crate::account_sync::{ReqwestVaultSync, SyncMode};
 use crate::models::{
     AccountAuthResponse, AccountStatus, AudiusLibrary, ChordChartData, ImportedPlaylist,
     LyricsData, PersistedState, PlaybackStream, ProcessMemoryEntry, ProviderHealth, ProviderKind,
@@ -39,8 +43,8 @@ use crate::plugins::{
     InstalledPluginRecord, OfficialCatalogResponse, PluginHttpRequest, PluginHttpResponse,
     PluginManager, PluginManifest,
 };
-use crate::providers::{new_stream_cache, StreamCache};
-use crate::store::Store;
+use crate::cache::RuntimeCaches;
+use crate::session_vault::SessionVault;
 use crate::stream_proxy::StreamProxyHandle;
 use crate::win_loopback_fft::WinLoopbackFftController;
 
@@ -66,14 +70,12 @@ fn webview_browser_args() -> String { WEBVIEW_ARGS_LEAN_GPU.to_string() }
 pub struct AppRuntime {
     pub client: Client,
     pub stream_client: Client,
-    pub store: Store,
-    pub accounts: AccountManager,
+    pub vault: SessionVault,
     pub plugins: Arc<PluginManager>,
     pub loopback_fft: WinLoopbackFftController,
-    pub cache: StreamCache,
+    pub caches: RuntimeCaches,
     pub proxy: OnceCell<StreamProxyHandle>,
     pub is_paused: AtomicBool,
-    pub auth_transition: AsyncRwLock<()>,
 }
 
 impl AppRuntime {
@@ -97,18 +99,12 @@ impl AppRuntime {
         { sb = sb.http2_keep_alive_interval(Some(Duration::from_secs(20))).http2_keep_alive_while_idle(true); }
         let stream_client = sb.build().expect("Stream HTTP client init");
 
-        let store = Store::open();
-        let accounts = AccountManager::open(store.dir().to_path_buf());
-        let plugins = Arc::new(PluginManager::open(store.dir().to_path_buf()));
-        if accounts.is_signed_in() {
-            let guest = store.get();
-            store.set_active_in_memory(accounts.hydrate_initial_state(&guest));
-        }
+        let vault = SessionVault::open(Arc::new(ReqwestVaultSync::new(client.clone())));
+        let plugins = Arc::new(PluginManager::open(vault.dir().to_path_buf()));
         Self {
-            client, stream_client, store, accounts, plugins,
+            client, stream_client, vault, plugins,
             loopback_fft: WinLoopbackFftController::new(),
-            cache: new_stream_cache(), proxy: OnceCell::new(), is_paused: AtomicBool::new(true),
-            auth_transition: AsyncRwLock::new(()),
+            caches: RuntimeCaches::new(), proxy: OnceCell::new(), is_paused: AtomicBool::new(true),
         }
     }
 
@@ -145,115 +141,22 @@ fn validate_plugin_stream_mime(raw: Option<String>) -> Result<String, String> {
     ) { Ok(base) } else { Err(format!("Unsupported plugin stream MIME type: '{base}'")) }
 }
 
-// ── State & Account Sync Commands ──
+// ── State & Account Sync Commands (Delegated to SessionVault) ──
 #[tauri::command] async fn get_proxy_base_url(runtime: State<'_, Arc<AppRuntime>>) -> Result<String, String> { Ok(runtime.get_proxy().await?.base_url.clone()) }
-#[tauri::command] fn get_persisted_state(runtime: State<'_, Arc<AppRuntime>>) -> PersistedState { runtime.store.get() }
-#[tauri::command] fn get_account_status(runtime: State<'_, Arc<AppRuntime>>) -> AccountStatus { runtime.accounts.status() }
-#[tauri::command] fn get_sync_server_url(runtime: State<'_, Arc<AppRuntime>>) -> String { runtime.accounts.get_sync_server_url() }
-#[tauri::command] fn set_sync_server_url(runtime: State<'_, Arc<AppRuntime>>, url: String) -> Result<AccountStatus, String> { runtime.accounts.set_sync_server_url(&url)?; Ok(runtime.accounts.status()) }
-#[tauri::command] fn set_sync_config(runtime: State<'_, Arc<AppRuntime>>, mode: String, custom_url: Option<String>) -> Result<AccountStatus, String> { runtime.accounts.set_sync_config(SyncMode::parse(&mode)?, custom_url.as_deref()) }
-#[tauri::command] async fn check_sync_server_health(runtime: State<'_, Arc<AppRuntime>>, url: Option<String>) -> Result<SyncServerHealth, String> { Ok(runtime.accounts.check_sync_health(&runtime.client, url.as_deref()).await) }
-#[tauri::command] async fn change_account_password(runtime: State<'_, Arc<AppRuntime>>, current_password: String, new_password: String) -> Result<AccountStatus, String> { runtime.accounts.change_password(&runtime.client, &current_password, &new_password).await }
-
-#[tauri::command]
-async fn save_persisted_state(
-    runtime: State<'_, Arc<AppRuntime>>, mut state: PersistedState, expected_signed_in: Option<bool>,
-) -> Result<(), String> {
-    if state.appearance.performance_mode.eq_ignore_ascii_case("feather") { state.appearance.performance_mode = "balanced".into(); }
-    // Preserve existing plugin sync entries untouched while plugins are temporarily disabled.
-    if !plugins::PLUGINS_ENABLED && state.plugins.is_empty() {
-        let existing_plugins = runtime.store.get().plugins;
-        if !existing_plugins.is_empty() {
-            state.plugins = existing_plugins;
-        }
-    }
-    let _auth_read = runtime.auth_transition.read().await;
-    let rt = Arc::clone(&*runtime);
-    let seq = rt.store.next_save_seq();
-    let store_epoch = rt.store.current_session_epoch();
-    let acct_sess_id = rt.accounts.active_session_id();
-    let is_signed_in = acct_sess_id != 0;
-    if let Some(expected) = expected_signed_in {
-        if expected != is_signed_in {
-            return Ok(());
-        }
-    }
-    if is_signed_in {
-        tokio::task::spawn_blocking(move || {
-            let _ = rt.accounts.record_signed_in_save_with_seq_and_session(seq, acct_sess_id, &state)?;
-            rt.store.save_device_local_fields_checked(seq, store_epoch, &state)?;
-            Ok::<(), String>(())
-        })
-            .await.map_err(|e| format!("Encrypted vault save task failed: {e}"))?
-    } else {
-        tokio::task::spawn_blocking(move || rt.store.save_with_seq_epoch(seq, store_epoch, state))
-            .await.map_err(|e| format!("State save task failed: {e}"))?
-    }
-}
-
-#[tauri::command]
-async fn connect_account_sync(runtime: State<'_, Arc<AppRuntime>>, password: String) -> Result<AccountAuthResponse, String> {
-    let _auth_write = runtime.auth_transition.write().await;
-    let res = runtime.accounts.connect_active_account_to_sync(&runtime.client, &password, &runtime.store.get()).await?;
-    runtime.store.set_active_in_memory(res.state.clone());
-    Ok(res)
-}
-
-#[tauri::command]
-async fn register_account(
-    runtime: State<'_, Arc<AppRuntime>>, username: String, password: String, include_guest_data: bool,
-    remember_device: bool, sync_mode: Option<String>, sync_server_url: Option<String>,
-) -> Result<AccountAuthResponse, String> {
-    let _auth_write = runtime.auth_transition.write().await;
-    let guest = runtime.store.read_guest_from_disk();
-    let res = runtime.accounts.register(&runtime.client, &username, &password, &guest, include_guest_data, remember_device, sync_mode.as_deref(), sync_server_url.as_deref()).await?;
-    runtime.store.set_active_in_memory(res.state.clone());
-    Ok(res)
-}
-
-#[tauri::command]
-async fn sign_in_account(
-    runtime: State<'_, Arc<AppRuntime>>, username: String, password: String, merge_guest_data: bool,
-    remember_device: bool, sync_mode: Option<String>, sync_server_url: Option<String>,
-) -> Result<AccountAuthResponse, String> {
-    let _auth_write = runtime.auth_transition.write().await;
-    let guest = runtime.store.read_guest_from_disk();
-    let res = runtime.accounts.sign_in(&runtime.client, &username, &password, &guest, merge_guest_data, remember_device, sync_mode.as_deref(), sync_server_url.as_deref()).await?;
-    runtime.store.set_active_in_memory(res.state.clone());
-    Ok(res)
-}
-
-#[tauri::command]
-async fn sign_out_account(runtime: State<'_, Arc<AppRuntime>>) -> Result<AccountAuthResponse, String> {
-    let _auth_write = runtime.auth_transition.write().await;
-    runtime.store.bump_session_epoch();
-    let res = runtime.accounts.sign_out(&runtime.client, runtime.store.read_guest_from_disk()).await?;
-    runtime.store.set_active_in_memory(res.state.clone());
-    Ok(res)
-}
-
-#[tauri::command]
-async fn sync_account_now(runtime: State<'_, Arc<AppRuntime>>) -> Result<SyncResult, String> {
-    let mut res = runtime.accounts.sync_now(&runtime.client, &runtime.store.get()).await?;
-    if let Some(ref mut st) = res.state {
-        // Re-apply latest device-local fields so adjustments made during sync round-trips are never reverted.
-        let (vol, muted, perf) = runtime.store.device_local_snapshot();
-        st.volume = vol;
-        st.muted = muted;
-        st.appearance.performance_mode = perf;
-        runtime.store.set_active_in_memory(st.clone());
-    }
-    Ok(res)
-}
-
-#[tauri::command]
-async fn delete_account(runtime: State<'_, Arc<AppRuntime>>, password: String) -> Result<AccountAuthResponse, String> {
-    let _auth_write = runtime.auth_transition.write().await;
-    runtime.store.bump_session_epoch();
-    let res = runtime.accounts.delete_account(&runtime.client, &password, runtime.store.read_guest_from_disk()).await?;
-    runtime.store.set_active_in_memory(res.state.clone());
-    Ok(res)
-}
+#[tauri::command] fn get_persisted_state(runtime: State<'_, Arc<AppRuntime>>) -> PersistedState { runtime.vault.get_state() }
+#[tauri::command] fn get_account_status(runtime: State<'_, Arc<AppRuntime>>) -> AccountStatus { runtime.vault.status() }
+#[tauri::command] fn get_sync_server_url(runtime: State<'_, Arc<AppRuntime>>) -> String { runtime.vault.get_sync_server_url() }
+#[tauri::command] fn set_sync_server_url(runtime: State<'_, Arc<AppRuntime>>, url: String) -> Result<AccountStatus, String> { runtime.vault.set_sync_server_url(&url) }
+#[tauri::command] fn set_sync_config(runtime: State<'_, Arc<AppRuntime>>, mode: String, custom_url: Option<String>) -> Result<AccountStatus, String> { runtime.vault.set_sync_config(SyncMode::parse(&mode)?, custom_url.as_deref()) }
+#[tauri::command] async fn check_sync_server_health(runtime: State<'_, Arc<AppRuntime>>, url: Option<String>) -> Result<SyncServerHealth, String> { Ok(runtime.vault.check_sync_health(url.as_deref()).await) }
+#[tauri::command] async fn change_account_password(runtime: State<'_, Arc<AppRuntime>>, current_password: String, new_password: String) -> Result<AccountStatus, String> { runtime.vault.change_password(&current_password, &new_password).await }
+#[tauri::command] async fn save_persisted_state(runtime: State<'_, Arc<AppRuntime>>, state: PersistedState, expected_signed_in: Option<bool>) -> Result<(), String> { runtime.vault.save_state(state, expected_signed_in).await }
+#[tauri::command] async fn connect_account_sync(runtime: State<'_, Arc<AppRuntime>>, password: String) -> Result<AccountAuthResponse, String> { runtime.vault.connect_sync(&password).await }
+#[tauri::command] async fn register_account(runtime: State<'_, Arc<AppRuntime>>, username: String, password: String, include_guest_data: bool, remember_device: bool, sync_mode: Option<String>, sync_server_url: Option<String>) -> Result<AccountAuthResponse, String> { runtime.vault.register(&username, &password, include_guest_data, remember_device, sync_mode.as_deref(), sync_server_url.as_deref()).await }
+#[tauri::command] async fn sign_in_account(runtime: State<'_, Arc<AppRuntime>>, username: String, password: String, merge_guest_data: bool, remember_device: bool, sync_mode: Option<String>, sync_server_url: Option<String>) -> Result<AccountAuthResponse, String> { runtime.vault.sign_in(&username, &password, merge_guest_data, remember_device, sync_mode.as_deref(), sync_server_url.as_deref()).await }
+#[tauri::command] async fn sign_out_account(runtime: State<'_, Arc<AppRuntime>>) -> Result<AccountAuthResponse, String> { runtime.vault.sign_out().await }
+#[tauri::command] async fn sync_account_now(runtime: State<'_, Arc<AppRuntime>>) -> Result<SyncResult, String> { runtime.vault.sync_now().await }
+#[tauri::command] async fn delete_account(runtime: State<'_, Arc<AppRuntime>>, password: String) -> Result<AccountAuthResponse, String> { runtime.vault.delete_account(&password).await }
 
 // ── Search, Playback, Lyrics, Chords & Stats.fm Commands ──
 #[tauri::command]
@@ -273,7 +176,7 @@ async fn search_tracks(
                 .await.map_err(|e| format!("Local library scan failed: {e}"))?;
         }
     }
-    let accounts = runtime.store.get_accounts();
+    let accounts = runtime.vault.get_accounts();
     let include_local = plugins::PLUGINS_ENABLED
         && provider_filter.as_deref().map(|f| f.is_empty() || f.eq_ignore_ascii_case("all")).unwrap_or(true);
     let local_fut = async {
@@ -287,7 +190,7 @@ async fn search_tracks(
             .and_then(Result::ok)
             .unwrap_or_default()
     };
-    let remote_fut = providers::search_streaming(&runtime.client, &query, provider_filter.as_deref(), &accounts, move |partial| {
+    let remote_fut = providers::search_streaming(&runtime.client, &runtime.caches.search, &query, provider_filter.as_deref(), &accounts, move |partial| {
         if let Some(sid) = search_id { let _ = app.emit("cadence://search-partial", serde_json::json!({ "searchId": sid, "tracks": partial })); }
     });
     let (remote_res, local_hits) = tokio::join!(remote_fut, local_fut);
@@ -320,9 +223,9 @@ async fn resolve_track_stream(
         });
     }
     let gen = providers::next_play_generation();
-    let accounts = runtime.store.get_accounts();
+    let accounts = runtime.vault.get_accounts();
     let mut resolved = providers::resolve_track_stream_with_gen(
-        &runtime.client, &runtime.stream_client, &track, &runtime.cache, &accounts,
+        &runtime.client, &runtime.stream_client, &track, &runtime.caches.streams, &runtime.caches.resolve_flight, &accounts,
         force_refresh.unwrap_or(false), preferred_provider.as_deref(), Some(gen),
     ).await?;
     let is_embed = resolved.youtube_embed_id().is_some();
@@ -336,16 +239,16 @@ async fn resolve_track_stream(
     })
 }
 
-#[tauri::command] async fn find_alternate_sources(runtime: State<'_, Arc<AppRuntime>>, track: Track) -> Result<Vec<Track>, String> { providers::find_alternate_sources(&runtime.client, &track, &runtime.store.get_accounts()).await }
+#[tauri::command] async fn find_alternate_sources(runtime: State<'_, Arc<AppRuntime>>, track: Track) -> Result<Vec<Track>, String> { providers::find_alternate_sources(&runtime.client, &track, &runtime.vault.get_accounts()).await }
 #[tauri::command] async fn youtube_home_feed(runtime: State<'_, Arc<AppRuntime>>) -> Result<YouTubeHomeFeed, String> { providers::youtube::fetch_home_feed(&runtime.client).await }
 #[tauri::command] async fn audius_trending(runtime: State<'_, Arc<AppRuntime>>, limit: Option<usize>) -> Result<Vec<Track>, String> { providers::audius::fetch_trending(&runtime.client, limit.unwrap_or(18)).await }
 #[tauri::command] async fn audius_user_library(runtime: State<'_, Arc<AppRuntime>>, handle: String) -> Result<AudiusLibrary, String> { providers::audius::fetch_user_library(&runtime.client, &handle).await }
 #[tauri::command] async fn radio_featured(runtime: State<'_, Arc<AppRuntime>>, limit: Option<usize>) -> Result<Vec<Track>, String> { providers::radiobrowser::fetch_featured_stations(&runtime.client, limit.unwrap_or(16)).await }
-#[tauri::command] async fn soundcloud_user_library(runtime: State<'_, Arc<AppRuntime>>, handle: String) -> Result<SoundCloudLibrary, String> { providers::soundcloud::fetch_user_library(&runtime.client, &handle, &runtime.store.get_accounts()).await }
-#[tauri::command] async fn spotify_user_playlists(runtime: State<'_, Arc<AppRuntime>>, token: Option<String>) -> Result<Vec<ImportedPlaylist>, String> { providers::spotify::fetch_user_playlists(&runtime.client, &token.unwrap_or_else(|| runtime.store.get_spotify_token())).await }
-#[tauri::command] async fn fetch_lyrics(runtime: State<'_, Arc<AppRuntime>>, title: String, artist: String, album: Option<String>, duration_ms: Option<u64>) -> Result<LyricsData, String> { lyrics::fetch_lyrics(&runtime.client, &title, &artist, album.as_deref(), duration_ms).await }
-#[tauri::command] async fn fetch_chords(runtime: State<'_, Arc<AppRuntime>>, title: String, artist: String, preferred_url: Option<String>, query_override: Option<String>) -> Result<ChordChartData, String> { chords::fetch_chords(&runtime.client, &title, &artist, preferred_url.as_deref(), query_override.as_deref()).await }
-#[tauri::command] async fn fetch_sheet_music(runtime: State<'_, Arc<AppRuntime>>, title: String, artist: String, preferred_url: Option<String>, query_override: Option<String>) -> Result<SheetMusicData, String> { sheet_music::fetch_sheet_music(&runtime.client, &title, &artist, preferred_url.as_deref(), query_override.as_deref()).await }
+#[tauri::command] async fn soundcloud_user_library(runtime: State<'_, Arc<AppRuntime>>, handle: String) -> Result<SoundCloudLibrary, String> { providers::soundcloud::fetch_user_library(&runtime.client, &handle, &runtime.vault.get_accounts()).await }
+#[tauri::command] async fn spotify_user_playlists(runtime: State<'_, Arc<AppRuntime>>, token: Option<String>) -> Result<Vec<ImportedPlaylist>, String> { providers::spotify::fetch_user_playlists(&runtime.client, &token.unwrap_or_else(|| runtime.vault.get_spotify_token())).await }
+#[tauri::command] async fn fetch_lyrics(runtime: State<'_, Arc<AppRuntime>>, title: String, artist: String, album: Option<String>, duration_ms: Option<u64>) -> Result<LyricsData, String> { lyrics::fetch_lyrics(&runtime.client, &runtime.caches.lyrics, &title, &artist, album.as_deref(), duration_ms).await }
+#[tauri::command] async fn fetch_chords(runtime: State<'_, Arc<AppRuntime>>, title: String, artist: String, preferred_url: Option<String>, query_override: Option<String>) -> Result<ChordChartData, String> { chords::fetch_chords(&runtime.client, &runtime.caches.chords, &title, &artist, preferred_url.as_deref(), query_override.as_deref()).await }
+#[tauri::command] async fn fetch_sheet_music(runtime: State<'_, Arc<AppRuntime>>, title: String, artist: String, preferred_url: Option<String>, query_override: Option<String>) -> Result<SheetMusicData, String> { sheet_music::fetch_sheet_music(&runtime.client, &runtime.caches.sheet, &title, &artist, preferred_url.as_deref(), query_override.as_deref()).await }
 #[tauri::command]
 async fn pick_local_score_file() -> Result<Option<SheetMusicData>, String> {
     let handle = rfd::AsyncFileDialog::new()
@@ -364,7 +267,7 @@ async fn pick_local_score_file() -> Result<Option<SheetMusicData>, String> {
     .map_err(|e| format!("Local score load task failed: {e}"))??;
     Ok(Some(loaded))
 }
-#[tauri::command] async fn check_providers_health(runtime: State<'_, Arc<AppRuntime>>) -> Result<Vec<ProviderHealth>, String> { Ok(providers::check_providers_health(&runtime.client, &runtime.store.get_accounts()).await) }
+#[tauri::command] async fn check_providers_health(runtime: State<'_, Arc<AppRuntime>>) -> Result<Vec<ProviderHealth>, String> { Ok(providers::check_providers_health(&runtime.client, &runtime.vault.get_accounts()).await) }
 #[tauri::command] async fn statsfm_charts(runtime: State<'_, Arc<AppRuntime>>, limit: Option<usize>) -> Result<Vec<Track>, String> { statsfm::fetch_global_charts(&runtime.client, limit.unwrap_or(30)).await }
 
 #[tauri::command]
@@ -373,7 +276,7 @@ async fn import_playlist_url(runtime: State<'_, Arc<AppRuntime>>, url: String) -
     if providers::spotify::parse_spotify_url(&clean).is_none() {
         stream_proxy::validate_public_http_url(&clean)?;
     }
-    providers::import_playlist_url(&runtime.client, &clean, &runtime.store.get_accounts()).await
+    providers::import_playlist_url(&runtime.client, &clean, &runtime.vault.get_accounts()).await
 }
 
 #[tauri::command]
@@ -436,7 +339,7 @@ fn open_auth_window(_app: tauri::AppHandle, service: String) -> Result<(), Strin
 #[tauri::command]
 async fn prefetch_track_stream(runtime: State<'_, Arc<AppRuntime>>, track: Track) -> Result<bool, String> {
     let mut resolved = providers::resolve_track_stream_prefetch(
-        &runtime.client, &runtime.stream_client, &track, &runtime.cache, &runtime.store.get_accounts(),
+        &runtime.client, &runtime.stream_client, &track, &runtime.caches.streams, &runtime.caches.resolve_flight, &runtime.vault.get_accounts(),
     ).await?;
     if !resolved.is_hls && resolved.youtube_embed_id().is_none() {
         if let Ok(proxy) = runtime.get_proxy().await {
@@ -668,10 +571,7 @@ fn wake_webview(app: &tauri::AppHandle) {
 }
 
 async fn purge_runtime_caches(runtime: &Arc<AppRuntime>) {
-    providers::purge_caches(&runtime.cache).await;
-    chords::purge_cache().await;
-    lyrics::purge_cache().await;
-    sheet_music::purge_cache().await;
+    runtime.caches.purge_all().await;
     if let Some(p) = runtime.proxy.get() { p.purge_caches().await; }
 }
 
@@ -1174,7 +1074,7 @@ pub fn run() {
 
     tauri::async_runtime::spawn(async move {
         // Pre-warm loopback proxy, TLS pools, SoundCloud client_id, and local library index concurrently.
-        let (accounts, c) = (warm_rt.store.get_accounts(), &warm_rt.client);
+        let (accounts, c) = (warm_rt.vault.get_accounts(), &warm_rt.client);
         let proxy_fut = async {
             if plugins::PLUGINS_ENABLED {
                 let _ = warm_rt.get_proxy().await;

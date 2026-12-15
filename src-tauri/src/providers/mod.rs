@@ -14,8 +14,11 @@ use std::sync::{atomic::{AtomicU64, Ordering}, Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
 
+use crate::cache::{FlightSlot, SingleFlight, SingleFlightCache};
+pub(crate) use crate::http_util::enc_query as enc_q;
 use crate::listenbrainz;
 use crate::models::{ImportedPlaylist, LinkedAccounts, ProviderHealth, ProviderKind, ResolvedStream, Track};
+use crate::text_util::{ascii_lower_with, base_title_without_version, fold_diacritics_lower};
 
 #[cfg(target_os = "macos")]
 pub(crate) const UA_WEB: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -24,8 +27,6 @@ pub(crate) const UA_WEB: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Apple
 
 const STREAM_TTL_SECS: u64 = 7_200;
 const MAX_STREAM_CACHE_ENTRIES: usize = 64;
-const SEARCH_CACHE_TTL_SECS: u64 = 180;
-const MAX_SEARCH_CACHE_ENTRIES: usize = 64;
 const FULL_CASCADE_BUDGET: Duration = Duration::from_secs(90);
 const YT_DIRECT_BUDGET: Duration = Duration::from_secs(30);
 const YT_PROVIDER_BUDGET: Duration = Duration::from_secs(42);
@@ -36,10 +37,6 @@ const MIN_MATCH_SCORE: i32 = 24;
 
 pub(crate) fn epoch_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
-}
-
-pub(crate) fn enc_q(s: &str) -> String {
-    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
 
 pub(crate) fn is_soundcloud_url(raw: &str) -> bool {
@@ -77,94 +74,10 @@ fn is_superseded(generation: Option<u64>) -> bool {
     generation.map(|g| PLAY_GENERATION.load(Ordering::SeqCst) != g).unwrap_or(false)
 }
 
-static SEARCH_CACHE: LazyLock<RwLock<HashMap<String, (u64, Vec<Track>)>>> =
-    LazyLock::new(|| RwLock::new(HashMap::with_capacity(MAX_SEARCH_CACHE_ENTRIES)));
-static IN_FLIGHT_RESOLVES: LazyLock<std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>> =
-    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
-
-struct ResolveFlightGuard { key: String, done_tx: tokio::sync::watch::Sender<bool> }
-impl Drop for ResolveFlightGuard {
-    fn drop(&mut self) {
-        if let Ok(mut map) = IN_FLIGHT_RESOLVES.lock() { map.remove(&self.key); }
-        let _ = self.done_tx.send(true);
-    }
-}
-enum FlightSlot { Leader(ResolveFlightGuard), Follower(tokio::sync::watch::Receiver<bool>) }
-
-fn enter_resolve_flight(key: &str) -> FlightSlot {
-    let mut map = IN_FLIGHT_RESOLVES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(existing) = map.get(key) {
-        return FlightSlot::Follower(existing.subscribe());
-    }
-    let (done_tx, _rx) = tokio::sync::watch::channel(false);
-    map.insert(key.to_string(), done_tx.clone());
-    FlightSlot::Leader(ResolveFlightGuard { key: key.to_string(), done_tx })
-}
-
-async fn wait_flight_done(mut rx: tokio::sync::watch::Receiver<bool>) {
-    if *rx.borrow() { return; }
-    let _ = rx.wait_for(|&done| done).await;
-}
-
-#[cfg(test)]
-pub(crate) async fn test_coalesce_flight_count() -> usize {
-    let key = "__cadence_single_flight_test__";
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let mut tasks = Vec::new();
-    for _ in 0..4 {
-        let c = Arc::clone(&calls);
-        tasks.push(tokio::spawn(async move {
-            match enter_resolve_flight(key) {
-                FlightSlot::Leader(_g) => { c.fetch_add(1, Ordering::SeqCst); tokio::time::sleep(Duration::from_millis(45)).await; }
-                FlightSlot::Follower(rx) => wait_flight_done(rx).await,
-            }
-        }));
-    }
-    for t in tasks { let _ = t.await; }
-    calls.load(Ordering::SeqCst)
-}
-
-#[cfg(test)]
-pub(crate) async fn test_cancelled_flight_releases_slot() -> bool {
-    let key = "__cadence_cancelled_flight_test__";
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let leader = tokio::spawn(async move {
-        let _g = enter_resolve_flight(key);
-        let _ = tx.send(());
-        tokio::time::sleep(Duration::from_secs(30)).await;
-    });
-    let _ = rx.await;
-    let FlightSlot::Follower(done_rx) = enter_resolve_flight(key) else { return false; };
-    leader.abort();
-    let _ = leader.await;
-    tokio::time::timeout(Duration::from_millis(200), wait_flight_done(done_rx)).await.is_ok()
-        && matches!(enter_resolve_flight(key), FlightSlot::Leader(_))
-}
-
-async fn get_cached_search(key: &str) -> Option<Vec<Track>> {
-    let now = epoch_now();
-    SEARCH_CACHE.read().await.get(key)
-        .filter(|(ts, _)| now.saturating_sub(*ts) < SEARCH_CACHE_TTL_SECS)
-        .map(|(_, t)| t.clone())
-}
-
-async fn put_cached_search(key: String, tracks: Vec<Track>) {
-    if tracks.is_empty() { return; }
-    let now = epoch_now();
-    let mut g = SEARCH_CACHE.write().await;
-    g.retain(|_, (ts, _)| now.saturating_sub(*ts) < SEARCH_CACHE_TTL_SECS);
-    while g.len() >= MAX_SEARCH_CACHE_ENTRIES {
-        let Some(k) = g.iter().min_by_key(|(_, (ts, _))| *ts).map(|(k, _)| k.clone()) else { break; };
-        g.remove(&k);
-    }
-    g.insert(key, (now, tracks));
-}
-
 pub type StreamCache = Arc<RwLock<HashMap<String, ResolvedStream>>>;
 pub fn new_stream_cache() -> StreamCache { Arc::new(RwLock::new(HashMap::with_capacity(MAX_STREAM_CACHE_ENTRIES))) }
 
-pub async fn purge_caches(cache: &StreamCache) {
-    { let mut sc = SEARCH_CACHE.write().await; sc.clear(); sc.shrink_to_fit(); }
+pub async fn purge_stream_cache(cache: &StreamCache) {
     let now = epoch_now();
     let mut st = cache.write().await;
     st.retain(|_, v| now.saturating_sub(v.cached_at_epoch) < STREAM_TTL_SECS);
@@ -222,7 +135,7 @@ fn normalize_alnum_fast<'a>(raw: &str, buf: &'a mut [u8; 256]) -> NormStr<'a> {
         }
         return NormStr::Stack(std::str::from_utf8(&buf[..len]).unwrap_or(""));
     }
-    let folded = crate::lyrics::fold_diacritics_lower(raw);
+    let folded = fold_diacritics_lower(raw);
     let mut out = String::with_capacity(folded.len());
     let mut need_space = false;
     for ch in folded.chars() {
@@ -240,7 +153,7 @@ fn normalize_alnum_fast<'a>(raw: &str, buf: &'a mut [u8; 256]) -> NormStr<'a> {
 #[inline]
 fn strip_channel_suffix_slice(artist: &str) -> &str {
     let trimmed = artist.trim();
-    crate::lyrics::ascii_lower_with(trimmed, |low| {
+    ascii_lower_with(trimmed, |low| {
         for suffix in [" - topic", " – topic", " — topic", " - official"] {
             if low.ends_with(suffix) && trimmed.len() > suffix.len() {
                 return trimmed[..trimmed.len() - suffix.len()].trim();
@@ -253,7 +166,7 @@ fn strip_channel_suffix_slice(artist: &str) -> &str {
 #[inline]
 fn primary_artist_slice(artist: &str) -> &str {
     let base = strip_channel_suffix_slice(artist);
-    let end = crate::lyrics::ascii_lower_with(base, |low| {
+    let end = ascii_lower_with(base, |low| {
         let mut end = base.len();
         for sep in [",", " & ", " feat.", " ft.", " feat ", " ft ", " x ", " / "] {
             if let Some(idx) = low[..end].find(sep) {
@@ -387,8 +300,14 @@ fn merge_search_buckets(pq: &youtube::PreparedQuery, buckets: &[(&[Track], i32)]
     all.into_iter().map(|(_, _, t)| t).collect()
 }
 
-pub async fn search(client: &Client, query: &str, provider_filter: Option<&str>, accounts: &LinkedAccounts) -> Result<Vec<Track>, String> {
-    search_streaming(client, query, provider_filter, accounts, |_| {}).await
+pub async fn search(
+    client: &Client,
+    search_cache: &SingleFlightCache<Vec<Track>>,
+    query: &str,
+    provider_filter: Option<&str>,
+    accounts: &LinkedAccounts,
+) -> Result<Vec<Track>, String> {
+    search_streaming(client, search_cache, query, provider_filter, accounts, |_| {}).await
 }
 
 async fn timeout_search<F>(secs: u64, label: &str, fut: F) -> Result<Vec<Track>, String>
@@ -398,7 +317,12 @@ where F: std::future::Future<Output = Result<Vec<Track>, String>> {
 }
 
 pub async fn search_streaming<F>(
-    client: &Client, query: &str, provider_filter: Option<&str>, accounts: &LinkedAccounts, mut on_partial: F,
+    client: &Client,
+    search_cache: &SingleFlightCache<Vec<Track>>,
+    query: &str,
+    provider_filter: Option<&str>,
+    accounts: &LinkedAccounts,
+    mut on_partial: F,
 ) -> Result<Vec<Track>, String> where F: FnMut(Vec<Track>) {
     let trimmed = query.trim();
     if trimmed.is_empty() { return Ok(Vec::new()); }
@@ -415,7 +339,7 @@ pub async fn search_streaming<F>(
     let filter = provider_filter.unwrap_or("all");
     let has_jamendo = !accounts.jamendo_client_id.trim().is_empty();
     let cache_key = format!("{filter}|{}|{}|jm:{has_jamendo}", trimmed.to_lowercase(), accounts.disabled_providers.join(","));
-    if let Some(cached) = get_cached_search(&cache_key).await { return Ok(cached); }
+    if let Some(cached) = search_cache.get(&cache_key).await { return Ok(cached); }
 
     let result: Result<Vec<Track>, String> = match filter {
         "youtube" => timeout_search(12, "YouTube Music", youtube::search_songs(client, trimmed, 24)).await,
@@ -524,7 +448,11 @@ pub async fn search_streaming<F>(
             } else { Ok(out) }
         }
     };
-    if let Ok(ref tracks) = result { put_cached_search(cache_key, tracks.clone()).await; }
+    if let Ok(ref tracks) = result {
+        if !tracks.is_empty() {
+            search_cache.insert(cache_key, tracks.clone()).await;
+        }
+    }
     result
 }
 
@@ -574,7 +502,7 @@ fn build_search_query(track: &Track) -> String {
 }
 
 fn build_clean_fallback_query(track: &Track) -> Option<String> {
-    let base_t = crate::lyrics::base_title_without_version(&track.title);
+    let base_t = base_title_without_version(&track.title);
     let pa = primary_artist_slice(&track.artist);
     let clean_q: String = if is_real_artist(pa) { format!("{base_t} {pa}").trim().into() } else { base_t.trim().into() };
     (!clean_q.is_empty() && !clean_q.eq_ignore_ascii_case(&build_search_query(track))).then_some(clean_q)
@@ -585,7 +513,7 @@ fn rank_matching_candidates(candidates: Vec<Track>, track: &Track, skip_ids: Opt
     let t_fold = normalize_alnum_fast(&track.title, &mut tb1);
     let pa_raw = primary_artist_slice(&track.artist);
     let pa_fold = normalize_alnum_fast(pa_raw, &mut tb2);
-    let base_t = crate::lyrics::base_title_without_version(&track.title);
+    let base_t = base_title_without_version(&track.title);
     let clean_t = normalize_alnum_fast(&base_t, &mut tb3);
 
     let mut seen = HashSet::new();
@@ -739,32 +667,32 @@ async fn resolve_via_provider(
 }
 
 pub async fn resolve_track_stream(
-    client: &Client, track: &Track, cache: &StreamCache, accounts: &LinkedAccounts,
+    client: &Client, track: &Track, cache: &StreamCache, flight: &SingleFlight, accounts: &LinkedAccounts,
     force_refresh: bool, preferred_provider: Option<&str>,
 ) -> Result<ResolvedStream, String> {
-    resolve_track_stream_internal(client, client, track, cache, accounts, force_refresh, preferred_provider, None, FULL_CASCADE_BUDGET).await
+    resolve_track_stream_internal(client, client, track, cache, flight, accounts, force_refresh, preferred_provider, None, FULL_CASCADE_BUDGET).await
 }
 
 pub async fn resolve_track_stream_prefetch(
-    client: &Client, media_client: &Client, track: &Track, cache: &StreamCache, accounts: &LinkedAccounts,
+    client: &Client, media_client: &Client, track: &Track, cache: &StreamCache, flight: &SingleFlight, accounts: &LinkedAccounts,
 ) -> Result<ResolvedStream, String> {
     let gen = PLAY_GENERATION.load(Ordering::SeqCst);
     tokio::select! {
         biased;
         _ = wait_until_gen_changes(gen) => Err("Playback superseded by newer track".into()),
-        res = resolve_track_stream_internal(client, media_client, track, cache, accounts, false, None, Some(gen), PREFETCH_CASCADE_BUDGET) => res,
+        res = resolve_track_stream_internal(client, media_client, track, cache, flight, accounts, false, None, Some(gen), PREFETCH_CASCADE_BUDGET) => res,
     }
 }
 
 pub async fn resolve_track_stream_with_gen(
-    client: &Client, media_client: &Client, track: &Track, cache: &StreamCache,
+    client: &Client, media_client: &Client, track: &Track, cache: &StreamCache, flight: &SingleFlight,
     accounts: &LinkedAccounts, force_refresh: bool, preferred_provider: Option<&str>, generation: Option<u64>,
 ) -> Result<ResolvedStream, String> {
-    resolve_track_stream_internal(client, media_client, track, cache, accounts, force_refresh, preferred_provider, generation, FULL_CASCADE_BUDGET).await
+    resolve_track_stream_internal(client, media_client, track, cache, flight, accounts, force_refresh, preferred_provider, generation, FULL_CASCADE_BUDGET).await
 }
 
 async fn resolve_track_stream_internal(
-    client: &Client, media_client: &Client, track: &Track, cache: &StreamCache,
+    client: &Client, media_client: &Client, track: &Track, cache: &StreamCache, flight: &SingleFlight,
     accounts: &LinkedAccounts, force_refresh: bool, preferred_provider: Option<&str>,
     generation: Option<u64>, total_budget: Duration,
 ) -> Result<ResolvedStream, String> {
@@ -780,17 +708,17 @@ async fn resolve_track_stream_internal(
         let mut rounds = 0u8;
         loop {
             if is_superseded(generation) { return Err("Playback superseded by newer track".into()); }
-            match enter_resolve_flight(&cache_key) {
+            match flight.enter(&cache_key) {
                 FlightSlot::Leader(g) => break Some(g),
                 FlightSlot::Follower(rx) => {
                     if let Some(gen) = generation {
                         tokio::select! {
                             biased;
                             _ = wait_until_gen_changes(gen) => return Err("Playback superseded by newer track".into()),
-                            _ = tokio::time::timeout(Duration::from_secs(5), wait_flight_done(rx)) => {}
+                            _ = tokio::time::timeout(Duration::from_secs(5), SingleFlight::wait_done(rx)) => {}
                         }
                     } else {
-                        let _ = tokio::time::timeout(Duration::from_secs(5), wait_flight_done(rx)).await;
+                        let _ = tokio::time::timeout(Duration::from_secs(5), SingleFlight::wait_done(rx)).await;
                     }
                     if is_superseded(generation) { return Err("Playback superseded by newer track".into()); }
                     if let Some(hit) = cache.read().await.get(&cache_key).cloned() {
@@ -798,7 +726,7 @@ async fn resolve_track_stream_internal(
                     }
                     rounds += 1;
                     if rounds >= 2 {
-                        if let FlightSlot::Leader(g) = enter_resolve_flight(&cache_key) { break Some(g); }
+                        if let FlightSlot::Leader(g) = flight.enter(&cache_key) { break Some(g); }
                         return Err("Stream resolution busy; please retry".into());
                     }
                 }

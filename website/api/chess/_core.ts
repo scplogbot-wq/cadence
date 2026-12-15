@@ -10,7 +10,19 @@ import {
   positionHash,
   type Color,
   type PromoPiece,
-} from "./_chessEngine";
+} from "./_chessEngine.ts";
+import {
+  buildAllowedOriginSet,
+  buildBaseSecurityHeaders,
+  createRateLimiter,
+  DEFAULT_ALLOWED_ORIGINS,
+  extractClientIp,
+  normalizeOrigin,
+  readJsonObjectWithLimit,
+  safeJsonParse,
+  sha256Hex,
+} from "../_shared/edge.ts";
+import { UpstashClient, type UpstashClientOptions } from "../_shared/upstash.ts";
 
 export type TimeControlId = "1+0" | "3+2" | "5+0" | "10+0";
 
@@ -33,12 +45,7 @@ export const QUICK_CHAT_MESSAGES = [
 
 export type QuickChatMessage = (typeof QUICK_CHAT_MESSAGES)[number];
 
-export const DEFAULT_CHESS_ALLOWED_ORIGINS = [
-  "https://cadence-self-omega.vercel.app",
-  "http://tauri.localhost",
-  "https://tauri.localhost",
-  "tauri://localhost",
-];
+export const DEFAULT_CHESS_ALLOWED_ORIGINS = [...DEFAULT_ALLOWED_ORIGINS];
 
 const ROOM_CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 const ROOM_CODE_RE = /^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{6}$/;
@@ -49,10 +56,8 @@ const TICKET_TTL_SEC = 120; // 2 minutes
 const HEARTBEAT_TTL_SEC = 120;
 const DEFAULT_POLL_TIMEOUT_MS = 18_000;
 const DEFAULT_POLL_INTERVAL_MS = 250;
-const UPSTASH_TIMEOUT_MS = 8_000;
 const MAX_CHAT_HISTORY = 20;
 
-const te = new TextEncoder();
 const INITIAL_POS_KEY = positionHash(parseFen(INITIAL_FEN));
 
 export interface SeatRecord {
@@ -228,7 +233,8 @@ export interface ChessStore {
 }
 
 export interface ChessHandlerOptions {
-  store: ChessStore;
+  store?: ChessStore | null;
+  storageConfigured?: boolean;
   allowedOrigins?: string[];
   rateLimitDisabled?: boolean;
   pollTimeoutMs?: number;
@@ -236,52 +242,23 @@ export interface ChessHandlerOptions {
   now?: () => number;
 }
 
-function normalizeOrigin(origin: string): string {
-  return origin.trim().replace(/\/+$/, "").toLowerCase();
-}
-
-function extractClientIp(req: Request): string {
-  const cfIp = req.headers.get("cf-connecting-ip")?.trim();
-  if (cfIp) return cfIp;
-  const vercelIp = req.headers.get("x-vercel-forwarded-for")?.split(",")[0]?.trim();
-  if (vercelIp) return vercelIp;
-  const realIp = req.headers.get("x-real-ip")?.trim();
-  if (realIp) return realIp;
-  const xff = req.headers.get("x-forwarded-for");
-  if (xff) {
-    const parts = xff
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (parts.length > 0) return parts[parts.length - 1];
-  }
-  return "local";
-}
-
 export function buildChessSecurityHeaders(
   reqOrigin: string | null,
   allowedOriginsSet: Set<string>,
   extra?: Record<string, string>,
 ): Headers {
-  const h = new Headers({
-    "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "no-store",
-    "Strict-Transport-Security": "max-age=63072000; includeSubDomains; preload",
-    "X-Content-Type-Options": "nosniff",
-    "X-Frame-Options": "DENY",
-    "Referrer-Policy": "no-referrer",
-    "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
-    Vary: "Origin",
+  return buildBaseSecurityHeaders({
+    reqOrigin,
+    allowedOriginsSet,
+    allowCors: true,
+    methods: "GET, POST, DELETE, OPTIONS",
+    allowHeaders: "Authorization, Content-Type",
+    defaultHeaders: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+    },
+    extra,
   });
-  if (reqOrigin && allowedOriginsSet.has(normalizeOrigin(reqOrigin))) {
-    h.set("Access-Control-Allow-Origin", reqOrigin.trim());
-    h.set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
-    h.set("Access-Control-Allow-Headers", "Authorization, Content-Type");
-  }
-  if (extra) {
-    for (const [k, v] of Object.entries(extra)) h.set(k, v);
-  }
-  return h;
 }
 
 function randomBytes(len: number): Uint8Array {
@@ -307,11 +284,6 @@ export function generateRoomCode(): string {
     code += ROOM_CODE_ALPHABET[bytes[i] & 31];
   }
   return code;
-}
-
-async function sha256Hex(input: string): Promise<string> {
-  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", te.encode(input)));
-  return Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 async function verifyBearerHash(token: string, expectedHash: string): Promise<boolean> {
@@ -367,15 +339,6 @@ function normalizeRoomRecord(raw: ChessRoomRecord): ChessRoomRecord {
         ? raw.positionCounts
         : { [INITIAL_POS_KEY]: 1 },
   };
-}
-
-function safeJsonParse<T>(raw: unknown): T | null {
-  if (typeof raw !== "string" || !raw) return null;
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return null;
-  }
 }
 
 function createBaseRoom(
@@ -613,32 +576,14 @@ const ACTIVE_ROOMS_ZSET = "cadence:chess:rooms";
 
 export class UpstashChessStore implements ChessStore {
   readonly isPersistent = true;
-  private baseUrl: string;
-  private token: string;
+  private readonly client: UpstashClient;
 
-  constructor(baseUrl: string, token: string) {
-    const normalized = baseUrl.trim().replace(/\/+$/, "");
-    if (!normalized.startsWith("https://")) {
-      throw new Error("Chess KV URL must use HTTPS");
-    }
-    this.baseUrl = normalized;
-    this.token = token;
+  constructor(baseUrl: string, token: string, opts: UpstashClientOptions = {}) {
+    this.client = new UpstashClient(baseUrl, token, { label: "Chess", ...opts });
   }
 
-  private async cmd(args: Array<string | number>): Promise<unknown> {
-    const res = await fetch(this.baseUrl, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${this.token}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(args),
-      signal: AbortSignal.timeout(UPSTASH_TIMEOUT_MS),
-    });
-    if (!res.ok) throw new Error(`Chess KV HTTP ${res.status}`);
-    const body = (await res.json()) as { result?: unknown; error?: string };
-    if (body.error) throw new Error(body.error);
-    return body.result ?? null;
+  private cmd(args: Array<string | number>): Promise<unknown> {
+    return this.client.cmd(args);
   }
 
   async enqueueOrMatch(params: EnqueueParams): Promise<EnqueueResult> {
@@ -874,16 +819,7 @@ export class UpstashChessStore implements ChessStore {
   }
 
   async incrementRateLimit(key: string, windowSec: number): Promise<number> {
-    const script = `
-      local c = redis.call('INCR', KEYS[1])
-      if c == 1 then
-        redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
-      end
-      return c
-    `;
-    const res = await this.cmd(["EVAL", script, 1, `cadence:chess:rl:${key}`, String(windowSec)]);
-    const n = Number(res);
-    return Number.isFinite(n) ? n : 1;
+    return this.client.incrementRateLimit(`cadence:chess:rl:${key}`, windowSec);
   }
 }
 
@@ -906,53 +842,26 @@ function rebuildPositionCounts(moves: ReadonlyArray<MoveHistoryItem>): Record<st
 
 export function createChessHandler(opts: ChessHandlerOptions): (req: Request) => Promise<Response> {
   const {
-    store,
+    store = null,
     rateLimitDisabled = false,
     pollTimeoutMs = DEFAULT_POLL_TIMEOUT_MS,
     pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
     now = () => Date.now(),
   } = opts;
+  const isStorageConfigured = (opts.storageConfigured ?? true) && Boolean(store);
 
-  const allowedOriginsSet = new Set(
-    (opts.allowedOrigins && opts.allowedOrigins.length > 0
-      ? opts.allowedOrigins
-      : DEFAULT_CHESS_ALLOWED_ORIGINS
-    ).map(normalizeOrigin),
-  );
+  const allowedOriginsSet = buildAllowedOriginSet(opts.allowedOrigins, DEFAULT_CHESS_ALLOWED_ORIGINS);
+  const rateLimiter = createRateLimiter({ storage: store, disabled: rateLimitDisabled, now });
+  const checkRate = (key: string, limit: number, windowSec = 60): Promise<boolean> =>
+    rateLimiter.checkRate(key, limit, windowSec);
 
-  const localBuckets = new Map<string, { count: number; resetAt: number }>();
-
-  const localIncrement = (key: string, windowSec: number): number => {
+  const toPublicState = async (
+    activeStore: ChessStore,
+    room: ChessRoomRecord,
+    viewerColor: Color | null,
+  ): Promise<PublicRoomState> => {
     const ts = now();
-    if (localBuckets.size > 4096) {
-      for (const [k, v] of localBuckets) {
-        if (v.resetAt <= ts) localBuckets.delete(k);
-      }
-    }
-    const cur = localBuckets.get(key);
-    if (!cur || cur.resetAt <= ts) {
-      localBuckets.set(key, { count: 1, resetAt: ts + windowSec * 1000 });
-      return 1;
-    }
-    cur.count += 1;
-    return cur.count;
-  };
-
-  const checkRate = async (key: string, limit: number, windowSec = 60): Promise<boolean> => {
-    if (rateLimitDisabled) return true;
-    try {
-      const count = store.incrementRateLimit
-        ? await store.incrementRateLimit(key, windowSec)
-        : localIncrement(key, windowSec);
-      return count <= limit;
-    } catch {
-      return localIncrement(key, windowSec) <= limit;
-    }
-  };
-
-  const toPublicState = async (room: ChessRoomRecord, viewerColor: Color | null): Promise<PublicRoomState> => {
-    const ts = now();
-    const hb = await store.getHeartbeats(room.code).catch(() => ({ w: 0, b: 0 }));
+    const hb = await activeStore.getHeartbeats(room.code).catch(() => ({ w: 0, b: 0 }));
     const whiteSeen = Math.max(room.white?.lastSeenMs || 0, hb.w);
     const blackSeen = Math.max(room.black?.lastSeenMs || 0, hb.b);
 
@@ -1009,7 +918,10 @@ export function createChessHandler(opts: ChessHandlerOptions): (req: Request) =>
     };
   };
 
-  const maybeFinalizeTimeout = async (room: ChessRoomRecord): Promise<ChessRoomRecord> => {
+  const maybeFinalizeTimeout = async (
+    activeStore: ChessStore,
+    room: ChessRoomRecord,
+  ): Promise<ChessRoomRecord> => {
     if (room.status !== "active" || room.turnStartedAtMs === null) return room;
     const ts = now();
     const elapsed = Math.max(0, ts - room.turnStartedAtMs);
@@ -1032,7 +944,7 @@ export function createChessHandler(opts: ChessHandlerOptions): (req: Request) =>
       rev: room.rev + 1,
     };
 
-    const cas = await store.compareAndSwapRoom(room.code, room.rev, timedOut);
+    const cas = await activeStore.compareAndSwapRoom(room.code, room.rev, timedOut);
     if (cas.ok) return timedOut;
     return cas.current ?? timedOut;
   };
@@ -1048,6 +960,7 @@ export function createChessHandler(opts: ChessHandlerOptions): (req: Request) =>
   };
 
   const allocateUniqueRoom = async (
+    activeStore: ChessStore,
     tc: TimeControlId,
     mode: "quick" | "private",
     status: "waiting" | "active",
@@ -1057,7 +970,7 @@ export function createChessHandler(opts: ChessHandlerOptions): (req: Request) =>
     for (let attempt = 0; attempt < 6; attempt++) {
       const code = generateRoomCode();
       const room = createBaseRoom(code, tc, mode, now(), status, white, black);
-      if (await store.createRoom(room)) return room;
+      if (await activeStore.createRoom(room)) return room;
     }
     return null;
   };
@@ -1080,58 +993,52 @@ export function createChessHandler(opts: ChessHandlerOptions): (req: Request) =>
     const readJsonBody = async (): Promise<
       { ok: true; data: Record<string, unknown> } | { ok: false; resp: Response }
     > => {
-      const cl = Number(req.headers.get("content-length") || "0");
-      if (Number.isFinite(cl) && cl > MAX_BODY_BYTES) {
-        return { ok: false, resp: jsonRes({ error: "Request body exceeds size limit." }, 413) };
-      }
-      let buf: Uint8Array;
-      if (req.body && typeof req.body.getReader === "function") {
-        const reader = req.body.getReader();
-        const chunks: Uint8Array[] = [];
-        let total = 0;
-        try {
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (!value || value.byteLength === 0) continue;
-            total += value.byteLength;
-            if (total > MAX_BODY_BYTES) {
-              void reader.cancel().catch(() => {});
-              return { ok: false, resp: jsonRes({ error: "Request body exceeds size limit." }, 413) };
-            }
-            chunks.push(value);
-          }
-        } finally {
-          reader.releaseLock();
-        }
-        buf = new Uint8Array(total);
-        let offset = 0;
-        for (const c of chunks) {
-          buf.set(c, offset);
-          offset += c.byteLength;
-        }
-      } else {
-        buf = new Uint8Array(await req.arrayBuffer());
-        if (buf.byteLength > MAX_BODY_BYTES) {
-          return { ok: false, resp: jsonRes({ error: "Request body exceeds size limit." }, 413) };
-        }
-      }
-      if (buf.byteLength === 0) return { ok: true, data: {} };
-      try {
-        const parsed = JSON.parse(new TextDecoder().decode(buf));
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-          return { ok: false, resp: jsonRes({ error: "Invalid JSON object body." }, 400) };
-        }
-        return { ok: true, data: parsed as Record<string, unknown> };
-      } catch {
-        return { ok: false, resp: jsonRes({ error: "Malformed JSON body." }, 400) };
-      }
+      const res = await readJsonObjectWithLimit(req, MAX_BODY_BYTES, {
+        allowEmpty: true,
+        tooLargeError: "Request body exceeds size limit.",
+        invalidObjectError: "Invalid JSON object body.",
+        malformedError: "Malformed JSON body.",
+      });
+      if (!res.ok) return { ok: false, resp: jsonRes({ error: res.error }, res.status) };
+      return res;
     };
 
     try {
       const url = new URL(req.url);
       const cleanPath = url.pathname.replace(/^\/api\/chess/, "").replace(/\/+$/, "") || "/";
       const ip = extractClientIp(req);
+
+      if (!isStorageConfigured || !store) {
+        if (req.method === "GET" && (cleanPath === "/v1/health" || cleanPath === "/health")) {
+          return jsonRes({
+            ok: true,
+            version: 1,
+            redisConfigured: false,
+            onlinePlayers: 0,
+            activeRooms: 0,
+            queues: { "1+0": 0, "3+2": 0, "5+0": 0, "10+0": 0 },
+          });
+        }
+        return jsonRes(
+          {
+            error: "Cadence Live Chess backend is temporarily unavailable.",
+            code: "STORAGE_NOT_CONFIGURED",
+            redisConfigured: false,
+          },
+          503,
+        );
+      }
+
+      const publicState = (room: ChessRoomRecord, viewerColor: Color | null) =>
+        toPublicState(store, room, viewerColor);
+      const finalizeTimeout = (room: ChessRoomRecord) => maybeFinalizeTimeout(store, room);
+      const allocateRoom = (
+        tc: TimeControlId,
+        mode: "quick" | "private",
+        status: "waiting" | "active",
+        white: SeatRecord | null,
+        black: SeatRecord | null,
+      ) => allocateUniqueRoom(store, tc, mode, status, white, black);
 
       // GET /v1/health
       if (req.method === "GET" && (cleanPath === "/v1/health" || cleanPath === "/health")) {
@@ -1201,7 +1108,7 @@ export function createChessHandler(opts: ChessHandlerOptions): (req: Request) =>
             roomCode: result.room.code,
             color: result.color,
             seatToken: result.seatToken,
-            state: await toPublicState(result.room, result.color),
+            state: await publicState(result.room, result.color),
           });
         }
 
@@ -1252,7 +1159,7 @@ export function createChessHandler(opts: ChessHandlerOptions): (req: Request) =>
               roomCode: room.code,
               color: ticket.matchedColor,
               seatToken: ticket.matchedSeatToken,
-              state: await toPublicState(room, ticket.matchedColor),
+              state: await publicState(room, ticket.matchedColor),
             });
           }
           if (Date.now() >= deadline) {
@@ -1320,7 +1227,7 @@ export function createChessHandler(opts: ChessHandlerOptions): (req: Request) =>
         const seatToken = generateToken(32);
         const seatHash = await sha256Hex(seatToken);
         const hostSeat: SeatRecord = { name: nameRes.name, tokenHash: seatHash, lastSeenMs: now() };
-        const room = await allocateUniqueRoom(
+        const room = await allocateRoom(
           tc,
           "private",
           "waiting",
@@ -1334,7 +1241,7 @@ export function createChessHandler(opts: ChessHandlerOptions): (req: Request) =>
             roomCode: room.code,
             color: hostColor,
             seatToken,
-            state: await toPublicState(room, hostColor),
+            state: await publicState(room, hostColor),
           },
           201,
         );
@@ -1389,7 +1296,7 @@ export function createChessHandler(opts: ChessHandlerOptions): (req: Request) =>
                 roomCode: nextRoom.code,
                 color: openColor,
                 seatToken,
-                state: await toPublicState(nextRoom, openColor),
+                state: await publicState(nextRoom, openColor),
               });
             }
           }
@@ -1427,12 +1334,12 @@ export function createChessHandler(opts: ChessHandlerOptions): (req: Request) =>
 
           while (true) {
             if (!room) return jsonRes({ error: "Room expired." }, 404);
-            room = await maybeFinalizeTimeout(room);
+            room = await finalizeTimeout(room);
 
             if (room.rev > sinceRev || Date.now() >= deadline) {
               return jsonRes({
                 changed: room.rev > sinceRev,
-                state: await toPublicState(room, myColor),
+                state: await publicState(room, myColor),
               });
             }
 
@@ -1462,12 +1369,12 @@ export function createChessHandler(opts: ChessHandlerOptions): (req: Request) =>
             return jsonRes({ error: "Missing or invalid clientRev." }, 400);
           }
 
-          let room = await maybeFinalizeTimeout(initialRoom);
+          let room = await finalizeTimeout(initialRoom);
           if (room.status !== "active") {
             return jsonRes(
               {
                 error: room.status === "waiting" ? "Waiting for opponent to join." : "Game is already finished.",
-                state: await toPublicState(room, myColor),
+                state: await publicState(room, myColor),
               },
               409,
             );
@@ -1477,14 +1384,14 @@ export function createChessHandler(opts: ChessHandlerOptions): (req: Request) =>
               {
                 error: "State revision conflict.",
                 code: "REV_CONFLICT",
-                state: await toPublicState(room, myColor),
+                state: await publicState(room, myColor),
               },
               409,
             );
           }
           if (room.turn !== myColor) {
             return jsonRes(
-              { error: "It is not your turn.", state: await toPublicState(room, myColor) },
+              { error: "It is not your turn.", state: await publicState(room, myColor) },
               409,
             );
           }
@@ -1492,7 +1399,7 @@ export function createChessHandler(opts: ChessHandlerOptions): (req: Request) =>
           const boardState = parseFen(room.fen);
           const applied = applyMove(boardState, from, to, promo, room.positionCounts);
           if (!applied.ok) {
-            return jsonRes({ error: applied.error, state: await toPublicState(room, myColor) }, 400);
+            return jsonRes({ error: applied.error, state: await publicState(room, myColor) }, 400);
           }
 
           const ts = now();
@@ -1503,9 +1410,9 @@ export function createChessHandler(opts: ChessHandlerOptions): (req: Request) =>
           if (myColor === "w") {
             nextWhiteMs = Math.max(0, nextWhiteMs - elapsed);
             if (nextWhiteMs === 0) {
-              const timedOut = await maybeFinalizeTimeout(room);
+              const timedOut = await finalizeTimeout(room);
               return jsonRes(
-                { error: "Clock expired before move was committed.", state: await toPublicState(timedOut, myColor) },
+                { error: "Clock expired before move was committed.", state: await publicState(timedOut, myColor) },
                 409,
               );
             }
@@ -1513,9 +1420,9 @@ export function createChessHandler(opts: ChessHandlerOptions): (req: Request) =>
           } else {
             nextBlackMs = Math.max(0, nextBlackMs - elapsed);
             if (nextBlackMs === 0) {
-              const timedOut = await maybeFinalizeTimeout(room);
+              const timedOut = await finalizeTimeout(room);
               return jsonRes(
-                { error: "Clock expired before move was committed.", state: await toPublicState(timedOut, myColor) },
+                { error: "Clock expired before move was committed.", state: await publicState(timedOut, myColor) },
                 409,
               );
             }
@@ -1562,7 +1469,7 @@ export function createChessHandler(opts: ChessHandlerOptions): (req: Request) =>
               {
                 error: "Concurrent move conflict.",
                 code: "REV_CONFLICT",
-                state: cas.current ? await toPublicState(cas.current, myColor) : null,
+                state: cas.current ? await publicState(cas.current, myColor) : null,
               },
               409,
             );
@@ -1572,7 +1479,7 @@ export function createChessHandler(opts: ChessHandlerOptions): (req: Request) =>
           return jsonRes({
             ok: true,
             move: moveEntry,
-            state: await toPublicState(nextRoom, myColor),
+            state: await publicState(nextRoom, myColor),
           });
         }
 
@@ -1586,7 +1493,7 @@ export function createChessHandler(opts: ChessHandlerOptions): (req: Request) =>
           const actionType = typeof parsed.data.type === "string" ? parsed.data.type.trim() : "";
 
           const oppColor = oppositeColor(myColor);
-          let room = await maybeFinalizeTimeout(initialRoom);
+          let room = await finalizeTimeout(initialRoom);
           const ts = now();
 
           const commitOrConflict = async (nextRoom: ChessRoomRecord): Promise<Response | null> => {
@@ -1596,7 +1503,7 @@ export function createChessHandler(opts: ChessHandlerOptions): (req: Request) =>
                 {
                   error: "State changed concurrently; retry.",
                   code: "REV_CONFLICT",
-                  state: cas.current ? await toPublicState(cas.current, myColor) : null,
+                  state: cas.current ? await publicState(cas.current, myColor) : null,
                 },
                 409,
               );
@@ -1624,7 +1531,7 @@ export function createChessHandler(opts: ChessHandlerOptions): (req: Request) =>
               rev: room.rev + 1,
             });
             if (errResp) return errResp;
-            return jsonRes({ ok: true, state: await toPublicState(room, myColor) });
+            return jsonRes({ ok: true, state: await publicState(room, myColor) });
           }
 
           if (actionType === "offer_draw") {
@@ -1647,7 +1554,7 @@ export function createChessHandler(opts: ChessHandlerOptions): (req: Request) =>
                 rev: room.rev + 1,
               });
               if (errResp) return errResp;
-              return jsonRes({ ok: true, state: await toPublicState(room, myColor) });
+              return jsonRes({ ok: true, state: await publicState(room, myColor) });
             }
             const errResp = await commitOrConflict({
               ...room,
@@ -1655,7 +1562,7 @@ export function createChessHandler(opts: ChessHandlerOptions): (req: Request) =>
               rev: room.rev + 1,
             });
             if (errResp) return errResp;
-            return jsonRes({ ok: true, state: await toPublicState(room, myColor) });
+            return jsonRes({ ok: true, state: await publicState(room, myColor) });
           }
 
           if (actionType === "accept_draw") {
@@ -1676,12 +1583,12 @@ export function createChessHandler(opts: ChessHandlerOptions): (req: Request) =>
               rev: room.rev + 1,
             });
             if (errResp) return errResp;
-            return jsonRes({ ok: true, state: await toPublicState(room, myColor) });
+            return jsonRes({ ok: true, state: await publicState(room, myColor) });
           }
 
           if (actionType === "decline_draw") {
             if (room.drawOfferBy !== oppColor && room.drawOfferBy !== myColor) {
-              return jsonRes({ ok: true, state: await toPublicState(room, myColor) });
+              return jsonRes({ ok: true, state: await publicState(room, myColor) });
             }
             const errResp = await commitOrConflict({
               ...room,
@@ -1689,7 +1596,7 @@ export function createChessHandler(opts: ChessHandlerOptions): (req: Request) =>
               rev: room.rev + 1,
             });
             if (errResp) return errResp;
-            return jsonRes({ ok: true, state: await toPublicState(room, myColor) });
+            return jsonRes({ ok: true, state: await publicState(room, myColor) });
           }
 
           if (actionType === "request_takeback") {
@@ -1702,7 +1609,7 @@ export function createChessHandler(opts: ChessHandlerOptions): (req: Request) =>
               rev: room.rev + 1,
             });
             if (errResp) return errResp;
-            return jsonRes({ ok: true, state: await toPublicState(room, myColor) });
+            return jsonRes({ ok: true, state: await publicState(room, myColor) });
           }
 
           if (actionType === "accept_takeback") {
@@ -1731,12 +1638,12 @@ export function createChessHandler(opts: ChessHandlerOptions): (req: Request) =>
               rev: room.rev + 1,
             });
             if (errResp) return errResp;
-            return jsonRes({ ok: true, state: await toPublicState(room, myColor) });
+            return jsonRes({ ok: true, state: await publicState(room, myColor) });
           }
 
           if (actionType === "decline_takeback") {
             if (!room.takebackOfferBy) {
-              return jsonRes({ ok: true, state: await toPublicState(room, myColor) });
+              return jsonRes({ ok: true, state: await publicState(room, myColor) });
             }
             const errResp = await commitOrConflict({
               ...room,
@@ -1744,7 +1651,7 @@ export function createChessHandler(opts: ChessHandlerOptions): (req: Request) =>
               rev: room.rev + 1,
             });
             if (errResp) return errResp;
-            return jsonRes({ ok: true, state: await toPublicState(room, myColor) });
+            return jsonRes({ ok: true, state: await publicState(room, myColor) });
           }
 
           if (actionType === "offer_rematch" || actionType === "accept_rematch") {
@@ -1754,7 +1661,7 @@ export function createChessHandler(opts: ChessHandlerOptions): (req: Request) =>
             if (room.rematchRoomCode && room.rematchClaim) {
               return jsonRes({
                 ok: true,
-                state: await toPublicState(room, myColor),
+                state: await publicState(room, myColor),
                 rematch: room.rematchClaim.byColor[myColor],
               });
             }
@@ -1775,7 +1682,7 @@ export function createChessHandler(opts: ChessHandlerOptions): (req: Request) =>
                 rev: room.rev + 1,
               });
               if (errResp) return errResp;
-              return jsonRes({ ok: true, state: await toPublicState(room, myColor) });
+              return jsonRes({ ok: true, state: await publicState(room, myColor) });
             }
 
             // Swap colors into a fresh active room!
@@ -1796,7 +1703,7 @@ export function createChessHandler(opts: ChessHandlerOptions): (req: Request) =>
               tokenHash: newBlackHash,
               lastSeenMs: ts,
             };
-            const newRoom = await allocateUniqueRoom(room.tc, room.mode, "active", newWhiteSeat, newBlackSeat);
+            const newRoom = await allocateRoom(room.tc, room.mode, "active", newWhiteSeat, newBlackSeat);
             if (!newRoom) return jsonRes({ error: "Failed to allocate rematch room." }, 503);
 
             const rematchClaim: InternalRematchClaim = {
@@ -1819,9 +1726,9 @@ export function createChessHandler(opts: ChessHandlerOptions): (req: Request) =>
             const myClaim = rematchClaim.byColor[myColor];
             return jsonRes({
               ok: true,
-              state: await toPublicState(room, myColor),
+              state: await publicState(room, myColor),
               rematch: myClaim,
-              newRoomState: await toPublicState(newRoom, myClaim.color),
+              newRoomState: await publicState(newRoom, myClaim.color),
             });
           }
 
@@ -1847,7 +1754,7 @@ export function createChessHandler(opts: ChessHandlerOptions): (req: Request) =>
               rev: room.rev + 1,
             });
             if (errResp) return errResp;
-            return jsonRes({ ok: true, chat: entry, state: await toPublicState(room, myColor) });
+            return jsonRes({ ok: true, chat: entry, state: await publicState(room, myColor) });
           }
 
           return jsonRes({ error: "Unsupported room action type." }, 400);

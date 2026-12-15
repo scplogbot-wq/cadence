@@ -1,0 +1,50 @@
+{
+  "schemaVersion": 1,
+  "id": "cadence.ui-studio",
+  "name": "UI Studio — Live Customizer",
+  "version": "1.1.0",
+  "author": "Cadence Official",
+  "tagline": "Reshape Cadence's layout, typography, architectural wallpapers, and live linted CSS — and export shareable skins",
+  "description": "Full live UI customization studio for Cadence. Move or hide the sidebar, restyle the transport dock and titlebar, scale typography, preview architectural wallpaper strips or pick local images, write live syntax-checked sanitized CSS, verify Safe Mode recovery, manage skins, and export a standalone .cadence-plugin skin package.",
+  "previewImage": "assets/preview.webp",
+  "minAppVersion": "1.3.0",
+  "official": true,
+  "category": "ui",
+  "license": "MIT",
+  "homepage": "https://cadence-self-omega.vercel.app/#plugins",
+  "entry": null,
+  "permissions": [
+    "ui:app",
+    "ui:customize",
+    "storage",
+    "commands"
+  ],
+  "allowedHosts": [],
+  "contributions": {
+    "themes": [],
+    "shaders": [],
+    "eqPresets": [],
+    "audioDsp": [],
+    "providers": [],
+    "uiSkins": [],
+    "widgets": [],
+    "commands": [
+      {
+        "id": "launch-ui-studio",
+        "title": "Open UI Studio",
+        "hint": "Customize Cadence layout, typography, wallpapers, and custom CSS live"
+      }
+    ],
+    "apps": [
+      {
+        "id": "ui-studio",
+        "title": "UI Studio",
+        "subtitle": "Live Layout, Wallpaper & Free CSS",
+        "icon": "paintbrush",
+        "entryHtml": "app.html",
+        "badge": "STUDIO"
+      }
+    ]
+  },
+  "settingsSchema": []
+}

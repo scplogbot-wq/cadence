@@ -83,13 +83,13 @@ pub async fn fetch_user_library(client: &Client, raw_handle: &str) -> Result<Aud
     let clean = raw_handle.trim().split('?').next().unwrap_or("").split('#').next().unwrap_or("").trim_end_matches('/');
     let handle = clean.rsplit('/').next().unwrap_or("").trim_start_matches('@').to_string();
     if handle.is_empty() { return Err("Enter an Audius handle (e.g. skrillex or deadmau5).".into()); }
-    let enc = crate::lyrics::percent_encode_path_segment(&handle);
+    let enc = crate::text_util::percent_encode_path_segment(&handle);
     let resp = audius_get(client, &format!("/v1/users/handle/{enc}?app_name=Cadence")).await?;
     if !resp.status().is_success() { return Err(format!("Audius user '@{handle}' not found.")); }
     let body: Value = resp.json().await.map_err(|e| format!("Audius JSON: {e}"))?;
     let u = body.get("data").ok_or_else(|| "Audius profile missing data".to_string())?;
     let uid_raw = u.get("id").and_then(Value::as_str).ok_or_else(|| "Audius user ID missing".to_string())?;
-    let uid = crate::lyrics::percent_encode_path_segment(uid_raw);
+    let uid = crate::text_util::percent_encode_path_segment(uid_raw);
     let tracks_p = format!("/v1/users/{uid}/tracks?limit=40&app_name=Cadence");
     let favs_p = format!("/v1/users/{uid}/favorites?limit=40&app_name=Cadence");
     let (tracks_res, favs_res) = tokio::join!(audius_get(client, &tracks_p), audius_get(client, &favs_p));
@@ -106,7 +106,7 @@ pub async fn fetch_user_library(client: &Client, raw_handle: &str) -> Result<Aud
             for chunk in fav_ids.chunks(5) {
                 let mut set = tokio::task::JoinSet::new();
                 for (pos, fid) in chunk.iter().enumerate() {
-                    let enc_fid = crate::lyrics::percent_encode_path_segment(fid);
+                    let enc_fid = crate::text_util::percent_encode_path_segment(fid);
                     let (c, path) = (client.clone(), format!("/v1/tracks/{enc_fid}?app_name=Cadence"));
                     set.spawn(async move {
                         let tv = audius_get(&c, &path).await.ok()?.json::<Value>().await.ok()?;
@@ -130,7 +130,7 @@ pub async fn fetch_user_library(client: &Client, raw_handle: &str) -> Result<Aud
 }
 
 pub async fn resolve_audio_stream(client: &Client, track_id: &str) -> Result<ResolvedStream, String> {
-    let enc_id = crate::lyrics::percent_encode_path_segment(track_id.trim());
+    let enc_id = crate::text_util::percent_encode_path_segment(track_id.trim());
     let mut last_err = "Audius stream probe failed".to_string();
     for _ in 0..2 {
         let node = pick_node(client).await;

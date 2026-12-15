@@ -284,7 +284,7 @@ fn parse_music_item_with_type(
             if t.contains(':') && t.chars().all(|c| c.is_ascii_digit() || c == ':') { duration_ms = parse_duration_text(t); }
             else { clean.push(t.to_string()); }
         }
-        if let Some(a) = clean.first() { artist = crate::lyrics::strip_artist_channel_suffix(a); }
+        if let Some(a) = clean.first() { artist = crate::text_util::strip_artist_channel_suffix(a); }
         if let Some(al) = clean.get(1) { album = al.clone(); }
     }
     if duration_ms == 0 {
@@ -304,7 +304,7 @@ pub(crate) struct PreparedQuery {
 
 impl PreparedQuery {
     pub(crate) fn new(query: &str) -> Self {
-        let q_fold = crate::lyrics::fold_diacritics_lower(query.trim());
+        let q_fold = crate::text_util::fold_diacritics_lower(query.trim());
         let all_toks: Vec<(String, usize)> = q_fold
             .split(|c: char| !c.is_alphanumeric())
             .filter(|w| !w.is_empty())
@@ -318,8 +318,8 @@ impl PreparedQuery {
 
 pub(crate) fn query_relevance_score_prepared(pq: &PreparedQuery, track: &Track) -> i32 {
     if pq.check_toks.is_empty() { return 0; }
-    let hay = crate::lyrics::fold_diacritics_lower(&format!("{} {} {}", track.title, track.artist, track.album));
-    let t_fold = crate::lyrics::fold_diacritics_lower(&track.title);
+    let hay = crate::text_util::fold_diacritics_lower(&format!("{} {} {}", track.title, track.artist, track.album));
+    let t_fold = crate::text_util::fold_diacritics_lower(&track.title);
     let hay_toks: Vec<&str> = hay.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
     let mut score = if t_fold == pq.q_fold { 120 } else if t_fold.contains(&pq.q_fold) || hay.contains(&pq.q_fold) { 75 } else { 0 };
     let mut matched = 0usize;
@@ -419,7 +419,7 @@ pub async fn search_web_videos(client: &Client, query: &str, limit: usize) -> Re
         if !seen.insert(vid.to_string()) { continue; }
         let title = runs_text(vr.get("title"));
         if title.is_empty() { continue; }
-        let artist = crate::lyrics::strip_artist_channel_suffix(&runs_text(vr.get("ownerText")));
+        let artist = crate::text_util::strip_artist_channel_suffix(&runs_text(vr.get("ownerText")));
         let dur = parse_duration_text(vr.pointer("/lengthText/simpleText").and_then(Value::as_str).unwrap_or(""));
         if !is_allowed_search_track(&title, &artist, "", dur, None, Some(query)) { continue; }
         let art = vr.pointer("/thumbnail/thumbnails").and_then(Value::as_array).and_then(|a| a.last())
@@ -540,7 +540,7 @@ pub async fn fetch_single_video_meta(client: &Client, video_id: &str) -> Result<
             let body = post_yt_json(&c, YT_PLAYER_ENDPOINT, None, ua, 10, &body_req, "YouTube meta").await.ok()?;
             let vd = body.get("videoDetails")?;
             let title = vd.get("title").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?.to_string();
-            let artist = crate::lyrics::strip_artist_channel_suffix(vd.get("author").and_then(Value::as_str).unwrap_or("YouTube"));
+            let artist = crate::text_util::strip_artist_channel_suffix(vd.get("author").and_then(Value::as_str).unwrap_or("YouTube"));
             let dur_ms = vd.get("lengthSeconds").and_then(Value::as_str).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0).saturating_mul(1000);
             let art = vd.pointer("/thumbnail/thumbnails").and_then(Value::as_array).and_then(|a| a.last())
                 .and_then(|t| t.get("url")).and_then(Value::as_str).unwrap_or("").to_string();
@@ -564,7 +564,7 @@ pub async fn fetch_single_video_meta(client: &Client, video_id: &str) -> Result<
     let o: Value = resp.json().await.map_err(|e| format!("YouTube oEmbed JSON error: {e}"))?;
     let title = o.get("title").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
         .ok_or_else(|| "Missing title in YouTube metadata".to_string())?.to_string();
-    let artist = crate::lyrics::strip_artist_channel_suffix(o.get("author_name").and_then(Value::as_str).unwrap_or("YouTube"));
+    let artist = crate::text_util::strip_artist_channel_suffix(o.get("author_name").and_then(Value::as_str).unwrap_or("YouTube"));
     let art = o.get("thumbnail_url").and_then(Value::as_str).unwrap_or("").to_string();
     Ok(yt_track(video_id.into(), title, artist, String::new(), 0, art, false))
 }

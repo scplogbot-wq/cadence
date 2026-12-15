@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use crate::models::SheetMusicTrackInfo;
+use crate::text_util::xml_escape;
 
 pub const MAX_MIDI_BYTES: usize = 2 * 1024 * 1024;
 const MAX_TRACKS: usize = 16;
@@ -223,22 +224,6 @@ fn choose_fret(midi: u8, tuning: &[u8], prev_fret: i32) -> Option<(usize, u8)> {
         }
     }
     best.map(|(s, f, _)| (s, f))
-}
-
-fn xml_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            c if c.is_control() && c != '\n' && c != '\t' => {}
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 /// Decompose a positive duration in `DIVISIONS_PER_QUARTER` (12 = quarter) into

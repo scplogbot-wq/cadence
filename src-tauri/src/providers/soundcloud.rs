@@ -216,7 +216,7 @@ pub async fn resolve_audio_stream(client: &Client, source_id: &str, accounts: &L
 
 pub async fn resolve_audio_stream_with_media(client: &Client, media_client: &Client, source_id: &str, accounts: &LinkedAccounts) -> Result<ResolvedStream, String> {
     let tid_raw = source_id.trim_start_matches("id:").trim_start_matches("sc-").trim();
-    let tid = crate::lyrics::percent_encode_path_segment(tid_raw);
+    let tid = crate::text_util::percent_encode_path_segment(tid_raw);
     if tid.is_empty() { return Err("Invalid SoundCloud track ID".into()); }
     let (resp, cid) = sc_get_with_refresh(client, accounts, |c| format!("https://api-v2.soundcloud.com/tracks/{tid}?client_id={c}")).await?;
     if !resp.status().is_success() { return Err(format!("SoundCloud track HTTP {}", resp.status().as_u16())); }

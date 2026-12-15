@@ -1,0 +1,1227 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Vinyl Clicker</title>
+<style>
+  :root {
+    --accent: #f29a62;
+    --accent-ink: #160d07;
+    --accent-soft: rgba(242,154,98,0.18);
+    --bg-0: #0c0b0a;
+    --bg-1: #151311;
+    --surface: #181513;
+    --surface-raised: #221e1b;
+    --surface-interactive: #2f2a26;
+    --ink: #f6efe7;
+    --ink-muted: #d2c6ba;
+    --border-soft: rgba(255,255,255,0.12);
+  }
+  [data-polarity="light"] {
+    --accent: #b84a14;
+    --accent-ink: #fffaf5;
+    --bg-0: #f4f1ec;
+    --bg-1: #ebe6de;
+    --surface: #f8f5f0;
+    --surface-raised: #fffdfa;
+    --surface-interactive: #ece7df;
+    --ink: #1a1613;
+    --ink-muted: #5a5148;
+    --border-soft: rgba(24,19,15,0.12);
+  }
+  * { box-sizing: border-box; user-select: none; -webkit-user-select: none; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: var(--bg-0); color: var(--ink);
+    font-family: Figtree, "Segoe UI", system-ui, sans-serif;
+    overflow: hidden;
+  }
+  .layout {
+    height: 100%; padding: 10px 12px;
+    display: grid; grid-template-columns: minmax(276px, 0.98fr) minmax(260px, 1.02fr);
+    gap: 12px; overflow: hidden;
+  }
+
+  /* Tactile Walnut & Brushed-Aluminum Direct-Drive Turntable Deck */
+  .turntable-col {
+    position: relative;
+    display: flex; flex-direction: column; align-items: center; justify-content: space-between;
+    padding: 12px 14px; border-radius: 18px;
+    border: 8px solid #4a2e1d;
+    border-image: url("./assets/walnut-trim.webp") 28 round;
+    background-image: linear-gradient(160deg, rgba(22,22,24,0.82), rgba(12,12,14,0.9)), url("./assets/plinth-metal.webp");
+    background-size: cover; background-blend-mode: multiply;
+    box-shadow: 0 18px 40px rgba(0,0,0,0.44), inset 0 1px 0 rgba(255,255,255,0.14);
+    color: #f6efe7;
+    overflow: hidden; min-height: 0; min-width: 0;
+  }
+  [data-polarity="light"] .turntable-col {
+    background-image: linear-gradient(160deg, rgba(238,236,232,0.88), rgba(214,210,204,0.92)), url("./assets/plinth-metal.webp");
+    background-blend-mode: overlay;
+    color: #1c1917;
+  }
+  .plinth-inner {
+    position: relative; width: 100%; height: 100%;
+    display: flex; flex-direction: column; align-items: center; justify-content: space-between;
+    gap: 6px; overflow: hidden;
+  }
+  .bank-head { text-align: center; z-index: 2; width: 100%; flex-shrink: 0; }
+  .grooves-num {
+    font-family: "JetBrains Mono", ui-monospace, monospace;
+    font-size: clamp(20px, 3vw, 28px); font-weight: 800; letter-spacing: -0.03em;
+    font-variant-numeric: tabular-nums; line-height: 1.08;
+  }
+  .grooves-sub {
+    font-family: "JetBrains Mono", ui-monospace, monospace;
+    font-size: 12px; opacity: 0.88; margin-top: 2px;
+    font-variant-numeric: tabular-nums;
+  }
+  .buff-row {
+    display: flex; flex-wrap: wrap; justify-content: center; gap: 4px; margin-top: 5px; min-height: 22px;
+  }
+  .buff-pill {
+    font-size: 11px; font-weight: 700; padding: 2px 9px; border-radius: 9999px;
+    background: var(--accent); color: var(--accent-ink); white-space: nowrap;
+  }
+  .buff-pill.gold { background: rgba(242,201,76,0.24); color: #f6d365; }
+  [data-polarity="light"] .buff-pill.gold { color: #7a4f00; background: rgba(217,154,0,0.2); }
+  .buff-pill.live { background: rgba(52,211,153,0.2); color: #4ade80; }
+  [data-polarity="light"] .buff-pill.live { color: #0c744f; background: rgba(16,160,110,0.16); }
+
+  .platter-stage {
+    position: relative; flex: 1; min-height: 0; width: 100%;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .platter-wrap {
+    position: relative; width: 240px; height: 240px; flex-shrink: 0;
+    display: flex; align-items: center; justify-content: center;
+    cursor: pointer; touch-action: manipulation; outline: none;
+  }
+  #vinyl-canvas { width: 100%; height: 100%; display: block; }
+
+  .golden-vinyl {
+    position: absolute; z-index: 10;
+    width: 58px; height: 58px; border-radius: 9999px;
+    border: 2px solid #fff3c4;
+    background-image: radial-gradient(circle at 35% 30%, rgba(255,250,224,0.7), rgba(184,134,11,0.35)), url("./assets/gold-disc.webp");
+    background-size: cover;
+    box-shadow: 0 10px 24px rgba(0,0,0,0.52);
+    cursor: pointer; display: flex; align-items: center; justify-content: center;
+    font-family: "JetBrains Mono", monospace; font-size: 11px; font-weight: 800; color: #2b1a00;
+    transform: translate(-50%, -50%);
+    animation: goldPulse 1.1s ease-in-out infinite;
+  }
+  @keyframes goldPulse {
+    0%, 100% { transform: translate(-50%, -50%) scale(1) rotate(0deg); }
+    50% { transform: translate(-50%, -50%) scale(1.08) rotate(10deg); }
+  }
+
+  .vu-strip {
+    width: min(100%, 272px);
+    display: grid; grid-template-columns: 14px 1fr; row-gap: 3px; column-gap: 6px;
+    align-items: center; flex-shrink: 0; z-index: 2;
+  }
+  .vu-ch { font-family: "JetBrains Mono", monospace; font-size: 11px; font-weight: 700; opacity: 0.8; text-align: right; }
+  .vu-leds { display: grid; grid-template-columns: repeat(16, 1fr); gap: 2px; height: 5px; }
+  .vu-led { border-radius: 2px; background: rgba(128,128,128,0.28); opacity: 0.35; transition: opacity 65ms ease; }
+  .vu-led.on { opacity: 1; }
+  .vu-led.g.on { background: #4ade80; box-shadow: inset 0 1px 0 rgba(255,255,255,0.45); }
+  .vu-led.a.on { background: #f5b841; box-shadow: inset 0 1px 0 rgba(255,255,255,0.45); }
+  .vu-led.r.on { background: #f87171; box-shadow: inset 0 1px 0 rgba(255,255,255,0.45); }
+
+  .deck-foot {
+    width: 100%; display: flex; align-items: center; justify-content: space-between;
+    gap: 6px; flex-wrap: nowrap; z-index: 2; flex-shrink: 0;
+  }
+  .rpm-readout {
+    font-family: "JetBrains Mono", monospace; font-size: 11px; opacity: 0.86;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .foot-btns { display: flex; gap: 4px; flex-shrink: 0; }
+  .pill {
+    border: 1px solid var(--border-soft); background: var(--surface-interactive);
+    color: inherit; border-radius: 9999px; padding: 4px 9px;
+    font-size: 11px; font-weight: 600; cursor: pointer; white-space: nowrap;
+    transition: transform 80ms ease-out, background 120ms ease;
+  }
+  .pill:hover:not(:disabled) { background: rgba(255,255,255,0.14); }
+  .pill:active:not(:disabled) { transform: scale(0.95); }
+  .pill:disabled { opacity: 0.45; cursor: not-allowed; }
+  .pill.active { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
+
+  .stats-drawer {
+    position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%);
+    width: min(420px, calc(100vw - 28px)); max-height: calc(100vh - 28px);
+    z-index: 30;
+    border-radius: 16px; padding: 14px;
+    background: var(--surface-raised); color: var(--ink);
+    border: 1px solid var(--border-soft); backdrop-filter: blur(16px);
+    display: none; flex-direction: column; gap: 10px;
+    box-shadow: 0 22px 48px rgba(0,0,0,0.55); overflow-y: auto;
+  }
+  .stats-drawer.open { display: flex; }
+  .stats-head { display: flex; align-items: center; justify-content: space-between; }
+  .stats-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .stat-cell { padding: 9px 11px; border-radius: 12px; background: var(--surface-interactive); }
+  .stat-k { font-size: 11px; color: var(--ink-muted); text-transform: uppercase; letter-spacing: 0.04em; font-weight: 700; }
+  .stat-v { font-family: "JetBrains Mono", monospace; font-size: 14px; font-weight: 800; margin-top: 2px; }
+
+  .shop-col {
+    display: flex; flex-direction: column; min-height: 0; min-width: 0;
+    padding: 12px; border-radius: 22px;
+    background: var(--surface-raised); border: 1px solid var(--border-soft);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,0.08);
+    overflow: hidden; gap: 8px;
+  }
+  .shop-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; flex-shrink: 0; }
+  .tabs { display: flex; gap: 4px; flex-wrap: wrap; }
+  .tab {
+    border: 0; background: var(--surface-interactive); color: var(--ink-muted);
+    border-radius: 9999px; padding: 5px 10px; font-size: 11px; font-weight: 700; cursor: pointer;
+    transition: background 120ms ease, color 120ms ease, transform 80ms ease-out;
+  }
+  .tab:active { transform: scale(0.95); }
+  .tab.active { background: var(--accent); color: var(--accent-ink); }
+  .qty-row { display: flex; gap: 4px; align-items: center; }
+  .qty-btn {
+    border: 0; background: var(--surface-interactive); color: var(--ink-muted);
+    border-radius: 9999px; padding: 3px 9px; font-size: 11px; font-weight: 700; cursor: pointer;
+    font-family: "JetBrains Mono", monospace;
+  }
+  .qty-btn.active { background: var(--accent); color: var(--accent-ink); }
+
+  .scroll-list { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; padding-right: 2px; }
+  .item-card {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 9px 11px; border-radius: 14px;
+    background: var(--surface-interactive); border: 1px solid transparent;
+    cursor: pointer; text-align: left; color: var(--ink); width: 100%;
+    transition: transform 80ms ease-out, background 120ms ease, border-color 120ms ease;
+  }
+  .item-card:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--ink) 10%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 40%, var(--border-soft));
+  }
+  .item-card:active:not(:disabled) { transform: scale(0.985); }
+  .item-card:disabled { opacity: 0.45; cursor: not-allowed; }
+  .item-icon {
+    width: 34px; height: 34px; border-radius: 10px; flex-shrink: 0;
+    background: var(--accent-soft); color: var(--accent);
+    display: flex; align-items: center; justify-content: center;
+  }
+  .item-icon svg { width: 18px; height: 18px; }
+  .item-body { min-width: 0; flex: 1; }
+  .item-name { font-size: 12.5px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .item-desc { font-size: 11px; color: var(--ink-muted); margin-top: 1px; line-height: 1.3; }
+  .item-right { text-align: right; flex-shrink: 0; }
+  .item-cost { font-family: "JetBrains Mono", monospace; font-size: 11.5px; font-weight: 700; color: var(--accent); }
+  .item-own { font-family: "JetBrains Mono", monospace; font-size: 15px; font-weight: 800; color: var(--ink-muted); }
+  .prestige-box {
+    padding: 13px; border-radius: 16px;
+    background: color-mix(in srgb, var(--accent) 10%, var(--surface-interactive));
+    border: 1px solid color-mix(in srgb, var(--accent) 34%, var(--border-soft));
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .prog-track { width: 100%; height: 8px; border-radius: 9999px; overflow: hidden; background: var(--surface-interactive); }
+  .prog-fill { height: 100%; border-radius: 9999px; background: var(--accent); transition: width 220ms ease; }
+  .prestige-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .ach-card {
+    padding: 9px 11px; border-radius: 14px; background: var(--surface-interactive);
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  }
+  .ach-card.locked { opacity: 0.45; }
+  .ach-badge { font-size: 11px; font-weight: 700; padding: 2px 9px; border-radius: 9999px; background: var(--accent); color: var(--accent-ink); flex-shrink: 0; }
+  .empty-note { text-align: center; color: var(--ink-muted); padding: 22px 10px; font-size: 12px; }
+  .offline-banner {
+    display: none; align-items: center; justify-content: space-between; gap: 8px;
+    width: 100%; padding: 6px 10px; border-radius: 12px; z-index: 5;
+    background: color-mix(in srgb, var(--accent) 22%, rgba(20, 16, 13, 0.85));
+    border: 1px solid color-mix(in srgb, var(--accent) 48%, var(--border-soft));
+    font-size: 11.5px; font-weight: 700; color: #fffaf4; flex-shrink: 0;
+  }
+  .offline-banner.show { display: flex; }
+  .milestone-list { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
+  .milestone-card {
+    padding: 9px 11px; border-radius: 12px; background: var(--surface-interactive);
+    display: flex; flex-direction: column; gap: 5px;
+  }
+  .milestone-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; font-weight: 700; }
+  .milestone-sub { font-family: "JetBrains Mono", monospace; font-size: 11px; color: var(--ink-muted); font-variant-numeric: tabular-nums; }
+
+  @media (max-width: 680px), (max-height: 360px) {
+    .layout { padding: 6px 8px; gap: 8px; grid-template-columns: minmax(210px, 0.94fr) minmax(220px, 1.06fr); }
+    .vu-strip { display: none; }
+    .grooves-num { font-size: 18px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .golden-vinyl { animation: none; }
+    .prog-fill { transition: none; }
+  }
+</style>
+</head>
+<body>
+<div class="layout">
+  <section class="turntable-col">
+    <div class="plinth-inner">
+      <div class="bank-head">
+        <div class="grooves-num" id="grooves-num">0 Grooves</div>
+        <div class="grooves-sub" id="grooves-sub">0.0 / sec · +1 per press</div>
+        <div class="buff-row" id="buff-row"></div>
+      </div>
+
+      <div class="offline-banner" id="offline-banner" role="status">
+        <span id="offline-banner-txt"></span>
+        <button type="button" class="pill" id="btn-offline-dismiss" style="padding:2px 8px;font-size:11px">OK</button>
+      </div>
+
+      <div class="platter-stage" id="platter-stage">
+        <div class="platter-wrap" id="platter-wrap" role="button" tabindex="0" aria-label="Press the spinning vinyl record">
+          <canvas id="vinyl-canvas"></canvas>
+        </div>
+      </div>
+
+      <div class="vu-strip" aria-hidden="true">
+        <span class="vu-ch">L</span><div class="vu-leds" id="vu-l"></div>
+        <span class="vu-ch">R</span><div class="vu-leds" id="vu-r"></div>
+      </div>
+
+      <div class="deck-foot">
+        <div class="rpm-readout" id="rpm-readout">33.3 RPM · 0 presses</div>
+        <div class="foot-btns">
+          <button type="button" class="pill" id="btn-crackle" title="Toggle warm analog vinyl crackle loop">Crackle</button>
+          <button type="button" class="pill" id="btn-stats">Stats</button>
+          <button type="button" class="pill active" id="btn-sfx">SFX</button>
+          <button type="button" class="pill" id="btn-save">Save</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="shop-col">
+    <div class="shop-top">
+      <div class="tabs">
+        <button type="button" class="tab active" data-tab="gear">Gear</button>
+        <button type="button" class="tab" data-tab="upgrades">Upgrades (<span id="upg-cnt">0</span>)</button>
+        <button type="button" class="tab" data-tab="prestige">Platinum</button>
+        <button type="button" class="tab" data-tab="ach">Awards</button>
+      </div>
+      <div class="qty-row" id="qty-row">
+        <button type="button" class="qty-btn active" data-qty="1">1×</button>
+        <button type="button" class="qty-btn" data-qty="10">10×</button>
+        <button type="button" class="qty-btn" data-qty="max">Max</button>
+      </div>
+      <button type="button" class="pill active" id="btn-buy-all" style="display:none;padding:3px 9px;font-size:11px">Buy All</button>
+    </div>
+    <div class="scroll-list" id="shop-list"></div>
+  </section>
+</div>
+
+<div class="stats-drawer" id="stats-drawer" role="dialog" aria-label="Studio Telemetry">
+  <div class="stats-head">
+    <strong style="font-size:14px">Studio Telemetry</strong>
+    <button type="button" class="pill" id="btn-stats-close">Close</button>
+  </div>
+  <div class="stats-grid" id="stats-grid"></div>
+</div>
+
+<script src="../_bridge.js"></script>
+<script>
+(() => {
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const REDUCED_MOTION = () => window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  // --- Real-Life Visual Assets ---
+  const PLATTER_IMG = new Image(); PLATTER_IMG.src = "./assets/vinyl-platter.webp";
+  const TONEARM_IMG = new Image(); TONEARM_IMG.src = "./assets/tonearm.webp";
+  let coverImg = null;
+  let loadedCoverUrl = "";
+
+  function updateCoverArt(url) {
+    const clean = String(url || "").trim();
+    if (clean === loadedCoverUrl) return;
+    loadedCoverUrl = clean;
+    if (!clean) { coverImg = null; return; }
+    const img = new Image();
+    img.onload = () => { if (loadedCoverUrl === clean) coverImg = img; };
+    img.onerror = () => { if (loadedCoverUrl === clean) coverImg = null; };
+    img.src = clean;
+  }
+
+  // --- Real Bundled Analog Foley Audio Pool ---
+  const SFX_POOLS = {};
+  function initSfx(name, src, voices, vol) {
+    const list = [];
+    for (let i = 0; i < voices; i++) {
+      const a = new Audio(src); a.preload = "auto"; a.volume = vol;
+      list.push(a);
+    }
+    SFX_POOLS[name] = { list, idx: 0 };
+  }
+  initSfx("press", "./assets/sfx/vinyl-press.wav", 5, 0.36);
+  initSfx("drop",  "./assets/sfx/needle-drop.wav", 2, 0.45);
+  initSfx("buy",   "./assets/sfx/switch-buy.wav",  3, 0.45);
+  initSfx("gold",  "./assets/sfx/gold-chime.wav",  2, 0.55);
+
+  const crackleLoop = new Audio("./assets/sfx/vinyl-crackle.wav");
+  crackleLoop.loop = true;
+  crackleLoop.volume = 0.14;
+  let crackleOn = false;
+  let needleDroppedOnce = false;
+
+  function playSfx(kind) {
+    if (!st.sfxOn) return;
+    const pool = SFX_POOLS[kind];
+    if (!pool) return;
+    const a = pool.list[pool.idx % pool.list.length];
+    pool.idx++;
+    try { a.currentTime = 0; const p = a.play(); if (p && p.catch) p.catch(() => {}); } catch (_) {}
+  }
+  function syncCrackle() {
+    if (crackleOn && st.sfxOn && visible && !document.hidden) {
+      const p = crackleLoop.play();
+      if (p && p.catch) p.catch(() => {});
+    } else {
+      try { crackleLoop.pause(); } catch (_) {}
+    }
+  }
+
+  // --- Safe Color Utility ---
+  const colorCache = new Map();
+  let probeCtx = null;
+  function parseColorRgb(raw, fallback = [232, 122, 62]) {
+    const key = String(raw || "").trim();
+    if (!key) return fallback;
+    if (colorCache.has(key)) return colorCache.get(key);
+    let rgb = null;
+    const hex = key.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
+    if (hex) {
+      const h = hex[1].length === 3 ? hex[1].split("").map((c) => c + c).join("") : hex[1];
+      rgb = [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
+    } else {
+      try {
+        if (!probeCtx) { const c = document.createElement("canvas"); c.width = 1; c.height = 1; probeCtx = c.getContext("2d", { willReadFrequently: true }); }
+        probeCtx.clearRect(0, 0, 1, 1); probeCtx.fillStyle = key; probeCtx.fillRect(0, 0, 1, 1);
+        const d = probeCtx.getImageData(0, 0, 1, 1).data;
+        rgb = [d[0], d[1], d[2]];
+      } catch (_) { rgb = fallback; }
+    }
+    if (!rgb || rgb.some((n) => !Number.isFinite(n))) rgb = fallback;
+    colorCache.set(key, rgb);
+    return rgb;
+  }
+  function rgbaOf(col, a) {
+    const [r, g, b] = parseColorRgb(col);
+    return `rgba(${r},${g},${b},${Math.max(0, Math.min(1, a)).toFixed(3)})`;
+  }
+
+  // --- Safe Inline SVG Icons (Zero innerHTML) ---
+  const ICON_PATHS = {
+    stylus:    "M5 19l5-5M10 14l7-9 2 2-9 7zM4 20l2-2",
+    crate:     "M3 7h18v12H3zM3 12h18M8 7v12M16 7v12",
+    cassette:  "M3 6h18v12H3zM8 12a2 2 0 1 0 0 .01M16 12a2 2 0 1 0 0 .01M8 15h8",
+    tube:      "M8 18V8a4 4 0 0 1 8 0v10M6 18h12M10 11h4M12 11v7",
+    dj:        "M3 6h18v12H3zM8 12a3 3 0 1 0 0 .01M16 12a3 3 0 1 0 0 .01",
+    shop:      "M3 10l2-5h14l2 5M5 10v9h14v-9M9 19v-5h6v5",
+    mastering: "M4 18V6M9 18v-8M14 18V9M19 18v-5M2 10h4M7 10h4M12 13h4M17 13h4",
+    plant:     "M3 20h18M5 20v-8l4 3v-3l4 3v-7h6v12",
+    radio:     "M12 19V7M8 19h8M7 10a6 6 0 0 1 10 0M4 7a10 10 0 0 1 16 0",
+    orbital:   "M12 12a3 3 0 1 0 0 .01M3 12a9 4 25 1 0 18 0a9 4 25 1 0-18 0",
+    upgrade:   "M12 4l2.4 5 5.6.8-4 3.9.9 5.5L12 16.5 7.1 19.2 8 13.7 4 9.8l5.6-.8z",
+  };
+  const iconCache = new Map();
+  function createIconSvg(kind) {
+    if (!iconCache.has(kind)) {
+      const svg = document.createElementNS(SVG_NS, "svg");
+      svg.setAttribute("viewBox", "0 0 24 24"); svg.setAttribute("fill", "none");
+      svg.setAttribute("stroke", "currentColor"); svg.setAttribute("stroke-width", "1.9");
+      svg.setAttribute("stroke-linecap", "round"); svg.setAttribute("stroke-linejoin", "round");
+      svg.setAttribute("aria-hidden", "true");
+      const p = document.createElementNS(SVG_NS, "path");
+      p.setAttribute("d", ICON_PATHS[kind] || ICON_PATHS.upgrade);
+      svg.appendChild(p);
+      iconCache.set(kind, svg);
+    }
+    return iconCache.get(kind).cloneNode(true);
+  }
+
+  const PRODUCERS = [
+    { id: "stylus",    name: "Diamond Stylus",           desc: "Tracks cleaner grooves each spin",        baseCost: 15,          gps: 0.2 },
+    { id: "crate",     name: "Lo-Fi Crate Digger",       desc: "Hunts dusty breaks in basement bins",     baseCost: 100,         gps: 1 },
+    { id: "cassette",  name: "Cassette 4-Track",         desc: "Warm magnetic tape loops on repeat",      baseCost: 1100,        gps: 8 },
+    { id: "tube",      name: "Tube Preamp",              desc: "Glowing vacuum tubes boost warmth",       baseCost: 12000,       gps: 47 },
+    { id: "dj",        name: "Turntable DJ",             desc: "Dual-deck beatmatching nonstop",          baseCost: 130000,      gps: 260 },
+    { id: "shop",      name: "Indie Record Shop",        desc: "Neighborhood listening booths all day",   baseCost: 1400000,     gps: 1400 },
+    { id: "mastering", name: "Analog Mastering Suite",   desc: "Lathe-cut lacquers with studio precision",baseCost: 20000000,    gps: 7800 },
+    { id: "plant",     name: "Vinyl Pressing Plant",     desc: "Hydraulic steam presses stamping 180g",   baseCost: 330000000,   gps: 44000 },
+    { id: "radio",     name: "Pirate Radio Tower",       desc: "Broadcasts midnight sets citywide",       baseCost: 5100000000,  gps: 260000 },
+    { id: "orbital",   name: "Orbital Hi-Fi Observatory",desc: "Golden voyager records from orbit",       baseCost: 75000000000, gps: 1600000 },
+  ];
+
+  const UPGRADES = [
+    { id: "c1", name: "Anti-Static Brush",     desc: "Press power ×2",           cost: 100,    kind: "click",    mult: 2,    req: (s) => s.totalClicks >= 15 },
+    { id: "c2", name: "Weighted Slipmat",      desc: "Press power ×2",           cost: 600,    kind: "click",    mult: 2,    req: (s) => s.totalClicks >= 60 },
+    { id: "c3", name: "Direct-Drive Motor",    desc: "Press power +1% of GPS",   cost: 8500,   kind: "clickGps", pct: 0.01,  req: (s) => s.lifetime >= 3000 },
+    { id: "c4", name: "Carbon Fiber Tonearm",  desc: "Press power ×3",           cost: 45000,  kind: "click",    mult: 3,    req: (s) => s.totalClicks >= 200 },
+    { id: "c5", name: "Laser Turntable",       desc: "Press power +2% of GPS",   cost: 500000, kind: "clickGps", pct: 0.02,  req: (s) => s.lifetime >= 150000 },
+    ...PRODUCERS.flatMap((p) => [
+      { id: `${p.id}_u1`, name: `${p.name} Calibration`, desc: `${p.name} output ×2`, cost: p.baseCost * 10,  kind: "prod", target: p.id, mult: 2, req: (s) => (s.owned[p.id] || 0) >= 1 },
+      { id: `${p.id}_u2`, name: `${p.name} Overdrive`,   desc: `${p.name} output ×2`, cost: p.baseCost * 60,  kind: "prod", target: p.id, mult: 2, req: (s) => (s.owned[p.id] || 0) >= 10 },
+      { id: `${p.id}_u3`, name: `${p.name} Gold Edition`,desc: `${p.name} output ×3`, cost: p.baseCost * 450, kind: "prod", target: p.id, mult: 3, req: (s) => (s.owned[p.id] || 0) >= 25 },
+    ]),
+  ];
+
+  const ACHIEVEMENTS = [
+    { id: "a1", name: "First Needle Drop", desc: "Press the vinyl 1 time",              check: (s) => s.totalClicks >= 1 },
+    { id: "a2", name: "Crate Collector",   desc: "Press the vinyl 100 times",           check: (s) => s.totalClicks >= 100 },
+    { id: "a3", name: "Scratch Virtuoso",  desc: "Press the vinyl 1,000 times",         check: (s) => s.totalClicks >= 1000 },
+    { id: "a4", name: "100 RPM",           desc: "Reach 100 Grooves per second",        check: () => getTotalGps() >= 100 },
+    { id: "a5", name: "Gold Pressing",     desc: "Earn 100,000 lifetime Grooves",       check: (s) => s.lifetime >= 100000 },
+    { id: "a6", name: "Million-Seller",    desc: "Earn 1,000,000 lifetime Grooves",     check: (s) => s.lifetime >= 1000000 },
+    { id: "a7", name: "Golden 45 Catcher", desc: "Catch a drifting Golden Vinyl",       check: (s) => s.goldenCaught >= 1 },
+    { id: "a8", name: "Platinum Record",   desc: "Prestige for your first Platinum Disc", check: (s) => s.platinum >= 1 },
+  ];
+
+  let st = {
+    grooves: 0, lifetime: 0, totalClicks: 0,
+    owned: {}, upgrades: {}, achievements: {},
+    platinum: 0, goldenCaught: 0, peakRpm: 33.3, sfxOn: true, lastSavedAt: Date.now(),
+  };
+  let storageHydrated = false, preHydrateEarned = 0, preHydrateClicks = 0, isDirty = false;
+  let visible = true, activeTab = "gear", buyQty = 1, frenzyLeft = 0;
+  let goldenTimer = 36 + Math.random() * 28, activeGolden = null, prestigeConfirmUntil = 0, statsOpen = false;
+  let audioEnergy = { bass: 0, mid: 0, treble: 0, beatPulse: 0, playing: false, title: "", artist: "" };
+  let accentColor = "#e87a3e";
+
+  const PRESTIGE_MILESTONES = [
+    { id: "m1", name: "Bronze Pressing", target: 100_000, badge: "100K" },
+    { id: "m2", name: "Gold Record", target: 1_000_000, badge: "1M" },
+    { id: "m3", name: "Multi-Platinum", target: 25_000_000, badge: "25M" },
+    { id: "m4", name: "Diamond Master", target: 250_000_000, badge: "250M" },
+    { id: "m5", name: "Hall of Fame", target: 2_500_000_000, badge: "2.5B" },
+  ];
+
+  let angle = 0, strobePhase = 0, rpm = 33.3, pressScale = 1, armAngle = 0.08;
+  let comboClicks = [], ripples = [], popups = [], sparkles = [];
+  let lastShopSig = "", lastBuffSig = "";
+
+  const vuLedsL = [], vuLedsR = [];
+  (function initVu() {
+    const lEl = document.getElementById("vu-l"), rEl = document.getElementById("vu-r");
+    for (let i = 0; i < 16; i++) {
+      const tier = i >= 13 ? "r" : i >= 10 ? "a" : "g";
+      const dl = document.createElement("span"); dl.className = `vu-led ${tier}`;
+      const dr = document.createElement("span"); dr.className = `vu-led ${tier}`;
+      lEl.appendChild(dl); rEl.appendChild(dr);
+      vuLedsL.push(dl); vuLedsR.push(dr);
+    }
+  })();
+
+  const UNITS = ["K", "M", "B", "T", "Qa", "Qi", "Sx", "Sp", "Oc", "No", "Dc"];
+  function fmt(raw) {
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n <= 0) return "0";
+    if (n < 999.95) {
+      if (n >= 99.95) return Math.round(n).toLocaleString();
+      const s = n.toFixed(1);
+      return s.endsWith(".0") ? s.slice(0, -2) : s;
+    }
+    let idx = -1, v = n;
+    while (v >= 999.95 && idx < UNITS.length - 1) { v /= 1000; idx++; }
+    if (v >= 1000) return n.toExponential(2);
+    const dec = v >= 99.95 ? 1 : 2;
+    const rounded = Number(v.toFixed(dec));
+    if (rounded >= 1000 && idx < UNITS.length - 1) return `1.00${UNITS[idx + 1]}`;
+    return `${rounded.toFixed(dec)}${UNITS[idx]}`;
+  }
+
+  const GROWTH = 1.15, LOG_GROWTH = Math.log(GROWTH);
+  const producerCost = (p, owned) => Math.ceil(p.baseCost * Math.pow(GROWTH, owned));
+  function geometricSumCost(p, owned, count) {
+    if (count <= 0) return 0;
+    if (count <= 24) { let t = 0; for (let i = 0; i < count; i++) t += producerCost(p, owned + i); return t; }
+    return Math.ceil(p.baseCost * Math.pow(GROWTH, owned) * ((Math.pow(GROWTH, count) - 1) / (GROWTH - 1)));
+  }
+  function bulkPurchaseInfo(p) {
+    const owned = st.owned[p.id] || 0;
+    if (buyQty === "max") {
+      const first = producerCost(p, owned);
+      if (st.grooves < first) return { count: 1, cost: first, affordable: false };
+      const a0 = p.baseCost * Math.pow(GROWTH, owned);
+      let count = Math.max(1, Math.min(10000, Math.floor(Math.log(Math.max(1, (st.grooves * (GROWTH - 1)) / a0 + 1)) / LOG_GROWTH)));
+      while (count > 1 && geometricSumCost(p, owned, count) > st.grooves) count--;
+      while (count < 10000 && geometricSumCost(p, owned, count + 1) <= st.grooves) count++;
+      const total = geometricSumCost(p, owned, count);
+      return { count, cost: total, affordable: st.grooves >= total };
+    }
+    const q = Number(buyQty) || 1;
+    const total = geometricSumCost(p, owned, q);
+    return { count: q, cost: total, affordable: st.grooves >= total };
+  }
+  function producerMultiplier(id) {
+    let m = 1;
+    for (const u of UPGRADES) if (st.upgrades[u.id] && u.kind === "prod" && u.target === id) m *= u.mult;
+    return m;
+  }
+  function getGlobalMultiplier() {
+    let m = 1 + st.platinum * 0.05;
+    if (audioEnergy.playing) m *= 1.15;
+    if (frenzyLeft > 0) m *= 7;
+    return m;
+  }
+  function getBaseGps() {
+    let sum = 0;
+    for (const p of PRODUCERS) { const c = st.owned[p.id] || 0; if (c > 0) sum += c * p.gps * producerMultiplier(p.id); }
+    return sum;
+  }
+  const getTotalGps = () => getBaseGps() * getGlobalMultiplier();
+  function getComboMult() {
+    const now = performance.now();
+    comboClicks = comboClicks.filter((t) => now - t < 1800);
+    return 1 + Math.min(1, comboClicks.length / 14);
+  }
+  function getClickPower() {
+    let base = 1, gpsPct = 0;
+    for (const u of UPGRADES) {
+      if (!st.upgrades[u.id]) continue;
+      if (u.kind === "click") base *= u.mult;
+      if (u.kind === "clickGps") gpsPct += u.pct;
+    }
+    return (base + getBaseGps() * gpsPct) * getGlobalMultiplier() * getComboMult();
+  }
+  const claimablePlatinum = () => Math.max(0, Math.floor(Math.sqrt(Math.max(0, st.lifetime) / 1_000_000)) - st.platinum);
+
+  function clearGoldenVinyl() { if (activeGolden) { activeGolden.btn.remove(); activeGolden = null; } }
+  function spawnGoldenVinyl() {
+    if (activeGolden || !visible || document.hidden) return;
+    const stage = document.getElementById("platter-stage");
+    const btn = document.createElement("button");
+    btn.type = "button"; btn.className = "golden-vinyl"; btn.textContent = "45★";
+    btn.title = "Golden 45rpm Pressing — click for a bonus!";
+    btn.style.left = `${22 + Math.random() * 56}%`;
+    btn.style.top = `${22 + Math.random() * 56}%`;
+    btn.onclick = (e) => {
+      e.stopPropagation(); clearGoldenVinyl();
+      st.goldenCaught++; isDirty = true; playSfx("gold");
+      if (Math.random() < 0.55) {
+        frenzyLeft = 25;
+        window.cadenceApp?.toast?.("Golden 45rpm Vinyl! 7× Groove Frenzy for 25s!");
+      } else {
+        const jackpot = Math.max(50, Math.round(st.grooves * 0.15 + getTotalGps() * 120));
+        st.grooves += jackpot; st.lifetime += jackpot;
+        window.cadenceApp?.toast?.(`Golden Vinyl Jackpot: +${fmt(jackpot)} Grooves!`);
+      }
+      renderShop(true); persist(true);
+    };
+    stage.appendChild(btn);
+    activeGolden = { btn, ttl: 11 };
+  }
+
+  function handleVinylPress(clientX, clientY) {
+    comboClicks.push(performance.now());
+    const gain = getClickPower();
+    st.grooves += gain; st.lifetime += gain; st.totalClicks++;
+    if (!storageHydrated) { preHydrateEarned += gain; preHydrateClicks++; }
+    isDirty = true;
+    rpm = Math.min(185, rpm + 12);
+    if (rpm > st.peakRpm) st.peakRpm = rpm;
+    pressScale = 0.945;
+    if (!needleDroppedOnce) { needleDroppedOnce = true; playSfx("drop"); }
+    else playSfx("press");
+
+    const rect = document.getElementById("platter-wrap").getBoundingClientRect();
+    const x = clientX ? clientX - rect.left : rect.width * 0.45;
+    const y = clientY ? clientY - rect.top : rect.height * 0.51;
+    ripples.push({ x: rect.width * 0.45, y: rect.height * 0.51, r: Math.max(18, rect.width * 0.12), alpha: 0.72 });
+    // Muted-friendly tactile groove sparkle motes along the platter microgrooves
+    if (!REDUCED_MOTION() && sparkles.length < 36) {
+      for (let i = 0; i < 6; i++) {
+        sparkles.push({
+          a: Math.random() * Math.PI * 2,
+          radFrac: 0.44 + Math.random() * 0.5,
+          va: (1.2 + Math.random() * 1.8),
+          life: 0.55 + Math.random() * 0.35,
+          maxLife: 0.9,
+          size: 1.6 + Math.random() * 1.8,
+          gold: frenzyLeft > 0 || !st.sfxOn,
+        });
+      }
+    }
+    if (popups.length < 24) {
+      popups.push({ x, y, vx: (Math.random() - 0.5) * 24, vy: -64, text: `+${fmt(gain)}`, life: 0.72, maxLife: 0.72, gold: frenzyLeft > 0 });
+    }
+  }
+
+  const vCanvas = document.getElementById("vinyl-canvas");
+  const vCtx = vCanvas.getContext("2d");
+
+  function fitPlatterSize() {
+    const stage = document.getElementById("platter-stage");
+    const wrap = document.getElementById("platter-wrap");
+    if (!stage || !wrap) return;
+    const r = stage.getBoundingClientRect();
+    const side = Math.max(128, Math.min(316, Math.floor(Math.min(r.width - 8, r.height - 4))));
+    wrap.style.width = `${side}px`;
+    wrap.style.height = `${side}px`;
+  }
+
+  function drawVinyl(dt) {
+    const wrap = document.getElementById("platter-wrap");
+    const size = Math.max(128, Math.round(wrap.clientWidth));
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const px = Math.round(size * dpr);
+    if (vCanvas.width !== px || vCanvas.height !== px) { vCanvas.width = px; vCanvas.height = px; }
+    vCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    vCtx.clearRect(0, 0, size, size);
+
+    const cx = size * 0.44, cy = size * 0.51, baseR = size * 0.405, R = baseR * pressScale;
+    const beatBump = audioEnergy.playing ? audioEnergy.beatPulse * 4.5 : 0;
+    const comboNorm = Math.min(1, comboClicks.length / 14);
+
+    // 1. Ambient Bass / Frenzy Glow
+    const halo = vCtx.createRadialGradient(cx, cy, R * 0.6, cx, cy, baseR * 1.18 + beatBump);
+    const haloCol = frenzyLeft > 0 ? "#f2c94c" : accentColor;
+    halo.addColorStop(0, rgbaOf(haloCol, frenzyLeft > 0 ? 0.34 : (0.14 + (audioEnergy.playing ? audioEnergy.bass * 0.16 : 0))));
+    halo.addColorStop(1, rgbaOf(haloCol, 0));
+    vCtx.fillStyle = halo;
+    vCtx.beginPath(); vCtx.arc(cx, cy, baseR * 1.18 + beatBump, 0, Math.PI * 2); vCtx.fill();
+
+    // 2. Machined Aluminum Direct-Drive Platter Bezel + Stroboscopic Pitch Dots
+    const bezelR = baseR + 6;
+    const bezelG = vCtx.createLinearGradient(cx - bezelR, cy - bezelR, cx + bezelR, cy + bezelR);
+    bezelG.addColorStop(0, "#7a7672"); bezelG.addColorStop(0.45, "#2b2826"); bezelG.addColorStop(1, "#121110");
+    vCtx.fillStyle = bezelG;
+    vCtx.beginPath(); vCtx.arc(cx, cy, bezelR, 0, Math.PI * 2); vCtx.fill();
+
+    const dots = 42;
+    vCtx.fillStyle = frenzyLeft > 0 ? "#ffe074" : "rgba(255,244,232,0.44)";
+    for (let i = 0; i < dots; i++) {
+      const a = strobePhase + (i / dots) * Math.PI * 2;
+      vCtx.beginPath();
+      vCtx.arc(cx + Math.cos(a) * (bezelR - 2.6), cy + Math.sin(a) * (bezelR - 2.6), 1.1, 0, Math.PI * 2);
+      vCtx.fill();
+    }
+    // Ruby strobe lamp
+    const lx = cx - bezelR * 0.78, ly = cy + bezelR * 0.72;
+    const lamp = vCtx.createRadialGradient(lx, ly, 0.5, lx, ly, 9);
+    lamp.addColorStop(0, "#ff5c42"); lamp.addColorStop(1, "rgba(255,64,42,0)");
+    vCtx.fillStyle = lamp;
+    vCtx.beginPath(); vCtx.arc(lx, ly, 9, 0, Math.PI * 2); vCtx.fill();
+
+    // 3. Combo arc around bezel
+    if (comboNorm > 0.04) {
+      vCtx.save();
+      vCtx.strokeStyle = frenzyLeft > 0 ? "#f2c94c" : accentColor;
+      vCtx.lineWidth = 3; vCtx.lineCap = "round";
+      vCtx.beginPath(); vCtx.arc(cx, cy, bezelR + 4, -Math.PI * 0.5, -Math.PI * 0.5 + Math.PI * 2 * comboNorm);
+      vCtx.stroke(); vCtx.restore();
+    }
+
+    // 4. Photorealistic Spinning 180g Vinyl Platter + Live Now-Playing Album Cover Label!
+    vCtx.save();
+    vCtx.translate(cx, cy);
+    vCtx.rotate(angle);
+    if (PLATTER_IMG.complete && PLATTER_IMG.naturalWidth > 0) {
+      vCtx.drawImage(PLATTER_IMG, -R, -R, R * 2, R * 2);
+    } else {
+      vCtx.fillStyle = "#111"; vCtx.beginPath(); vCtx.arc(0, 0, R, 0, Math.PI * 2); vCtx.fill();
+    }
+
+    // Center Paper Label (renders live Cadence album art when playing, else embossed Cadence Pressings label!)
+    const labelR = R * 0.34;
+    vCtx.save();
+    vCtx.beginPath(); vCtx.arc(0, 0, labelR, 0, Math.PI * 2); vCtx.clip();
+    if (coverImg && coverImg.complete && coverImg.naturalWidth > 0) {
+      vCtx.drawImage(coverImg, -labelR, -labelR, labelR * 2, labelR * 2);
+      // Subtle matte vinyl paper print overlay
+      vCtx.fillStyle = "rgba(18,14,10,0.16)";
+      vCtx.fillRect(-labelR, -labelR, labelR * 2, labelR * 2);
+    } else {
+      const lg = vCtx.createRadialGradient(-labelR * 0.3, -labelR * 0.3, 2, 0, 0, labelR);
+      lg.addColorStop(0, accentColor); lg.addColorStop(1, "#6b2d12");
+      vCtx.fillStyle = lg; vCtx.fillRect(-labelR, -labelR, labelR * 2, labelR * 2);
+      vCtx.fillStyle = "rgba(255,250,240,0.88)";
+      vCtx.font = `800 ${Math.max(7, Math.round(labelR * 0.24))}px 'JetBrains Mono', monospace`;
+      vCtx.textAlign = "center";
+      vCtx.fillText("CADENCE", 0, -labelR * 0.32);
+      vCtx.font = `700 ${Math.max(6, Math.round(labelR * 0.17))}px 'JetBrains Mono', monospace`;
+      vCtx.fillText("180G · 33⅓", 0, labelR * 0.56);
+    }
+    vCtx.restore();
+    // Center chrome spindle + label rim
+    vCtx.strokeStyle = "rgba(255,255,255,0.22)"; vCtx.lineWidth = 1;
+    vCtx.beginPath(); vCtx.arc(0, 0, labelR, 0, Math.PI * 2); vCtx.stroke();
+    const spG = vCtx.createRadialGradient(-1.5, -1.5, 0.5, 0, 0, 5.5);
+    spG.addColorStop(0, "#ffffff"); spG.addColorStop(0.6, "#a6a29c"); spG.addColorStop(1, "#333");
+    vCtx.fillStyle = spG;
+    vCtx.beginPath(); vCtx.arc(0, 0, Math.max(4, R * 0.052), 0, Math.PI * 2); vCtx.fill();
+    vCtx.restore();
+
+    // 5. Press Ripples & Groove Sparkle Motes
+    for (let i = ripples.length - 1; i >= 0; i--) {
+      const rp = ripples[i];
+      rp.r += dt * 130; rp.alpha -= dt * 1.9;
+      if (rp.alpha <= 0) { ripples.splice(i, 1); continue; }
+      vCtx.strokeStyle = rgbaOf(accentColor, rp.alpha);
+      vCtx.lineWidth = 2;
+      vCtx.beginPath(); vCtx.arc(rp.x, rp.y, rp.r, 0, Math.PI * 2); vCtx.stroke();
+    }
+    for (let i = sparkles.length - 1; i >= 0; i--) {
+      const sp = sparkles[i];
+      sp.a += sp.va * dt;
+      sp.life -= dt;
+      if (sp.life <= 0) { sparkles.splice(i, 1); continue; }
+      const t = Math.max(0, sp.life / sp.maxLife);
+      const sx = cx + Math.cos(sp.a) * (R * sp.radFrac);
+      const sy = cy + Math.sin(sp.a) * (R * sp.radFrac);
+      vCtx.fillStyle = sp.gold ? `rgba(255,228,132,${(t * 0.92).toFixed(3)})` : rgbaOf(accentColor, t * 0.88);
+      vCtx.beginPath(); vCtx.arc(sx, sy, sp.size * t, 0, Math.PI * 2); vCtx.fill();
+    }
+
+    // 6. Real Brushed-Chrome Articulated S-Tonearm Cutout (top-right gimbal pivot)
+    const targetArm = (audioEnergy.playing || getTotalGps() > 0 || comboClicks.length > 0)
+      ? 0.22 + Math.min(0.18, comboNorm * 0.12 + (audioEnergy.playing ? 0.05 : 0))
+      : 0.02;
+    armAngle += (targetArm - armAngle) * Math.min(1, dt * 6);
+    if (TONEARM_IMG.complete && TONEARM_IMG.naturalWidth > 0) {
+      const armH = size * 0.78;
+      const armW = armH * (TONEARM_IMG.naturalWidth / TONEARM_IMG.naturalHeight);
+      const pivotX = size * 0.875, pivotY = size * 0.175;
+      vCtx.save();
+      vCtx.translate(pivotX, pivotY);
+      vCtx.rotate(armAngle);
+      vCtx.shadowColor = "rgba(0,0,0,0.48)"; vCtx.shadowBlur = 10; vCtx.shadowOffsetX = -3; vCtx.shadowOffsetY = 6;
+      vCtx.drawImage(TONEARM_IMG, -armW * 0.52, -armH * 0.14, armW, armH);
+      vCtx.restore();
+    }
+
+    // 7. Floating Gain Popups
+    for (let i = popups.length - 1; i >= 0; i--) {
+      const pp = popups[i];
+      pp.x += pp.vx * dt; pp.y += pp.vy * dt; pp.life -= dt;
+      if (pp.life <= 0) { popups.splice(i, 1); continue; }
+      const t = pp.life / pp.maxLife;
+      vCtx.save();
+      vCtx.globalAlpha = t;
+      vCtx.font = "800 13.5px 'JetBrains Mono', monospace";
+      vCtx.textAlign = "center";
+      vCtx.fillStyle = pp.gold ? "#ffe074" : "#fffaf4";
+      vCtx.shadowColor = "rgba(0,0,0,0.75)"; vCtx.shadowBlur = 5;
+      vCtx.fillText(pp.text, pp.x, pp.y);
+      vCtx.restore();
+    }
+  }
+
+  function updateVu(dt) {
+    const base = audioEnergy.playing ? (audioEnergy.bass * 0.65 + audioEnergy.mid * 0.35) : Math.min(0.85, (rpm - 33.3) / 140 + Math.min(0.45, Math.log10(1 + getTotalGps()) * 0.12));
+    const lLvl = Math.round(Math.max(0, Math.min(16, base * 16 + Math.sin(performance.now() * 0.012) * 1.4)));
+    const rLvl = Math.round(Math.max(0, Math.min(16, base * 16 + Math.cos(performance.now() * 0.015) * 1.4)));
+    for (let i = 0; i < 16; i++) {
+      vuLedsL[i].classList.toggle("on", i < lLvl);
+      vuLedsR[i].classList.toggle("on", i < rLvl);
+    }
+  }
+
+  function renderHud() {
+    document.getElementById("grooves-num").textContent = `${fmt(st.grooves)} Grooves`;
+    document.getElementById("grooves-sub").textContent = `${fmt(getTotalGps())} / sec · +${fmt(getClickPower())} per press`;
+    const syncTag = audioEnergy.playing ? " · BEAT SYNC" : "";
+    document.getElementById("rpm-readout").textContent = `${rpm.toFixed(1)} RPM${syncTag} · ${st.totalClicks.toLocaleString()} presses`;
+
+    const buffs = [];
+    if (audioEnergy.playing) buffs.push({ cls: "live", text: audioEnergy.title ? `Now Spinning: ${audioEnergy.title.slice(0, 26)}` : "Live Audio +15%" });
+    if (frenzyLeft > 0) buffs.push({ cls: "gold", text: `7× Frenzy ${Math.ceil(frenzyLeft)}s` });
+    if (st.platinum > 0) buffs.push({ cls: "", text: `${st.platinum} Platinum (+${st.platinum * 5}%)` });
+    const bSig = buffs.map((b) => b.cls + b.text).join("|");
+    if (bSig !== lastBuffSig) {
+      lastBuffSig = bSig;
+      const row = document.getElementById("buff-row");
+      row.replaceChildren();
+      for (const b of buffs) {
+        const s = document.createElement("span");
+        s.className = `buff-pill ${b.cls}`;
+        s.textContent = b.text;
+        row.appendChild(s);
+      }
+    }
+  }
+
+  function availableUpgrades() { return UPGRADES.filter((u) => !st.upgrades[u.id] && u.req(st)); }
+
+  function buyProducer(p) {
+    const info = bulkPurchaseInfo(p);
+    if (!info.affordable) return;
+    st.grooves -= info.cost;
+    st.owned[p.id] = (st.owned[p.id] || 0) + info.count;
+    isDirty = true; playSfx("buy");
+    renderShop(true); persist(false);
+  }
+  function buyUpgrade(u) {
+    if (st.upgrades[u.id] || st.grooves < u.cost) return;
+    st.grooves -= u.cost;
+    st.upgrades[u.id] = true;
+    isDirty = true; playSfx("buy");
+    renderShop(true); persist(false);
+  }
+  function buyAllAffordableUpgrades() {
+    let bought = 0;
+    const list = availableUpgrades().sort((a, b) => a.cost - b.cost);
+    for (const u of list) {
+      if (st.grooves >= u.cost) { st.grooves -= u.cost; st.upgrades[u.id] = true; bought++; }
+    }
+    if (bought > 0) { isDirty = true; playSfx("buy"); renderShop(true); persist(false); }
+  }
+
+  function renderShop(force = false) {
+    const upgs = availableUpgrades();
+    document.getElementById("upg-cnt").textContent = String(upgs.length);
+    document.getElementById("qty-row").style.display = activeTab === "gear" ? "flex" : "none";
+    document.getElementById("btn-buy-all").style.display = activeTab === "upgrades" && upgs.some((u) => st.grooves >= u.cost) ? "inline-flex" : "none";
+
+    const sig = activeTab === "gear"
+      ? `g:${buyQty}:${PRODUCERS.map((p) => { const i = bulkPurchaseInfo(p); return `${st.owned[p.id] || 0},${i.count},${i.affordable ? 1 : 0}`; }).join("|")}`
+      : activeTab === "upgrades"
+        ? `u:${upgs.map((u) => `${u.id}:${st.grooves >= u.cost ? 1 : 0}`).join("|")}`
+        : activeTab === "prestige"
+          ? `p:${st.platinum}:${claimablePlatinum()}:${Math.floor(st.lifetime / 1000)}:${Date.now() < prestigeConfirmUntil ? 1 : 0}`
+          : `a:${Object.keys(st.achievements).length}`;
+    if (!force && sig === lastShopSig) return;
+    lastShopSig = sig;
+
+    const list = document.getElementById("shop-list");
+    list.replaceChildren();
+
+    if (activeTab === "gear") {
+      for (const p of PRODUCERS) {
+        const info = bulkPurchaseInfo(p);
+        const owned = st.owned[p.id] || 0;
+        const btn = document.createElement("button");
+        btn.type = "button"; btn.className = "item-card"; btn.disabled = !info.affordable;
+        const ico = document.createElement("span"); ico.className = "item-icon"; ico.appendChild(createIconSvg(p.id));
+        const body = document.createElement("div"); body.className = "item-body";
+        const nm = document.createElement("div"); nm.className = "item-name"; nm.textContent = p.name;
+        const ds = document.createElement("div"); ds.className = "item-desc";
+        ds.textContent = `${p.desc} · +${fmt(p.gps * producerMultiplier(p.id) * getGlobalMultiplier())}/s each`;
+        body.append(nm, ds);
+        const rt = document.createElement("div"); rt.className = "item-right";
+        const cst = document.createElement("div"); cst.className = "item-cost";
+        cst.textContent = `${info.count > 1 ? `${info.count}× · ` : ""}${fmt(info.cost)}`;
+        const ow = document.createElement("div"); ow.className = "item-own"; ow.textContent = String(owned);
+        rt.append(cst, ow);
+        btn.append(ico, body, rt);
+        btn.onclick = () => buyProducer(p);
+        list.appendChild(btn);
+      }
+    } else if (activeTab === "upgrades") {
+      if (!upgs.length) {
+        const d = document.createElement("div"); d.className = "empty-note";
+        d.textContent = "Keep spinning or buy more studio gear to unlock calibrations and overdrives.";
+        list.appendChild(d);
+      } else {
+        for (const u of upgs.sort((a, b) => a.cost - b.cost)) {
+          const btn = document.createElement("button");
+          btn.type = "button"; btn.className = "item-card"; btn.disabled = st.grooves < u.cost;
+          const ico = document.createElement("span"); ico.className = "item-icon"; ico.appendChild(createIconSvg(u.target || "upgrade"));
+          const body = document.createElement("div"); body.className = "item-body";
+          const nm = document.createElement("div"); nm.className = "item-name"; nm.textContent = u.name;
+          const ds = document.createElement("div"); ds.className = "item-desc"; ds.textContent = u.desc;
+          body.append(nm, ds);
+          const rt = document.createElement("div"); rt.className = "item-right";
+          const cst = document.createElement("div"); cst.className = "item-cost"; cst.textContent = fmt(u.cost);
+          rt.appendChild(cst);
+          btn.append(ico, body, rt);
+          btn.onclick = () => buyUpgrade(u);
+          list.appendChild(btn);
+        }
+      }
+    } else if (activeTab === "prestige") {
+      const claim = claimablePlatinum();
+      const nextTarget = Math.pow(st.platinum + claim + 1, 2) * 1_000_000;
+      const prevTarget = Math.pow(st.platinum + claim, 2) * 1_000_000;
+      const pct = Math.max(0, Math.min(100, ((st.lifetime - prevTarget) / Math.max(1, nextTarget - prevTarget)) * 100));
+      const box = document.createElement("div"); box.className = "prestige-box";
+      const h = document.createElement("strong"); h.style.fontSize = "14px";
+      h.textContent = `Platinum Records: ${st.platinum} (+${st.platinum * 5}% permanent output)`;
+      const p = document.createElement("div"); p.className = "item-desc";
+      p.textContent = claim > 0
+        ? `Ready to press +${claim} Platinum Record${claim === 1 ? "" : "s"}! Resets gear & grooves for a permanent +${claim * 5}% studio boost.`
+        : `Next Platinum Disc at ${fmt(nextTarget)} lifetime Grooves (${pct.toFixed(1)}%).`;
+      const tr = document.createElement("div"); tr.className = "prog-track";
+      const fl = document.createElement("div"); fl.className = "prog-fill"; fl.style.width = `${pct.toFixed(1)}%`;
+      tr.appendChild(fl);
+      const act = document.createElement("div"); act.className = "prestige-actions";
+      const btn = document.createElement("button"); btn.type = "button";
+      btn.className = `pill ${claim > 0 ? "active" : ""}`; btn.disabled = claim <= 0;
+      btn.textContent = Date.now() < prestigeConfirmUntil ? `Confirm Press +${claim} Platinum` : `Prestige for +${claim} Platinum`;
+      btn.onclick = () => {
+        if (claim <= 0) return;
+        if (Date.now() >= prestigeConfirmUntil) {
+          prestigeConfirmUntil = Date.now() + 5000;
+          renderShop(true);
+          return;
+        }
+        prestigeConfirmUntil = 0;
+        st.platinum += claim; st.grooves = 0; st.owned = {}; st.upgrades = {};
+        isDirty = true; playSfx("gold");
+        window.cadenceApp?.toast?.(`Pressed +${claim} Platinum! Total permanent bonus: +${st.platinum * 5}%`);
+        renderShop(true); persist(true);
+      };
+      act.appendChild(btn);
+      box.append(h, p, tr, act);
+      list.appendChild(box);
+
+      const msWrap = document.createElement("div");
+      msWrap.className = "milestone-list";
+      for (const ms of PRESTIGE_MILESTONES) {
+        const ratio = Math.max(0, Math.min(1, st.lifetime / ms.target));
+        const reached = st.lifetime >= ms.target;
+        const card = document.createElement("div");
+        card.className = "milestone-card";
+        const hd = document.createElement("div");
+        hd.className = "milestone-head";
+        const nm = document.createElement("span");
+        nm.textContent = ms.name;
+        const sb = document.createElement("span");
+        sb.className = "milestone-sub";
+        sb.textContent = reached ? `${ms.badge} ✓` : `${fmt(st.lifetime)} / ${ms.badge} (${(ratio * 100).toFixed(0)}%)`;
+        hd.append(nm, sb);
+        const bar = document.createElement("div");
+        bar.className = "prog-track";
+        const fill = document.createElement("div");
+        fill.className = "prog-fill";
+        fill.style.width = `${(ratio * 100).toFixed(1)}%`;
+        bar.appendChild(fill);
+        card.append(hd, bar);
+        msWrap.appendChild(card);
+      }
+      list.appendChild(msWrap);
+    } else {
+      for (const a of ACHIEVEMENTS) {
+        const unlocked = Boolean(st.achievements[a.id]);
+        const card = document.createElement("div"); card.className = `ach-card ${unlocked ? "" : "locked"}`;
+        const b = document.createElement("div");
+        const nm = document.createElement("div"); nm.className = "item-name"; nm.textContent = a.name;
+        const ds = document.createElement("div"); ds.className = "item-desc"; ds.textContent = a.desc;
+        b.append(nm, ds);
+        const tag = document.createElement("span"); tag.className = "ach-badge"; tag.textContent = unlocked ? "Unlocked" : "Locked";
+        card.append(b, tag);
+        list.appendChild(card);
+      }
+    }
+  }
+
+  function renderStatsDrawer() {
+    const grid = document.getElementById("stats-grid");
+    grid.replaceChildren();
+    const rows = [
+      ["Lifetime Grooves", fmt(st.lifetime)],
+      ["Grooves / sec", fmt(getTotalGps())],
+      ["Press Power", `+${fmt(getClickPower())}`],
+      ["Total Presses", st.totalClicks.toLocaleString()],
+      ["Peak Speed", `${st.peakRpm.toFixed(1)} RPM`],
+      ["Golden 45s Caught", String(st.goldenCaught)],
+      ["Platinum Discs", String(st.platinum)],
+      ["Awards", `${Object.keys(st.achievements).length} / ${ACHIEVEMENTS.length}`],
+    ];
+    for (const [k, v] of rows) {
+      const cell = document.createElement("div"); cell.className = "stat-cell";
+      const ke = document.createElement("div"); ke.className = "stat-k"; ke.textContent = k;
+      const ve = document.createElement("div"); ve.className = "stat-v"; ve.textContent = v;
+      cell.append(ke, ve); grid.appendChild(cell);
+    }
+  }
+
+  function checkAchievements() {
+    let any = false;
+    for (const a of ACHIEVEMENTS) {
+      if (!st.achievements[a.id] && a.check(st)) {
+        st.achievements[a.id] = true; any = true; isDirty = true;
+        window.cadenceApp?.toast?.(`Award Unlocked: ${a.name}`);
+      }
+    }
+    if (any && activeTab === "ach") renderShop(true);
+  }
+
+  function persist(showToast = false) {
+    if (!storageHydrated || !window.cadenceApp?.storage?.set) return;
+    st.lastSavedAt = Date.now();
+    isDirty = false;
+    void window.cadenceApp.storage.set(st).then(() => {
+      if (showToast) window.cadenceApp?.toast?.("Vinyl Clicker progress saved");
+    }).catch(() => {});
+  }
+
+  // Idle accrual ticker (runs even while stage is hidden via wall-clock delta!)
+  let lastWall = Date.now();
+  let lastFrame = performance.now();
+  let saveCounter = 0;
+
+  function accrueIdle() {
+    const nowWall = Date.now();
+    const dtWall = Math.min(3600, Math.max(0, (nowWall - lastWall) / 1000));
+    lastWall = nowWall;
+    if (frenzyLeft > 0) frenzyLeft = Math.max(0, frenzyLeft - dtWall);
+    const gps = getTotalGps();
+    if (gps > 0 && dtWall > 0) {
+      const earned = gps * dtWall;
+      st.grooves += earned; st.lifetime += earned; isDirty = true;
+    }
+  }
+
+  function tick(ts) {
+    requestAnimationFrame(tick);
+    if (!visible || document.hidden) { lastFrame = ts; return; }
+    const dt = Math.min(0.05, Math.max(0, (ts - lastFrame) / 1000));
+    lastFrame = ts;
+
+    accrueIdle();
+    const beatSurge = audioEnergy.playing ? (audioEnergy.bass * 11 + audioEnergy.beatPulse * 14) : 0;
+    const targetRpm = 33.3 + Math.min(18, Math.log10(1 + getTotalGps()) * 3) + beatSurge;
+    rpm += (targetRpm - rpm) * Math.min(1, dt * 3.8);
+    pressScale += (1 - pressScale) * Math.min(1, dt * 16);
+
+    if (audioEnergy.playing && audioEnergy.beatPulse > 0.6 && !REDUCED_MOTION() && sparkles.length < 28 && Math.random() < 0.35) {
+      sparkles.push({
+        a: Math.random() * Math.PI * 2,
+        radFrac: 0.42 + Math.random() * 0.52,
+        va: 1.4 + Math.random() * 1.4,
+        life: 0.48,
+        maxLife: 0.48,
+        size: 1.5 + Math.random() * 1.4,
+        gold: true,
+      });
+    }
+
+    if (!REDUCED_MOTION()) {
+      const radPerSec = (rpm / 60) * Math.PI * 2;
+      angle = (angle + radPerSec * dt) % (Math.PI * 2);
+      strobePhase = (strobePhase - radPerSec * 0.25 * dt) % (Math.PI * 2);
+    }
+
+    goldenTimer -= dt;
+    if (goldenTimer <= 0) { spawnGoldenVinyl(); goldenTimer = 42 + Math.random() * 34; }
+    if (activeGolden) { activeGolden.ttl -= dt; if (activeGolden.ttl <= 0) clearGoldenVinyl(); }
+
+    drawVinyl(dt);
+    updateVu(dt);
+    renderHud();
+    renderShop(false);
+    checkAchievements();
+
+    saveCounter += dt;
+    if (saveCounter >= 12) { saveCounter = 0; if (isDirty) persist(false); }
+  }
+
+  // Events
+  const platterWrap = document.getElementById("platter-wrap");
+  platterWrap.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 && e.pointerType === "mouse") return;
+    e.preventDefault();
+    handleVinylPress(e.clientX, e.clientY);
+  });
+  platterWrap.addEventListener("keydown", (e) => {
+    if ((e.code === "Space" || e.code === "Enter") && !e.repeat) { e.preventDefault(); handleVinylPress(0, 0); }
+  });
+  document.querySelectorAll(".tab").forEach((t) => {
+    t.onclick = () => {
+      activeTab = t.dataset.tab;
+      document.querySelectorAll(".tab").forEach((x) => x.classList.toggle("active", x === t));
+      renderShop(true);
+    };
+  });
+  document.querySelectorAll(".qty-btn").forEach((b) => {
+    b.onclick = () => {
+      buyQty = b.dataset.qty === "max" ? "max" : Number(b.dataset.qty);
+      document.querySelectorAll(".qty-btn").forEach((x) => x.classList.toggle("active", x === b));
+      renderShop(true);
+    };
+  });
+  document.getElementById("btn-buy-all").onclick = buyAllAffordableUpgrades;
+  document.getElementById("btn-crackle").onclick = (e) => {
+    crackleOn = !crackleOn;
+    e.currentTarget.classList.toggle("active", crackleOn);
+    syncCrackle();
+  };
+  document.getElementById("btn-sfx").onclick = (e) => {
+    st.sfxOn = !st.sfxOn;
+    e.currentTarget.classList.toggle("active", st.sfxOn);
+    syncCrackle();
+    persist(false);
+  };
+  document.getElementById("btn-save").onclick = () => persist(true);
+  document.getElementById("btn-stats").onclick = () => { statsOpen = true; renderStatsDrawer(); document.getElementById("stats-drawer").classList.add("open"); };
+  document.getElementById("btn-stats-close").onclick = () => { statsOpen = false; document.getElementById("stats-drawer").classList.remove("open"); };
+  document.getElementById("btn-offline-dismiss").onclick = () => document.getElementById("offline-banner").classList.remove("show");
+
+  function readTheme() {
+    const cs = getComputedStyle(document.documentElement);
+    accentColor = (cs.getPropertyValue("--accent") || "#e87a3e").trim() || "#e87a3e";
+  }
+
+  new ResizeObserver(fitPlatterSize).observe(document.getElementById("platter-stage"));
+  fitPlatterSize(); readTheme(); renderHud(); renderShop(true);
+  requestAnimationFrame(tick);
+
+  async function hydrate() {
+    if (window.cadenceApp) {
+      window.cadenceApp.theme.onChange(readTheme);
+      window.cadenceApp.visibility.onChange((v) => {
+        if (v) { accrueIdle(); lastFrame = performance.now(); }
+        visible = v;
+        syncCrackle();
+      });
+      window.cadenceApp.audio.onTrack((tr) => {
+        if (tr) {
+          audioEnergy.playing = Boolean(tr.playing);
+          audioEnergy.title = tr.title || "";
+          audioEnergy.artist = tr.artist || "";
+          updateCoverArt(tr.artworkUrl || "");
+        }
+      });
+      window.cadenceApp.audio.onEnergy((f) => {
+        if (f) {
+          audioEnergy = f;
+          if (f.artworkUrl !== undefined) updateCoverArt(f.artworkUrl);
+        }
+      });
+      try {
+        const init = await window.cadenceApp.ready();
+        readTheme();
+        if (init?.track?.artworkUrl) updateCoverArt(init.track.artworkUrl);
+        const saved = await window.cadenceApp.storage.get();
+        if (saved && typeof saved === "object" && Number.isFinite(Number(saved.grooves))) {
+          st = {
+            ...st, ...saved,
+            grooves: Math.max(0, Number(saved.grooves) || 0) + preHydrateEarned,
+            lifetime: Math.max(0, Number(saved.lifetime) || 0) + preHydrateEarned,
+            totalClicks: Math.max(0, Number(saved.totalClicks) || 0) + preHydrateClicks,
+            owned: saved.owned && typeof saved.owned === "object" ? saved.owned : {},
+            upgrades: saved.upgrades && typeof saved.upgrades === "object" ? saved.upgrades : {},
+            achievements: saved.achievements && typeof saved.achievements === "object" ? saved.achievements : {},
+          };
+          document.getElementById("btn-sfx").classList.toggle("active", st.sfxOn !== false);
+          // Offline studio earnings (capped at 4 hours)
+          const elapsedSec = Math.min(4 * 3600, Math.max(0, (Date.now() - (Number(saved.lastSavedAt) || Date.now())) / 1000));
+          const offlineGps = getBaseGps() * (1 + st.platinum * 0.05);
+          if (elapsedSec > 15 && offlineGps > 0) {
+            const gain = offlineGps * elapsedSec * 0.5;
+            st.grooves += gain; st.lifetime += gain;
+            const mins = Math.max(1, Math.round(elapsedSec / 60));
+            const summary = `Welcome back (${mins}m away) · Pressed +${fmt(gain)} Grooves`;
+            const ob = document.getElementById("offline-banner");
+            document.getElementById("offline-banner-txt").textContent = summary;
+            ob.classList.add("show");
+            window.cadenceApp.toast(summary);
+          }
+        }
+      } catch (_) {}
+    }
+    storageHydrated = true;
+    lastWall = Date.now();
+    renderHud(); renderShop(true);
+  }
+  void hydrate();
+})();
+</script>
+</body>
+</html>

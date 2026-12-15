@@ -1,0 +1,4 @@
+Brushed aluminum & brass textures: ambientCG (Metal049A, Metal048A) — CC0 1.0 Public Domain.
+Walnut plinth texture: Poly Haven (american_walnut_veneer) — CC0 1.0 Public Domain.
+Turntable preview & groove grain reference: Wikimedia Commons File:Turntable-1328823.jpg (CC0).
+Tonearm cutout & foley SFX: Original studio assets authored for Cadence — MIT.

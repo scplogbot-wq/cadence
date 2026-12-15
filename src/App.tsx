@@ -1,20 +1,21 @@
-import { type ComponentType, lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { type ComponentType, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Radio, X } from "lucide-react";
 import {
-  AccountAuthResponse, AccountStatus, AppearanceConfig, ChordChartData, CustomThemePreset,
-  DEFAULT_ACCOUNT_STATUS, DEFAULT_PERSISTED_STATE, FeedShelf, fetchAudiusTrending, fetchChords,
-  fetchFeaturedRadio, fetchLyrics, fetchStatsFmCharts, fetchStatsFmDashboard, fetchYouTubeHomeFeed,
-  fetchYouTubeUpNext, findAlternateSources, getAccountStatus, getProxyBaseUrl, ImportedPlaylist,
-  importPlaylistUrl, isTauriRuntime, LinkedAccounts, loadPersistedState, LyricsChordConfig,
-  LyricsData, PerformanceMode, PersistedState, prefetchTrackStream, ProviderKind, quitApp,
-  resolveArtworkUrl, resolveCorsArtworkUrl, resolveTrackStream, savePersistedState, searchTracks,
-  signOutAccount, StatsFmDashboard, syncAccountNow, SyncResult, Track, trimRuntimeMemory,
+  AppearanceConfig, CustomThemePreset, DEFAULT_ACCOUNT_STATUS, DEFAULT_PERSISTED_STATE, FeedShelf,
+  fetchAudiusTrending, fetchFeaturedRadio, fetchStatsFmCharts, fetchStatsFmDashboard, fetchYouTubeHomeFeed,
+  findAlternateSources, getProxyBaseUrl, ImportedPlaylist, importPlaylistUrl, isTauriRuntime, LinkedAccounts,
+  LyricsChordConfig, PerformanceMode, PersistedState, ProviderKind, quitApp, resolveArtworkUrl,
+  resolveCorsArtworkUrl, searchTracks, StatsFmDashboard, Track, trimRuntimeMemory,
 } from "./api/bridge";
 import { AudioAnalysisFrame, AudioEngine } from "./audio/AudioEngine";
+import { getEnabledProviders, PlaybackQueueController } from "./core/playbackQueue";
+import { canCloudSync, StateSyncController } from "./core/stateSync";
+import { createTauriHostTransport } from "./core/tauriHostTransport";
+import { TrackNotationController } from "./core/trackNotation";
 import { sleepTimerStore } from "./hooks/useSleepTimer";
-import { useSheetMusic } from "./hooks/useTrackNotation";
+import { useTrackNotation } from "./hooks/useTrackNotation";
 import { closeChordPreviewAudio, setChordPreviewAudioPrefs } from "./chords/theory";
 import type { AccountModalTab } from "./components/AccountModal";
 import type { PaletteAction } from "./components/CommandPalette";
@@ -59,7 +60,6 @@ const DISCOVER_CACHE_KEY = "cadence.cache.discover.v1";
 const STATSFM_PROFILE_CACHE_KEY = "cadence.cache.sfm.profile.v1";
 const DISCOVER_FRESH_MS = 10 * 60_000;
 const DISCOVER_MAX_AGE_MS = 12 * 60 * 60_000;
-const DEFAULT_PROVIDERS = ["youtube", "soundcloud", "jiosaavn", "audius", "archive"];
 const EMPTY_PLUGIN_APPS: RegisteredPluginApp[] = [];
 const EMPTY_PLUGIN_EQ_PRESETS: PluginEqPreset[] = [];
 let sharedArtCanvas: HTMLCanvasElement | null = null;
@@ -77,8 +77,6 @@ function getSharedArtScratch(): { canvas: HTMLCanvasElement; ctx: CanvasRenderin
 
 interface CachedStatsFmProfile { handle: string; profile: StatsFmDashboard["profile"]; }
 interface DiscoverCachePayload { ts: number; charts: Track[]; ytShelves: FeedShelf[]; }
-interface ResourceResult<T> { data: T | null; error: string | null; }
-interface CacheEntry<T> { ts: number; data: T | null; error?: string; }
 
 function readLsJson<T>(key: string): T | null {
   try {
@@ -131,23 +129,6 @@ function getShaderScale(mode: AppearanceConfig["performanceMode"], stageOpen: bo
   return mode === "eco" ? (stageOpen ? 0.72 : 0.45) : mode === "ultra" ? (stageOpen ? 1.05 : 0.85) : stageOpen ? 0.88 : 0.54;
 }
 
-function canCloudSync(acc: AccountStatus): boolean {
-  return acc.signedIn && Boolean(acc.syncServerUrl) && !acc.needsCloudLink;
-}
-
-function getEnabledProviders(accounts: LinkedAccounts, useOrder: boolean): string[] {
-  const disabled = new Set(accounts.disabledProviders.map((d) => d.toLowerCase()));
-  const hasJamendo = accounts.jamendoClientId.trim().length > 0;
-  const source = useOrder
-    ? (accounts.providerOrder.length ? accounts.providerOrder : DEFAULT_PROVIDERS)
-    : [...DEFAULT_PROVIDERS, ...(hasJamendo ? ["jamendo"] : [])];
-  const out = source
-    .map((p) => p.toLowerCase())
-    .filter((p) => !disabled.has(p) && (p !== "jamendo" || hasJamendo));
-  if (!disabled.has("youtube") && !out.includes("youtube_embed")) out.push("youtube_embed");
-  return out;
-}
-
 function applyEqToAudio(audio: AudioEngine, eq: PersistedState["eq"]): void {
   audio.setEq(eq.enabled, eq.bands, eq.preampDb, eq.autoHeadroom);
   audio.setDspOptions({
@@ -158,121 +139,6 @@ function applyEqToAudio(audio: AudioEngine, eq: PersistedState["eq"]): void {
     crossfadeSec: eq.crossfadeSec,
     preampDb: eq.preampDb,
     autoHeadroom: eq.autoHeadroom,
-  });
-}
-
-function createLruResource<T>(maxSize: number, missTtlMs: number) {
-  const cache = new Map<string, CacheEntry<T>>();
-  const inFlight = new Map<string, Promise<ResourceResult<T>>>();
-
-  const put = (key: string, entry: CacheEntry<T>) => {
-    if (cache.size >= maxSize) {
-      const oldest = cache.keys().next().value;
-      if (oldest !== undefined) cache.delete(oldest);
-    }
-    cache.set(key, entry);
-  };
-
-  const peekFresh = (key: string): CacheEntry<T> | null => {
-    const hit = cache.get(key);
-    if (!hit) return null;
-    if (hit.data !== null || Date.now() - hit.ts < missTtlMs) return hit;
-    cache.delete(key);
-    return null;
-  };
-
-  const fetch = (
-    key: string,
-    force: boolean,
-    loader: () => Promise<T>,
-    classifyErr: (msg: string) => { cacheMiss: boolean; error: string | null },
-  ): Promise<ResourceResult<T>> => {
-    if (force) {
-      cache.delete(key);
-    } else {
-      const hit = peekFresh(key);
-      if (hit) {
-        cache.delete(key);
-        cache.set(key, hit);
-        return Promise.resolve({ data: hit.data, error: hit.error ?? null });
-      }
-      const existing = inFlight.get(key);
-      if (existing) return existing;
-    }
-
-    let req: Promise<ResourceResult<T>> | null = null;
-    req = (async (): Promise<ResourceResult<T>> => {
-      try {
-        const res = await loader();
-        put(key, { ts: Date.now(), data: res });
-        return { data: res, error: null };
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        const { cacheMiss, error } = classifyErr(msg);
-        if (cacheMiss) put(key, { ts: Date.now(), data: null, error: error ?? undefined });
-        return { data: null, error };
-      } finally {
-        if (req && inFlight.get(key) === req) inFlight.delete(key);
-      }
-    })();
-
-    inFlight.set(key, req);
-    return req;
-  };
-
-  return { cache, peekFresh, fetch };
-}
-
-const LYRICS_NOT_FOUND_PREFIX = "LYRICS_NOT_FOUND:";
-const lyricsStore = createLruResource<LyricsData>(12, 15 * 60_000);
-const chordsStore = createLruResource<ChordChartData>(10, 10 * 60_000);
-
-const lyricsCacheKey = (track: Track) =>
-  `${track.title.trim().toLowerCase()}|${track.artist.trim().toLowerCase()}|${Math.round((track.durationMs || 0) / 1000)}`;
-
-const chordsCacheKey = (track: Track, preferredUrl?: string, queryOverride?: string) =>
-  `${track.title.trim().toLowerCase()}|${track.artist.trim().toLowerCase()}|${(preferredUrl || "").trim()}|${(queryOverride || "").trim().toLowerCase()}`;
-
-function fetchLyricsCached(track: Track, force = false): Promise<ResourceResult<LyricsData>> {
-  if (track.provider === "radio") return Promise.resolve({ data: null, error: null });
-  return lyricsStore.fetch(
-    lyricsCacheKey(track),
-    force,
-    () => fetchLyrics(track.title, track.artist, track.album || undefined, track.durationMs || undefined),
-    (msg) => msg.startsWith(LYRICS_NOT_FOUND_PREFIX)
-      ? { cacheMiss: true, error: null }
-      : { cacheMiss: false, error: msg || "Lyrics lookup timed out" },
-  );
-}
-
-function fetchChordsCached(
-  track: Track,
-  preferredUrl?: string,
-  queryOverride?: string,
-  forceRefresh = false,
-): Promise<ResourceResult<ChordChartData>> {
-  if (track.provider === "radio") return Promise.resolve({ data: null, error: null });
-  return chordsStore.fetch(
-    chordsCacheKey(track, preferredUrl, queryOverride),
-    forceRefresh,
-    () => fetchChords(track.title, track.artist, preferredUrl, queryOverride),
-    (msg) => {
-      const low = msg.toLowerCase();
-      return {
-        cacheMiss: low.includes("no verified chord") || low.includes("no chord") || low.includes("empty track"),
-        error: msg,
-      };
-    },
-  );
-}
-
-function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = window.setTimeout(() => reject(new Error(message)), ms);
-    promise.then(
-      (val) => { window.clearTimeout(timer); resolve(val); },
-      (err) => { window.clearTimeout(timer); reject(err); },
-    );
   });
 }
 
@@ -300,24 +166,77 @@ export default function App() {
   const shaderEngineRef = useRef<ShaderEngine | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
-  const [state, setState] = useState<PersistedState>(() => {
+  const showToastRef = useRef<(msg: string) => void>(() => {});
+  const onStateAppliedRef = useRef<(next: PersistedState, prev: PersistedState) => void>(() => {});
+  const hostTransportRef = useRef<ReturnType<typeof createTauriHostTransport> | null>(null);
+  if (!hostTransportRef.current) {
+    hostTransportRef.current = createTauriHostTransport((t) => pluginHost.resolvePluginTrackStream(t));
+  }
+  const hostTransport = hostTransportRef.current;
+
+  const stateSyncRef = useRef<StateSyncController | null>(null);
+  if (!stateSyncRef.current) {
     const boot = readBootSnapshot();
-    return boot ? { ...DEFAULT_PERSISTED_STATE, themeId: boot.themeId, shader: boot.shader, appearance: boot.appearance } : DEFAULT_PERSISTED_STATE;
-  });
-  const [hydrated, setHydrated] = useState(false);
-  const [accountStatus, setAccountStatus] = useState<AccountStatus>(DEFAULT_ACCOUNT_STATUS);
-  const [accountSyncing, setAccountSyncing] = useState(false);
+    const initialState = boot
+      ? { ...DEFAULT_PERSISTED_STATE, themeId: boot.themeId, shader: boot.shader, appearance: boot.appearance }
+      : DEFAULT_PERSISTED_STATE;
+    stateSyncRef.current = new StateSyncController(hostTransport, {
+      initialState,
+      initialAccountStatus: DEFAULT_ACCOUNT_STATUS,
+      onBootSnapshot: (s) => saveBootSnapshot(s.themeId, s.shader, s.appearance),
+      onStateApplied: (next, prev) => onStateAppliedRef.current(next, prev),
+      onToast: (msg) => showToastRef.current(msg),
+      onSaveError: (err) => console.error("Failed to save persisted state:", err),
+    });
+  }
+  const stateSync = stateSyncRef.current;
+  const { state, hydrated, accountStatus, accountSyncing } = useSyncExternalStore(
+    stateSync.subscribe,
+    stateSync.getSnapshot,
+  );
+  const setState = stateSync.setState;
+
+  const notationRef = useRef<TrackNotationController | null>(null);
+  if (!notationRef.current) {
+    notationRef.current = new TrackNotationController(hostTransport, {
+      onToast: (msg) => showToastRef.current(msg),
+    });
+  }
+  const notation = notationRef.current;
+
+  const playbackQueueRef = useRef<PlaybackQueueController | null>(null);
+  if (!playbackQueueRef.current) {
+    playbackQueueRef.current = new PlaybackQueueController(hostTransport, audio, {
+      getPolicy: () => {
+        const cur = stateSync.getState();
+        return {
+          shuffle: cur.shuffle,
+          repeat: cur.repeat,
+          accounts: cur.accounts,
+          pluginsEnabled: PLUGINS_ENABLED,
+          chordsEnabled: cur.lyricsChords.enabled,
+        };
+      },
+      onToast: (msg) => showToastRef.current(msg),
+      onPrefetchNotation: (track, chordsEnabled) => notation.prefetchTrack(track, chordsEnabled),
+      resolveArtwork: (url) => resolveArtworkUrl(url, "", "thumb"),
+      formatProviderLabel: providerLabel,
+    });
+  }
+  const playbackQueue = playbackQueueRef.current;
+  const {
+    queue,
+    queueIndex,
+    currentTrack,
+    history,
+    resolvingId,
+    activeQualityLabel,
+    autoRadioLoading,
+  } = useSyncExternalStore(playbackQueue.subscribe, playbackQueue.getSnapshot);
+
   const [accountModalOpen, setAccountModalOpen] = useState(false);
   const [accountModalTab, setAccountModalTab] = useState<AccountModalTab>("signin");
-  const accountStatusRef = useRef(accountStatus);
-  accountStatusRef.current = accountStatus;
-  const accountSyncInFlightRef = useRef(false);
-  const lastAutoSyncMsRef = useRef(0);
-  const syncDebounceTimerRef = useRef<number | null>(null);
-  const saveDebounceTimerRef = useRef<number | null>(null);
-  const dirtyLocalStateRef = useRef(false);
   const quittingRef = useRef(false);
-  const lastRemoteSyncStateRef = useRef<PersistedState | null>(null);
 
   const [proxyBase, setProxyBase] = useState("");
   const [activeNav, setActiveNav] = useState<NavSection>("discover");
@@ -331,28 +250,10 @@ export default function App() {
   const [pluginSnap, setPluginSnap] = useState(() => pluginHost.getSnapshot());
   const [activePluginApp, setActivePluginApp] = useState<{ pluginId: string; appId: string } | null>(null);
   const [mountedPluginApps, setMountedPluginApps] = useState<string[]>([]);
-  const [queue, setQueue] = useState<Track[]>([]);
-  const [queueIndex, setQueueIndex] = useState(-1);
-  const [history, setHistory] = useState<Track[]>([]);
-  const [resolvingId, setResolvingId] = useState<string | null>(null);
-  const [activeQualityLabel, setActiveQualityLabel] = useState("");
 
   const [sourcePickerOpen, setSourcePickerOpen] = useState(false);
   const [altSources, setAltSources] = useState<Track[]>([]);
   const [altSourcesLoading, setAltSourcesLoading] = useState(false);
-
-  const [autoRadioLoading, setAutoRadioLoading] = useState(false);
-  const [lyrics, setLyrics] = useState<LyricsData | null>(null);
-  const [lyricsTrackId, setLyricsTrackId] = useState<string | null>(null);
-  const [lyricsLoading, setLyricsLoading] = useState(false);
-  const [lyricsError, setLyricsError] = useState<string | null>(null);
-  const lyricsReqIdRef = useRef(0);
-  const [chordChart, setChordChart] = useState<ChordChartData | null>(null);
-  const chordVersionsRef = useRef<ChordChartData["versions"]>([]);
-  chordVersionsRef.current = chordChart?.versions ?? [];
-  const [chordLoading, setChordLoading] = useState(false);
-  const [chordError, setChordError] = useState<string | null>(null);
-  const chordReqIdRef = useRef(0);
 
   const [searchQuery, setSearchQuery] = useState("");
   const [submittedQuery, setSubmittedQuery] = useState("");
@@ -368,6 +269,8 @@ export default function App() {
   const initialDiscover = initialDiscoverRef.current;
 
   const [charts, setCharts] = useState<Track[]>(() => initialDiscover?.charts ?? []);
+  const chartsRef = useRef(charts);
+  chartsRef.current = charts;
   const [chartsLoading, setChartsLoading] = useState(() => (initialDiscover?.charts.length ?? 0) === 0);
   const [ytShelves, setYtShelves] = useState<FeedShelf[]>(() => initialDiscover?.ytShelves ?? []);
   const discoverCacheRef = useRef<{ charts: Track[]; ytShelves: FeedShelf[] }>({
@@ -394,23 +297,12 @@ export default function App() {
   const [stageBackdropMode, setStageBackdropMode] = useState<StageBackdropMode>("album-mesh");
   const [stageMatchCover, setStageMatchCover] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const prefetchedTrackIdRef = useRef<string | null>(null);
-  const nextShuffleIdxRef = useRef(-1);
-  const shufflePlayedRef = useRef<Set<string>>(new Set());
-  const shuffleHistoryRef = useRef<number[]>([]);
   const stageVisualTickRef = useRef<((frame: AudioAnalysisFrame) => void) | null>(null);
   const wakeShaderLoopRef = useRef<(() => void) | null>(null);
   const prevStageOpenForResizeRef = useRef(false);
   const [toast, setToast] = useState<{ msg: string; isError: boolean } | null>(null);
   const toastTimer = useRef<number | null>(null);
   const toastHoverRef = useRef(false);
-  const activeResolvedProviderRef = useRef("");
-  const midSongRecoveryRef = useRef<{ trackId: string; failedProviders: string[]; attempts: number }>({
-    trackId: "", failedProviders: [], attempts: 0,
-  });
-  const playRequestIdRef = useRef(0);
-  const resolvingIdRef = useRef<string | null>(null);
-  const resolvingStartedAtRef = useRef(0);
   const searchReqIdRef = useRef(0);
   const searchDebounceRef = useRef<number | null>(null);
   const searchCacheRef = useRef<Map<string, { ts: number; rows: Track[] }>>(new Map());
@@ -419,20 +311,10 @@ export default function App() {
   const playlistSeqRef = useRef(1);
   const stateRef = useRef(state);
   stateRef.current = state;
-  const hydratedRef = useRef(hydrated);
-  hydratedRef.current = hydrated;
   const activeNavRef = useRef(activeNav);
   activeNavRef.current = activeNav;
   const discoverFeedTabRef = useRef(discoverFeedTab);
   discoverFeedTabRef.current = discoverFeedTab;
-  const queueRef = useRef(queue);
-  const queueIndexRef = useRef(queueIndex);
-  useLayoutEffect(() => {
-    resolvingIdRef.current = resolvingId;
-    queueRef.current = queue;
-    queueIndexRef.current = queueIndex;
-  }, [resolvingId, queue, queueIndex]);
-  const autoRadioInFlightRef = useRef(false);
   const stageOpenRef = useRef(stageOpen);
   stageOpenRef.current = stageOpen;
   const stageBackdropModeRef = useRef(stageBackdropMode);
@@ -447,10 +329,21 @@ export default function App() {
   shaderPausedRef.current = state.shader.paused;
   const keyboardNavRef = useRef(false);
 
-  const getActiveTrack = () => {
-    const i = queueIndexRef.current;
-    const q = queueRef.current;
-    return i >= 0 && i < q.length ? q[i] : null;
+  onStateAppliedRef.current = (next: PersistedState, prev: PersistedState) => {
+    const statsChanged = prev.statsfmHandle !== next.statsfmHandle || prev.statsfmToken !== next.statsfmToken;
+    searchCacheRef.current.clear();
+    audio.setVolume(next.volume, next.muted);
+    applyEqToAudio(audio, next.eq);
+    if (statsChanged) {
+      statsReqIdRef.current += 1;
+      statsFetchedHandleRef.current = "";
+      setStatsDashboard(null);
+      setStatsError(null);
+      if (!next.statsfmHandle) {
+        setCachedStatsProfile(null);
+        saveCachedStatsFmProfile("", null);
+      }
+    }
   };
 
   useEffect(() => {
@@ -484,17 +377,16 @@ export default function App() {
     setToast({ msg, isError });
     scheduleToastDismiss(isError ? 5600 : 3400);
   }, [scheduleToastDismiss]);
+  showToastRef.current = showToast;
 
   const nextPlaylistId = useCallback(() => `pl-${Date.now()}-${playlistSeqRef.current++}`, []);
 
   useEffect(() => {
     sleepTimerStore.configure(audio, () => {
-      playRequestIdRef.current += 1;
-      resolvingIdRef.current = null;
-      setResolvingId(null);
+      playbackQueue.cancelActiveResolve();
       showToast("Sleep timer finished — playback paused");
     });
-  }, [audio, showToast]);
+  }, [audio, playbackQueue, showToast]);
 
   const setSleepTimerMinutes = useCallback((minutes: number) => {
     sleepTimerStore.setMinutes(minutes <= 0 ? null : minutes);
@@ -511,10 +403,25 @@ export default function App() {
     else showToast(`Sleep timer set for ${next} min (15s gentle fade-out)`);
   }, [showToast]);
 
-  const currentTrack = queueIndex >= 0 && queueIndex < queue.length ? queue[queueIndex] : null;
   const {
-    sheetData, sheetLoading, sheetError, selectSheetVersion, searchCustomSheet, openLocalScore, retrySheet,
-  } = useSheetMusic(currentTrack, state.lyricsChords.enabled, state.lyricsChords.notationMode || "chords");
+    lyrics,
+    lyricsTrackId,
+    lyricsLoading,
+    lyricsError,
+    chordChart,
+    chordLoading,
+    chordError,
+    sheetData,
+    sheetLoading,
+    sheetError,
+    retryLyrics: handleRetryLyrics,
+    selectChordVersion: handleSelectChordVersion,
+    searchCustomChordChart: handleSearchCustomChordChart,
+    selectSheetVersion,
+    searchCustomSheet,
+    openLocalScore,
+    retrySheet,
+  } = useTrackNotation(notation, currentTrack, state.lyricsChords.enabled, state.lyricsChords.notationMode || "chords");
 
   const activeTheme = useMemo(() => {
     const stageUsesCover = stageOpen && (stageMatchCover || stageBackdropMode === "album-mesh");
@@ -550,96 +457,12 @@ export default function App() {
     [state.favorites.length, state.playlists.length, linkedAccountsCount, state.appearance.customThemes.length],
   );
 
-  const applyLoadedState = useCallback((next: PersistedState, fromRemote = false) => {
-    const prev = stateRef.current;
-    const statsChanged = prev.statsfmHandle !== next.statsfmHandle || prev.statsfmToken !== next.statsfmToken;
-    if (fromRemote) lastRemoteSyncStateRef.current = next;
-    searchCacheRef.current.clear();
-    stateRef.current = next;
-    setState(next);
-    saveBootSnapshot(next.themeId, next.shader, next.appearance);
-    audio.setVolume(next.volume, next.muted);
-    applyEqToAudio(audio, next.eq);
-    if (statsChanged) {
-      statsReqIdRef.current += 1;
-      statsFetchedHandleRef.current = "";
-      setStatsDashboard(null);
-      setStatsError(null);
-      if (!next.statsfmHandle) {
-        setCachedStatsProfile(null);
-        saveCachedStatsFmProfile("", null);
-      }
-    }
-  }, [audio]);
-
-  const applySyncResult = useCallback((res: SyncResult, silent = true) => {
-    accountStatusRef.current = res.status;
-    setAccountStatus(res.status);
-    if (res.state) applyLoadedState(res.state, true);
-    if (!silent) {
-      showToast(
-        res.status.lastError
-          ? `Sync issue: ${res.status.lastError}`
-          : `Synced @${res.status.username} · ${res.changed ? "Vault updated" : "Up to date"}`,
-      );
-    }
-  }, [applyLoadedState, showToast]);
-
-  const runAccountSync = useCallback(async (silent = true) => {
-    if (!canCloudSync(accountStatusRef.current) || accountSyncInFlightRef.current) return;
-    accountSyncInFlightRef.current = true;
-    setAccountSyncing(true);
-    try {
-      if (dirtyLocalStateRef.current && hydratedRef.current) {
-        if (saveDebounceTimerRef.current !== null) {
-          window.clearTimeout(saveDebounceTimerRef.current);
-          saveDebounceTimerRef.current = null;
-        }
-        dirtyLocalStateRef.current = false;
-        const cur = stateRef.current;
-        saveBootSnapshot(cur.themeId, cur.shader, cur.appearance);
-        await savePersistedState(cur, accountStatusRef.current.signedIn).catch(() => {});
-      }
-      const res = await syncAccountNow();
-      lastAutoSyncMsRef.current = Date.now();
-      applySyncResult(res, silent);
-    } catch (err) {
-      if (!silent) showToast(err instanceof Error ? err.message : String(err));
-    } finally {
-      accountSyncInFlightRef.current = false;
-      setAccountSyncing(false);
-    }
-  }, [applySyncResult, showToast]);
-
   const handleOpenAccount = useCallback((tab: AccountModalTab = "signin") => {
     setAccountModalTab(tab);
     setAccountModalOpen(true);
   }, []);
   const handleCloseAccount = useCallback(() => setAccountModalOpen(false), []);
-
-  const handleAccountAuthComplete = useCallback((res: AccountAuthResponse, message: string) => {
-    accountStatusRef.current = res.status;
-    setAccountStatus(res.status);
-    lastAutoSyncMsRef.current = Date.now();
-    applyLoadedState(res.state, true);
-    showToast(message);
-  }, [applyLoadedState, showToast]);
-
-  const handleAccountStatusChange = useCallback((nextStatus: AccountStatus, message?: string) => {
-    accountStatusRef.current = nextStatus;
-    setAccountStatus(nextStatus);
-    if (message) showToast(message);
-  }, [showToast]);
-
-  const handleSyncAccountNow = useCallback(() => runAccountSync(false), [runAccountSync]);
-
-  const handleSignOutFromSettings = useCallback(async () => {
-    try {
-      handleAccountAuthComplete(await signOutAccount(), "Returned to Guest Mode");
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err));
-    }
-  }, [handleAccountAuthComplete, showToast]);
+  const handleSyncAccountNow = useCallback(async () => { await stateSync.syncNow(false); }, [stateSync]);
 
   const loadAudiusFeed = useCallback((force = false) => {
     if (!force && audiusFetchedRef.current) return;
@@ -698,34 +521,13 @@ export default function App() {
 
   // 1. Hydrate persisted state & optional account status
   useEffect(() => {
-    let active = true;
-    let bootSyncTimer = 0;
-    void (async () => {
-      try {
-        const [saved, accStatus] = await Promise.all([loadPersistedState(), getAccountStatus()]);
-        if (!active) return;
-        accountStatusRef.current = accStatus;
-        setAccountStatus(accStatus);
-        applyLoadedState(saved, true);
-        setHydrated(true);
-        if (canCloudSync(accStatus)) {
-          bootSyncTimer = window.setTimeout(() => { if (active) void runAccountSync(true); }, 900);
-        }
-      } catch {
-        if (active) setHydrated(true);
-      }
-    })();
-
+    void stateSync.hydrate();
     const cached = initialDiscoverRef.current;
     const isFullAndFresh = Boolean(
       cached && cached.charts.length >= 12 && cached.ytShelves.length >= 2 && Date.now() - cached.ts < DISCOVER_FRESH_MS,
     );
     if (!isFullAndFresh) refreshDiscoverFeeds(Boolean(cached && cached.charts.length > 0));
-    return () => {
-      active = false;
-      if (bootSyncTimer !== 0) window.clearTimeout(bootSyncTimer);
-    };
-  }, [applyLoadedState, refreshDiscoverFeeds, runAccountSync]);
+  }, [stateSync, refreshDiscoverFeeds]);
 
   // 1b. Defer stats.fm hydration until idle (2.5s) or immediately when stats.fm tab opens
   useEffect(() => {
@@ -767,66 +569,21 @@ export default function App() {
     return () => { window.clearTimeout(id); cleanup(); };
   }, [hydrated, state.statsfmHandle, state.statsfmToken, statsRange, activeNav]);
 
-  // 2. Debounced persistence write + encrypted cloud sync + unload flush
-  useEffect(() => {
-    if (!hydrated) return;
-    if (lastRemoteSyncStateRef.current === state) {
-      lastRemoteSyncStateRef.current = null;
-      dirtyLocalStateRef.current = false;
-      return;
-    }
-    dirtyLocalStateRef.current = true;
-    const id = window.setTimeout(() => {
-      saveDebounceTimerRef.current = null;
-      dirtyLocalStateRef.current = false;
-      saveBootSnapshot(state.themeId, state.shader, state.appearance);
-      void savePersistedState(state, accountStatusRef.current.signedIn)
-        .then(() => {
-          if (canCloudSync(accountStatusRef.current)) {
-            if (syncDebounceTimerRef.current !== null) window.clearTimeout(syncDebounceTimerRef.current);
-            syncDebounceTimerRef.current = window.setTimeout(() => {
-              syncDebounceTimerRef.current = null;
-              void runAccountSync(true);
-            }, 2500);
-          }
-        })
-        .catch((err) => {
-          console.error("Failed to save persisted state:", err);
-        });
-    }, 800);
-    saveDebounceTimerRef.current = id;
-    return () => {
-      window.clearTimeout(id);
-      if (saveDebounceTimerRef.current === id) saveDebounceTimerRef.current = null;
-    };
-  }, [state, hydrated, runAccountSync]);
-
+  // 2. Unload flush & controller teardown
   useEffect(() => {
     const handleUnload = () => {
-      if (syncDebounceTimerRef.current !== null) {
-        window.clearTimeout(syncDebounceTimerRef.current);
-        syncDebounceTimerRef.current = null;
-      }
-      if (saveDebounceTimerRef.current !== null) {
-        window.clearTimeout(saveDebounceTimerRef.current);
-        saveDebounceTimerRef.current = null;
-      }
       closeChordPreviewAudio();
       audio.stop();
-      if (hydratedRef.current) {
-        const cur = stateRef.current;
-        dirtyLocalStateRef.current = false;
-        saveBootSnapshot(cur.themeId, cur.shader, cur.appearance);
-        void savePersistedState(cur, accountStatusRef.current.signedIn).catch(() => {});
-      }
+      void stateSync.flushPendingSave(true);
     };
     window.addEventListener("beforeunload", handleUnload);
     return () => {
       window.removeEventListener("beforeunload", handleUnload);
+      stateSync.dispose();
       closeChordPreviewAudio();
       audio.dispose();
     };
-  }, [audio]);
+  }, [audio, stateSync]);
 
   // 3. Apply Theme CSS vars + Shader palette + Stage unmount timer
   useEffect(() => { applyThemeCssVars(activeTheme, state.appearance, state.shader.frost); }, [activeTheme, state.appearance, state.shader.frost]);
@@ -841,14 +598,7 @@ export default function App() {
   const purgeFrontendCaches = useCallback((keepTrack: Track | null, preserveVisibleDiscover = false) => {
     searchCacheRef.current.clear();
     clearChameleonCache();
-    const keepLyrKey = keepTrack ? lyricsCacheKey(keepTrack) : null;
-    for (const k of Array.from(lyricsStore.cache.keys())) {
-      if (k !== keepLyrKey) lyricsStore.cache.delete(k);
-    }
-    const keepChordPrefix = keepTrack ? `${keepTrack.title.trim().toLowerCase()}|${keepTrack.artist.trim().toLowerCase()}|` : null;
-    for (const k of Array.from(chordsStore.cache.keys())) {
-      if (!keepChordPrefix || !k.startsWith(keepChordPrefix)) chordsStore.cache.delete(k);
-    }
+    notation.purge(keepTrack);
     const visible = preserveVisibleDiscover && activeNavRef.current === "discover";
     if (!(visible && discoverFeedTabRef.current === "audius")) {
       setAudiusTrending((prev) => { if (prev.length > 0) audiusFetchedRef.current = false; return []; });
@@ -856,7 +606,7 @@ export default function App() {
     if (!(visible && discoverFeedTabRef.current === "radio")) {
       setRadioStations((prev) => { if (prev.length > 0) radioFetchedRef.current = false; return []; });
     }
-  }, []);
+  }, [notation]);
 
   // 4. Shared Album-Art Loader for Living Album Mesh GPU texture (64x64) + Chameleon palette
   useEffect(() => {
@@ -919,65 +669,6 @@ export default function App() {
 
   useEffect(() => { setChordPreviewAudioPrefs(state.volume, state.muted); }, [state.volume, state.muted]);
 
-  const curTrackId = currentTrack?.id ?? "";
-  const curTrackTitle = currentTrack?.title ?? "";
-  const curTrackArtist = currentTrack?.artist ?? "";
-  const curTrackAlbum = currentTrack?.album ?? "";
-  const curTrackDurationMs = currentTrack?.durationMs ?? 0;
-  const curTrackProvider = currentTrack?.provider ?? "youtube";
-
-  // 5. Auto-fetch live synced lyrics & verified chords keyed strictly on primitive metadata
-  useEffect(() => {
-    const reqId = ++lyricsReqIdRef.current;
-    const tr = getActiveTrack();
-    if (!tr || !curTrackId || curTrackProvider === "radio") {
-      setLyrics(null); setLyricsTrackId(curTrackId || null); setLyricsError(null); setLyricsLoading(false);
-      return;
-    }
-    const cached = lyricsStore.peekFresh(lyricsCacheKey(tr));
-    if (cached) {
-      setLyrics(cached.data); setLyricsTrackId(curTrackId); setLyricsError(null); setLyricsLoading(false);
-      return;
-    }
-    setLyrics(null); setLyricsTrackId(null); setLyricsError(null); setLyricsLoading(true);
-    void fetchLyricsCached(tr)
-      .then((res) => { if (reqId === lyricsReqIdRef.current) { setLyrics(res.data); setLyricsTrackId(curTrackId); setLyricsError(res.error); } })
-      .finally(() => { if (reqId === lyricsReqIdRef.current) setLyricsLoading(false); });
-  }, [curTrackId, curTrackTitle, curTrackArtist, curTrackAlbum, curTrackDurationMs, curTrackProvider]);
-
-  const handleRetryLyrics = useCallback(() => {
-    const track = getActiveTrack();
-    if (!track || track.provider === "radio") return;
-    const reqId = ++lyricsReqIdRef.current;
-    setLyricsTrackId(null); setLyricsError(null); setLyricsLoading(true);
-    void fetchLyricsCached(track, true)
-      .then((res) => { if (reqId === lyricsReqIdRef.current) { setLyrics(res.data); setLyricsTrackId(track.id); setLyricsError(res.error); } })
-      .finally(() => { if (reqId === lyricsReqIdRef.current) setLyricsLoading(false); });
-  }, []);
-
-  useEffect(() => {
-    const reqId = ++chordReqIdRef.current;
-    const tr = getActiveTrack();
-    if (!state.lyricsChords.enabled || !tr || !curTrackId || curTrackProvider === "radio") {
-      setChordChart(null); setChordLoading(false); setChordError(null);
-      return;
-    }
-    const cached = chordsStore.peekFresh(chordsCacheKey(tr));
-    if (cached) {
-      setChordChart(cached.data); setChordError(cached.error ?? null); setChordLoading(false);
-      return;
-    }
-    setChordChart(null); setChordError(null); setChordLoading(true);
-    void fetchChordsCached(tr)
-      .then((res) => { if (reqId === chordReqIdRef.current) { setChordChart(res.data); setChordError(res.error); } })
-      .finally(() => { if (reqId === chordReqIdRef.current) setChordLoading(false); });
-  }, [state.lyricsChords.enabled, curTrackId, curTrackTitle, curTrackArtist, curTrackProvider]);
-
-  const showToastRef = useRef(showToast);
-  showToastRef.current = showToast;
-  const runAccountSyncRef = useRef(runAccountSync);
-  runAccountSyncRef.current = runAccountSync;
-
   // 5c. Visibility & tray memory governor
   useEffect(() => {
     let gpuTimer = 0;
@@ -991,12 +682,7 @@ export default function App() {
       if (document.hidden) {
         audio.setVisualsActive(false);
         closeChordPreviewAudio();
-        if (hydratedRef.current) {
-          const cur = stateRef.current;
-          dirtyLocalStateRef.current = false;
-          saveBootSnapshot(cur.themeId, cur.shader, cur.appearance);
-          void savePersistedState(cur, accountStatusRef.current.signedIn).catch(() => {});
-        }
+        void stateSync.flushPendingSave(true);
         gpuTimer = window.setTimeout(() => {
           gpuTimer = 0;
           if (document.hidden) {
@@ -1007,15 +693,13 @@ export default function App() {
         idlePurgeTimer = window.setTimeout(() => {
           idlePurgeTimer = 0;
           if (!document.hidden || audio.isPlaying()) return;
-          purgeFrontendCaches(getActiveTrack(), false);
+          purgeFrontendCaches(playbackQueue.getCurrentTrack(), false);
           void trimRuntimeMemory(true, true, true);
         }, 45_000);
       } else {
         void trimRuntimeMemory(false, !audio.isPlaying(), false);
         audio.setVisualsActive(!shaderPausedRef.current || stageOpenRef.current || pluginNeedsAudioRef.current);
-        if (canCloudSync(accountStatusRef.current) && Date.now() - lastAutoSyncMsRef.current >= 60_000) {
-          void runAccountSyncRef.current(true);
-        }
+        stateSync.maybeAutoSync();
         if (activeNavRef.current === "discover") {
           if (discoverFeedTabRef.current === "audius" && !audiusFetchedRef.current) loadAudiusFeed();
           else if (discoverFeedTabRef.current === "radio" && !radioFetchedRef.current) loadRadioFeed();
@@ -1024,7 +708,7 @@ export default function App() {
     };
     document.addEventListener("visibilitychange", onVisibility);
     return () => { clearTimers(); document.removeEventListener("visibilitychange", onVisibility); };
-  }, [audio, purgeFrontendCaches, loadAudiusFeed, loadRadioFeed, runAccountSync]);
+  }, [audio, playbackQueue, stateSync, purgeFrontendCaches, loadAudiusFeed, loadRadioFeed]);
 
   // 5d. Plugin Host bootstrap (instant local hydration + non-blocking background remote sync), UI Engine & FFT tap
   useEffect(() => {
@@ -1373,9 +1057,7 @@ export default function App() {
       };
       const handleFocus = () => {
         windowFocused = true; markInteraction();
-        if (canCloudSync(accountStatusRef.current) && Date.now() - lastAutoSyncMsRef.current >= 60_000) {
-          void runAccountSyncRef.current(true);
-        }
+        stateSync.maybeAutoSync();
       };
       const handleBlur = () => {
         windowFocused = false;
@@ -1471,313 +1153,33 @@ export default function App() {
     engine.resize(window.innerWidth, window.innerHeight, targetScale);
   }, [audio, shaderReadySeq, state.shader, state.appearance.performanceMode, stageOpen, stageBackdropMode, pluginNeedsAudio, pluginSnap.shaderSources]);
 
-  // 7. Audio discrete snapshots, gapless prefetch & sleep timer
+  // 7. Audio discrete snapshots, gapless prefetch & playback queue events
   useEffect(() => audio.subscribe(() => setAudioSnap(audio.getSnapshot())), [audio]);
 
   useEffect(() => {
-    prefetchedTrackIdRef.current = null;
-    nextShuffleIdxRef.current = -1;
-    if (queueIndex < 0 || queue.length === 0 || state.repeat === "one") return;
-
-    let nextIdx = -1;
-    if (state.shuffle && queue.length > 1) {
-      const unplayed: number[] = [];
-      for (let i = 0; i < queue.length; i++) {
-        if (i !== queueIndex && !shufflePlayedRef.current.has(queue[i].id)) unplayed.push(i);
-      }
-      if (unplayed.length > 0) {
-        nextIdx = unplayed[Math.floor(Math.random() * unplayed.length)];
-        nextShuffleIdxRef.current = nextIdx;
-      } else if (state.repeat === "all") {
-        let pick = Math.floor(Math.random() * queue.length);
-        if (pick === queueIndex) pick = (queueIndex + 1) % queue.length;
-        nextShuffleIdxRef.current = pick;
-        nextIdx = pick;
-      }
-    } else if (queueIndex + 1 < queue.length) nextIdx = queueIndex + 1;
-    else if (state.repeat === "all" && queue.length > 1) nextIdx = 0;
-    if (nextIdx < 0) return;
-
-    const nextTrack = queue[nextIdx];
-    if (!nextTrack || nextTrack.provider === "radio" || nextTrack.id === currentTrack?.id) return;
+    const nextTrack = playbackQueue.planNextTrackForPrefetch();
+    if (!nextTrack) return;
     const unsub = audio.subscribeTime(() => {
-      if (prefetchedTrackIdRef.current === nextTrack.id) { unsub(); return; }
-      const snap = audio.getSnapshot();
-      if (!snap.playing || snap.duration <= 20) return;
-      if (snap.currentTime / snap.duration >= 0.7 || snap.duration - snap.currentTime <= 20) {
-        prefetchedTrackIdRef.current = nextTrack.id;
+      if (playbackQueue.maybePrefetchOnTimeUpdate(nextTrack, audio.getSnapshot())) {
         unsub();
-        if (nextTrack.provider !== "local" && nextTrack.provider !== "plugin") {
-          void prefetchTrackStream(nextTrack);
-        }
-        void fetchLyricsCached(nextTrack);
-        if (stateRef.current.lyricsChords.enabled) void fetchChordsCached(nextTrack);
       }
     });
     return unsub;
-  }, [audio, queue, queueIndex, state.repeat, state.shuffle, currentTrack?.id]);
+  }, [audio, playbackQueue, queue, queueIndex, state.repeat, state.shuffle, currentTrack?.id]);
 
-  // 8. Play a specific index with multi-provider failover
-  const playFromQueueIndex = useCallback(async (
-    index: number,
-    listOverride?: Track[],
-    forceRefresh = false,
-    preferredProvider?: string,
-    resumeAtSec = 0,
-    opts?: { isRecoveryAttempt?: boolean; preserveShuffle?: boolean },
-  ) => {
-    const list = listOverride ?? queueRef.current;
-    if (index < 0 || index >= list.length) return;
-    const target = list[index];
-    if (!PLUGINS_ENABLED && (target.provider === "plugin" || target.provider === "local")) {
-      showToast("Plugins and local library tracks are temporarily disabled.");
-      return;
-    }
-    const reqId = ++playRequestIdRef.current;
-    const isRecovery = Boolean(opts?.isRecoveryAttempt);
-    if (!isRecovery) {
-      midSongRecoveryRef.current = { trackId: target.id, failedProviders: [], attempts: 0 };
-    }
-
-    const prevTrack = getActiveTrack();
-    if (prevTrack && prevTrack.id !== target.id) {
-      setHistory((prev) => [prevTrack, ...prev.filter((t) => t.id !== prevTrack.id)].slice(0, 40));
-    }
-    if (listOverride) {
-      queueRef.current = listOverride;
-      setQueue(listOverride);
-      if (!opts?.preserveShuffle) {
-        shufflePlayedRef.current.clear();
-        shuffleHistoryRef.current = [];
-      }
-    }
-    shufflePlayedRef.current.add(target.id);
-    queueIndexRef.current = index; setQueueIndex(index);
-    resolvingIdRef.current = target.id; resolvingStartedAtRef.current = Date.now();
-    setResolvingId(target.id); setActiveQualityLabel("");
-    audio.abortActiveLoad(true);
-    audio.setMetadata({
-      title: target.title, artist: target.artist, album: target.album,
-      artwork: resolveArtworkUrl(target.artworkUrl, "", "thumb"),
-    });
-
-    const clearResolving = () => {
-      if (resolvingIdRef.current === target.id) { resolvingIdRef.current = null; resolvingStartedAtRef.current = 0; }
-      setResolvingId((prev) => (prev === target.id ? null : prev));
-    };
-
-    const tryStream = async (prov: string | undefined, refresh: boolean): Promise<
-      { ok: true } | { ok: false; stage: "resolve" | "play"; resolvedProvider?: string; error: string }
-    > => {
-      let stream;
-      try {
-        stream = await withTimeout(
-          target.provider === "plugin" && !prov ? pluginHost.resolvePluginTrackStream(target) : resolveTrackStream(target, refresh, prov),
-          95_000,
-          "Stream resolution timed out after 95s",
-        );
-      } catch (err) {
-        return { ok: false, stage: "resolve", error: err instanceof Error ? err.message : String(err) };
-      }
-      if (reqId !== playRequestIdRef.current) return { ok: true };
-      const effectiveProv = stream.isEmbed ? "youtube_embed" : stream.resolvedProvider.toLowerCase();
-      activeResolvedProviderRef.current = effectiveProv;
-      setActiveQualityLabel(stream.qualityLabel || providerLabel(stream.resolvedProvider));
-      try {
-        await audio.playStream(stream.proxyUrl, stream.isHls, resumeAtSec, Boolean(stream.isEmbed));
-        return { ok: true };
-      } catch (err) {
-        return { ok: false, stage: "play", resolvedProvider: effectiveProv, error: err instanceof Error ? err.message : String(err) };
-      }
-    };
-
-    const first = await tryStream(preferredProvider, forceRefresh);
-    if (reqId !== playRequestIdRef.current) return;
-    if (first.ok) { clearResolving(); return; }
-
-    let lastErr = first.error;
-    const isMidSongRecovery = isRecovery && midSongRecoveryRef.current.trackId === target.id;
-    if (target.provider !== "radio" && ((!preferredProvider && first.stage === "play") || isMidSongRecovery)) {
-      const tried = new Set<string>(isMidSongRecovery ? midSongRecoveryRef.current.failedProviders : []);
-      if (preferredProvider) tried.add(preferredProvider.toLowerCase());
-      if (first.resolvedProvider) tried.add(first.resolvedProvider.toLowerCase());
-      for (const prov of getEnabledProviders(stateRef.current.accounts, true)) {
-        if (reqId !== playRequestIdRef.current) return;
-        if (tried.has(prov)) continue;
-        tried.add(prov);
-        if (isMidSongRecovery) midSongRecoveryRef.current.failedProviders = Array.from(tried);
-        const retry = await tryStream(prov, true);
-        if (reqId !== playRequestIdRef.current) return;
-        if (retry.ok) { clearResolving(); return; }
-        if (retry.error) lastErr = retry.error;
-      }
-    }
-
-    if (reqId !== playRequestIdRef.current) return;
-    audio.stop(); setActiveQualityLabel(""); clearResolving(); showToast(lastErr);
-  }, [audio, showToast]);
-
-  const handlePlayTrack = useCallback((track: Track, index: number, list: Track[]) => {
-    void playFromQueueIndex(index, list.length ? list : [track]);
-  }, [playFromQueueIndex]);
-
-  const handleAddToQueue = useCallback((t: Track) => {
-    setQueue((prev) => { const next = [...prev, t]; queueRef.current = next; return next; });
-    showToast(`Added "${t.title}" to queue`);
-  }, [showToast]);
-
-  const appendAutoRadioTracks = useCallback(async (seed: Track, playFirstAppended = false) => {
-    if (seed.provider === "radio" || autoRadioInFlightRef.current) return;
-    const reqAtStart = playRequestIdRef.current;
-    autoRadioInFlightRef.current = true;
-    setAutoRadioLoading(true);
-    try {
-      const related = await fetchYouTubeUpNext(seed, 10);
-      if (related.length === 0 || (playFirstAppended && playRequestIdRef.current !== reqAtStart)) return;
-      const curQueue = queueRef.current;
-      const existing = new Set(curQueue.map((t) => t.id));
-      const fresh = related.filter((r) => !existing.has(r.id));
-      if (fresh.length === 0) {
-        if (!playFirstAppended) showToast("Auto-Radio found no new tracks to add");
-        return;
-      }
-      const nextQueue = [...curQueue, ...fresh];
-      queueRef.current = nextQueue;
-      setQueue(nextQueue);
-      if (playFirstAppended) void playFromQueueIndex(curQueue.length, nextQueue);
-      else showToast(`Auto-Radio added ${fresh.length} related tracks`);
-    } catch {
-      // Silent if Auto-Radio unavailable
-    } finally {
-      autoRadioInFlightRef.current = false;
-      setAutoRadioLoading(false);
-    }
-  }, [playFromQueueIndex, showToast]);
-
-  const advanceQueue = useCallback((allowRepeatOne: boolean) => {
-    const curQueue = queueRef.current;
-    const curIdx = queueIndexRef.current;
-    const curTrack = getActiveTrack();
-    const curState = stateRef.current;
-    if (curQueue.length === 0) return;
-    if (allowRepeatOne && curState.repeat === "one") {
-      audio.seek(0);
-      void audio.resume().then((ok) => {
-        if (!ok && curIdx >= 0 && curIdx < queueRef.current.length) void playFromQueueIndex(curIdx, undefined, true);
-      });
-      return;
-    }
-    if (curState.shuffle && curQueue.length > 1) {
-      if (curTrack) shufflePlayedRef.current.add(curTrack.id);
-      const unplayed: number[] = [];
-      for (let i = 0; i < curQueue.length; i++) {
-        if (i !== curIdx && !shufflePlayedRef.current.has(curQueue[i].id)) unplayed.push(i);
-      }
-      let nextIdx = nextShuffleIdxRef.current;
-      if (unplayed.length > 0) {
-        if (!unplayed.includes(nextIdx)) {
-          nextIdx = unplayed[Math.floor(Math.random() * unplayed.length)];
-        }
-        nextShuffleIdxRef.current = -1;
-        if (curIdx >= 0) shuffleHistoryRef.current = [...shuffleHistoryRef.current.slice(-39), curIdx];
-        void playFromQueueIndex(nextIdx);
-        return;
-      }
-      nextShuffleIdxRef.current = -1;
-      if (curState.repeat === "all") {
-        shufflePlayedRef.current.clear();
-        if (curTrack) shufflePlayedRef.current.add(curTrack.id);
-        let pick = Math.floor(Math.random() * curQueue.length);
-        if (pick === curIdx) pick = (curIdx + 1) % curQueue.length;
-        if (curIdx >= 0) shuffleHistoryRef.current = [...shuffleHistoryRef.current.slice(-39), curIdx];
-        void playFromQueueIndex(pick);
-        return;
-      }
-      if (curState.accounts.autoRadio && curTrack) void appendAutoRadioTracks(curTrack, true);
-      return;
-    }
-    if (curIdx + 1 < curQueue.length) void playFromQueueIndex(curIdx + 1);
-    else if (curState.repeat === "all") void playFromQueueIndex(0);
-    else if (curState.accounts.autoRadio && curTrack) void appendAutoRadioTracks(curTrack, true);
-  }, [audio, playFromQueueIndex, appendAutoRadioTracks]);
-
-  const handleNext = useCallback(() => advanceQueue(false), [advanceQueue]);
-  const handleTrackEnded = useCallback(() => {
-    midSongRecoveryRef.current = { trackId: "", failedProviders: [], attempts: 0 };
-    advanceQueue(true);
-  }, [advanceQueue]);
-
-  const handlePrev = useCallback(() => {
-    if (audio.getCurrentTime() > 4) { audio.seek(0); return; }
-    const curIdx = queueIndexRef.current;
-    if (stateRef.current.shuffle && shuffleHistoryRef.current.length > 0) {
-      const prevIdx = shuffleHistoryRef.current.pop()!;
-      if (prevIdx >= 0 && prevIdx < queueRef.current.length && prevIdx !== curIdx) {
-        void playFromQueueIndex(prevIdx);
-        return;
-      }
-    }
-    if (curIdx > 0) void playFromQueueIndex(curIdx - 1);
-    else if (queueRef.current.length > 0 && stateRef.current.repeat === "all") void playFromQueueIndex(queueRef.current.length - 1);
-    else if (curIdx === 0) audio.seek(0);
-  }, [audio, playFromQueueIndex]);
-
-  const handleTogglePlay = useCallback(() => {
-    const curTrack = getActiveTrack();
-    const curIdx = queueIndexRef.current;
-    if (resolvingIdRef.current !== null) {
-      playRequestIdRef.current += 1;
-      resolvingIdRef.current = null;
-      resolvingStartedAtRef.current = 0;
-      setResolvingId(null);
-      audio.abortActiveLoad(true);
-      return;
-    }
-    const snap = audio.getSnapshot();
-    if (snap.playing) audio.pause();
-    else if (curTrack) {
-      if (!audio.hasSource() || snap.error) void playFromQueueIndex(curIdx, undefined, Boolean(snap.error));
-      else void audio.resume();
-    } else if (charts.length > 0) void playFromQueueIndex(0, charts);
-  }, [audio, charts, playFromQueueIndex]);
+  const handleTogglePlay = useCallback(() => playbackQueue.togglePlay(chartsRef.current), [playbackQueue]);
 
   useEffect(() => {
-    const unsubEnded = audio.onEnded(handleTrackEnded);
-    const unsubError = audio.onError((msg) => {
-      const idx = queueIndexRef.current;
-      const curTrack = getActiveTrack();
-      if (curTrack && resolvingIdRef.current === null) {
-        const rec = midSongRecoveryRef.current;
-        const sameTrack = rec.trackId === curTrack.id;
-        const failed = sameTrack ? [...rec.failedProviders] : [];
-        const attempts = sameTrack ? rec.attempts : 0;
-        const currentProv = activeResolvedProviderRef.current;
-        if (currentProv && !failed.includes(currentProv)) failed.push(currentProv);
-        if (curTrack.provider === "radio") {
-          if (attempts < 1) {
-            midSongRecoveryRef.current = { trackId: curTrack.id, failedProviders: ["radio"], attempts: attempts + 1 };
-            void playFromQueueIndex(idx, undefined, true, undefined, 0, { isRecoveryAttempt: true });
-            return;
-          }
-        } else if (attempts < 3) {
-          const nextProv = getEnabledProviders(stateRef.current.accounts, true).find((p) => !failed.includes(p));
-          if (nextProv) {
-            midSongRecoveryRef.current = { trackId: curTrack.id, failedProviders: [...failed, nextProv], attempts: attempts + 1 };
-            void playFromQueueIndex(idx, undefined, true, nextProv, audio.getCurrentTime(), { isRecoveryAttempt: true });
-            return;
-          }
-        }
-      }
-      showToast(msg);
-    });
+    const unsubEnded = audio.onEnded(playbackQueue.handleTrackEnded);
+    const unsubError = audio.onError(playbackQueue.handlePlaybackError);
     audio.setMediaHandlers({
       onPlay: () => { if (!audio.isPlaying()) handleTogglePlay(); },
       onPause: () => audio.pause(),
-      onNext: handleNext,
-      onPrev: handlePrev,
+      onNext: playbackQueue.next,
+      onPrev: playbackQueue.prev,
     });
     return () => { unsubEnded(); unsubError(); };
-  }, [audio, handleTrackEnded, handleTogglePlay, handleNext, handlePrev, playFromQueueIndex, showToast]);
+  }, [audio, playbackQueue, handleTogglePlay]);
 
   const handleGracefulQuit = useCallback(() => {
     if (quittingRef.current) return;
@@ -1786,23 +1188,15 @@ export default function App() {
     audio.stop();
     void (async () => {
       try {
-        if (hydratedRef.current) {
-          const cur = stateRef.current;
-          dirtyLocalStateRef.current = false;
-          saveBootSnapshot(cur.themeId, cur.shader, cur.appearance);
-          await savePersistedState(cur, accountStatusRef.current.signedIn).catch(() => {});
-        }
-        if (canCloudSync(accountStatusRef.current)) {
-          await withTimeout(syncAccountNow(), 2500, "sync flush timed out").catch(() => {});
-        }
+        await stateSync.flushForQuit(2500);
       } finally {
         await quitApp().catch(() => { quittingRef.current = false; });
       }
     })();
-  }, [audio]);
+  }, [audio, stateSync]);
 
-  const trayHandlersRef = useRef({ togglePlay: handleTogglePlay, next: handleNext, prev: handlePrev, quit: handleGracefulQuit });
-  trayHandlersRef.current = { togglePlay: handleTogglePlay, next: handleNext, prev: handlePrev, quit: handleGracefulQuit };
+  const trayHandlersRef = useRef({ togglePlay: handleTogglePlay, next: playbackQueue.next, prev: playbackQueue.prev, quit: handleGracefulQuit });
+  trayHandlersRef.current = { togglePlay: handleTogglePlay, next: playbackQueue.next, prev: playbackQueue.prev, quit: handleGracefulQuit };
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -1950,11 +1344,8 @@ export default function App() {
 
   const handleUpdateAccounts = useCallback(async (nextAccounts: LinkedAccounts): Promise<void> => {
     searchCacheRef.current.clear();
-    const next: PersistedState = { ...stateRef.current, accounts: nextAccounts };
-    stateRef.current = next; setState(next);
-    dirtyLocalStateRef.current = false;
-    await savePersistedState(next, accountStatusRef.current.signedIn);
-  }, []);
+    await stateSync.commitStateImmediate((prev) => ({ ...prev, accounts: nextAccounts }));
+  }, [stateSync]);
 
   const handleToggleFavorite = useCallback((track: Track) => {
     const prev = stateRef.current;
@@ -2036,13 +1427,10 @@ export default function App() {
     setState((prev) => ({ ...prev, volume: nextVolume, muted: nextMuted }));
   }, [audio]);
   const handleToggleShuffle = useCallback(() => {
-    shufflePlayedRef.current.clear();
-    shuffleHistoryRef.current = [];
-    const cur = getActiveTrack();
-    if (cur) shufflePlayedRef.current.add(cur.id);
+    playbackQueue.resetShuffleForToggle();
     setState((prev) => ({ ...prev, shuffle: !prev.shuffle }));
-  }, []);
-  const handleCycleRepeat = useCallback(() => setState((prev) => ({ ...prev, repeat: prev.repeat === "off" ? "all" : prev.repeat === "all" ? "one" : "off" })), []);
+  }, [playbackQueue, setState]);
+  const handleCycleRepeat = useCallback(() => setState((prev) => ({ ...prev, repeat: prev.repeat === "off" ? "all" : prev.repeat === "all" ? "one" : "off" })), [setState]);
   const handleToggleCurrentFavorite = useCallback(() => { if (currentTrack) handleToggleFavorite(currentTrack); }, [currentTrack, handleToggleFavorite]);
   const handleOpenStage = useCallback(() => { setStageMounted(true); setStageOpen(true); }, []);
   const handleCloseStage = useCallback(() => setStageOpen(false), []);
@@ -2051,8 +1439,8 @@ export default function App() {
   const handleSetStageBackdropMode = useCallback((mode: StageBackdropMode) => setStageBackdropMode(mode), []);
   const handleToggleStageMatchCover = useCallback(() => setStageMatchCover((v) => !v), []);
   const handleClosePalette = useCallback(() => setPaletteOpen(false), []);
-  const handlePlayQueueIndex = useCallback((idx: number) => void playFromQueueIndex(idx), [playFromQueueIndex]);
-  const handleToggleAutoRadio = useCallback(() => setState((prev) => ({ ...prev, accounts: { ...prev.accounts, autoRadio: !prev.accounts.autoRadio } })), []);
+  const handlePlayQueueIndex = useCallback((idx: number) => void playbackQueue.playIndex(idx), [playbackQueue]);
+  const handleToggleAutoRadio = useCallback(() => setState((prev) => ({ ...prev, accounts: { ...prev.accounts, autoRadio: !prev.accounts.autoRadio } })), [setState]);
   const handleQuickSearchFromView = useCallback((q: string) => void runSearch(q), [runSearch]);
   const handleLinkStatsFm = useCallback((handle: string, token: string) => void loadStatsFm(handle, token, statsRange), [loadStatsFm, statsRange]);
   const handleUnlinkStatsFm = useCallback(() => {
@@ -2060,7 +1448,7 @@ export default function App() {
     setStatsDashboard(null); setCachedStatsProfile(null); saveCachedStatsFmProfile("", null); setStatsError(null);
     setState((prev) => ({ ...prev, statsfmHandle: "", statsfmToken: "" }));
     showToast("Unlinked stats.fm account");
-  }, [showToast]);
+  }, [setState, showToast]);
   const handleStatsRangeChange = useCallback((nextRange: StatsRange) => {
     setStatsRange(nextRange);
     const cur = stateRef.current;
@@ -2075,75 +1463,19 @@ export default function App() {
     setState((prev) => ({ ...prev, playlists: [{ id, name, createdAt: new Date().toISOString(), updatedAtMs: Date.now(), tracks: [] }, ...prev.playlists] }));
     showToast(`Created playlist "${name}"`);
     return id;
-  }, [nextPlaylistId, showToast]);
+  }, [nextPlaylistId, setState, showToast]);
   const handleDeletePlaylist = useCallback((id: string) => {
     setState((prev) => ({ ...prev, playlists: prev.playlists.filter((p) => p.id !== id) }));
     showToast("Deleted playlist");
-  }, [showToast]);
+  }, [setState, showToast]);
   const handleRemoveFromPlaylist = useCallback((playlistId: string, trackIndex: number) => {
     const nowMs = Date.now();
     setState((prev) => ({ ...prev, playlists: prev.playlists.map((pl) => pl.id === playlistId ? { ...pl, updatedAtMs: nowMs, tracks: pl.tracks.filter((_, idx) => idx !== trackIndex) } : pl) }));
-  }, []);
-  const handleLoadUpNextNow = useCallback(() => { const t = getActiveTrack(); if (t) void appendAutoRadioTracks(t, false); }, [appendAutoRadioTracks]);
-  const handleMoveQueueItem = useCallback((from: number, to: number) => {
-    const curQ = queueRef.current;
-    if (from === to || from < 0 || to < 0 || from >= curQ.length || to >= curQ.length) return;
-    const copy = [...curQ];
-    const [item] = copy.splice(from, 1);
-    copy.splice(to, 0, item);
-    queueRef.current = copy; setQueue(copy);
-    const remap = (idx: number) =>
-      idx === from ? to : from < idx && to >= idx ? idx - 1 : from > idx && to <= idx ? idx + 1 : idx;
-    const nextIdx = remap(queueIndexRef.current);
-    queueIndexRef.current = nextIdx; setQueueIndex(nextIdx);
-    shuffleHistoryRef.current = shuffleHistoryRef.current.map(remap);
-  }, []);
-  const handleRemoveQueueItem = useCallback((idx: number) => {
-    const curQ = queueRef.current;
-    if (idx < 0 || idx >= curQ.length) return;
-    const removed = curQ[idx];
-    const next = curQ.filter((_, i) => i !== idx);
-    queueRef.current = next; setQueue(next);
-    shuffleHistoryRef.current = shuffleHistoryRef.current
-      .filter((i) => i !== idx)
-      .map((i) => (i > idx ? i - 1 : i));
-    if (removed) shufflePlayedRef.current.delete(removed.id);
-    const curIdx = queueIndexRef.current;
-    if (idx < curIdx) {
-      const nextIdx = Math.max(0, curIdx - 1);
-      queueIndexRef.current = nextIdx; setQueueIndex(nextIdx);
-    } else if (idx === curIdx) {
-      const wasPlaying = audio.isPlaying();
-      playRequestIdRef.current += 1; resolvingIdRef.current = null; setResolvingId(null); setActiveQualityLabel(""); audio.stop();
-      const nextIdx = next.length > 0 ? Math.min(idx, next.length - 1) : -1;
-      queueIndexRef.current = nextIdx; setQueueIndex(nextIdx);
-      if (wasPlaying && nextIdx >= 0) {
-        void playFromQueueIndex(nextIdx, next, false, undefined, 0, { preserveShuffle: true });
-      }
-    }
-  }, [audio, playFromQueueIndex]);
-  const handleClearQueue = useCallback(() => {
-    playRequestIdRef.current += 1; resolvingIdRef.current = null; setResolvingId(null); setActiveQualityLabel(""); audio.stop();
-    shuffleHistoryRef.current = [];
-    shufflePlayedRef.current.clear();
-    queueRef.current = []; queueIndexRef.current = -1; setQueue([]); setQueueIndex(-1);
-  }, [audio]);
-  const handlePlayHistoryTrack = useCallback((t: Track) => {
-    const curQ = queueRef.current;
-    const existingIdx = curQ.findIndex((x) => x.id === t.id);
-    if (existingIdx >= 0) {
-      void playFromQueueIndex(existingIdx, curQ, false, undefined, 0, { preserveShuffle: true });
-      return;
-    }
-    const insertAt = Math.max(0, Math.min(curQ.length, queueIndexRef.current + 1));
-    const nextQ = [...curQ.slice(0, insertAt), t, ...curQ.slice(insertAt)];
-    queueRef.current = nextQ;
-    setQueue(nextQ);
-    void playFromQueueIndex(insertAt, nextQ, false, undefined, 0, { preserveShuffle: true });
-  }, [playFromQueueIndex]);
-  const handleChangeEq = useCallback((nextEq: PersistedState["eq"]) => { applyEqToAudio(audio, nextEq); setState((prev) => ({ ...prev, eq: nextEq })); }, [audio]);
-  const handleChangeShader = useCallback((nextShader: PersistedState["shader"]) => setState((prev) => ({ ...prev, shader: nextShader })), []);
-  const handleChangeAppearance = useCallback((nextAppearance: AppearanceConfig) => setState((prev) => ({ ...prev, appearance: nextAppearance })), []);
+  }, [setState]);
+  const handleLoadUpNextNow = useCallback(() => { const t = playbackQueue.getCurrentTrack(); if (t) void playbackQueue.appendAutoRadio(t, false); }, [playbackQueue]);
+  const handleChangeEq = useCallback((nextEq: PersistedState["eq"]) => { applyEqToAudio(audio, nextEq); setState((prev) => ({ ...prev, eq: nextEq })); }, [audio, setState]);
+  const handleChangeShader = useCallback((nextShader: PersistedState["shader"]) => setState((prev) => ({ ...prev, shader: nextShader })), [setState]);
+  const handleChangeAppearance = useCallback((nextAppearance: AppearanceConfig) => setState((prev) => ({ ...prev, appearance: nextAppearance })), [setState]);
   const registerStageVisualTick = useCallback((cb: ((frame: AudioAnalysisFrame) => void) | null) => { stageVisualTickRef.current = cb; if (cb !== null) wakeShaderLoopRef.current?.(); }, []);
   const getAudioFrame = useCallback(() => audio.getLatestAudioFrame(), [audio]);
 
@@ -2157,7 +1489,7 @@ export default function App() {
       },
     }));
     showToast(`Saved custom theme "${preset.name}"`);
-  }, [showToast]);
+  }, [setState, showToast]);
 
   const handleDeleteCustomTheme = useCallback((id: string) => {
     setState((prev) => ({
@@ -2165,55 +1497,23 @@ export default function App() {
       appearance: { ...prev.appearance, customThemes: prev.appearance.customThemes.filter((t) => t.id !== id) },
     }));
     showToast("Deleted custom theme");
-  }, [showToast]);
+  }, [setState, showToast]);
 
   const handleChangeLyricsChords = useCallback((next: LyricsChordConfig) => {
     const wasEnabled = stateRef.current.lyricsChords.enabled;
     setState((prev) => ({ ...prev, lyricsChords: next }));
     if (wasEnabled !== next.enabled) showToast(next.enabled ? "Chord Mode enabled in lyrics" : "Chord Mode disabled");
-  }, [showToast]);
+  }, [setState, showToast]);
 
   const handleChangePerformanceMode = useCallback((mode: PerformanceMode) => {
     setState((prev) => ({ ...prev, appearance: { ...prev.appearance, performanceMode: mode } }));
-  }, []);
+  }, [setState]);
 
   const handleTrimMemoryNow = useCallback(async () => {
-    purgeFrontendCaches(getActiveTrack(), true);
+    purgeFrontendCaches(playbackQueue.getCurrentTrack(), true);
     await trimRuntimeMemory(false, !audio.isPlaying(), true);
     showToast("Trimmed runtime memory and cleared idle caches");
-  }, [audio, purgeFrontendCaches, showToast]);
-
-  const handleSelectChordVersion = useCallback((url: string) => {
-    const track = getActiveTrack();
-    if (!track) return;
-    const reqId = ++chordReqIdRef.current;
-    const existingVersions = chordVersionsRef.current;
-    setChordLoading(true); setChordError(null);
-    void fetchChordsCached(track, url)
-      .then((res) => {
-        if (reqId !== chordReqIdRef.current) return;
-        if (res.data) {
-          const merged = res.data.versions.length > 0 || existingVersions.length === 0 ? res.data : { ...res.data, versions: existingVersions };
-          setChordChart(merged); setChordError(null);
-          showToast(`Loaded chart: ${merged.artist || track.artist} — ${merged.title || track.title}`);
-        } else setChordError(res.error);
-      })
-      .finally(() => { if (reqId === chordReqIdRef.current) setChordLoading(false); });
-  }, [showToast]);
-
-  const handleSearchCustomChordChart = useCallback((query: string) => {
-    const track = getActiveTrack();
-    if (!track) return;
-    const reqId = ++chordReqIdRef.current;
-    setChordLoading(true); setChordError(null);
-    void fetchChordsCached(track, undefined, query.trim() || undefined, true)
-      .then((res) => {
-        if (reqId !== chordReqIdRef.current) return;
-        setChordChart(res.data); setChordError(res.error);
-        if (res.data) showToast(`Loaded chords: ${res.data.artist} — ${res.data.title}`);
-      })
-      .finally(() => { if (reqId === chordReqIdRef.current) setChordLoading(false); });
-  }, [showToast]);
+  }, [audio, playbackQueue, purgeFrontendCaches, showToast]);
 
   // Global keyboard shortcuts
   useEffect(() => {
@@ -2256,8 +1556,8 @@ export default function App() {
         if (e.repeat) return;
         if (targetEl?.closest("button, a[href], summary, [role='button'], [role='tab'], [role='switch'], [role='checkbox'], [role='radio'], [role='menuitem'], [role='option']") && keyboardNavRef.current) return;
         e.preventDefault(); handleTogglePlay();
-      } else if (lower === "n") handleNext();
-      else if (lower === "p") handlePrev();
+      } else if (lower === "n") playbackQueue.next();
+      else if (lower === "p") playbackQueue.prev();
       else if (e.key === "ArrowRight" || e.key === "ArrowLeft" || e.key === "ArrowUp" || e.key === "ArrowDown") {
         if (targetEl?.closest("[role='slider'], [role='listbox'], [role='menu'], [role='radiogroup']")) return;
         e.preventDefault();
@@ -2276,7 +1576,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [audio, handleTogglePlay, handleNext, handlePrev, handleToggleMute, cycleTheme, cycleShader, handleToggleUiSafeMode, stageOpen, sourcePickerOpen, paletteOpen, accountModalOpen, activeNav]);
+  }, [audio, playbackQueue, handleTogglePlay, handleToggleMute, cycleTheme, cycleShader, handleToggleUiSafeMode, setState, stageOpen, sourcePickerOpen, paletteOpen, accountModalOpen, activeNav]);
 
   const paletteActions = useMemo<PaletteAction[]>(() => {
     if (!paletteOpen) return [];
@@ -2297,11 +1597,11 @@ export default function App() {
       },
       ...(canCloudSync(accountStatus) ? [{
         id: "account-sync-now", label: "Sync Encrypted Account Now", category: "Account",
-        hint: "Push and merge latest favorites, playlists, themes & EQ", run: () => void runAccountSync(false),
+        hint: "Push and merge latest favorites, playlists, themes & EQ", run: () => void stateSync.syncNow(false),
       }] : []),
       ...(accountStatus.signedIn ? [{
         id: "account-sign-out", label: "Sign Out to Guest Mode", category: "Account",
-        hint: "Restores your untouched local Guest library", run: () => void handleSignOutFromSettings(),
+        hint: "Restores your untouched local Guest library", run: () => void stateSync.signOut(),
       }] : []),
       {
         id: "act-chords",
@@ -2365,7 +1665,7 @@ export default function App() {
       ] : []),
       { id: "app-quit", label: "Quit Cadence", category: "App", hint: "Exit completely from system tray", run: handleGracefulQuit },
     ];
-  }, [paletteOpen, accountStatus, state.appearance.customThemes, pluginSnap.enabledCount, pluginSnap.safeMode, pluginSnap.uiSkins, pluginSnap.commands, pluginSnap.apps, pluginSnap.shaderSources, handleLaunchPluginApp, handleToggleUiSafeMode, handleSelectTheme, audio, handleOpenAccount, handleSignOutFromSettings, runAccountSync, handleOpenStage, handleChangeLyricsChords, setSleepTimerMinutes, showToast, handleGracefulQuit]);
+  }, [paletteOpen, accountStatus, state.appearance.customThemes, pluginSnap.enabledCount, pluginSnap.safeMode, pluginSnap.uiSkins, pluginSnap.commands, pluginSnap.apps, pluginSnap.shaderSources, handleLaunchPluginApp, handleToggleUiSafeMode, handleSelectTheme, audio, handleOpenAccount, stateSync, setState, handleOpenStage, handleChangeLyricsChords, setSleepTimerMinutes, showToast, handleGracefulQuit]);
 
   const handleOpenPalette = useCallback(() => setPaletteOpen(true), []);
   const handleOpenThemes = useCallback(() => setActiveNav("themes"), []);
@@ -2382,23 +1682,11 @@ export default function App() {
       },
     }));
     handleOpenStage();
-  }, [handleOpenStage]);
+  }, [setState, handleOpenStage]);
 
-  const handleInstallOfficialPlugin = useCallback((id: string, perms: string[]) => pluginHost.installOfficial(id, perms), []);
-  const handleInstallPackageBytes = useCallback((bytes: Uint8Array, perms: string[]) => pluginHost.installPackageBytes(bytes, perms), []);
-  const handleInstallFromFolder = useCallback((folder: string, perms: string[]) => pluginHost.installFromFolder(folder, perms), []);
-  const handleUninstallPlugin = useCallback((id: string) => pluginHost.uninstall(id), []);
-  const handleSetPluginEnabled = useCallback((id: string, en: boolean) => pluginHost.setEnabled(id, en), []);
-  const handleUpdatePluginSettings = useCallback((id: string, s: Record<string, unknown>) => pluginHost.updateSettings(id, s), []);
-  const handleUpdatePluginPerms = useCallback((id: string, perms: string[]) => pluginHost.updatePermissions(id, perms), []);
-  const handleSetCatalogUrl = useCallback((u: string) => pluginHost.setCatalogUrl(u), []);
-  const handleRefreshCatalog = useCallback(async () => { await pluginHost.refresh(); }, []);
-  const handleScanLocalLibrary = useCallback(() => pluginHost.scanLocalLibrary(), []);
   const handlePlayLocalTracks = useCallback((tracks: Track[], idx = 0) => {
-    if (tracks[idx]) void handlePlayTrack(tracks[idx], idx, tracks);
-  }, [handlePlayTrack]);
-  const handleToggleSkin = useCallback((key: string, on: boolean) => pluginHost.setSkinActive(key, on), []);
-  const handleToggleWidget = useCallback((key: string, on: boolean) => pluginHost.setWidgetActive(key, on), []);
+    if (tracks[idx]) playbackQueue.playTrack(tracks[idx], idx, tracks);
+  }, [playbackQueue]);
   const handleResetUserUiOverrides = useCallback(() => {
     pluginHost.resetUserUiOverrides();
     showToast("Custom UI overrides reset");
@@ -2409,9 +1697,9 @@ export default function App() {
       durationMs: video.durationMs, artworkUrl: video.artworkUrl, provider: "youtube",
       sourceId: video.videoId, externalUrl: `https://www.youtube.com/watch?v=${video.videoId}`,
     };
-    void handlePlayTrack(track, 0, [track]);
+    playbackQueue.playTrack(track, 0, [track]);
     showToast(`Playing "${video.title}" in Cadence Audio EQ`);
-  }, [handlePlayTrack, showToast]);
+  }, [playbackQueue, showToast]);
   const handleFindAltSourceFromEq = useCallback(() => { void handleOpenSourcePicker(); }, [handleOpenSourcePicker]);
 
   const viewFallback = useMemo(() => (
@@ -2476,7 +1764,7 @@ export default function App() {
                 radioStations={radioStations} radioLoading={radioLoading} providerFilter={providerFilter} currentTrackId={currentTrack?.id}
                 isPlaying={audioSnap.playing} favoriteIds={favoriteIds} proxyBase={proxyBase} recentSearches={state.recentSearches}
                 onClearRecentSearches={handleClearRecentSearches} feedTab={discoverFeedTab} onSelectFeedTab={handleSelectFeedTab}
-                onQuickSearch={runSearch} onClearSearch={handleClearSearch} onPlayTrack={handlePlayTrack} onAddToQueue={handleAddToQueue}
+                onQuickSearch={runSearch} onClearSearch={handleClearSearch} onPlayTrack={playbackQueue.playTrack} onAddToQueue={playbackQueue.addToQueue}
                 onToggleFavorite={handleToggleFavorite} onAddToPlaylist={handleAddToPlaylist} onRefreshCharts={handleRefreshDiscover}
               />
             )}
@@ -2487,8 +1775,8 @@ export default function App() {
                   linkedHandle={state.statsfmHandle} linkedToken={state.statsfmToken} range={statsRange} dashboard={statsDashboard}
                   loading={statsLoading} error={statsError} currentTrackId={currentTrack?.id} isPlaying={audioSnap.playing}
                   favoriteIds={favoriteIds} proxyBase={proxyBase} onLinkAccount={handleLinkStatsFm} onUnlinkAccount={handleUnlinkStatsFm}
-                  onRangeChange={handleStatsRangeChange} onRefresh={handleStatsRefresh} onPlayTrack={handlePlayTrack}
-                  onAddToQueue={handleAddToQueue} onToggleFavorite={handleToggleFavorite} onAddToPlaylist={handleAddToPlaylist}
+                  onRangeChange={handleStatsRangeChange} onRefresh={handleStatsRefresh} onPlayTrack={playbackQueue.playTrack}
+                  onAddToQueue={playbackQueue.addToQueue} onToggleFavorite={handleToggleFavorite} onAddToPlaylist={handleAddToPlaylist}
                   onSearchArtistOrAlbum={handleQuickSearchFromView} onToast={showToast}
                 />
               )}
@@ -2497,8 +1785,8 @@ export default function App() {
                 <AccountsView
                   accounts={state.accounts} proxyBase={proxyBase} currentTrackId={currentTrack?.id} isPlaying={audioSnap.playing}
                   favoriteIds={favoriteIds} onUpdateAccounts={handleUpdateAccounts} onImportPlaylistObject={saveImportedPlaylist}
-                  onImportUrl={handleImportPlaylistUrl} onQuickSearch={handleQuickSearchFromView} onPlayTrack={handlePlayTrack}
-                  onAddToQueue={handleAddToQueue} onToggleFavorite={handleToggleFavorite} onAddToPlaylist={handleAddToPlaylist} onToast={showToast}
+                  onImportUrl={handleImportPlaylistUrl} onQuickSearch={handleQuickSearchFromView} onPlayTrack={playbackQueue.playTrack}
+                  onAddToQueue={playbackQueue.addToQueue} onToggleFavorite={handleToggleFavorite} onAddToPlaylist={handleAddToPlaylist} onToast={showToast}
                 />
               )}
 
@@ -2506,8 +1794,8 @@ export default function App() {
                 <PlaylistsView
                   favorites={state.favorites} playlists={state.playlists} currentTrackId={currentTrack?.id} isPlaying={audioSnap.playing}
                   favoriteIds={favoriteIds} onCreatePlaylist={handleCreatePlaylist} onDeletePlaylist={handleDeletePlaylist}
-                  onImportPlaylistUrl={handleImportPlaylistUrl} onRemoveFromPlaylist={handleRemoveFromPlaylist} onPlayTrack={handlePlayTrack}
-                  onAddToQueue={handleAddToQueue} onToggleFavorite={handleToggleFavorite} onAddToPlaylist={handleAddToPlaylist}
+                  onImportPlaylistUrl={handleImportPlaylistUrl} onRemoveFromPlaylist={handleRemoveFromPlaylist} onPlayTrack={playbackQueue.playTrack}
+                  onAddToQueue={playbackQueue.addToQueue} onToggleFavorite={handleToggleFavorite} onAddToPlaylist={handleAddToPlaylist}
                 />
               )}
 
@@ -2518,8 +1806,8 @@ export default function App() {
                   lyricsError={lyricsError} lyricsChords={state.lyricsChords} chordChart={chordChart} chordLoading={chordLoading}
                   chordError={chordError} sheetData={sheetData} sheetLoading={sheetLoading} sheetError={sheetError}
                   onToggleAutoRadio={handleToggleAutoRadio} onLoadUpNextNow={handleLoadUpNextNow}
-                  onSeek={handleSeek} onPlayQueueIndex={handlePlayQueueIndex} onMoveQueueItem={handleMoveQueueItem}
-                  onRemoveQueueItem={handleRemoveQueueItem} onClearQueue={handleClearQueue} onPlayHistoryTrack={handlePlayHistoryTrack}
+                  onSeek={handleSeek} onPlayQueueIndex={handlePlayQueueIndex} onMoveQueueItem={playbackQueue.moveItem}
+                  onRemoveQueueItem={playbackQueue.removeItem} onClearQueue={playbackQueue.clearQueue} onPlayHistoryTrack={playbackQueue.playHistoryTrack}
                   onRetryLyrics={handleRetryLyrics} onChangeLyricsChords={handleChangeLyricsChords}
                   onSelectChordVersion={handleSelectChordVersion} onSearchCustomChordChart={handleSearchCustomChordChart}
                   onSelectSheetVersion={selectSheetVersion} onSearchCustomSheet={searchCustomSheet}
@@ -2539,20 +1827,8 @@ export default function App() {
               {PLUGINS_ENABLED && activeNav === "plugins" && (
                 <PluginsView
                   snapshot={pluginSnap}
-                  onInstallOfficial={handleInstallOfficialPlugin}
-                  onInstallPackageBytes={handleInstallPackageBytes}
-                  onInstallFromFolder={handleInstallFromFolder}
-                  onUninstall={handleUninstallPlugin}
-                  onSetEnabled={handleSetPluginEnabled}
-                  onUpdateSettings={handleUpdatePluginSettings}
-                  onUpdatePermissions={handleUpdatePluginPerms}
-                  onSetCatalogUrl={handleSetCatalogUrl}
-                  onRefreshCatalog={handleRefreshCatalog}
-                  onScanLocalLibrary={handleScanLocalLibrary}
                   onPlayLocalTracks={handlePlayLocalTracks}
                   onLaunchApp={handleLaunchPluginApp}
-                  onToggleSkin={handleToggleSkin}
-                  onToggleWidget={handleToggleWidget}
                   onToggleSafeMode={handleToggleUiSafeMode}
                   onResetUserUiOverrides={handleResetUserUiOverrides}
                 />
@@ -2591,7 +1867,7 @@ export default function App() {
                   onChangeLyricsChords={handleChangeLyricsChords} onToggleAutoRadio={handleToggleAutoRadio}
                   onChangePerformanceMode={handleChangePerformanceMode} onTrimMemoryNow={handleTrimMemoryNow}
                   onNavigate={setActiveNav} accountStatus={accountStatus} accountSyncing={accountSyncing}
-                  onOpenAccount={handleOpenAccount} onSyncAccountNow={handleSyncAccountNow} onSignOutAccount={handleSignOutFromSettings}
+                  onOpenAccount={handleOpenAccount} onSyncAccountNow={handleSyncAccountNow} onSignOutAccount={stateSync.signOut}
                 />
               )}
             </Suspense>
@@ -2604,7 +1880,7 @@ export default function App() {
         playing={audioSnap.playing} buffering={audioSnap.buffering || resolvingId !== null} duration={audioSnap.duration}
         volume={state.volume} muted={state.muted} shuffle={state.shuffle} repeat={state.repeat}
         isFavorite={currentTrack ? favoriteIds.has(currentTrack.id) : false} proxyBase={proxyBase}
-        onTogglePlay={handleTogglePlay} onNext={handleNext} onPrev={handlePrev} onSeek={handleSeek}
+        onTogglePlay={handleTogglePlay} onNext={playbackQueue.next} onPrev={playbackQueue.prev} onSeek={handleSeek}
         onVolumeChange={handleVolumeChange} onToggleMute={handleToggleMute} onToggleShuffle={handleToggleShuffle}
         onCycleRepeat={handleCycleRepeat} onToggleFavorite={handleToggleCurrentFavorite} onOpenSources={handleOpenSourcePicker}
         onOpenStage={handleOpenStage} onOpenSheet={handleOpenSheetMusic}
@@ -2624,8 +1900,8 @@ export default function App() {
         <Suspense fallback={null}>
           <AccountModal
             open={accountModalOpen} initialTab={accountModalTab} status={accountStatus} hasGuestData={hasGuestData}
-            syncing={accountSyncing} onClose={handleCloseAccount} onAuthComplete={handleAccountAuthComplete}
-            onSyncComplete={applySyncResult} onStatusChange={handleAccountStatusChange}
+            syncing={accountSyncing} onClose={handleCloseAccount} onAuthComplete={stateSync.applyAuthComplete}
+            onSyncComplete={stateSync.applySyncResult} onStatusChange={stateSync.setAccountStatus}
           />
         </Suspense>
       )}
@@ -2644,7 +1920,7 @@ export default function App() {
             sheetData={sheetData} sheetLoading={sheetLoading} sheetError={sheetError}
             queue={queue} queueIndex={queueIndex} autoRadio={state.accounts.autoRadio}
             registerVisualTick={registerStageVisualTick} getAudioFrame={getAudioFrame}
-            onTogglePlay={handleTogglePlay} onNext={handleNext} onPrev={handlePrev} onSeek={handleSeek}
+            onTogglePlay={handleTogglePlay} onNext={playbackQueue.next} onPrev={playbackQueue.prev} onSeek={handleSeek}
             onVolumeChange={handleVolumeChange} onToggleMute={handleToggleMute} onToggleShuffle={handleToggleShuffle}
             onCycleRepeat={handleCycleRepeat} onToggleFavorite={handleToggleCurrentFavorite} onOpenSources={handleOpenSourcePicker}
             onPlayQueueIndex={handlePlayQueueIndex} onToggleAutoRadio={handleToggleAutoRadio} onCycleSleepTimer={handleCycleSleepTimer}
@@ -2681,7 +1957,7 @@ export default function App() {
                   onClick={() => {
                     setSourcePickerOpen(false);
                     const resumeSec = currentTrack.provider === "radio" ? 0 : audio.getCurrentTime();
-                    void playFromQueueIndex(queueIndexRef.current, undefined, true, prov, resumeSec);
+                    void playbackQueue.playIndex(playbackQueue.getSnapshot().queueIndex, undefined, true, prov, resumeSec);
                   }}
                 >
                   <Radio size={12} />
@@ -2705,12 +1981,8 @@ export default function App() {
                     className="track-row source-picker-row"
                     onClick={() => {
                       setSourcePickerOpen(false);
-                      const curIdx = queueIndexRef.current;
-                      const curQueue = queueRef.current;
-                      if (curIdx < 0 || curIdx >= curQueue.length) return;
-                      const replaced = curQueue.map((t, idx) => (idx === curIdx ? cand : t));
                       const resumeSec = cand.provider === "radio" ? 0 : audio.getCurrentTime();
-                      void playFromQueueIndex(curIdx, replaced, true, undefined, resumeSec, { preserveShuffle: true });
+                      playbackQueue.replaceCurrentTrack(cand, resumeSec);
                     }}
                   >
                     <div className="track-primary">

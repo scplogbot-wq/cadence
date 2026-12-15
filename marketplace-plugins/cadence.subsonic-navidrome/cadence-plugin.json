@@ -1,0 +1,97 @@
+{
+  "schemaVersion": 1,
+  "id": "cadence.subsonic-navidrome",
+  "name": "Subsonic / Navidrome",
+  "version": "1.3.0",
+  "author": "Cadence Official",
+  "tagline": "Self-hosted Navidrome & OpenSubsonic streaming with DPAPI token auth, bitrate transcoding, and album:/starred: search",
+  "description": "Stream your self-hosted Navidrome, Subsonic, or OpenSubsonic music library directly through Cadence's 10-band Web Audio EQ with DPAPI-encrypted credentials, salted 1.16.1 token auth, configurable search limit & transcoding (raw/opus/mp3), album: & starred: search prefixes, and server latency diagnostics.",
+  "previewImage": "assets/preview.webp",
+  "minAppVersion": "1.3.0",
+  "official": true,
+  "category": "providers",
+  "license": "MIT",
+  "homepage": "https://cadence-self-omega.vercel.app/#plugins",
+  "entry": "index.js",
+  "permissions": [
+    "provider:search",
+    "provider:stream",
+    "network",
+    "network:local"
+  ],
+  "allowedHosts": [],
+  "contributions": {
+    "themes": [],
+    "shaders": [],
+    "eqPresets": [],
+    "audioDsp": [],
+    "providers": [
+      {
+        "id": "cadence.subsonic-navidrome",
+        "label": "Navidrome",
+        "badge": "SUBSONIC",
+        "kind": "worker"
+      }
+    ],
+    "uiSkins": [],
+    "widgets": [],
+    "commands": [],
+    "apps": []
+  },
+  "settingsSchema": [
+    {
+      "key": "serverUrl",
+      "type": "url",
+      "label": "Server URL",
+      "description": "Base URL of your Navidrome / Subsonic server (e.g. http://192.168.1.10:4533 or https://music.yourdomain.com).",
+      "default": "",
+      "placeholder": "http://127.0.0.1:4533",
+      "secret": false
+    },
+    {
+      "key": "username",
+      "type": "text",
+      "label": "Username",
+      "description": null,
+      "default": "",
+      "placeholder": "listener",
+      "secret": false
+    },
+    {
+      "key": "password",
+      "type": "password",
+      "label": "Password / Token",
+      "description": "Encrypted locally via Windows DPAPI and authenticated with salted Subsonic 1.16.1 tokens.",
+      "default": "",
+      "placeholder": "••••••••",
+      "secret": true
+    },
+    {
+      "key": "songCount",
+      "type": "text",
+      "label": "Search Results Limit (20–100)",
+      "description": "Maximum tracks returned per search query (supports album: and starred: prefixes).",
+      "default": "40",
+      "placeholder": "40",
+      "secret": false
+    },
+    {
+      "key": "maxBitRate",
+      "type": "text",
+      "label": "Max Bitrate kbps (0 = Original)",
+      "description": "Optional server-side bitrate cap (e.g. 0 for lossless/original, 192, or 320).",
+      "default": "0",
+      "placeholder": "0",
+      "secret": false
+    },
+    {
+      "key": "transcodeFormat",
+      "type": "text",
+      "label": "Stream Format (raw, opus, or mp3)",
+      "description": "Use raw for direct original files, or opus / mp3 for server transcoding.",
+      "default": "raw",
+      "placeholder": "raw",
+      "secret": false
+    }
+  ]
+}

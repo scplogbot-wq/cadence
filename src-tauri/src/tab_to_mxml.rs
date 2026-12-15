@@ -5,6 +5,7 @@
 use std::fmt::Write as _;
 
 use crate::models::SheetMusicTrackInfo;
+use crate::text_util::xml_escape;
 
 const DIVISIONS: u32 = 4; // 4 per quarter -> 16th-note grid
 
@@ -14,22 +15,6 @@ pub struct ConvertedTab {
     pub tuning_label: String,
     pub string_count: usize,
     pub tracks: Vec<SheetMusicTrackInfo>,
-}
-
-fn xml_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            c if c.is_control() => {}
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 fn label_to_midi(lbl: &str, idx: usize, total: usize) -> u8 {

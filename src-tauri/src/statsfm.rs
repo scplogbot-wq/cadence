@@ -105,14 +105,14 @@ fn items_arr(res: &Result<Value, (u16, String)>) -> &[Value] {
 pub async fn fetch_dashboard(client: &Client, raw_handle: &str, range: &str, token: Option<&str>) -> Result<StatsFmDashboard, String> {
     let handle = normalize_handle(raw_handle);
     if handle.is_empty() { return Err("Please enter a valid stats.fm username or profile URL.".into()); }
-    let enc_h = crate::lyrics::percent_encode_path_segment(&handle);
+    let enc_h = crate::text_util::percent_encode_path_segment(&handle);
     let profile_val = api_get(client, &format!("/users/{enc_h}"), token).await.map_err(|(code, msg)| {
         if code == StatusCode::NOT_FOUND.as_u16() { format!("No stats.fm user found for '{handle}'.") } else { msg }
     })?;
     let user_item = profile_val.get("item").filter(|v| !v.is_null())
         .ok_or_else(|| format!("No stats.fm user found for '{handle}'."))?;
     let uid = user_item.get("id").and_then(Value::as_str).unwrap_or(&handle).to_string();
-    let enc_uid = crate::lyrics::percent_encode_path_segment(&uid);
+    let enc_uid = crate::text_util::percent_encode_path_segment(&uid);
     let custom_id = user_item.get("customId").and_then(Value::as_str).unwrap_or(&uid).to_string();
     let profile = StatsFmProfile {
         id: uid.clone(),

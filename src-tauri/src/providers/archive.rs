@@ -49,7 +49,7 @@ pub async fn resolve_audio_stream_with_media(client: &Client, media_client: &Cli
     if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains("..") {
         return Err("Invalid Archive.org item identifier".into());
     }
-    let enc_id = crate::lyrics::percent_encode_path_segment(trimmed);
+    let enc_id = crate::text_util::percent_encode_path_segment(trimmed);
     let resp = client.get(format!("https://archive.org/metadata/{enc_id}")).timeout(Duration::from_secs(14))
         .header("User-Agent", "Cadence/1.0").send().await.map_err(|e| format!("Archive metadata error: {e}"))?;
     if !resp.status().is_success() { return Err(format!("Archive HTTP {}", resp.status().as_u16())); }
@@ -67,7 +67,7 @@ pub async fn resolve_audio_stream_with_media(client: &Client, media_client: &Cli
     cands.sort_by_key(|c| c.0);
 
     for (_, name, mime, label) in cands.into_iter().take(5) {
-        let enc_name: String = name.split('/').map(crate::lyrics::percent_encode_path_segment).collect::<Vec<_>>().join("/");
+        let enc_name: String = name.split('/').map(crate::text_util::percent_encode_path_segment).collect::<Vec<_>>().join("/");
         let dl = format!("https://archive.org/download/{enc_id}/{enc_name}");
         if let Ok(probe) = media_client.get(&dl).timeout(Duration::from_secs(14)).header("User-Agent", "Cadence/1.0").header("Range", "bytes=0-1").send().await {
             let code = probe.status().as_u16();

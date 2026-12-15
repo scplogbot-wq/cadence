@@ -1,5 +1,6 @@
     use super::*;
     use crate::models::{LinkedAccounts, ProviderKind, ResolvedStream, Track};
+    use crate::store::Store;
     use axum::{
         http::{header, HeaderMap, StatusCode},
         response::IntoResponse,
@@ -111,6 +112,7 @@
     }
 
     #[tokio::test]
+    #[ignore = "requires live external network"]
     async fn test_statsfm_live_and_charts() {
         let client = Client::new();
         let charts = statsfm::fetch_global_charts(&client, 5).await.unwrap();
@@ -124,6 +126,7 @@
     }
 
     #[tokio::test]
+    #[ignore = "requires live external network"]
     async fn test_youtube_open_range_and_cascade_live() {
         let client = Client::new();
         let accounts = LinkedAccounts::default();
@@ -143,8 +146,9 @@
             played_at: None,
             platform: None,
         };
+        let flight = crate::cache::SingleFlight::new();
         let mut stream =
-            providers::resolve_track_stream(&client, &swim, &cache, &accounts, true, None)
+            providers::resolve_track_stream(&client, &swim, &cache, &flight, &accounts, true, None)
                 .await
                 .unwrap();
         assert!(stream.url.starts_with("http"));
@@ -211,6 +215,7 @@
     }
 
     #[tokio::test]
+    #[ignore = "requires live external network"]
     async fn test_soundcloud_hls_proxy_and_user_library_live() {
         let client = Client::new();
         let accounts = LinkedAccounts::default();
@@ -248,6 +253,7 @@
     }
 
     #[tokio::test]
+    #[ignore = "requires live external network"]
     async fn test_spotify_import_and_lyrics_live() {
         let client = Client::new();
         let accounts = LinkedAccounts::default();
@@ -262,7 +268,8 @@
         assert_eq!(pl.source, "Spotify");
         assert!(pl.tracks.len() >= 10, "Expected Random Access Memories tracks, got {}", pl.tracks.len());
 
-        let lyr = lyrics::fetch_lyrics(&client, "Get Lucky", "Daft Punk", None, None)
+        let lyr_cache = crate::cache::RuntimeCaches::new().lyrics;
+        let lyr = lyrics::fetch_lyrics(&client, &lyr_cache, "Get Lucky", "Daft Punk", None, None)
             .await
             .unwrap();
         assert!(lyr.synced_lyrics.is_some() || lyr.plain_lyrics.is_some());
@@ -372,13 +379,13 @@
 
     #[test]
     fn test_bug_regressions_unicode_url_ssrf_store() {
-        // 1. lyrics::clean_title must not panic when multi-byte Unicode changes length on lowercase
+        // 1. text_util::clean_title must not panic when multi-byte Unicode changes length on lowercase
         assert_eq!(
-            lyrics::clean_title("İstanbul Night (Official Video)"),
+            text_util::clean_title("İstanbul Night (Official Video)"),
             "İstanbul Night"
         );
         assert_eq!(
-            lyrics::clean_title("İİİ Test (feat. Guest)"),
+            text_util::clean_title("İİİ Test (feat. Guest)"),
             "İİİ Test"
         );
 
@@ -406,10 +413,10 @@
         assert!(!stream_proxy::is_private_or_local_host("172.32.0.1"));
         assert!(!stream_proxy::is_private_or_local_host("cf-hls-media.sndcdn.com"));
 
-        // 4. ListenBrainz timestamp formats to valid ISO-8601 UTC
-        assert_eq!(listenbrainz::unix_secs_to_iso8601(0), "1970-01-01T00:00:00Z");
+        // 4. Timestamp formats to valid ISO-8601 UTC
+        assert_eq!(text_util::unix_secs_to_iso8601(0), "1970-01-01T00:00:00Z");
         assert_eq!(
-            listenbrainz::unix_secs_to_iso8601(1_704_067_200),
+            text_util::unix_secs_to_iso8601(1_704_067_200),
             "2024-01-01T00:00:00Z"
         );
 
@@ -441,6 +448,7 @@
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires live external network"]
     async fn test_fast_streaming_search_and_cache_live() {
         let client = Client::builder()
             .connect_timeout(std::time::Duration::from_secs(10))
@@ -451,11 +459,12 @@
             .build()
             .unwrap();
         let accounts = LinkedAccounts::default();
+        let caches = crate::cache::RuntimeCaches::new();
 
         let t0 = std::time::Instant::now();
         let mut first_partial_ms: Option<u128> = None;
         let mut first_partial_count: usize = 0;
-        let res = providers::search_streaming(&client, "the weeknd", Some("all"), &accounts, |batch| {
+        let res = providers::search_streaming(&client, &caches.search, "the weeknd", Some("all"), &accounts, |batch| {
             if first_partial_ms.is_none() && !batch.is_empty() {
                 first_partial_ms = Some(t0.elapsed().as_millis());
                 first_partial_count = batch.len();
@@ -469,7 +478,7 @@
         // Second fresh query on warm pools
         let t1 = std::time::Instant::now();
         let mut second_partial_ms: Option<u128> = None;
-        let res2 = providers::search_streaming(&client, "coldplay", Some("all"), &accounts, |batch| {
+        let res2 = providers::search_streaming(&client, &caches.search, "coldplay", Some("all"), &accounts, |batch| {
             if second_partial_ms.is_none() && !batch.is_empty() {
                 second_partial_ms = Some(t1.elapsed().as_millis());
             }
@@ -481,7 +490,7 @@
 
         // Repeat query must hit the in-memory TTL SearchCache instantaneously
         let t_cache = std::time::Instant::now();
-        let cached = providers::search(&client, "the weeknd", Some("all"), &accounts)
+        let cached = providers::search(&client, &caches.search, "the weeknd", Some("all"), &accounts)
             .await
             .expect("cached search should succeed");
         let cache_ms = t_cache.elapsed().as_millis();
@@ -496,8 +505,25 @@
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_single_flight_and_warm_head_and_artwork_lru() {
-        // 1. Single-flight coalescing must collapse 4 concurrent waiters into 1 leader execution
-        assert_eq!(providers::test_coalesce_flight_count().await, 1);
+        // 1. Single-flight coalescing collapses concurrent waiters into 1 leader execution
+        let sf = crate::cache::SingleFlight::new();
+        let sf_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut sf_tasks = Vec::new();
+        for _ in 0..4 {
+            let sf_c = sf.clone();
+            let c = Arc::clone(&sf_calls);
+            sf_tasks.push(tokio::spawn(async move {
+                match sf_c.enter("sf-test-key") {
+                    crate::cache::FlightSlot::Leader(_g) => {
+                        c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+                    }
+                    crate::cache::FlightSlot::Follower(rx) => crate::cache::SingleFlight::wait_done(rx).await,
+                }
+            }));
+        }
+        for t in sf_tasks { let _ = t.await; }
+        assert_eq!(sf_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         // 2. Artwork LRU must cap entries at MAX_ARTWORK_CACHE_ENTRIES and skip blobs > MAX_ARTWORK_ENTRY_BYTES
         let (lru_len, skipped_huge) = stream_proxy::test_artwork_lru_helper();
@@ -901,11 +927,27 @@
         assert!(providers::should_try_direct_provider(ProviderKind::Soundcloud, &acc));
         assert!(providers::should_try_direct_provider(ProviderKind::Radio, &acc));
 
-        // 9. Cancelled single-flight leader releases IN_FLIGHT_RESOLVES immediately via RAII Drop guard
-        assert!(providers::test_cancelled_flight_releases_slot().await);
+        // 9. Cancelled single-flight leader releases slot immediately via RAII Drop guard
+        let sf = crate::cache::SingleFlight::new();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let sf_leader = sf.clone();
+        let leader = tokio::spawn(async move {
+            let _g = sf_leader.enter("cancel-key");
+            let _ = tx.send(());
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        });
+        let _ = rx.await;
+        let crate::cache::FlightSlot::Follower(done_rx) = sf.enter("cancel-key") else { panic!("expected follower"); };
+        leader.abort();
+        let _ = leader.await;
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), crate::cache::SingleFlight::wait_done(done_rx)).await.is_ok()
+                && matches!(sf.enter("cancel-key"), crate::cache::FlightSlot::Leader(_))
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires live external network"]
     async fn test_fetch_chords_live_accuracy() {
         let client = Client::builder()
             .connect_timeout(std::time::Duration::from_secs(10))
@@ -919,8 +961,9 @@
                 || content.split_whitespace().any(|tok| tok == sym)
         };
 
+        let chord_cache = crate::cache::RuntimeCaches::new().chords;
         // 1. Joy To The World (resolves via UG or ChordsEasy/Gitagram)
-        let joy = chords::fetch_chords(&client, "Joy To The World", "Pentatonix", None, None)
+        let joy = chords::fetch_chords(&client, &chord_cache, "Joy To The World", "Pentatonix", None, None)
             .await
             .expect("Joy To The World chords should resolve");
         assert!(
@@ -932,28 +975,28 @@
         assert!(joy.content.to_ascii_lowercase().contains("joy to the"));
 
         // 2. Lady Gaga & Bruno Mars - Die With A Smile (must NOT return Eraserheads)
-        let smile = chords::fetch_chords(&client, "Die With A Smile", "Lady Gaga, Bruno Mars", None, None)
+        let smile = chords::fetch_chords(&client, &chord_cache, "Die With A Smile", "Lady Gaga, Bruno Mars", None, None)
             .await
             .expect("Die With A Smile chords should resolve");
         assert!(smile.artist.to_ascii_lowercase().contains("lady gaga"));
         assert!(has_chord(&smile.content, "Amaj7") && has_chord(&smile.content, "Dmaj7"));
 
         // 3. Oasis - Wonderwall (verifies Capo 2 & real chords)
-        let ww = chords::fetch_chords(&client, "Wonderwall (Remastered)", "Oasis", None, None)
+        let ww = chords::fetch_chords(&client, &chord_cache, "Wonderwall (Remastered)", "Oasis", None, None)
             .await
             .expect("Wonderwall chords should resolve");
         assert_eq!(ww.capo, 2);
         assert!(has_chord(&ww.content, "Em7") && has_chord(&ww.content, "Dsus4"));
 
         // 4. BTS - SWIM (2026 ARIRANG track — resolves cleanly even on networks blocking UG/GuitareTab)
-        let swim = chords::fetch_chords(&client, "SWIM", "BTS", None, None)
+        let swim = chords::fetch_chords(&client, &chord_cache, "SWIM", "BTS", None, None)
             .await
             .expect("BTS SWIM chords should resolve");
         assert!(swim.artist.to_ascii_lowercase().contains("bts"));
         assert!(has_chord(&swim.content, "Dmaj7") || has_chord(&swim.content, "Gbm"));
 
         // 5. BTS - NORMAL (must NOT leak raw reqwest/URL errors or return unrelated Sasha Sloan chart)
-        match chords::fetch_chords(&client, "NORMAL", "BTS", None, None).await {
+        match chords::fetch_chords(&client, &chord_cache, "NORMAL", "BTS", None, None).await {
             Ok(chart) => {
                 assert!(
                     chart.artist.to_ascii_lowercase().contains("bts"),
@@ -1355,7 +1398,8 @@
         );
 
         // 2e. lyrics::fetch_lyrics distinguishes authoritative LYRICS_NOT_FOUND from transient network errors
-        let empty_err = lyrics::fetch_lyrics(&plain_client, "   ", "BTS", None, None)
+        let lyr_cache = crate::cache::RuntimeCaches::new().lyrics;
+        let empty_err = lyrics::fetch_lyrics(&plain_client, &lyr_cache, "   ", "BTS", None, None)
             .await
             .unwrap_err();
         assert!(
@@ -1370,7 +1414,7 @@
             .connect_timeout(std::time::Duration::from_millis(250))
             .build()
             .unwrap();
-        let net_err = lyrics::fetch_lyrics(&dead_client, "NORMAL", "BTS", None, None)
+        let net_err = lyrics::fetch_lyrics(&dead_client, &lyr_cache, "NORMAL", "BTS", None, None)
             .await
             .unwrap_err();
         assert!(
@@ -1380,6 +1424,7 @@
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires live external network"]
     async fn test_v121_normal_by_bts_live_stream_and_synced_lyrics() {
         let client = Client::builder()
             .connect_timeout(std::time::Duration::from_secs(20))
@@ -1419,6 +1464,7 @@
             platform: None,
         };
 
+        let caches = crate::cache::RuntimeCaches::new();
         let t0 = std::time::Instant::now();
         let (stream_res, lyrics_res) = tokio::join!(
             providers::resolve_track_stream_with_gen(
@@ -1426,12 +1472,13 @@
                 &stream_client,
                 &normal_bts,
                 &cache,
+                &caches.resolve_flight,
                 &accounts,
                 true,
                 None,
                 None
             ),
-            lyrics::fetch_lyrics(&client, "NORMAL", "BTS", Some("ARIRANG"), Some(178_000)),
+            lyrics::fetch_lyrics(&client, &caches.lyrics, "NORMAL", "BTS", Some("ARIRANG"), Some(178_000)),
         );
         let elapsed_ms = t0.elapsed().as_millis();
 
@@ -1513,11 +1560,11 @@
         assert_eq!(hit["trackName"], "The Weekend - Funk Wav Remix");
 
         assert_eq!(
-            lyrics::clean_title("Bohemian Rhapsody - Remastered 2011"),
+            text_util::clean_title("Bohemian Rhapsody - Remastered 2011"),
             "Bohemian Rhapsody"
         );
         assert_eq!(
-            lyrics::base_title_without_version("The Weekend (Funk Wav Remix)"),
+            text_util::base_title_without_version("The Weekend (Funk Wav Remix)"),
             "The Weekend"
         );
 
@@ -1621,6 +1668,7 @@
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires live external network"]
     async fn test_v122_ten_track_playback_and_lyrics_stress_live() {
         let client = Client::builder()
             .connect_timeout(std::time::Duration::from_secs(20))
@@ -1665,10 +1713,11 @@
                 played_at: None,
                 platform: None,
             };
+            let caches = crate::cache::RuntimeCaches::new();
             let t0 = std::time::Instant::now();
             let (s_res, l_res) = tokio::join!(
-                providers::resolve_track_stream(&client, &tr, &cache, &accounts, true, None),
-                lyrics::fetch_lyrics(&client, title, artist, None, Some(*dur)),
+                providers::resolve_track_stream(&client, &tr, &cache, &caches.resolve_flight, &accounts, true, None),
+                lyrics::fetch_lyrics(&client, &caches.lyrics, title, artist, None, Some(*dur)),
             );
             let ms = t0.elapsed().as_millis();
             match &s_res {
@@ -1773,12 +1822,14 @@
             platform: None,
         };
         let cache = providers::new_stream_cache();
+        let flight = crate::cache::SingleFlight::new();
         let accounts = LinkedAccounts::default();
         let pf_task = tokio::spawn({
             let c = blackhole.clone();
             let cache = cache.clone();
+            let flight = flight.clone();
             async move {
-                providers::resolve_track_stream_prefetch(&c, &c, &slow_track, &cache, &accounts)
+                providers::resolve_track_stream_prefetch(&c, &c, &slow_track, &cache, &flight, &accounts)
                     .await
             }
         });
@@ -1947,7 +1998,7 @@
 
     #[test]
     fn test_bug_fixes_lyrics_statsfm_chords_listenbrainz() {
-        assert_eq!(lyrics::primary_artist_name(", Leading Comma"), ", Leading Comma");
+        assert_eq!(text_util::primary_artist_name(", Leading Comma"), ", Leading Comma");
         assert_eq!(
             statsfm::normalize_handle("https://STATS.FM/user/Sjoerd/?tab=top"),
             "Sjoerd"
@@ -1963,7 +2014,6 @@
         use std::process::{Command, Stdio};
 
         let server_script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
             .join("..")
             .join("sync-server")
             .join("dev-server.mjs");
@@ -2486,10 +2536,10 @@
 
         // 4. Lyrics path encoding (%20) & "- Topic" stripping + Chords (G)I-DLE preservation
         assert_eq!(
-            lyrics::percent_encode_path_segment("My Song/Live"),
+            text_util::percent_encode_path_segment("My Song/Live"),
             "My%20Song%2FLive"
         );
-        assert_eq!(lyrics::primary_artist_name("pupsies - Topic"), "pupsies");
+        assert_eq!(text_util::primary_artist_name("pupsies - Topic"), "pupsies");
         assert_eq!(chords::strip_artist_qualifiers("(G)I-DLE"), "(G)I-DLE");
 
         // 5. Guest-merge sign-in must not overwrite cloud theme with untouched guest defaults
@@ -2510,16 +2560,18 @@
     }
 
     #[tokio::test]
+    #[ignore = "requires live external network"]
     async fn test_v124_live_user_reported_songs() {
         let client = Client::builder()
             .timeout(std::time::Duration::from_secs(20))
             .build()
             .unwrap();
         let accounts = LinkedAccounts::default();
-        let cache = providers::new_stream_cache();
+        let caches = crate::cache::RuntimeCaches::new();
+        let cache = caches.streams.clone();
 
         // 1. Misery by pupsies -> must resolve clean full stream (SoundCloud failover, never PO-403 YouTube wall)
-        let misery_hits = providers::search(&client, "Misery pupsies", Some("all"), &accounts)
+        let misery_hits = providers::search(&client, &caches.search, "Misery pupsies", Some("all"), &accounts)
             .await
             .expect("search Misery pupsies");
         assert!(!misery_hits.is_empty(), "Misery pupsies must return results");
@@ -2531,6 +2583,7 @@
             &client,
             misery_track,
             &cache,
+            &caches.resolve_flight,
             &accounts,
             true,
             None,
@@ -2548,6 +2601,7 @@
         // 2. Neon Milkbox OST - In My Wishings -> must appear in search and resolve (direct or yt-embed)
         let neon_hits = providers::search(
             &client,
+            &caches.search,
             "neon milkbox ost in my wishings",
             Some("all"),
             &accounts,
@@ -2562,6 +2616,7 @@
             &client,
             neon_track,
             &cache,
+            &caches.resolve_flight,
             &accounts,
             true,
             None,
@@ -2578,6 +2633,7 @@
         // 3. Horse Race Tests fan song pie.yt URL + text search
         let pie_hits = providers::search(
             &client,
+            &caches.search,
             "https://pie.yt/?v=https://youtu.be/uWYjyxDtXps?si=wp329Dtv6ZZ2iW7n&pieshare=1",
             Some("all"),
             &accounts,
@@ -2592,6 +2648,7 @@
             &client,
             &pie_hits[0],
             &cache,
+            &caches.resolve_flight,
             &accounts,
             true,
             None,
@@ -2607,6 +2664,7 @@
 
         let hrt_text_hits = providers::search(
             &client,
+            &caches.search,
             "horse race tests fan songs",
             Some("all"),
             &accounts,
@@ -3124,6 +3182,7 @@
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires live external network"]
     async fn test_live_official_marketplace_db_e2e() {
         let tmp_root = std::env::temp_dir().join(format!(
             "cadence-live-mkt-{}",
@@ -3295,7 +3354,6 @@
         use std::process::{Command, Stdio};
 
         let server_script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
             .join("..")
             .join("sync-server")
             .join("dev-server.mjs");
@@ -3842,6 +3900,7 @@
         // N-6: Radio track failure must NOT cascade into random YouTube/SoundCloud matches
         let client = Client::new();
         let cache = providers::new_stream_cache();
+        let flight = crate::cache::SingleFlight::new();
         let bad_radio = Track {
             id: "radio:bad".into(),
             title: "Jazz FM".into(),
@@ -3859,6 +3918,7 @@
             &client,
             &bad_radio,
             &cache,
+            &flight,
             &LinkedAccounts::default(),
             true,
             None,

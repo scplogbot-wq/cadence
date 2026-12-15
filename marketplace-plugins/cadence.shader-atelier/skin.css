@@ -1,0 +1,40 @@
+/* Velvet Atelier Glass — theme-aware champagne & crystal specular polish for WebGL2 shaders */
+.sidebar-rail,
+.transport-dock,
+.titlebar-pill {
+  border-color: color-mix(in srgb, var(--accent) 24%, rgba(255, 245, 230, 0.14)) !important;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 248, 236, 0.2),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.22),
+    0 16px 38px rgba(0, 0, 0, 0.28) !important;
+}
+
+.glass-panel,
+.plugin-card-v2 {
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--accent) 16%, rgba(255, 248, 236, 0.12)),
+    0 10px 26px rgba(0, 0, 0, 0.22);
+}
+
+.track-row:hover,
+.plugin-card-v2:hover {
+  border-color: color-mix(in srgb, var(--accent) 36%, transparent);
+}
+
+/* Light Polarity — Crisp Alabaster Specular Rim */
+[data-polarity="light"] .sidebar-rail,
+[data-polarity="light"] .transport-dock,
+[data-polarity="light"] .titlebar-pill {
+  border-color: color-mix(in srgb, var(--accent) 22%, rgba(24, 20, 16, 0.14)) !important;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.85),
+    0 12px 28px rgba(24, 20, 16, 0.1) !important;
+}
+
+[data-polarity="light"] .glass-panel,
+[data-polarity="light"] .plugin-card-v2 {
+  border-color: rgba(24, 20, 16, 0.12);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.8),
+    0 6px 18px rgba(24, 20, 16, 0.08);
+}

@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "id": "cadence.youtube-player",
+  "name": "YouTube Video Player",
+  "version": "2.1.0",
+  "author": "Cadence Official",
+  "tagline": "In-app cinema player with search, reorderable queue, playback speed, chapters, shortcuts modal, and 10-band EQ handoff",
+  "description": "Search any YouTube video or paste a link to watch directly inside Cadence with theater mode, reorderable Up Next queue, persistent playback speed (0.5x–2x), auto-parsed chapter timestamps, bookmarks, automatic music pause, keyboard shortcuts cheat-sheet (?), and one-click handoff to Cadence's 10-band EQ.",
+  "previewImage": "assets/preview.webp",
+  "minAppVersion": "1.3.0",
+  "official": true,
+  "category": "apps",
+  "license": "MIT",
+  "homepage": "https://cadence-self-omega.vercel.app/#plugins",
+  "entry": null,
+  "permissions": [
+    "ui:app",
+    "ui:embed-video",
+    "network",
+    "audio:control",
+    "storage",
+    "commands"
+  ],
+  "allowedHosts": [
+    "www.youtube.com"
+  ],
+  "contributions": {
+    "themes": [],
+    "shaders": [],
+    "eqPresets": [],
+    "audioDsp": [],
+    "providers": [],
+    "uiSkins": [],
+    "widgets": [],
+    "commands": [
+      {
+        "id": "launch-youtube-player",
+        "title": "Launch YouTube Player",
+        "hint": "Watch YouTube videos directly inside Cadence"
+      }
+    ],
+    "apps": [
+      {
+        "id": "youtube-player",
+        "title": "YouTube Player",
+        "subtitle": "In-App Cinema · Queue & EQ Handoff",
+        "icon": "youtube",
+        "entryHtml": "app.html",
+        "badge": "VIDEO"
+      }
+    ]
+  },
+  "settingsSchema": []
+}

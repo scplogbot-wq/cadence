@@ -15,10 +15,12 @@ use std::pin::Pin;
 use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::{mpsc, watch, RwLock};
+use tokio::sync::{mpsc, RwLock};
 use url::Url;
 
 use crate::account_crypto::random_hex_128;
+use crate::cache::{FlightSlot, SingleFlight};
+pub(crate) use crate::http_util::{read_body_capped, read_text_capped};
 use crate::models::ResolvedStream;
 use crate::plugins::PluginManager;
 
@@ -37,36 +39,6 @@ const MAX_DNS_CACHE_ENTRIES: usize = 256;
 
 static DNS_PUBLIC_CACHE: LazyLock<std::sync::RwLock<HashMap<String, Instant>>> =
     LazyLock::new(|| std::sync::RwLock::new(HashMap::with_capacity(64)));
-
-/// Reads an HTTP response body incrementally up to `max_bytes` within `timeout`, preventing unbounded OOM.
-pub(crate) async fn read_body_capped(mut resp: reqwest::Response, max_bytes: usize, timeout: Duration) -> Result<Vec<u8>, &'static str> {
-    if let Some(cl) = resp.content_length() {
-        if cl as usize > max_bytes { return Err("Response body exceeds size limit"); }
-    }
-    let deadline = tokio::time::Instant::now() + timeout;
-    let init_cap = resp.content_length().map(|n| (n as usize).min(max_bytes).min(64 * 1024)).unwrap_or(0);
-    let mut buf = Vec::with_capacity(init_cap);
-    loop {
-        let now = tokio::time::Instant::now();
-        if now >= deadline { return Err("Response body read timed out"); }
-        match tokio::time::timeout(deadline - now, resp.chunk()).await {
-            Ok(Ok(Some(chunk))) => {
-                if buf.len().saturating_add(chunk.len()) > max_bytes {
-                    return Err("Response body exceeds size limit");
-                }
-                buf.extend_from_slice(&chunk);
-            }
-            Ok(Ok(None)) => return Ok(buf),
-            Ok(Err(_)) => return Err("Response body read failed"),
-            Err(_) => return Err("Response body read timed out"),
-        }
-    }
-}
-
-pub(crate) async fn read_text_capped(resp: reqwest::Response, max_bytes: usize, timeout: Duration) -> Result<String, &'static str> {
-    let bytes = read_body_capped(resp, max_bytes, timeout).await?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
-}
 
 static HLS_URI_ATTR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"URI="([^"]+)""#).expect("hls uri regex"));
 static YT_EMBED_ID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]{11}$").expect("yt embed id regex"));
@@ -241,7 +213,7 @@ pub struct ProxyState {
     pub plugins: Arc<RwLock<Option<Arc<PluginManager>>>>,
     warmed_head: Arc<RwLock<Option<StoredWarmedHead>>>,
     pub artwork_cache: Arc<RwLock<ArtworkCache>>,
-    artwork_inflight: Arc<std::sync::Mutex<HashMap<String, watch::Sender<bool>>>>,
+    artwork_flight: SingleFlight,
     pub origin: Arc<str>,
     pub base_url: Arc<str>,
     pub allow_loopback_upstream: bool,
@@ -345,7 +317,7 @@ impl StreamProxyHandle {
             allowed_plugin_hosts: Arc::new(RwLock::new(HashSet::new())),
             plugins: Arc::new(RwLock::new(None)), warmed_head: Arc::new(RwLock::new(None)),
             artwork_cache: Arc::new(RwLock::new(ArtworkCache::new())),
-            artwork_inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            artwork_flight: SingleFlight::new(),
             origin: Arc::from(origin.as_str()), base_url: Arc::from(base_url.as_str()), allow_loopback_upstream,
         };
         let protected = Router::new()
@@ -1202,21 +1174,6 @@ fn is_allowed_raster_image_mime(ct: &str) -> bool {
         "image/jpeg" | "image/jpg" | "image/png" | "image/webp" | "image/gif" | "image/avif" | "image/bmp" | "image/x-icon" | "image/vnd.microsoft.icon")
 }
 
-struct ArtworkFlightGuard {
-    map: Arc<std::sync::Mutex<HashMap<String, watch::Sender<bool>>>>,
-    key: String,
-    tx: watch::Sender<bool>,
-}
-
-impl Drop for ArtworkFlightGuard {
-    fn drop(&mut self) {
-        if let Ok(mut g) = self.map.lock() {
-            g.remove(&self.key);
-        }
-        let _ = self.tx.send(true);
-    }
-}
-
 async fn serve_artwork(State(state): State<ProxyState>, method: Method, Query(q): Query<ArtworkQuery>, req_headers: HeaderMap) -> impl IntoResponse {
     let Ok(parsed) = Url::parse(&q.url) else { return cors_error(&state, &req_headers, StatusCode::BAD_REQUEST, "Invalid URL"); };
     let host = parsed.host_str().unwrap_or("");
@@ -1243,38 +1200,30 @@ async fn serve_artwork(State(state): State<ProxyState>, method: Method, Query(q)
     if !state.allow_loopback_upstream && !allow_plugin_local && validate_public_http_url_dns(parsed.as_str()).await.is_err() {
         return cors_error(&state, &req_headers, StatusCode::FORBIDDEN, "Disallowed artwork host");
     }
-    // Single-flight coalesce concurrent GETs for the same cover URL (sync mutex + level-triggered watch).
+    // Single-flight coalesce concurrent GETs for the same cover URL.
     let _flight_guard = if method == Method::GET {
-        let role = {
-            let mut g = state.artwork_inflight.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(tx) = g.get(&cache_key) {
-                Err(tx.subscribe())
-            } else {
-                let (tx, _rx) = watch::channel(false);
-                g.insert(cache_key.clone(), tx.clone());
-                Ok(tx)
-            }
-        };
-        match role {
-            Err(mut rx) => {
-                let _ = tokio::time::timeout(Duration::from_secs(15), rx.wait_for(|&done| done)).await;
-                if let Some((ct, bytes)) = state.artwork_cache.read().await.peek(&cache_key) {
-                    let out = art_headers(&ct, Some(bytes.len()));
-                    return (StatusCode::OK, out, Body::from(bytes)).into_response();
+        let mut rounds = 0u8;
+        loop {
+            match state.artwork_flight.enter(&cache_key) {
+                FlightSlot::Leader(g) => break Some(g),
+                FlightSlot::Follower(rx) => {
+                    let _ = tokio::time::timeout(Duration::from_secs(15), SingleFlight::wait_done(rx)).await;
+                    if let Some((ct, bytes)) = state.artwork_cache.read().await.peek(&cache_key) {
+                        let out = art_headers(&ct, Some(bytes.len()));
+                        return (StatusCode::OK, out, Body::from(bytes)).into_response();
+                    }
+                    rounds += 1;
+                    if rounds >= 2 {
+                        break None;
+                    }
                 }
-                None
             }
-            Ok(tx) => Some(ArtworkFlightGuard {
-                map: Arc::clone(&state.artwork_inflight),
-                key: cache_key.clone(),
-                tx,
-            }),
         }
     } else {
         None
     };
     let req = if method == Method::HEAD { state.client.head(parsed.as_str()) } else { state.client.get(parsed.as_str()) };
-    let Ok(mut upstream) = req.timeout(Duration::from_secs(14)).header(reqwest::header::USER_AGENT, "Cadence/1.0").send().await else {
+    let Ok(upstream) = req.timeout(Duration::from_secs(14)).header(reqwest::header::USER_AGENT, "Cadence/1.0").send().await else {
         return cors_error(&state, &req_headers, StatusCode::BAD_GATEWAY, "Artwork fetch failed");
     };
     let redir_plugin_local = is_allowed_plugin_host(&state, upstream.url().as_str()).await;
@@ -1290,19 +1239,13 @@ async fn serve_artwork(State(state): State<ProxyState>, method: Method, Query(q)
     }
     if method == Method::HEAD { return (StatusCode::OK, art_headers(&ct, cl_num), Body::empty()).into_response(); }
     if cl_num.map(|n| n <= MAX_ARTWORK_ENTRY_BYTES).unwrap_or(true) {
-        let mut vec = Vec::with_capacity(cl_num.unwrap_or(16 * 1024).min(MAX_ARTWORK_STREAM_BYTES));
-        loop {
-            match upstream.chunk().await {
-                Ok(Some(chunk)) => {
-                    if vec.len() + chunk.len() > MAX_ARTWORK_STREAM_BYTES {
-                        return cors_error(&state, &req_headers, StatusCode::PAYLOAD_TOO_LARGE, "Artwork exceeds size limit");
-                    }
-                    vec.extend_from_slice(&chunk);
-                }
-                Ok(None) => break,
-                Err(_) => return cors_error(&state, &req_headers, StatusCode::BAD_GATEWAY, "Artwork read failed"),
+        let vec = match read_body_capped(upstream, MAX_ARTWORK_STREAM_BYTES, Duration::from_secs(14)).await {
+            Ok(v) => v,
+            Err(msg) if msg.contains("size limit") => {
+                return cors_error(&state, &req_headers, StatusCode::PAYLOAD_TOO_LARGE, "Artwork exceeds size limit");
             }
-        }
+            Err(_) => return cors_error(&state, &req_headers, StatusCode::BAD_GATEWAY, "Artwork read failed"),
+        };
         let bytes = Bytes::from(vec);
         let out = art_headers(&ct, Some(bytes.len()));
         if bytes.len() <= MAX_ARTWORK_ENTRY_BYTES {

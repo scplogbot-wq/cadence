@@ -1,22 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { registerHooks } from "node:module";
-
-// Allow extensionless relative TS imports (used by Vercel Edge bundler / tsconfig.json)
-// to resolve seamlessly under Node's native TypeScript runner.
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if ((specifier === "./_chessEngine" || specifier === "./_core") && context.parentURL?.includes("/api/chess/")) {
-      return nextResolve(`${specifier}.ts`, context);
-    }
-    return nextResolve(specifier, context);
-  },
-});
-
-const engine = await import("./_chessEngine.ts");
-const core = await import("./_core.ts");
-
-const {
+import {
   INITIAL_FEN,
   parseFen,
   serializeFen,
@@ -24,13 +8,12 @@ const {
   applyMove,
   isInsufficientMaterial,
   positionHash,
-} = engine;
-
-const {
+} from "./_chessEngine.ts";
+import {
   createChessHandler,
   MemoryChessStore,
   QUICK_CHAT_MESSAGES,
-} = core;
+} from "./_core.ts";
 
 const BASE = "https://cadence.test/api/chess";
 

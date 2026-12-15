@@ -19,20 +19,8 @@ import { sanitizeExternalUrl, sanitizeSingleLine } from "../utils/sanitize";
 
 interface PluginsViewProps {
   snapshot: PluginHostSnapshot;
-  onInstallOfficial: (pluginId: string, approvedPermissions: string[]) => Promise<void>;
-  onInstallPackageBytes: (bytes: Uint8Array, approvedPermissions: string[]) => Promise<void>;
-  onInstallFromFolder: (folderPath: string, approvedPermissions: string[]) => Promise<void>;
-  onUninstall: (pluginId: string) => Promise<void>;
-  onSetEnabled: (pluginId: string, enabled: boolean) => Promise<void>;
-  onUpdateSettings: (pluginId: string, settings: Record<string, unknown>) => Promise<void>;
-  onUpdatePermissions: (pluginId: string, approvedPermissions: string[]) => Promise<void>;
-  onSetCatalogUrl: (url: string) => Promise<void>;
-  onRefreshCatalog: () => Promise<void>;
-  onScanLocalLibrary: () => Promise<Track[]>;
   onPlayLocalTracks: (tracks: Track[], startIdx?: number) => void;
   onLaunchApp: (pluginId: string, appId: string) => void;
-  onToggleSkin: (skinKey: string, active: boolean) => void;
-  onToggleWidget: (widgetKey: string, active: boolean) => void;
   onToggleSafeMode: () => void;
   onResetUserUiOverrides: () => void;
 }
@@ -63,10 +51,7 @@ const fmtBytes = (b?: number) =>
   !b || b <= 0 ? "" : b < 1024 ? `${b} B` : b < 1048576 ? `${(b / 1024).toFixed(1)} KB` : `${(b / 1048576).toFixed(2)} MB`;
 
 export const PluginsView = memo(function PluginsView({
-  snapshot, onInstallOfficial, onInstallPackageBytes, onInstallFromFolder, onUninstall,
-  onSetEnabled, onUpdateSettings, onUpdatePermissions, onSetCatalogUrl, onRefreshCatalog,
-  onScanLocalLibrary, onPlayLocalTracks, onLaunchApp, onToggleSkin, onToggleWidget,
-  onToggleSafeMode, onResetUserUiOverrides,
+  snapshot, onPlayLocalTracks, onLaunchApp, onToggleSafeMode, onResetUserUiOverrides,
 }: PluginsViewProps) {
   const [tab, setTab] = useState<"catalog" | "installed" | "import">("catalog");
   const [category, setCategory] = useState("all");
@@ -152,7 +137,7 @@ export const PluginsView = memo(function PluginsView({
     }
     void run(
       entry.manifest.id,
-      () => onInstallOfficial(entry.manifest.id, entry.manifest.permissions),
+      () => pluginHost.installOfficial(entry.manifest.id, entry.manifest.permissions),
       `Installed ${entry.manifest.name}`,
     );
   };
@@ -187,10 +172,10 @@ export const PluginsView = memo(function PluginsView({
     if (!pendingImport) return;
     const cur = pendingImport; setPendingImport(null);
     if (cur.kind === "package") {
-      await run("import-package", () => onInstallPackageBytes(cur.bytes, importPerms), `Installed package ${cur.manifest.name}`);
+      await run("import-package", () => pluginHost.installPackageBytes(cur.bytes, importPerms), `Installed package ${cur.manifest.name}`);
       setTab("installed");
     } else {
-      await run("import-folder", () => onInstallFromFolder(cur.folderPath, importPerms), `Loaded developer plugin ${cur.manifest.name}`);
+      await run("import-folder", () => pluginHost.installFromFolder(cur.folderPath, importPerms), `Loaded developer plugin ${cur.manifest.name}`);
       setDevFolder("");
       setTab("installed");
     }
@@ -199,7 +184,7 @@ export const PluginsView = memo(function PluginsView({
   const scanLocal = async () => {
     setScanningLocal(true); setError(null);
     try {
-      const found = await onScanLocalLibrary();
+      const found = await pluginHost.scanLocalLibrary();
       setLocalTracks(found);
       setNotice(found.length ? `Indexed ${found.length} local audio track${found.length === 1 ? "" : "s"} — ready for 10-band EQ.` : "No supported audio files found in the configured folder.");
     } catch (err) { setError(err instanceof Error ? err.message : String(err)); }
@@ -252,7 +237,7 @@ export const PluginsView = memo(function PluginsView({
             type="button"
             className="pill-btn pill-btn--sm"
             disabled={busyId === "refresh" || snapshot.catalogSyncing}
-            onClick={() => void run("refresh", onRefreshCatalog, "Plugin catalog synced")}
+            onClick={() => void run("refresh", async () => { await pluginHost.refresh(); }, "Plugin catalog synced")}
           >
             <RefreshCw size={13} className={busyId === "refresh" || snapshot.catalogSyncing ? "spin-icon" : ""} />
             <span>Sync</span>
@@ -304,7 +289,7 @@ export const PluginsView = memo(function PluginsView({
                   key={skin.key}
                   type="button"
                   className={`ui-layer-chip ${skin.active && !snapshot.safeMode ? "ui-layer-chip--active" : ""}`}
-                  onClick={() => onToggleSkin(skin.key, !skin.active)}
+                  onClick={() => pluginHost.setSkinActive(skin.key, !skin.active)}
                   title={skin.active ? `Disable ${skin.name}` : `Apply ${skin.name}`}
                 >
                   <Paintbrush size={11} />
@@ -316,7 +301,7 @@ export const PluginsView = memo(function PluginsView({
                   key={w.key}
                   type="button"
                   className={`ui-layer-chip ${w.active && !snapshot.safeMode ? "ui-layer-chip--active" : ""}`}
-                  onClick={() => onToggleWidget(w.key, !w.active)}
+                  onClick={() => pluginHost.setWidgetActive(w.key, !w.active)}
                   title={`${w.active ? "Hide" : "Show"} ${w.title} in ${w.slot}`}
                 >
                   <span>{w.title}</span>
@@ -411,7 +396,7 @@ export const PluginsView = memo(function PluginsView({
                       }
                       if (inst && skin) {
                         return (
-                          <button type="button" className="pill-btn pill-btn--accent" onClick={() => onToggleSkin(skin.key, !skin.active)}>
+                          <button type="button" className="pill-btn pill-btn--accent" onClick={() => pluginHost.setSkinActive(skin.key, !skin.active)}>
                             <Paintbrush size={13} /><span>{skin.active ? "Disable Skin" : "Apply Skin"}</span>
                           </button>
                         );
@@ -512,7 +497,7 @@ export const PluginsView = memo(function PluginsView({
                                 <Play size={12} fill="currentColor" /><span>Open</span>
                               </button>
                             ) : skinRec ? (
-                              <button type="button" className={`pill-btn pill-btn--sm ${skinRec.active && !snapshot.safeMode ? "pill-btn--accent" : ""}`} onClick={() => onToggleSkin(skinRec.key, !skinRec.active)}>
+                              <button type="button" className={`pill-btn pill-btn--sm ${skinRec.active && !snapshot.safeMode ? "pill-btn--accent" : ""}`} onClick={() => pluginHost.setSkinActive(skinRec.key, !skinRec.active)}>
                                 <Paintbrush size={12} /><span>{skinRec.active && !snapshot.safeMode ? "Active" : "Apply Skin"}</span>
                               </button>
                             ) : (
@@ -582,7 +567,7 @@ export const PluginsView = memo(function PluginsView({
                         </button>
                       )}
                       {rec.enabled && skin && (
-                        <button type="button" className={`pill-btn pill-btn--sm ${skin.active && !snapshot.safeMode ? "pill-btn--accent" : ""}`} onClick={() => onToggleSkin(skin.key, !skin.active)}>
+                        <button type="button" className={`pill-btn pill-btn--sm ${skin.active && !snapshot.safeMode ? "pill-btn--accent" : ""}`} onClick={() => pluginHost.setSkinActive(skin.key, !skin.active)}>
                           <Paintbrush size={12} /><span>{skin.active && !snapshot.safeMode ? "Skin Active" : "Apply Skin"}</span>
                         </button>
                       )}
@@ -593,7 +578,7 @@ export const PluginsView = memo(function PluginsView({
                         type="button"
                         className={`pill-btn pill-btn--sm ${rec.enabled ? "pill-btn--accent" : ""}`}
                         disabled={busy}
-                        onClick={() => void run(m.id, () => onSetEnabled(m.id, !rec.enabled), `${m.name} ${rec.enabled ? "disabled" : "enabled"}`)}
+                        onClick={() => void run(m.id, () => pluginHost.setEnabled(m.id, !rec.enabled), `${m.name} ${rec.enabled ? "disabled" : "enabled"}`)}
                       >
                         <Power size={12} /><span>{rec.enabled ? "Enabled" : "Disabled"}</span>
                       </button>
@@ -603,7 +588,7 @@ export const PluginsView = memo(function PluginsView({
                         disabled={busy}
                         aria-label={`Uninstall ${m.name}`}
                         title={`Uninstall ${m.name}`}
-                        onClick={() => void run(m.id, () => onUninstall(m.id), `Uninstalled ${m.name}`)}
+                        onClick={() => void run(m.id, () => pluginHost.uninstall(m.id), `Uninstalled ${m.name}`)}
                       >
                         <Trash2 size={14} />
                       </button>
@@ -708,7 +693,7 @@ export const PluginsView = memo(function PluginsView({
                 onClick={() => {
                   const t = catalogUrlDraft.trim();
                   if (t && !sanitizeExternalUrl(t, { allowHttp: false })) return setError("Custom marketplace catalog URL must be a valid https:// URL.");
-                  void run("catalog-url", () => onSetCatalogUrl(t), t ? "Custom marketplace catalog URL saved" : "Using Cadence Official Marketplace");
+                  void run("catalog-url", () => pluginHost.setCatalogUrl(t), t ? "Custom marketplace catalog URL saved" : "Using Cadence Official Marketplace");
                 }}
               >
                 Save Endpoint
@@ -718,7 +703,7 @@ export const PluginsView = memo(function PluginsView({
                   type="button"
                   className="pill-btn pill-btn--ghost pill-btn--sm"
                   disabled={busyId === "catalog-url"}
-                  onClick={() => { setCatalogUrlDraft(""); void run("catalog-url", () => onSetCatalogUrl(""), "Reset to Cadence Official Marketplace"); }}
+                  onClick={() => { setCatalogUrlDraft(""); void run("catalog-url", () => pluginHost.setCatalogUrl(""), "Reset to Cadence Official Marketplace"); }}
                 >
                   Reset
                 </button>
@@ -736,14 +721,14 @@ export const PluginsView = memo(function PluginsView({
           snapshot={snapshot}
           busy={busyId === detailManifest.id}
           onClose={() => setDetailPluginId(null)}
-          onInstallOfficial={(id, perms) => run(id, () => onInstallOfficial(id, perms), `Installed ${detailManifest.name}`)}
-          onUninstall={(id) => run(id, () => onUninstall(id), `Uninstalled ${detailManifest.name}`)}
-          onSetEnabled={(id, en) => run(id, () => onSetEnabled(id, en), `${detailManifest.name} ${en ? "enabled" : "disabled"}`)}
-          onUpdateSettings={(id, s) => run(id, () => onUpdateSettings(id, s), `Saved settings for ${detailManifest.name}`)}
-          onUpdatePermissions={(id, perms) => run(id, () => onUpdatePermissions(id, perms), `Updated permissions for ${detailManifest.name}`)}
+          onInstallOfficial={(id, perms) => run(id, () => pluginHost.installOfficial(id, perms), `Installed ${detailManifest.name}`)}
+          onUninstall={(id) => run(id, () => pluginHost.uninstall(id), `Uninstalled ${detailManifest.name}`)}
+          onSetEnabled={(id, en) => run(id, () => pluginHost.setEnabled(id, en), `${detailManifest.name} ${en ? "enabled" : "disabled"}`)}
+          onUpdateSettings={(id, s) => run(id, () => pluginHost.updateSettings(id, s), `Saved settings for ${detailManifest.name}`)}
+          onUpdatePermissions={(id, perms) => run(id, () => pluginHost.updatePermissions(id, perms), `Updated permissions for ${detailManifest.name}`)}
           onLaunchApp={onLaunchApp}
-          onToggleSkin={onToggleSkin}
-          onToggleWidget={onToggleWidget}
+          onToggleSkin={(key, active) => pluginHost.setSkinActive(key, active)}
+          onToggleWidget={(key, active) => pluginHost.setWidgetActive(key, active)}
           onScanLocalLibrary={detailManifest.id === "cadence.local-library" ? scanLocal : undefined}
           scanningLocal={scanningLocal}
         />

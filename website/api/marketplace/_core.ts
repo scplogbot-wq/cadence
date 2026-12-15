@@ -1,6 +1,21 @@
 // Database-backed Official Plugin Marketplace API core (Web Standards Request/Response).
 // Runs identically on Vercel Edge Functions and Node 22+ unit tests.
 
+import {
+  buildAllowedOriginSet,
+  buildBaseSecurityHeaders,
+  createRateLimiter,
+  DEFAULT_ALLOWED_ORIGINS,
+  extractClientIp,
+  normalizeOrigin,
+  readTextWithLimit,
+  safeJsonParse,
+  sha256Bytes,
+  sha256Hex,
+  sha256HexBytes,
+} from "../_shared/edge.ts";
+import { UpstashClient, type UpstashClientOptions } from "../_shared/upstash.ts";
+
 export interface MarketplaceManifest {
   schemaVersion: number;
   id: string;
@@ -52,7 +67,8 @@ export interface MarketplaceStorage {
 }
 
 export interface MarketplaceHandlerOptions {
-  storage: MarketplaceStorage;
+  storage?: MarketplaceStorage | null;
+  storageConfigured?: boolean;
   adminToken: string;
   publicOrigin?: string;
   allowedOrigins?: string[];
@@ -71,12 +87,7 @@ const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9._-]{2,63}$/;
 const TAG_RE = /^[a-z0-9._ -]{1,32}$/i;
 const SAFE_ENTRY_RE = /^[a-zA-Z0-9._/-]{1,128}\.m?js$/;
 
-export const DEFAULT_MARKETPLACE_ALLOWED_ORIGINS = [
-  "https://cadence-self-omega.vercel.app",
-  "http://tauri.localhost",
-  "https://tauri.localhost",
-  "tauri://localhost",
-];
+export const DEFAULT_MARKETPLACE_ALLOWED_ORIGINS = [...DEFAULT_ALLOWED_ORIGINS];
 
 const VALID_PERMISSIONS = new Set([
   "themes",
@@ -101,65 +112,21 @@ const VALID_PERMISSIONS = new Set([
 
 const te = new TextEncoder();
 
-function normalizeOrigin(origin: string): string {
-  return origin.trim().replace(/\/+$/, "").toLowerCase();
-}
-
-function extractClientIp(req: Request): string {
-  const cfIp = req.headers.get("cf-connecting-ip")?.trim();
-  if (cfIp) return cfIp;
-  const vercelIp = req.headers.get("x-vercel-forwarded-for")?.split(",")[0]?.trim();
-  if (vercelIp) return vercelIp;
-  const realIp = req.headers.get("x-real-ip")?.trim();
-  if (realIp) return realIp;
-  const xff = req.headers.get("x-forwarded-for");
-  if (xff) {
-    const parts = xff
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (parts.length > 0) return parts[parts.length - 1];
-  }
-  return "local";
-}
-
 export function buildMarketplaceSecurityHeaders(
   reqOrigin: string | null,
   allowedOriginsSet: Set<string>,
   allowCors: boolean,
   extra?: Record<string, string>,
 ): Headers {
-  const h = new Headers({
-    "Strict-Transport-Security": "max-age=63072000; includeSubDomains; preload",
-    "X-Content-Type-Options": "nosniff",
-    "X-Frame-Options": "DENY",
-    "Referrer-Policy": "no-referrer",
-    "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
-    Vary: "Origin",
+  return buildBaseSecurityHeaders({
+    reqOrigin,
+    allowedOriginsSet,
+    allowCors,
+    methods: "GET, HEAD, OPTIONS",
+    allowHeaders: "Content-Type, If-None-Match",
+    exposeHeaders: "ETag, X-Plugin-Sha256, Content-Disposition",
+    extra,
   });
-  if (allowCors && reqOrigin && allowedOriginsSet.has(normalizeOrigin(reqOrigin))) {
-    h.set("Access-Control-Allow-Origin", reqOrigin.trim());
-    h.set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
-    h.set("Access-Control-Allow-Headers", "Content-Type, If-None-Match");
-    h.set("Access-Control-Expose-Headers", "ETag, X-Plugin-Sha256, Content-Disposition");
-  }
-  if (extra) {
-    for (const [k, v] of Object.entries(extra)) h.set(k, v);
-  }
-  return h;
-}
-
-async function sha256Bytes(input: Uint8Array): Promise<Uint8Array> {
-  return new Uint8Array(await crypto.subtle.digest("SHA-256", input as BufferSource));
-}
-
-async function sha256HexBytes(bytes: Uint8Array): Promise<string> {
-  const digest = await sha256Bytes(bytes);
-  return Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-async function sha256HexStr(str: string): Promise<string> {
-  return sha256HexBytes(te.encode(str));
 }
 
 async function timingSafeEqualSecret(supplied: string, expected: string): Promise<boolean> {
@@ -190,47 +157,222 @@ function safeDecodeSegment(raw: string): string | null {
   }
 }
 
-async function readTextWithLimit(
-  req: Request,
-  maxBytes: number,
-): Promise<{ ok: true; text: string } | { ok: false; status: number; error: string }> {
-  const cl = Number(req.headers.get("content-length") || "0");
-  if (Number.isFinite(cl) && cl > maxBytes) {
-    return { ok: false, status: 413, error: "Request body exceeds size cap." };
+const MKT_INDEX_KEY = "cadence:mkt:index";
+const mktMetaKey = (id: string) => `cadence:mkt:meta:${id}`;
+const mktPkgKey = (id: string) => `cadence:mkt:pkg:${id}`;
+const mktDlKey = (id: string) => `cadence:mkt:downloads:${id}`;
+
+const MKT_PUT_PLUGIN_SCRIPT = `
+  redis.call('SET', KEYS[1], ARGV[1])
+  redis.call('SET', KEYS[2], ARGV[2])
+  local raw = redis.call('GET', KEYS[3])
+  local list = {}
+  if raw then
+    local ok, decoded = pcall(cjson.decode, raw)
+    if ok and type(decoded) == 'table' then
+      list = decoded
+    end
+  end
+  local found = false
+  for _, v in ipairs(list) do
+    if v == ARGV[3] then
+      found = true
+      break
+    end
+  end
+  if not found then
+    table.insert(list, ARGV[3])
+    redis.call('SET', KEYS[3], cjson.encode(list))
+  end
+  return 1
+`;
+
+const MKT_DELETE_PLUGIN_SCRIPT = `
+  local raw = redis.call('GET', KEYS[4])
+  local list = {}
+  local inIndex = false
+  if raw then
+    local ok, decoded = pcall(cjson.decode, raw)
+    if ok and type(decoded) == 'table' then
+      for _, v in ipairs(decoded) do
+        if v == ARGV[1] then
+          inIndex = true
+        else
+          table.insert(list, v)
+        end
+      end
+    end
+  end
+  local existed = inIndex or (redis.call('EXISTS', KEYS[1]) == 1)
+  if not existed then return 0 end
+  redis.call('DEL', KEYS[1], KEYS[2], KEYS[3])
+  redis.call('SET', KEYS[4], cjson.encode(list))
+  return 1
+`;
+
+export class MemoryMarketplaceStorage implements MarketplaceStorage {
+  private ids: string[] = [];
+  private metas = new Map<string, StoredMarketplaceMeta>();
+  private pkgs = new Map<string, string>();
+  private downloads = new Map<string, number>();
+
+  async listIds(): Promise<string[]> {
+    return [...this.ids];
   }
-  let buf: Uint8Array;
-  if (req.body && typeof req.body.getReader === "function") {
-    const reader = req.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (!value || value.byteLength === 0) continue;
-        total += value.byteLength;
-        if (total > maxBytes) {
-          void reader.cancel().catch(() => {});
-          return { ok: false, status: 413, error: "Request body exceeds size cap." };
-        }
-        chunks.push(value);
+
+  async getMeta(id: string): Promise<StoredMarketplaceMeta | null> {
+    const rec = this.metas.get(id);
+    return rec ? structuredClone(rec) : null;
+  }
+
+  async getMetas(ids: string[]): Promise<Array<StoredMarketplaceMeta | null>> {
+    return ids.map((id) => {
+      const rec = this.metas.get(id);
+      return rec ? structuredClone(rec) : null;
+    });
+  }
+
+  async getDownloads(ids: string[]): Promise<number[]> {
+    return ids.map((id) => this.downloads.get(id) ?? 0);
+  }
+
+  async getPackageBase64(id: string): Promise<string | null> {
+    return this.pkgs.get(id) ?? null;
+  }
+
+  async incrementDownloads(id: string): Promise<number> {
+    const next = (this.downloads.get(id) ?? 0) + 1;
+    this.downloads.set(id, next);
+    return next;
+  }
+
+  async putPlugin(id: string, meta: StoredMarketplaceMeta, packageBase64: string): Promise<void> {
+    this.metas.set(id, structuredClone(meta));
+    this.pkgs.set(id, packageBase64);
+    if (!this.ids.includes(id)) this.ids.push(id);
+  }
+
+  async deletePlugin(id: string): Promise<boolean> {
+    const existed = this.metas.has(id);
+    this.metas.delete(id);
+    this.pkgs.delete(id);
+    this.downloads.delete(id);
+    this.ids = this.ids.filter((x) => x !== id);
+    return existed;
+  }
+
+  async setIndexOrder(ids: string[]): Promise<void> {
+    const existing = new Set(this.ids);
+    const out: string[] = [];
+    for (const id of ids) if (existing.has(id) && !out.includes(id)) out.push(id);
+    for (const id of this.ids) if (!out.includes(id)) out.push(id);
+    this.ids = out;
+  }
+}
+
+export class UpstashMarketplaceStorage implements MarketplaceStorage {
+  private readonly client: UpstashClient;
+
+  constructor(baseUrl: string, token: string, opts: UpstashClientOptions = {}) {
+    this.client = new UpstashClient(baseUrl, token, { label: "Marketplace", ...opts });
+  }
+
+  async listIds(): Promise<string[]> {
+    const raw = await this.client.cmd(["GET", MKT_INDEX_KEY]);
+    const parsed = safeJsonParse<unknown>(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((v): v is string => typeof v === "string" && v.length > 0);
+  }
+
+  async getMeta(id: string): Promise<StoredMarketplaceMeta | null> {
+    const raw = await this.client.cmd(["GET", mktMetaKey(id)]);
+    return safeJsonParse<StoredMarketplaceMeta>(raw);
+  }
+
+  async getMetas(ids: string[]): Promise<Array<StoredMarketplaceMeta | null>> {
+    if (ids.length === 0) return [];
+    const res = await this.client.cmd(["MGET", ...ids.map(mktMetaKey)]);
+    if (!Array.isArray(res)) return ids.map(() => null);
+    return res.map((raw) => safeJsonParse<StoredMarketplaceMeta>(raw));
+  }
+
+  async getDownloads(ids: string[]): Promise<number[]> {
+    if (ids.length === 0) return [];
+    const res = await this.client.cmd(["MGET", ...ids.map(mktDlKey)]);
+    if (!Array.isArray(res)) return ids.map(() => 0);
+    return res.map((raw) => {
+      const n = Number(raw);
+      return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0;
+    });
+  }
+
+  async getPackageBase64(id: string): Promise<string | null> {
+    const raw = await this.client.cmd(["GET", mktPkgKey(id)]);
+    return typeof raw === "string" && raw.length > 0 ? raw : null;
+  }
+
+  async incrementDownloads(id: string): Promise<number> {
+    const res = await this.client.cmd(["INCR", mktDlKey(id)]);
+    const n = Number(res);
+    return Number.isFinite(n) ? n : 0;
+  }
+
+  async claimDownloadMetric(pluginId: string, ipHash: string, windowSec: number): Promise<boolean> {
+    const res = await this.client.cmd([
+      "SET",
+      `cadence:mkt:dlseen:${pluginId}:${ipHash}`,
+      "1",
+      "NX",
+      "EX",
+      windowSec,
+    ]);
+    return res === "OK";
+  }
+
+  async putPlugin(id: string, meta: StoredMarketplaceMeta, packageBase64: string): Promise<void> {
+    await this.client.evalScript(
+      MKT_PUT_PLUGIN_SCRIPT,
+      [mktMetaKey(id), mktPkgKey(id), MKT_INDEX_KEY],
+      [JSON.stringify(meta), packageBase64, id],
+    );
+  }
+
+  async deletePlugin(id: string): Promise<boolean> {
+    const res = await this.client.evalScript(
+      MKT_DELETE_PLUGIN_SCRIPT,
+      [mktMetaKey(id), mktPkgKey(id), mktDlKey(id), MKT_INDEX_KEY],
+      [id],
+    );
+    return Number(res) === 1;
+  }
+
+  async setIndexOrder(ids: string[]): Promise<void> {
+    const current = new Set(await this.listIds());
+    const ordered: string[] = [];
+    const seen = new Set<string>();
+    for (const id of ids) {
+      if (current.has(id) && !seen.has(id)) {
+        ordered.push(id);
+        seen.add(id);
       }
-    } finally {
-      reader.releaseLock();
     }
-    buf = new Uint8Array(total);
-    let offset = 0;
-    for (const c of chunks) {
-      buf.set(c, offset);
-      offset += c.byteLength;
+    for (const id of current) {
+      if (!seen.has(id)) ordered.push(id);
     }
-  } else {
-    buf = new Uint8Array(await req.arrayBuffer());
-    if (buf.byteLength > maxBytes) {
-      return { ok: false, status: 413, error: "Request body exceeds size cap." };
-    }
+    await this.client.cmd(["SET", MKT_INDEX_KEY, JSON.stringify(ordered)]);
   }
-  return { ok: true, text: new TextDecoder().decode(buf) };
+
+  async incrementRateLimit(key: string, windowSec: number): Promise<number> {
+    return this.client.incrementRateLimit(`cadence:mkt:rl:${key}`, windowSec);
+  }
+
+  async getRateLimitCount(key: string): Promise<number> {
+    return this.client.getRateLimitCount(`cadence:mkt:rl:${key}`);
+  }
+
+  async clearRateLimit(key: string): Promise<void> {
+    await this.client.clearRateLimit(`cadence:mkt:rl:${key}`);
+  }
 }
 
 export function isValidPluginId(id: string): boolean {
@@ -390,59 +532,21 @@ function validatePublishManifest(
 }
 
 export function createMarketplaceHandler(opts: MarketplaceHandlerOptions) {
-  const { storage, adminToken, rateLimitDisabled = false } = opts;
+  const { storage = null, adminToken, rateLimitDisabled = false } = opts;
+  const isStorageConfigured = (opts.storageConfigured ?? true) && Boolean(storage);
   const trimmedAdmin = adminToken.trim();
-  const allowedOriginsSet = new Set(
-    (opts.allowedOrigins && opts.allowedOrigins.length > 0
-      ? opts.allowedOrigins
-      : DEFAULT_MARKETPLACE_ALLOWED_ORIGINS
-    ).map(normalizeOrigin),
-  );
+  const allowedOriginsSet = buildAllowedOriginSet(opts.allowedOrigins, DEFAULT_MARKETPLACE_ALLOWED_ORIGINS);
   const pinnedOrigin = (opts.publicOrigin || DEFAULT_PUBLIC_ORIGIN).replace(/\/+$/, "");
 
-  const localBuckets = new Map<string, { count: number; resetAt: number }>();
+  const rateLimiter = createRateLimiter({ storage, disabled: rateLimitDisabled });
   const localDownloadClaims = new Map<string, number>();
 
-  const localIncrement = (key: string, windowSec: number): number => {
-    const now = Date.now();
-    if (localBuckets.size > 4096) {
-      for (const [k, v] of localBuckets) {
-        if (v.resetAt <= now) localBuckets.delete(k);
-      }
-    }
-    const cur = localBuckets.get(key);
-    if (!cur || cur.resetAt <= now) {
-      localBuckets.set(key, { count: 1, resetAt: now + windowSec * 1000 });
-      return 1;
-    }
-    cur.count += 1;
-    return cur.count;
-  };
-
-  const localCount = (key: string): number => {
-    const cur = localBuckets.get(key);
-    if (!cur || cur.resetAt <= Date.now()) {
-      localBuckets.delete(key);
-      return 0;
-    }
-    return cur.count;
-  };
-
-  const checkRate = async (key: string, limit: number, windowSec = 60): Promise<boolean> => {
-    if (rateLimitDisabled) return true;
-    try {
-      const count = storage.incrementRateLimit
-        ? await storage.incrementRateLimit(key, windowSec)
-        : localIncrement(key, windowSec);
-      return count <= limit;
-    } catch {
-      return localIncrement(key, windowSec) <= limit;
-    }
-  };
+  const checkRate = (key: string, limit: number, windowSec = 60): Promise<boolean> =>
+    rateLimiter.checkRate(key, limit, windowSec);
 
   const claimDownload = async (pluginId: string, ip: string): Promise<boolean> => {
-    const ipHash = (await sha256HexStr(ip)).slice(0, 24);
-    if (storage.claimDownloadMetric) {
+    const ipHash = (await sha256Hex(ip)).slice(0, 24);
+    if (storage?.claimDownloadMetric) {
       try {
         return await storage.claimDownloadMetric(pluginId, ipHash, DOWNLOAD_DEDUPE_WINDOW_SEC);
       } catch {
@@ -462,41 +566,15 @@ export function createMarketplaceHandler(opts: MarketplaceHandlerOptions) {
     return true;
   };
 
-  const isAdminLocked = async (ip: string): Promise<boolean> => {
-    if (rateLimitDisabled) return false;
-    const key = `admin-lock:${ip}`;
-    try {
-      const count = storage.getRateLimitCount ? await storage.getRateLimitCount(key) : localCount(key);
-      return count >= ADMIN_LOCKOUT_MAX_FAILURES;
-    } catch {
-      return localCount(key) >= ADMIN_LOCKOUT_MAX_FAILURES;
-    }
-  };
+  const isAdminLocked = async (ip: string): Promise<boolean> =>
+    (await rateLimiter.getCount(`admin-lock:${ip}`)) >= ADMIN_LOCKOUT_MAX_FAILURES;
 
   const recordAdminFailure = async (ip: string): Promise<void> => {
-    if (rateLimitDisabled) return;
-    const key = `admin-lock:${ip}`;
-    try {
-      if (storage.incrementRateLimit) {
-        await storage.incrementRateLimit(key, ADMIN_LOCKOUT_WINDOW_SEC);
-      } else {
-        localIncrement(key, ADMIN_LOCKOUT_WINDOW_SEC);
-      }
-    } catch {
-      localIncrement(key, ADMIN_LOCKOUT_WINDOW_SEC);
-    }
+    await rateLimiter.increment(`admin-lock:${ip}`, ADMIN_LOCKOUT_WINDOW_SEC);
   };
 
   const clearAdminFailures = async (ip: string): Promise<void> => {
-    const key = `admin-lock:${ip}`;
-    localBuckets.delete(key);
-    if (storage.clearRateLimit) {
-      try {
-        await storage.clearRateLimit(key);
-      } catch {
-        // Non-critical cleanup
-      }
-    }
+    await rateLimiter.clear(`admin-lock:${ip}`);
   };
 
   return async function handleMarketplace(req: Request): Promise<Response> {
@@ -568,6 +646,17 @@ export function createMarketplaceHandler(opts: MarketplaceHandlerOptions) {
     };
 
     try {
+      if (!isStorageConfigured || !storage) {
+        return jsonRes(
+          {
+            error: "Cadence Plugin Marketplace database is temporarily unavailable.",
+            code: "STORAGE_NOT_CONFIGURED",
+            storageConfigured: false,
+          },
+          503,
+        );
+      }
+
       // GET /v1/health
       if (req.method === "GET" && (cleanPath === "/v1/health" || cleanPath === "/health")) {
         if (!(await checkRate(`health:${ip}`, 60, 60))) {

@@ -183,13 +183,54 @@ initShaCopy();
 
 /* ------------------------------------------------------------------ Releases Hub */
 const RELEASES_API = "https://api.github.com/repos/scplogbot-wq/cadence/releases?per_page=30";
-const RELEASES_CACHE_KEY = "cadence_releases_cache_v8";
+const RELEASES_CACHE_KEY = "cadence_releases_cache_v9";
 const RELEASES_CACHE_TTL_MS = 5 * 60 * 1000;
 const LOCAL_ASSET_OVERRIDES = {
-  "v1.3.7::Cadence-1.3.7-Setup.exe": "downloads/Cadence-1.3.7-Setup.exe",
+  "v1.3.7.1::Cadence-1.3.7.1-Setup.exe": "downloads/Cadence-1.3.7.1-Setup.exe",
 };
 
 const FALLBACK_RELEASES = [
+  {
+    tag_name: "v1.3.7.1",
+    name: "Cadence v1.3.7.1",
+    published_at: "2026-12-15T09:15:00Z",
+    prerelease: false,
+    html_url: "https://github.com/scplogbot-wq/cadence/releases/tag/v1.3.7.1",
+    assets: [
+      {
+        name: "Cadence-1.3.7.1-Setup.exe",
+        size: 7686036,
+        browser_download_url: "https://github.com/scplogbot-wq/cadence/releases/download/v1.3.7.1/Cadence-1.3.7.1-Setup.exe",
+      },
+      {
+        name: "cadence.exe",
+        size: 12681728,
+        browser_download_url: "https://github.com/scplogbot-wq/cadence/releases/download/v1.3.7.1/cadence.exe",
+      },
+    ],
+    body: [
+      "## Cadence v1.3.7.1 (Deep Architecture Consolidation, Session Vault & Headless Core)",
+      "",
+      "### Deep Session Vault & Encrypted Sync Reliability",
+      "- **Deep `SessionVault` Over `VaultSyncPort`:** Absorbed boot hydration, `save_state` epoch/seq/`expected_signed_in` guards, auth-transition locking, and `DevicePrefs` preservation into one deep Rust module (`src-tauri/src/session_vault.rs`) with in-process two-device conflict tests.",
+      "- **Notation Sync Hash Fix:** Fixed `PortableProfileV1::content_hash()` so changes to `notation_mode` and `sheet_zoom` are hashed and synced reliably across devices.",
+      "",
+      "### Unified Rust Runtime Caches & Single-Flight Coalescing",
+      "- **Zero Global `LazyLock` Caches:** Replaced 5 process-global caches/flight guards with runtime-owned `RuntimeCaches` (`cache.rs`) featuring bounded LRU eviction, 2-round leader-failure handoff (no thundering herd), and unified `purge_all()`, plus shared `http_util.rs` and `text_util.rs` helpers.",
+      "",
+      "### Headless Frontend Controllers & Bug Fixes",
+      "- **Framework-Free Core (`src/core/`):** Extracted `TrackNotationController`, `PlaybackQueueController`, and `StateSyncController` out of `App.tsx` (-728 lines) over a typed `HostTransport` seam with Node unit tests (`npm run test:core`), and removed 12 redundant pass-through plugin callbacks in `PluginsView`.",
+      "- **Memory Leak & Failover Fixes:** Unified lyrics, chords, and sheet music cache purging under `TrackNotationController.purge()` (closing the idle `sheetCache` leak) and aligned `PlaybackQueueController` with canonical provider failover order (fixing Jamendo drift).",
+      "",
+      "### Single-Sourced Vercel Edge APIs & Windows-Only Consolidation",
+      "- **Shared Edge Plumbing:** Centralized CORS/security headers, streaming body caps, distributed+local rate limiting, and Upstash REST access in `website/api/_shared/{edge,upstash}.ts`, deleted duplicate `sync-server/src/core.ts`, moved `/v1/health` & 503 readiness gates into canonical `website/api/sync/_core.ts`, and added a 4-adapter `SyncStorage` contract suite (Memory, FileBacked, Cloudflare KV, Upstash).",
+      "- **Windows-Only Repo Consolidation:** Retired stale macOS/Android ports (ADR `0001-windows-only-player.md`), consolidated `sync-server/`, `marketplace-plugins/`, and scripts into `main`, and verified 30/30 security audit checks.",
+      "",
+      "### Windows Checksums (SHA-256)",
+      "- `Cadence-1.3.7.1-Setup.exe` (`7,686,036` bytes · `7.33 MiB`): `E2706582F00937BD8B8D6493F7216C244FC87EDC3628FBF9F04AD4C389FA9367`",
+      "- `cadence.exe` (`12,681,728` bytes · `12.09 MiB`): `98A92E3DB882662C326074E698B8A022A5968816D0DD5F6A544C9BCF00F7132C`",
+    ].join("\n"),
+  },
   {
     tag_name: "v1.3.7",
     name: "Cadence v1.3.7",
@@ -693,7 +734,7 @@ function formatReleaseDate(iso) {
 
 function parseVersionNumber(rel) {
   const src = `${rel.name || ""} ${rel.tag_name || ""}`;
-  const m = src.match(/v?(\d+\.\d+(?:\.\d+)?)/i);
+  const m = src.match(/v?(\d+\.\d+(?:\.\d+){0,2})/i);
   return m ? m[1] : null;
 }
 
