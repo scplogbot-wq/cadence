@@ -76,11 +76,43 @@ export const DEFAULT_SYNC_ALLOWED_ORIGINS = [
 ];
 
 const te = new TextEncoder();
+const td = new TextDecoder();
+const B64_CHARS_RE = /^[A-Za-z0-9+/_-]+={0,2}$/;
+const hmacKeyCache = new Map<string, Promise<CryptoKey>>();
+
+function getCachedHmacKey(material: string): Promise<CryptoKey> {
+  const existing = hmacKeyCache.get(material);
+  if (existing) return existing;
+  if (hmacKeyCache.size >= 16) hmacKeyCache.clear();
+  const pending = crypto.subtle
+    .importKey("raw", te.encode(material), { name: "HMAC", hash: "SHA-256" }, false, ["sign"])
+    .catch((err) => {
+      hmacKeyCache.delete(material);
+      throw err;
+    });
+  hmacKeyCache.set(material, pending);
+  return pending;
+}
 
 function toB64Url(bytes: Uint8Array): string {
-  let bin = "";
-  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  const CHUNK = 4096;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    parts.push(String.fromCharCode(...bytes.subarray(i, Math.min(i + CHUNK, bytes.length))));
+  }
+  return btoa(parts.join("")).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function decodedB64Length(raw: string): number | null {
+  const s = raw.trim();
+  if (!s || !B64_CHARS_RE.test(s)) return null;
+  let pad = 0;
+  if (s.endsWith("==")) pad = 2;
+  else if (s.endsWith("=")) pad = 1;
+  if (pad > 0 && s.length % 4 !== 0) return null;
+  const dataLen = s.length - pad;
+  if (dataLen % 4 === 1) return null;
+  return Math.floor((dataLen * 3) / 4);
 }
 
 function fromB64(raw: string): Uint8Array | null {
@@ -125,13 +157,7 @@ async function hashAuthSecretV1(secretBytes: Uint8Array, salt: Uint8Array): Prom
 }
 
 async function hashAuthSecretV2(pepper: string, secretBytes: Uint8Array, salt: Uint8Array): Promise<Uint8Array> {
-  const hmacKey = await crypto.subtle.importKey(
-    "raw",
-    te.encode(`cadence:auth:v2:${pepper}`),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
+  const hmacKey = await getCachedHmacKey(`cadence:auth:v2:${pepper}`);
   const peppered = new Uint8Array(await crypto.subtle.sign("HMAC", hmacKey, secretBytes as BufferSource));
   return hashAuthSecretV1(peppered, salt);
 }
@@ -154,13 +180,7 @@ async function verifyAccountAuthSecret(
 }
 
 async function syntheticSaltFor(pepper: string, usernameNorm: string): Promise<string> {
-  const key = await crypto.subtle.importKey(
-    "raw",
-    te.encode(pepper || "cadence-sync-pepper-v1"),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
+  const key = await getCachedHmacKey(pepper || "cadence-sync-pepper-v1");
   const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, te.encode(`salt:${usernameNorm}`)));
   return toB64Url(sig.slice(0, 16));
 }
@@ -190,10 +210,10 @@ function validateVaultBlob(raw: unknown): EncryptedVaultBlob | null {
   if (typeof o.nonceB64 !== "string" || typeof o.ciphertextB64 !== "string" || typeof o.contentHash !== "string") {
     return null;
   }
-  const nonce = fromB64(o.nonceB64);
-  if (!nonce || nonce.length !== 12) return null;
-  const ct = fromB64(o.ciphertextB64);
-  if (!ct || ct.length < 16 || ct.length > MAX_BODY_BYTES) return null;
+  const nonceLen = decodedB64Length(o.nonceB64);
+  if (nonceLen !== 12) return null;
+  const ctLen = decodedB64Length(o.ciphertextB64);
+  if (ctLen === null || ctLen < 16 || ctLen > MAX_BODY_BYTES) return null;
   const hash = o.contentHash.trim();
   if (hash.length < 16 || hash.length > 128) return null;
   return { nonceB64: o.nonceB64.trim(), ciphertextB64: o.ciphertextB64.trim(), contentHash: hash };
@@ -512,7 +532,7 @@ export function createSyncHandler(opts: SyncHandlerOptions): (req: Request) => P
         }
       }
       try {
-        const parsed = JSON.parse(new TextDecoder().decode(buf));
+        const parsed = JSON.parse(td.decode(buf));
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
           return { ok: false, resp: jsonResp(400, { error: "Invalid JSON object" }) };
         }
@@ -551,7 +571,13 @@ export function createSyncHandler(opts: SyncHandlerOptions): (req: Request) => P
       const ip = extractClientIp(req);
 
       if (req.method === "GET" && (path === "/v1/health" || path === "/health")) {
-        return jsonResp(200, { ok: true, version: 1, zeroKnowledge: true });
+        return jsonResp(200, {
+          ok: true,
+          version: 1,
+          zeroKnowledge: true,
+          storageConfigured: true,
+          pepperConfigured: !requireStrongPepper || pepper.trim().length >= 32,
+        });
       }
 
       if (requireStrongPepper && pepper.trim().length < 32) {

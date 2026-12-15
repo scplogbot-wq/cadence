@@ -109,6 +109,7 @@ export default {
           ok: true,
           version: 1,
           zeroKnowledge: true,
+          storageConfigured: Boolean(env.CADENCE_SYNC),
           pepperConfigured: pepper.length >= 32,
         }),
         { status: 200, headers: buildSyncSecurityHeaders(reqOrigin, allowedSet) },
