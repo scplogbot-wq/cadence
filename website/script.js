@@ -183,13 +183,47 @@ initShaCopy();
 
 /* ------------------------------------------------------------------ Releases Hub */
 const RELEASES_API = "https://api.github.com/repos/scplogbot-wq/cadence/releases?per_page=30";
-const RELEASES_CACHE_KEY = "cadence_releases_cache_v11";
+const RELEASES_CACHE_KEY = "cadence_releases_cache_v12";
 const RELEASES_CACHE_TTL_MS = 5 * 60 * 1000;
 const LOCAL_ASSET_OVERRIDES = {
-  "v1.5.0::Cadence-1.5.0-Setup.exe": "downloads/Cadence-1.5.0-Setup.exe",
+  "v1.5.1::Cadence-1.5.1-Setup.exe": "downloads/Cadence-1.5.1-Setup.exe",
 };
 
 const FALLBACK_RELEASES = [
+  {
+    tag_name: "v1.5.1",
+    name: "Cadence v1.5.1",
+    published_at: "2026-12-16T00:25:00Z",
+    prerelease: false,
+    html_url: "https://github.com/scplogbot-wq/cadence/releases/tag/v1.5.1",
+    assets: [
+      {
+        name: "Cadence-1.5.1-Setup.exe",
+        size: 7774795,
+        browser_download_url: "https://github.com/scplogbot-wq/cadence/releases/download/v1.5.1/Cadence-1.5.1-Setup.exe",
+      },
+      {
+        name: "cadence.exe",
+        size: 12923392,
+        browser_download_url: "https://github.com/scplogbot-wq/cadence/releases/download/v1.5.1/cadence.exe",
+      },
+    ],
+    body: [
+      "## Cadence v1.5.1 (UI Precision & Layout Polish Hotfix — 16 UI Fixes)",
+      "",
+      "### Sidebar & Profile Studio Layout Fixes",
+      "- **Sidebar Identity Card Overlap Fixed:** Switched `.profile-meta`, `.profile-meta__name`, and `.profile-meta__sub` to vertical flex/block layout with strict ellipsis and balanced padding (`5px 6px 5px 5px`) so signed-in handles and sync status never overlap the shield icon or clip the status dot.",
+      "- **Profile Studio Visuals & Contrast:** Fixed inline-span collisions on pinned playlists and anthem/playlist pickers, wired `.profile-live-dot--on` so the green live dot animates during playback, styled frosted banner status badges & `.panel-title`, enabled translucent WebGL2 shader profile banners, added automatic WCAG contrast ink (`--profile-accent-ink`) for custom accents, and aligned concentric hexagon avatar frames & shape-matched hero wrappers.",
+      "",
+      "### Motion, Focus & App-Wide Craft",
+      "- **Segmented Tabs & Disclosures:** Eliminated mount fly-in and dynamic-count pill drift on `CadenceSegmentedTabs`, and added `inert` to collapsed `CadenceDisclosure` panels so keyboard Tab never enters hidden controls.",
+      "- **Account Modal, Grid Cards & Light Theme:** Removed double-padded disclosures inside Account Modal, aligned 50/50 segmented tabs, styled the full-width Profile CTA, restored colored sync status dots, eliminated every remaining inline-`<span>` ellipsis bug across the app, stretched accessible `<button class=\"media-card\">` tiles evenly, and added light-polarity borders across new surfaces.",
+      "",
+      "### Windows Checksums (SHA-256)",
+      "- `Cadence-1.5.1-Setup.exe` (`7,774,795` bytes · `7.41 MiB`): `BE6D68263D15A6FBB999A1283783A58F70759944FB9800EBA812FFB4E2DC1AFF`",
+      "- `cadence.exe` (`12,923,392` bytes · `12.32 MiB`): `1EE20A2508599052DF08704DDB3927CE073013FBC504852BC73D0E5308B049D0`",
+    ].join("\n"),
+  },
   {
     tag_name: "v1.5.0",
     name: "Cadence v1.5.0",

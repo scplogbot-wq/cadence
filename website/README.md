@@ -1,10 +1,10 @@
-# Cadence 1.5.0 Website
+# Cadence 1.5.1 Website
 
 Standalone landing, download page, built-in zero-knowledge `/api/sync` Edge relay, Upstash-backed `/api/marketplace` Official Plugin Marketplace, and server-authoritative `/api/chess` 1v1 Multiplayer Chess API (`player/website/`).
 
 ## Included
 
-- Direct Windows installer download: `downloads/Cadence-1.5.0-Setup.exe` (`7,774,201` bytes / `7.41 MiB`, version `1.5.0`, SHA-256 `00950ACBB8E27B95ECCCBCE667377D570683A08050574D8F019788E94712A7DF`).
+- Direct Windows installer download: `downloads/Cadence-1.5.1-Setup.exe` (`7,774,795` bytes / `7.41 MiB`, version `1.5.1`, SHA-256 `BE6D68263D15A6FBB999A1283783A58F70759944FB9800EBA812FFB4E2DC1AFF`).
 - Hardened static headers (`vercel.json` CSP, HSTS, `X-Frame-Options`, `X-Content-Type-Options`, `Permissions-Policy`) and exposed-file blocking (`.vercelignore`).
 - Interactive Cadence app preview (track switching, pointer-captured 10-band equalizer sliders, studio presets, and world swatch preview).
 - Multi-source audio routing diagram with local full-colour SVG marks (`assets/icons/`).

@@ -281,8 +281,13 @@ export const ProfileView = memo(function ProfileView({
   }
 
   const displayName = draft.displayName.trim() || `@${accountStatus.username}`;
-  const accentStyle = draft.profileAccent
-    ? ({ "--profile-accent": draft.profileAccent } as React.CSSProperties)
+  const accentStyle: React.CSSProperties | undefined = draft.profileAccent
+    ? ({
+        "--profile-accent": draft.profileAccent,
+        "--profile-accent-ink": measureHexContrast(draft.profileAccent, "#111111") >= measureHexContrast(draft.profileAccent, "#ffffff")
+          ? "#111111"
+          : "#ffffff",
+      } as React.CSSProperties)
     : undefined;
 
   return (
@@ -321,7 +326,7 @@ export const ProfileView = memo(function ProfileView({
 
         <div className="profile-hero__body">
           <div className="profile-hero__identity">
-            <div className="profile-hero__avatar-wrap">
+            <div className={`profile-hero__avatar-wrap profile-hero__avatar-wrap--${draft.avatarShape}`}>
               <ProfileAvatar profile={draft} username={accountStatus.username} size="xl" />
             </div>
             <div className="profile-hero__meta">

@@ -245,27 +245,40 @@ export function CadenceSegmentedTabs<T extends string = string>({
 }: CadenceSegmentedTabsProps<T>) {
   const listRef = useRef<HTMLDivElement | null>(null);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const [pill, setPill] = useState<{ left: number; width: number; ready: boolean }>({ left: 0, width: 0, ready: false });
+  const [pill, setPill] = useState<{ left: number; width: number; ready: boolean; animated: boolean }>({
+    left: 0,
+    width: 0,
+    ready: false,
+    animated: false,
+  });
   const activeIndex = Math.max(0, options.findIndex((o) => o.value === value));
+  const layoutKey = options.map((o) => `${o.value}:${o.label}:${o.badge ?? ""}`).join("|");
 
   const measure = useCallback(() => {
     const el = tabRefs.current[activeIndex];
     const list = listRef.current;
     if (!el || !list) return;
-    setPill({ left: el.offsetLeft, width: el.offsetWidth, ready: true });
+    setPill((prev) => ({
+      left: el.offsetLeft,
+      width: el.offsetWidth,
+      ready: true,
+      animated: prev.ready,
+    }));
   }, [activeIndex]);
 
   useLayoutEffect(() => {
     measure();
-  }, [measure, options.length]);
+  }, [measure, layoutKey]);
 
   useEffect(() => {
     const list = listRef.current;
+    const activeBtn = tabRefs.current[activeIndex];
     if (!list || typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(measure);
     ro.observe(list);
+    if (activeBtn) ro.observe(activeBtn);
     return () => ro.disconnect();
-  }, [measure]);
+  }, [measure, activeIndex]);
 
   const handleKeyDown = (e: React.KeyboardEvent, idx: number) => {
     if (options.length === 0) return;
@@ -289,7 +302,7 @@ export function CadenceSegmentedTabs<T extends string = string>({
       className={`cadence-seg cadence-seg--${size} ${className}`.trim()}
     >
       <span
-        className={`cadence-seg__pill ${pill.ready ? "cadence-seg__pill--ready" : ""}`}
+        className={`cadence-seg__pill ${pill.ready ? "cadence-seg__pill--ready" : ""} ${pill.animated ? "cadence-seg__pill--animated" : ""}`.trim()}
         aria-hidden="true"
         style={{
           width: pill.width,
@@ -355,7 +368,7 @@ export const CadenceDisclosure = memo(function CadenceDisclosure({
         </span>
         <ChevronDown size={15} className="cadence-disclosure__chevron" aria-hidden="true" />
       </button>
-      <div id={panelId} className="cadence-disclosure__body" aria-hidden={!open}>
+      <div id={panelId} className="cadence-disclosure__body" aria-hidden={!open} inert={!open}>
         <div className="cadence-disclosure__inner">{children}</div>
       </div>
     </div>

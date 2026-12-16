@@ -369,7 +369,7 @@ export const AccountModal = memo(function AccountModal({
                 ]}
                 onChange={(t) => { setTab(t); setError(null); setInfo(null); setIncludeGuestData(t === "register" && hasGuestData); }}
                 ariaLabel="Account mode"
-                className="account-modal__tabs"
+                className="cadence-seg--full account-modal__tabs"
               />
               <form className="account-form" onSubmit={handleAuthSubmit}>
                 <label className="account-field">
@@ -448,7 +448,10 @@ export const AccountModal = memo(function AccountModal({
                 <div className="account-summary-meta">
                   <div className="account-summary-top">
                     <span className="account-summary-name">{userProfile.displayName.trim() || `@${status.username}`}</span>
-                    <span className={`account-status-pill account-status-pill--${syncBadge.tone}`}><span className="account-status-dot" aria-hidden="true" />{syncBadge.label}</span>
+                    <span className={`account-status-pill account-status-pill--${syncBadge.tone}`}>
+                      <span className={`account-status-dot account-status-dot--${syncBadge.tone}`} aria-hidden="true" />
+                      {syncBadge.label}
+                    </span>
                   </div>
                   <div className="account-summary-sub mono-num"><span>@{status.username}</span><span>·</span><span>Rev {status.revision}</span><span>·</span><span>{formatLastSynced(status.lastSyncedAt)}</span></div>
                 </div>
