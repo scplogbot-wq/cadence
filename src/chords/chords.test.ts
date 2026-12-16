@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { parseSyncedLyrics } from "../utils/format.ts";
-import { getChordIntervals, shouldUseFlatsForKey, transposeChord, isValidChordSymbol } from "./theory.ts";
+import { getChordIntervals, getGuitarFrets, getUkuleleVoicing, shouldUseFlatsForKey, transposeChord, isValidChordSymbol } from "./theory.ts";
 import { parseChordSheet, groupSegmentsIntoWords } from "./parser.ts";
 import { alignChordsToSyncedLyrics } from "./align.ts";
 
@@ -167,4 +167,72 @@ test("H-20: aligns Cyrillic/Vietnamese lyrics, preserves [x2] and inline [ch] ly
   const aligned = alignChordsToSyncedLyrics(cyrLrc, cyrSheet);
   assert.equal(aligned.matchedCount, 3);
   assert.equal(aligned.recommendSynced, true);
+});
+
+test("Bug #79: parseChordProLine matches [N.C.] and [NC] markers alongside lyrics and standalone", () => {
+  const inlineNc = parseChordSheet("[N.C.] Stop and listen [NC] closely");
+  assert.equal(inlineNc.lines.length, 1);
+  assert.equal(inlineNc.lines[0].kind, "lyric");
+  assert.deepEqual(inlineNc.lines[0].chords.map((c) => c.symbol), ["N.C.", "NC"]);
+  assert.equal(inlineNc.lines[0].lyric, " Stop and listen  closely");
+  assert.deepEqual(inlineNc.uniqueChords, []);
+
+  const soloNc = parseChordSheet("[N.C.]");
+  assert.equal(soloNc.lines.length, 1);
+  assert.equal(soloNc.lines[0].kind, "chords-only");
+  assert.deepEqual(soloNc.lines[0].chords.map((c) => c.symbol), ["N.C."]);
+
+  const lowerNc = parseChordSheet("[nc] Drum break only");
+  assert.equal(lowerNc.lines[0].kind, "lyric");
+  assert.deepEqual(lowerNc.lines[0].chords.map((c) => c.symbol), ["nc"]);
+});
+
+test("Bug #80: getGuitarFrets produces accurate movable voicings for dim/dim7/m7b5/aug/sus2/sus4 and getUkuleleVoicing covers root+3rd+7th", () => {
+  const guitarOpen = [4, 9, 2, 7, 11, 4];
+  const checkGuitarChord = (symbol: string, expectedPcs: number[]) => {
+    const frets = getGuitarFrets(symbol);
+    assert.equal(frets.length, 6, `${symbol} must return 6 strings`);
+    const sounded = new Set<number>();
+    for (let s = 0; s < 6; s++) {
+      if (frets[s] >= 0) sounded.add((guitarOpen[s] + frets[s]) % 12);
+    }
+    const expectedSet = new Set(expectedPcs);
+    for (const pc of sounded) {
+      assert.ok(expectedSet.has(pc), `${symbol} sounded unexpected pc ${pc} (frets=${JSON.stringify(frets)})`);
+    }
+    for (const pc of expectedSet) {
+      assert.ok(sounded.has(pc), `${symbol} missed required pc ${pc} (frets=${JSON.stringify(frets)})`);
+    }
+  };
+
+  // Both A-shape and E-shape roots across every movable quality
+  checkGuitarChord("Cdim", [0, 3, 6]);
+  checkGuitarChord("Fdim", [5, 8, 11]);
+  checkGuitarChord("Cdim7", [0, 3, 6, 9]);
+  checkGuitarChord("Gdim7", [7, 10, 1, 4]);
+  checkGuitarChord("Bm7b5", [11, 2, 5, 9]);
+  checkGuitarChord("Gm7b5", [7, 10, 1, 5]);
+  checkGuitarChord("Caug", [0, 4, 8]);
+  checkGuitarChord("Gaug", [7, 11, 3]);
+  checkGuitarChord("Csus2", [0, 2, 7]);
+  checkGuitarChord("Fsus2", [5, 7, 0]);
+  checkGuitarChord("Csus4", [0, 5, 7]);
+  checkGuitarChord("Fsus4", [5, 10, 0]);
+
+  // Ukulele voicing scoring must cover root, 3rd, and 7th on non-open 7th chords
+  const ukeOpen = [7, 0, 4, 9];
+  for (const [sym, required] of [
+    ["Cm7", [0, 3, 10]],
+    ["Ebmaj7", [3, 7, 2]],
+    ["F#m7", [6, 9, 4]],
+    ["Bbmaj7", [10, 2, 9]],
+    ["F#dim7", [6, 9, 0, 3]],
+    ["Gm7", [7, 10, 5]],
+  ] as const) {
+    const frets = getUkuleleVoicing(sym);
+    const sounded = new Set(frets.map((f, s) => (f >= 0 ? (ukeOpen[s] + f) % 12 : -1)));
+    for (const pc of required) {
+      assert.ok(sounded.has(pc), `Ukulele ${sym} (${JSON.stringify(frets)}) missed required pc ${pc}`);
+    }
+  }
 });

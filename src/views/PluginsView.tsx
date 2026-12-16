@@ -5,7 +5,7 @@ import {
   ShieldAlert, ShieldCheck, Sliders, Sparkles, Trash2, Upload, X,
 } from "lucide-react";
 import type { Track } from "../api/bridge";
-import { CadenceSwitch } from "../components/CadenceControls";
+import { CadenceSegmentedTabs, CadenceSwitch } from "../components/CadenceControls";
 import { PluginDetailSheet } from "../components/PluginDetailSheet";
 import { useConfirmAction } from "../hooks/useConfirmAction";
 import { useDialogFocus } from "../hooks/useDialogFocus";
@@ -94,6 +94,10 @@ export const PluginsView = memo(function PluginsView({
     const feat = snapshot.catalog.filter((e) => e.featured);
     return feat.length ? feat.slice(0, 5) : snapshot.catalog.slice(0, 4);
   }, [snapshot.catalog]);
+
+  useEffect(() => {
+    setSpotlightIdx((prev) => (featuredEntries.length === 0 ? 0 : prev % featuredEntries.length));
+  }, [featuredEntries.length]);
 
   const activeSpotlight = featuredEntries[spotlightIdx % Math.max(1, featuredEntries.length)] ?? null;
 
@@ -254,24 +258,16 @@ export const PluginsView = memo(function PluginsView({
       </div>
 
       <div className="toolbar-row">
-        <div className="pill-tabs" role="tablist" aria-label="Plugins sections">
-          {([
-            ["catalog", `Catalog (${snapshot.catalog.length})`],
-            ["installed", `Installed (${snapshot.installed.length})`],
-            ["import", "Import & Developer"],
-          ] as const).map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              role="tab"
-              aria-selected={tab === id}
-              className={`pill-tab ${tab === id ? "pill-tab--active" : ""}`}
-              onClick={() => setTab(id)}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
+        <CadenceSegmentedTabs
+          value={tab}
+          options={[
+            { value: "catalog" as const, label: `Catalog (${snapshot.catalog.length})` },
+            { value: "installed" as const, label: `Installed (${snapshot.installed.length})` },
+            { value: "import" as const, label: "Import & Developer" },
+          ]}
+          onChange={setTab}
+          ariaLabel="Plugins sections"
+        />
         <span
           className={`market-status-pill ${snapshot.catalogSource === "live" || snapshot.catalogSource === "bundled" ? "market-status-pill--live" : "market-status-pill--offline"}`}
           title={snapshot.catalogError || "Official SHA-256 verified packages"}
@@ -371,7 +367,12 @@ export const PluginsView = memo(function PluginsView({
         <div className="view-stack">
           {!query.trim() && category === "all" && activeSpotlight && (
             <section className="plugin-spotlight glass-raised" aria-label="Featured plugin spotlight">
-              <div className="plugin-spotlight__media" onClick={() => setDetailPluginId(activeSpotlight.manifest.id)}>
+              <button
+                type="button"
+                className="plugin-spotlight__media"
+                aria-label={`View details for ${activeSpotlight.manifest.name}`}
+                onClick={() => setDetailPluginId(activeSpotlight.manifest.id)}
+              >
                 {pluginHost.previewUrlFor(activeSpotlight.manifest.id, activeSpotlight.manifest.previewImage) ? (
                   <img
                     src={pluginHost.previewUrlFor(activeSpotlight.manifest.id, activeSpotlight.manifest.previewImage)}
@@ -382,7 +383,7 @@ export const PluginsView = memo(function PluginsView({
                     {catIcon(activeSpotlight.manifest.category, activeSpotlight.manifest.contributions.apps?.[0]?.icon)}
                   </div>
                 )}
-              </div>
+              </button>
               <div className="plugin-spotlight__content">
                 <div className="plugin-spotlight__head">
                   <span className="provider-pill provider-pill--accent"><ShieldCheck size={11} /><span>Featured Official</span></span>
@@ -495,8 +496,16 @@ export const PluginsView = memo(function PluginsView({
                 return (
                   <article
                     key={m.id}
+                    tabIndex={0}
                     className="glass-raised plugin-vcard"
+                    aria-label={`${m.name} v${m.version}`}
                     onClick={() => setDetailPluginId(m.id)}
+                    onKeyDown={(e) => {
+                      if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
+                        e.preventDefault();
+                        setDetailPluginId(m.id);
+                      }
+                    }}
                   >
                     <div className="plugin-vcard__media">
                       {previewUrl ? (
@@ -571,7 +580,19 @@ export const PluginsView = memo(function PluginsView({
                 const skin = snapshot.uiSkins.find((s) => s.pluginId === m.id);
                 const previewUrl = pluginHost.previewUrlFor(m.id, m.previewImage);
                 return (
-                  <div key={m.id} className="glass-raised plugin-installed-row" onClick={() => setDetailPluginId(m.id)}>
+                  <div
+                    key={m.id}
+                    tabIndex={0}
+                    className="glass-raised plugin-installed-row"
+                    aria-label={`${m.name} v${m.version} (${rec.enabled ? "enabled" : "disabled"})`}
+                    onClick={() => setDetailPluginId(m.id)}
+                    onKeyDown={(e) => {
+                      if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
+                        e.preventDefault();
+                        setDetailPluginId(m.id);
+                      }
+                    }}
+                  >
                     <div className="plugin-installed-row__thumb">
                       {previewUrl ? <img src={previewUrl} alt="" /> : catIcon(m.category, app?.icon)}
                     </div>

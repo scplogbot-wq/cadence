@@ -1,9 +1,14 @@
 const CLEAN_MARKERS: &[&str] = &[
     "(official", "[official", "(lyrics", "[lyrics", "(lyric", "[lyric", "(audio", "[audio",
     "(music video", "[music video", "(visualizer", "[visualizer", "(explicit", "[explicit",
-    "(clean", "[clean", "(remaster", "[remaster", " - remaster", " - 20", " - 19",
-    "(radio edit", "[radio edit", " - radio edit", "(single version", " - single version",
-    "(album version", " - album version", "(deluxe", "[deluxe", "(bonus", "[bonus",
+    "(clean", "[clean", "(remaster", "[remaster", " - remaster", " – remaster", " — remaster",
+    " - 20", " – 20", " — 20", " - 19", " – 19", " — 19",
+    "(radio edit", "[radio edit", " - radio edit", " – radio edit", " — radio edit",
+    "(single version", " - single version", " – single version", " — single version",
+    "(album version", " - album version", " – album version", " — album version",
+    "(deluxe", "[deluxe", "(bonus", "[bonus",
+    "(mv", "[mv", "(m/v", "[m/v", "(color coded", "[color coded",
+    "(han/rom", "[han/rom", "(eng sub", "[eng sub",
     "(feat.", "[feat.", "(ft.", "[ft.", "(with ", "[with ", " - from \"", " (from \"",
 ];
 
@@ -148,14 +153,14 @@ fn collapse_ws(s: &str) -> String {
 
 pub(crate) fn clean_title(raw: &str) -> String {
     let trimmed = raw.trim();
-    if !trimmed.as_bytes().iter().any(|&b| matches!(b, b'(' | b'[' | b'-')) {
+    if !trimmed.chars().any(|c| matches!(c, '(' | '[' | '-' | '–' | '—')) {
         return collapse_ws(trimmed.trim_end_matches(&['-', '–', '—'][..]).trim());
     }
     let end = ascii_lower_with(trimmed, |low| {
         let mut end = trimmed.len();
         for marker in CLEAN_MARKERS {
             if let Some(idx) = low[..end].find(marker) {
-                if *marker == " - 20" || *marker == " - 19" {
+                if matches!(*marker, " - 20" | " – 20" | " — 20" | " - 19" | " – 19" | " — 19") {
                     let tail = &low[idx..end];
                     if !tail.contains("remaster") && !tail.contains("version") && !tail.contains("mix") {
                         continue;
@@ -171,20 +176,213 @@ pub(crate) fn clean_title(raw: &str) -> String {
     collapse_ws(trimmed[..end].trim().trim_end_matches(&['-', '–', '—'][..]).trim())
 }
 
-fn find_word_boundary(hay: &str, pat: &str) -> Option<usize> {
-    let bytes = hay.as_bytes();
+pub(crate) fn find_word_boundary(hay: &str, pat: &str) -> Option<usize> {
+    if pat.is_empty() || hay.len() < pat.len() {
+        return None;
+    }
     let mut offset = 0;
-    while let Some(rel) = hay[offset..].find(pat) {
+    while offset < hay.len() {
+        let Some(rel) = hay[offset..].find(pat) else {
+            break;
+        };
         let pos = offset + rel;
         let end = pos + pat.len();
-        let left_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
-        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        let left_ok = pos == 0 || hay[..pos].chars().next_back().map_or(true, |c| !c.is_alphanumeric());
+        let right_ok = end == hay.len() || hay[end..].chars().next().map_or(true, |c| !c.is_alphanumeric());
         if left_ok && right_ok {
             return Some(pos);
         }
-        offset = pos + 1;
+        let step = hay[pos..].chars().next().map_or(1, char::len_utf8);
+        offset = pos + step;
     }
     None
+}
+
+/// Checks whether `phrase` appears as a whole word/phrase sequence inside `hay`
+/// (both strings should already be folded/normalized lowercase).
+#[inline]
+pub(crate) fn contains_whole_phrase(hay: &str, phrase: &str) -> bool {
+    let p = phrase.trim();
+    if p.is_empty() || hay.is_empty() {
+        return false;
+    }
+    find_word_boundary(hay, p).is_some()
+}
+
+/// Bitmask of track-edition / variant qualities used to prevent cross-variant mismatches
+/// (e.g. instrumental / off-vocal / piano cover / slowed / live / language edition
+/// colliding with an official studio vocal track).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct VariantFlags(pub u32);
+
+impl VariantFlags {
+    pub const INSTRUMENTAL: u32 = 1 << 0;
+    pub const COVER: u32 = 1 << 1;
+    pub const TEMPO: u32 = 1 << 2;
+    pub const LIVE: u32 = 1 << 3;
+    pub const ACOUSTIC: u32 = 1 << 4;
+    pub const REMIX: u32 = 1 << 5;
+    pub const LANG_JP: u32 = 1 << 6;
+    pub const LANG_EN: u32 = 1 << 7;
+    pub const LANG_KR: u32 = 1 << 8;
+    pub const LANG_ZH: u32 = 1 << 9;
+    pub const LANG_ES: u32 = 1 << 10;
+
+    #[inline]
+    pub const fn has(self, mask: u32) -> bool {
+        (self.0 & mask) != 0
+    }
+
+    #[inline]
+    pub const fn extra_over(self, target: Self) -> Self {
+        Self(self.0 & !target.0)
+    }
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+pub(crate) fn detect_variant_flags(raw: &str) -> VariantFlags {
+    let low = fold_diacritics_lower(raw);
+    let mut norm = String::with_capacity(low.len());
+    let mut need_sp = false;
+    for ch in low.chars() {
+        if ch.is_alphanumeric() {
+            if need_sp && !norm.is_empty() {
+                norm.push(' ');
+            }
+            norm.push(ch);
+            need_sp = false;
+        } else if !norm.is_empty() {
+            need_sp = true;
+        }
+    }
+    detect_variant_flags_with_norm(&norm, &low)
+}
+
+pub(crate) fn detect_variant_flags_with_norm(norm: &str, raw_low: &str) -> VariantFlags {
+    let mut bits = 0u32;
+    let has_word = |w: &str| norm.split(' ').any(|t| t == w);
+    let has_phrase = |p: &str| find_word_boundary(norm, p).is_some();
+
+    // Instrumental / karaoke / off-vocal / backing / solo-instrument arrangements
+    if [
+        "instrumental", "inst", "karaoke", "kalimba", "lullaby", "ringtone", "8bit", "orchestral",
+    ]
+    .iter()
+    .any(|w| has_word(w))
+        || [
+            "mr removed", "mr ver", "mr version", "off vocal", "off vocals", "no vocal",
+            "no vocals", "without vocal", "without vocals", "backing track", "minus one",
+            "music box", "8 bit", "type beat", "piano version", "piano ver", "piano cover",
+            "piano instrumental", "piano arrangement", "piano karaoke", "piano tutorial",
+            "guitar cover", "guitar version", "violin cover", "violin version", "cello cover",
+            "flute cover", "synth cover", "orchestra version", "string quartet", "beat version",
+            "instrumental version", "instrumental ver",
+        ]
+        .iter()
+        .any(|p| has_phrase(p))
+        || [
+            "(mr)", "[mr]", " - mr", " – mr", "(inst)", "[inst]", "(inst.)", "[inst.]",
+            " - inst", " – inst",
+        ]
+        .iter()
+        .any(|m| raw_low.contains(m))
+        || raw_low.ends_with(" mr")
+    {
+        bits |= VariantFlags::INSTRUMENTAL;
+    }
+
+    // Cover / tribute / knockoff
+    if ["cover", "tribute", "performs", "reimagined", "parody"]
+        .iter()
+        .any(|w| has_word(w))
+        || ["originally performed by", "in the style of", "made famous by"]
+            .iter()
+            .any(|p| has_phrase(p))
+    {
+        bits |= VariantFlags::COVER;
+    }
+
+    // Tempo / pitch / effect edits
+    if ["slowed", "nightcore", "daycore", "reverb", "chipmunk", "lofi"]
+        .iter()
+        .any(|w| has_word(w))
+        || ["sped up", "speed up", "8d audio", "bass boosted", "lo fi"]
+            .iter()
+            .any(|p| has_phrase(p))
+    {
+        bits |= VariantFlags::TEMPO;
+    }
+
+    // Live performances
+    if ["live", "unplugged"].iter().any(|w| has_word(w))
+        || ["live session", "live performance", "live concert", "tiny desk"]
+            .iter()
+            .any(|p| has_phrase(p))
+    {
+        bits |= VariantFlags::LIVE;
+    }
+
+    // Acoustic / stripped
+    if ["acoustic", "stripped", "unplugged"].iter().any(|w| has_word(w)) {
+        bits |= VariantFlags::ACOUSTIC;
+    }
+
+    // Remix / mashup
+    if ["remix", "mashup", "bootleg", "megamix"].iter().any(|w| has_word(w))
+        || ["dj remix", "club mix", "extended mix", "dub mix"]
+            .iter()
+            .any(|p| has_phrase(p))
+    {
+        bits |= VariantFlags::REMIX;
+    }
+
+    // Language version markers (explicit edition tags only — avoids "Japanese Denim" etc.)
+    if ["japanese ver", "japanese version", "jp ver", "jpn ver"]
+        .iter()
+        .any(|p| has_phrase(p))
+        || raw_low.contains("(japanese)")
+        || raw_low.contains("[japanese]")
+    {
+        bits |= VariantFlags::LANG_JP;
+    }
+    if ["english ver", "english version", "eng ver"]
+        .iter()
+        .any(|p| has_phrase(p))
+        || raw_low.contains("(english)")
+        || raw_low.contains("[english]")
+    {
+        bits |= VariantFlags::LANG_EN;
+    }
+    if ["korean ver", "korean version", "kor ver", "kr ver"]
+        .iter()
+        .any(|p| has_phrase(p))
+        || raw_low.contains("(korean)")
+        || raw_low.contains("[korean]")
+    {
+        bits |= VariantFlags::LANG_KR;
+    }
+    if ["chinese ver", "chinese version", "chn ver"]
+        .iter()
+        .any(|p| has_phrase(p))
+        || raw_low.contains("(chinese)")
+        || raw_low.contains("[chinese]")
+    {
+        bits |= VariantFlags::LANG_ZH;
+    }
+    if ["spanish ver", "spanish version", "esp ver"]
+        .iter()
+        .any(|p| has_phrase(p))
+        || raw_low.contains("(spanish)")
+        || raw_low.contains("[spanish]")
+    {
+        bits |= VariantFlags::LANG_ES;
+    }
+
+    VariantFlags(bits)
 }
 
 /// Strips trailing remix / live / acoustic / edit qualifiers to recover core song title.
@@ -233,14 +431,28 @@ pub(crate) fn percent_encode_path_segment(input: &str) -> String {
 
 pub(crate) fn strip_artist_channel_suffix(artist: &str) -> String {
     let trimmed = artist.trim();
-    ascii_lower_with(trimmed, |low| {
-        for suffix in [" - topic", " – topic", " — topic", " - official"] {
+    let stripped = ascii_lower_with(trimmed, |low| {
+        for suffix in [
+            " - topic",
+            " – topic",
+            " — topic",
+            " - official",
+            " – official",
+            " — official",
+            " official channel",
+            " official",
+        ] {
             if low.ends_with(suffix) && trimmed.len() > suffix.len() {
                 return trimmed[..trimmed.len() - suffix.len()].trim().to_string();
             }
         }
         trimmed.to_string()
-    })
+    });
+    if stripped.len() >= 7 && (stripped.ends_with("VEVO") || stripped.ends_with("Vevo")) {
+        stripped[..stripped.len() - 4].trim().to_string()
+    } else {
+        stripped
+    }
 }
 
 pub(crate) fn primary_artist_name(artist: &str) -> String {

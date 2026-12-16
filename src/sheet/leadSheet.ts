@@ -1,6 +1,6 @@
 import type { ChordChartData, NotationMode, SheetMusicData } from "../api/bridge.ts";
 import { parseChordSheet } from "../chords/parser.ts";
-import { parseChordSymbol } from "../chords/theory.ts";
+import { isMinorQuality, parseChordSymbol } from "../chords/theory.ts";
 
 function xmlEscape(raw: string): string {
   return raw
@@ -42,19 +42,34 @@ function chooseGuitarFret(midi: number): { string: number; fret: number } | null
   return best ? { string: best.string, fret: best.fret } : null;
 }
 
-function qualityToMusicXmlKind(quality: string): string {
-  const q = quality.trim().toLowerCase();
-  if (!q || q === "maj") return "major";
-  if (q === "m" || q === "min") return "minor";
+export function qualityToMusicXmlKind(quality: string): string {
+  const raw = quality.trim();
+  // Check case-sensitive uppercase Major qualities BEFORE lowercasing (Bug #81: M/M7/M9 must never become minor).
+  if (!raw || raw === "M") return "major";
+  if (raw === "M7" || raw === "Δ" || raw === "Δ7") return "major-seventh";
+  if (raw === "M9" || raw === "Δ9") return "major-ninth";
+  if (raw === "M6") return "major-sixth";
+  if (raw === "Madd9") return "major";
+  const q = raw.toLowerCase();
+  if (q === "maj") return "major";
+  if (q === "m" || q === "min" || raw === "-") return "minor";
   if (q === "7") return "dominant";
+  if (q === "9") return "dominant-ninth";
+  if (q === "13") return "dominant-13th";
   if (q === "maj7") return "major-seventh";
-  if (q === "m7" || q === "min7") return "minor-seventh";
+  if (q === "maj9") return "major-ninth";
+  if (q === "m7" || q === "min7" || raw === "-7") return "minor-seventh";
+  if (q === "m9" || q === "min9") return "minor-ninth";
+  if (q === "m6") return "minor-sixth";
+  if (q === "6") return "major-sixth";
+  if (q === "m7b5" || q === "m7(b5)" || raw === "ø" || raw === "ø7") return "half-diminished";
+  if (q === "dim7" || raw === "°7") return "diminished-seventh";
+  if (q === "dim" || raw === "°") return "diminished";
+  if (q === "aug" || raw === "+") return "augmented";
   if (q === "sus2") return "suspended-second";
-  if (q === "sus4") return "suspended-fourth";
-  if (q === "dim") return "diminished";
-  if (q === "aug") return "augmented";
+  if (q === "sus4" || q === "sus" || q === "7sus4" || q === "9sus4") return "suspended-fourth";
   if (q === "5") return "power";
-  return "major";
+  return isMinorQuality(raw) ? "minor" : "major";
 }
 
 /**
@@ -131,7 +146,7 @@ export function buildLeadSheetFromChords(
     }
     const sym = parseChordSymbol(entry.symbol);
     const rootPc = sym?.rootPc ?? 0;
-    const isMinor = Boolean(sym && /^m(?!aj)/i.test(sym.quality));
+    const isMinor = Boolean(sym && isMinorQuality(sym.quality));
     const intervals = isMinor ? [0, 3, 7] : [0, 4, 7];
     const rootPitch = PC_TO_PITCH[rootPc] ?? PC_TO_PITCH[0];
 

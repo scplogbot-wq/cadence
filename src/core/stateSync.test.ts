@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { AccountStatus, PersistedState, SyncResult } from "../api/bridge.ts";
+import { DEFAULT_USER_PROFILE_CLEAN } from "../utils/profile.ts";
 import type { StateSyncTransport } from "./hostTransport.ts";
 import { canCloudSync, StateSyncController } from "./stateSync.ts";
 
@@ -66,6 +67,7 @@ function makeState(overrides: Partial<PersistedState> = {}): PersistedState {
     playlists: [],
     recentSearches: [],
     plugins: [],
+    userProfile: { ...DEFAULT_USER_PROFILE_CLEAN },
     ...overrides,
   };
 }

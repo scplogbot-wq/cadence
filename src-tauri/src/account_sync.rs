@@ -96,7 +96,7 @@ use crate::text_util::unix_secs_to_iso8601;
 use crate::models::{
     AccountAuthResponse, AccountStatus, AppearanceConfig, CustomThemePreset, EqConfig,
     LinkedAccounts, LyricsChordConfig, PersistedState, Playlist, PluginStateEntry, ShaderConfig,
-    SyncResult, SyncServerHealth, Track,
+    SyncResult, SyncServerHealth, Track, UserProfile,
 };
 use crate::store::atomic_replace_file;
 use crate::stream_proxy::is_private_or_local_ip;
@@ -294,6 +294,7 @@ impl PortableAppearance {
 pub struct SectionTimestamps {
     pub theme: u64, pub shader: u64, pub appearance: u64, pub eq: u64, pub lyrics_chords: u64,
     pub playback_prefs: u64, pub statsfm: u64, pub accounts: u64, pub recent_searches: u64, pub plugins: u64,
+    pub user_profile: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -325,6 +326,7 @@ pub struct PortableProfileV1 {
     pub custom_theme_updated_at: HashMap<String, u64>,
     pub recent_searches: Vec<String>,
     pub plugins: Vec<PluginStateEntry>,
+    pub user_profile: UserProfile,
     pub section_timestamps: SectionTimestamps,
     pub tombstones: ProfileTombstones,
 }
@@ -364,6 +366,24 @@ impl BufSha256 {
         self.str(&t.source_id); self.str(&t.external_url);
         self.opt_str(&t.played_at); self.opt_str(&t.platform);
     }
+    fn user_profile(&mut self, p: &UserProfile) {
+        self.str(&p.display_name); self.str(&p.pronouns); self.str(&p.bio);
+        self.str(&p.status_emoji); self.str(&p.status_text); self.str(&p.location);
+        self.u64(p.favorite_genres.len() as u64); for g in &p.favorite_genres { self.str(g); }
+        self.u64(p.badges.len() as u64); for b in &p.badges { self.str(b); }
+        self.str(&p.avatar_mode); self.str(&p.avatar_image); self.str(&p.avatar_emoji);
+        self.str(&p.avatar_gradient); self.str(&p.avatar_shape); self.str(&p.avatar_frame);
+        self.str(&p.banner_mode); self.str(&p.banner_image); self.str(&p.banner_gradient);
+        self.u32(p.banner_focal_y as u32); self.str(&p.profile_accent); self.str(&p.card_style);
+        match &p.pinned_track {
+            Some(t) => { self.write_bytes(&[1]); self.track(t); }
+            None => self.write_bytes(&[0]),
+        }
+        self.u64(p.pinned_playlist_ids.len() as u64); for id in &p.pinned_playlist_ids { self.str(id); }
+        self.u64(p.social_links.len() as u64);
+        for l in &p.social_links { self.str(&l.label); self.str(&l.url); }
+        self.u32(((p.show_now_playing as u32) << 1) | (p.show_stats_summary as u32));
+    }
     fn ts_map(&mut self, m: &HashMap<String, u64>) {
         if m.is_empty() { self.u32(0); return; }
         let mut items: Vec<(&str, u64)> = m.iter().map(|(k, &v)| (k.as_str(), v)).collect();
@@ -397,6 +417,8 @@ impl PortableProfileV1 {
         let mut playlists = state.playlists.clone();
         for pl in &mut playlists { if pl.updated_at_ms == 0 { pl.updated_at_ms = now_ms; } }
         let ct_ts = state.appearance.custom_themes.iter().map(|c| (c.id.clone(), now_ms)).collect();
+        let mut user_profile = state.user_profile.clone();
+        user_profile.sanitize();
         Self {
             schema_version: 1, updated_at_ms: now_ms, theme_id: state.theme_id.clone(),
             shader: state.shader.clone(), appearance: PortableAppearance::from_appearance(&state.appearance),
@@ -406,9 +428,11 @@ impl PortableProfileV1 {
             favorites: state.favorites.clone(), favorite_added_at: fav_ts, playlists,
             custom_theme_updated_at: ct_ts, recent_searches: state.recent_searches.clone(),
             plugins: state.plugins.clone(),
+            user_profile,
             section_timestamps: SectionTimestamps {
                 theme: now_ms, shader: now_ms, appearance: now_ms, eq: now_ms, lyrics_chords: now_ms,
                 playback_prefs: now_ms, statsfm: now_ms, accounts: now_ms, recent_searches: now_ms, plugins: now_ms,
+                user_profile: now_ms,
             },
             tombstones: ProfileTombstones::default(),
         }
@@ -430,11 +454,14 @@ impl PortableProfileV1 {
             accounts: ts(state.accounts != def.accounts),
             recent_searches: ts(!state.recent_searches.is_empty()),
             plugins: ts(!state.plugins.is_empty()),
+            user_profile: ts(prof.user_profile != def.user_profile),
         };
         prof
     }
 
     pub fn apply_to_device_state(&self, dev: &PersistedState) -> PersistedState {
+        let mut user_profile = self.user_profile.clone();
+        user_profile.sanitize();
         PersistedState {
             theme_id: self.theme_id.clone(), shader: self.shader.clone(),
             appearance: self.appearance.apply_onto(&dev.appearance), eq: self.eq.clone(),
@@ -443,6 +470,7 @@ impl PortableProfileV1 {
             statsfm_token: self.statsfm_token.clone(), accounts: self.accounts.clone(),
             favorites: self.favorites.clone(), playlists: self.playlists.clone(),
             recent_searches: self.recent_searches.clone(), plugins: self.plugins.clone(),
+            user_profile,
         }
     }
 
@@ -503,8 +531,9 @@ impl PortableProfileV1 {
                 }
             }
         }
+        h.user_profile(&self.user_profile);
         let st = &self.section_timestamps;
-        for v in [st.theme, st.shader, st.appearance, st.eq, st.lyrics_chords, st.playback_prefs, st.statsfm, st.accounts, st.recent_searches, st.plugins] {
+        for v in [st.theme, st.shader, st.appearance, st.eq, st.lyrics_chords, st.playback_prefs, st.statsfm, st.accounts, st.recent_searches, st.plugins, st.user_profile] {
             h.u64(v);
         }
         h.ts_map(&self.tombstones.deleted_favorite_ids);
@@ -514,12 +543,15 @@ impl PortableProfileV1 {
     }
 
     pub fn has_local_diff(&self, next: &PersistedState) -> bool {
+        let mut clean_profile = next.user_profile.clone();
+        clean_profile.sanitize();
         self.theme_id != next.theme_id || !shader_eq_safe(&self.shader, &next.shader)
             || !self.appearance.eq_appearance(&next.appearance) || !eq_eq_safe(&self.eq, &next.eq)
             || self.lyrics_chords != next.lyrics_chords || self.shuffle != next.shuffle
             || self.repeat != next.repeat || self.statsfm_handle != next.statsfm_handle
             || self.statsfm_token != next.statsfm_token || self.accounts != next.accounts
             || self.recent_searches != next.recent_searches || self.plugins != next.plugins
+            || self.user_profile != clean_profile
             || self.favorites != next.favorites || self.playlists != next.playlists
     }
 
@@ -563,6 +595,9 @@ impl PortableProfileV1 {
         sync_field!(self.accounts != next.accounts, accounts, { self.accounts = next.accounts.clone(); });
         sync_field!(self.recent_searches != next.recent_searches, recent_searches, { self.recent_searches = next.recent_searches.clone(); });
         sync_field!(self.plugins != next.plugins, plugins, { self.plugins = next.plugins.clone(); });
+        let mut clean_profile = next.user_profile.clone();
+        clean_profile.sanitize();
+        sync_field!(self.user_profile != clean_profile, user_profile, { self.user_profile = clean_profile; });
         if self.favorites != next.favorites {
             let prev_map: HashMap<&str, &Track> = self.favorites.iter().map(|t| (t.id.as_str(), t)).collect();
             let next_ids: HashSet<&str> = next.favorites.iter().map(|t| t.id.as_str()).collect();
@@ -738,15 +773,18 @@ pub fn merge_portable_profiles(local: &PortableProfileV1, remote: &PortableProfi
     let (ts_acc, accounts) = lww_pick_val(local.section_timestamps.accounts, &local.accounts, remote.section_timestamps.accounts, &remote.accounts);
     let (ts_srch, recent_searches) = lww_pick_val(local.section_timestamps.recent_searches, &local.recent_searches, remote.section_timestamps.recent_searches, &remote.recent_searches);
     let (ts_plug, plugins) = lww_pick_val(local.section_timestamps.plugins, &local.plugins, remote.section_timestamps.plugins, &remote.plugins);
+    let (ts_prof, mut user_profile) = lww_pick_val(local.section_timestamps.user_profile, &local.user_profile, remote.section_timestamps.user_profile, &remote.user_profile);
+    user_profile.sanitize();
 
     PortableProfileV1 {
         schema_version: 1, updated_at_ms: local.updated_at_ms.max(remote.updated_at_ms),
         theme_id, shader, appearance, eq, lyrics_chords, shuffle, repeat,
         statsfm_handle, statsfm_token, accounts, favorites, favorite_added_at,
-        playlists, custom_theme_updated_at, recent_searches, plugins,
+        playlists, custom_theme_updated_at, recent_searches, plugins, user_profile,
         section_timestamps: SectionTimestamps {
             theme: ts_theme, shader: ts_shader, appearance: ts_app, eq: ts_eq, lyrics_chords: ts_chords,
             playback_prefs: ts_pb, statsfm: ts_sfm, accounts: ts_acc, recent_searches: ts_srch, plugins: ts_plug,
+            user_profile: ts_prof,
         },
         tombstones,
     }
@@ -846,6 +884,7 @@ enum RemoteRegisterError { UsernameTaken, Unavailable(String), Rejected(String) 
 struct RemoteLoginData {
     account_id: String, session_token: Zeroizing<String>, expires_at: String,
     kdf_salt: [u8; 16], kdf_params: KdfParams, vault_key: Zeroizing<[u8; 32]>,
+    auth_secret: Zeroizing<[u8; 32]>,
     revision: u64, updated_at: String, remote_content_hash: String, profile: PortableProfileV1,
 }
 enum RemoteSignInError { Auth(String), Network(String) }
@@ -889,8 +928,8 @@ impl AccountManager {
             Err(_) => return,
         };
         let Ok(env) = serde_json::from_str::<LocalVaultEnvelope>(&raw_env) else { drop_session(); return; };
-        let Ok(salt_vec) = b64url_decode(&env.kdf_salt_b64) else { return; };
-        if salt_vec.len() != 16 { return; }
+        let Ok(salt_vec) = b64url_decode(&env.kdf_salt_b64) else { drop_session(); return; };
+        if salt_vec.len() != 16 { drop_session(); return; }
         let mut salt = [0u8; 16];
         salt.copy_from_slice(&salt_vec);
         let Ok(profile) = open_profile(&vk, &env.username, env.revision, &env.vault) else { drop_session(); return; };
@@ -911,12 +950,13 @@ impl AccountManager {
         };
         let hash = profile.content_hash();
         let sid = self.alloc_session_id();
+        let is_local_only = env.account_id.starts_with("local-");
         if let Ok(mut g) = self.active.write() {
             *g = Some(ActiveAccountSession {
                 session_id: sid, username: env.username, account_id: env.account_id, kdf_salt: salt, kdf_params: env.kdf_params,
                 vault_key: vk, session_token: Zeroizing::new(restored_token), session_token_server_url: restored_token_url,
                 expires_at: restored_exp, remember_device: true, revision: env.revision,
-                last_synced_at: (!env.pending_sync).then_some(env.updated_at),
+                last_synced_at: (!env.pending_sync && !is_local_only).then_some(env.updated_at),
                 pending_sync: env.pending_sync, last_sync_error: None, profile, content_hash: hash,
             });
         }
@@ -966,7 +1006,10 @@ impl AccountManager {
         };
         if let Some(snap) = maybe_persist {
             let _io = self.vault_io_lock.lock().map_err(|_| "Vault I/O lock poisoned".to_string())?;
-            let _ = self.persist_session_envelope_checked(&snap);
+            if let Err(e) = self.persist_session_envelope_checked(&snap) {
+                let _ = fs::remove_file(self.session_path());
+                return Err(format!("Sync mode updated, but failed updating remembered session ({e})."));
+            }
         }
         Ok(self.status())
     }
@@ -1031,8 +1074,11 @@ impl AccountManager {
             },
             Some(s) => {
                 let valid_token = !s.session_token.is_empty() && s.session_token_server_url == cfg.effective_url;
-                let needs_cloud_link = has_remote && !valid_token;
-                let sync_state = if !has_remote || needs_cloud_link { "local_only" }
+                let offline_cloud = has_remote && !valid_token && !s.account_id.starts_with("local-") && s.last_sync_error.is_some();
+                let needs_cloud_link = has_remote && !valid_token && !offline_cloud;
+                let sync_state = if !has_remote { "local_only" }
+                    else if offline_cloud { "offline" }
+                    else if needs_cloud_link { "local_only" }
                     else if s.last_sync_error.is_some() { "offline" }
                     else if s.pending_sync { "pending" }
                     else { "synced" };
@@ -1440,10 +1486,11 @@ impl AccountManager {
             pending = true;
         }
         let hash = profile.content_hash();
+        let last_synced_at = (!env.pending_sync && !env.account_id.starts_with("local-")).then_some(env.updated_at);
         Ok((ActiveAccountSession {
             session_id, username: username.to_string(), account_id: env.account_id, kdf_salt: salt, kdf_params: env.kdf_params,
             vault_key: keys.vault_key, session_token: Zeroizing::new(String::new()), session_token_server_url: String::new(),
-            expires_at: String::new(), remember_device, revision: env.revision, last_synced_at: None, pending_sync: pending,
+            expires_at: String::new(), remember_device, revision: env.revision, last_synced_at, pending_sync: pending,
             last_sync_error: offline_err, profile, content_hash: hash,
         }, keys.auth_secret))
     }
@@ -1487,6 +1534,7 @@ impl AccountManager {
         Ok(RemoteLoginData {
             account_id: json_str(&l_val, "accountId"), session_token: Zeroizing::new(json_str(&l_val, "sessionToken")),
             expires_at: json_str(&l_val, "expiresAt"), kdf_salt: salt, kdf_params, vault_key: keys.vault_key,
+            auth_secret: keys.auth_secret,
             revision, updated_at, remote_content_hash: vault.content_hash, profile,
         })
     }
@@ -1547,10 +1595,12 @@ impl AccountManager {
             let merged = merge_portable_profiles(&local_prof, &remote_prof, now_epoch_ms());
             let merged_hash = merged.content_hash();
             if merged_hash == remote_prof.content_hash() || merged_hash == remote_vault.content_hash {
-                let actually_changed = merged_hash != local_hash;
-                let final_prof = self.commit_synced_profile(sid, &username, start_gen, remote_rev, remote_upd, merged, merged_hash, false)?;
-                let applied = if actually_changed { final_prof.map(|p| p.apply_to_device_state(cur_dev)) } else { None };
-                return Ok(SyncResult { status: self.status(), changed: actually_changed && applied.is_some(), state: applied });
+                let committed = self.commit_synced_profile(sid, &username, start_gen, remote_rev, remote_upd, merged, merged_hash, false)?;
+                let (changed, applied) = match committed {
+                    Some((p, actually_changed)) if actually_changed => (true, Some(p.apply_to_device_state(cur_dev))),
+                    _ => (false, None),
+                };
+                return Ok(SyncResult { status: self.status(), changed, state: applied });
             }
             local_prof = merged; local_hash = merged_hash; rev = remote_rev;
             pending_push = true; merged_from_remote = true;
@@ -1575,9 +1625,12 @@ impl AccountManager {
                     let val = resp.body;
                     let final_rev = val.get("revision").and_then(|v| v.as_u64()).unwrap_or(target_rev);
                     let upd = val.get("updatedAt").and_then(|v| v.as_str()).map(str::to_string).unwrap_or_else(now_iso_utc);
-                    let final_prof = self.commit_synced_profile(sid, &username, start_gen, final_rev, upd, local_prof, local_hash, false)?;
-                    let applied = if merged_from_remote { final_prof.map(|p| p.apply_to_device_state(cur_dev)) } else { None };
-                    return Ok(SyncResult { status: self.status(), changed: merged_from_remote && applied.is_some(), state: applied });
+                    let committed = self.commit_synced_profile(sid, &username, start_gen, final_rev, upd, local_prof, local_hash, false)?;
+                    let (changed, applied) = match committed {
+                        Some((p, actually_changed)) if merged_from_remote || actually_changed => (true, Some(p.apply_to_device_state(cur_dev))),
+                        _ => (false, None),
+                    };
+                    return Ok(SyncResult { status: self.status(), changed, state: applied });
                 }
                 if code == 409 {
                     if !resp.is_json { return Err("Invalid conflict response".into()); }
@@ -1622,22 +1675,25 @@ impl AccountManager {
     fn commit_synced_profile(
         &self, expected_session_id: u64, expected_user: &str, start_gen: u64, rev: u64, updated_at: String,
         profile: PortableProfileV1, content_hash: String, pending_sync: bool,
-    ) -> Result<Option<PortableProfileV1>, String> {
+    ) -> Result<Option<(PortableProfileV1, bool)>, String> {
         let _io = self.vault_io_lock.lock().map_err(|_| "Vault I/O lock poisoned".to_string())?;
         let mut g = self.active.write().map_err(|_| "Account lock poisoned".to_string())?;
         let Some(s) = g.as_mut().filter(|s| s.session_id == expected_session_id && s.username == expected_user) else { return Ok(None); };
+        let prev_active_hash = s.content_hash.clone();
         s.revision = rev; s.last_synced_at = Some(updated_at); s.last_sync_error = None;
         if self.edit_gen.load(Ordering::SeqCst) != start_gen {
             let merged = merge_portable_profiles(&s.profile, &profile, now_epoch_ms());
             let merged_hash = merged.content_hash();
+            let changed_vs_active = merged_hash != prev_active_hash;
             s.pending_sync = merged_hash != content_hash || pending_sync;
             s.profile = merged.clone(); s.content_hash = merged_hash;
             self.persist_session_envelope(s)?;
-            return Ok(Some(merged));
+            return Ok(Some((merged, changed_vs_active)));
         }
+        let changed_vs_active = content_hash != prev_active_hash;
         s.pending_sync = pending_sync; s.profile = profile.clone(); s.content_hash = content_hash;
         self.persist_session_envelope(s)?;
-        Ok(Some(profile))
+        Ok(Some((profile, changed_vs_active)))
     }
 
     pub async fn sign_out(&self, client: &Client, guest_state: PersistedState) -> Result<AccountAuthResponse, String> {
@@ -1721,16 +1777,27 @@ impl AccountManager {
         {
             let _io = self.vault_io_lock.lock().map_err(|_| "Vault I/O lock poisoned".to_string())?;
             let mut g = self.active.write().map_err(|_| "Account lock poisoned".to_string())?;
-            if let Some(s) = g.as_mut().filter(|s| s.session_id == sid) {
-                if self.edit_gen.load(Ordering::SeqCst) != start_gen {
-                    pending = true;
+            let Some(s) = g.as_mut().filter(|s| s.session_id == sid) else {
+                return Err("Active account session changed during password update.".into());
+            };
+            let prev_snapshot = if !can_remote { Some(s.clone()) } else { None };
+            if self.edit_gen.load(Ordering::SeqCst) != start_gen {
+                pending = true;
+            }
+            s.kdf_salt = new_salt; s.kdf_params = new_kdf; s.vault_key = new_keys.vault_key;
+            s.session_token = Zeroizing::new(next_token); s.session_token_server_url = next_token_srv;
+            s.expires_at = next_exp; s.remember_device = remember;
+            s.revision = final_rev; s.last_synced_at = (!pending).then_some(upd_iso);
+            s.pending_sync = pending; s.last_sync_error = None;
+            if let Err(e) = self.persist_session_envelope(s) {
+                if can_remote {
+                    let _ = fs::remove_file(self.session_path());
+                    return Err(format!("Password was updated on the sync server, but saving the local vault failed ({e}). Sign in with your new password to resync this device."));
                 }
-                s.kdf_salt = new_salt; s.kdf_params = new_kdf; s.vault_key = new_keys.vault_key;
-                s.session_token = Zeroizing::new(next_token); s.session_token_server_url = next_token_srv;
-                s.expires_at = next_exp; s.remember_device = remember;
-                s.revision = final_rev; s.last_synced_at = (!pending).then_some(upd_iso);
-                s.pending_sync = pending; s.last_sync_error = None;
-                self.persist_session_envelope(s)?;
+                if let Some(prev) = prev_snapshot {
+                    *s = prev;
+                }
+                return Err(e);
             }
         }
         Ok(self.status())
@@ -1754,12 +1821,12 @@ impl AccountManager {
         if *keys.vault_key != *active_vk { return Err("Incorrect password.".into()); }
         let is_cloud_account = !server_url.is_empty() && !account_id.starts_with("local-");
         if is_cloud_account {
-            let delete_token = if !token.is_empty() && token_srv == server_url {
-                token
+            let (delete_token, delete_auth_secret) = if !token.is_empty() && token_srv == server_url {
+                (token, keys.auth_secret)
             } else {
-                // Re-authenticate with the verified password if session token is missing/expired so remote deletion is never silently skipped.
+                // Re-authenticate with the verified password if session token is missing/expired so remote deletion uses the current server salt/auth_secret.
                 match self.sign_in_remote(port, &server_url, &username, password).await {
-                    Ok(r) if !r.session_token.is_empty() => r.session_token,
+                    Ok(r) if !r.session_token.is_empty() => (r.session_token, r.auth_secret),
                     Ok(_) => return Err("Could not obtain remote session token to delete cloud account.".into()),
                     Err(RemoteSignInError::Auth(m)) | Err(RemoteSignInError::Network(m)) => {
                         return Err(format!("Could not delete remote account while offline or unauthenticated: {m}"));
@@ -1768,7 +1835,7 @@ impl AccountManager {
             };
             let resp = port.request(
                 "DELETE", format!("{server_url}/v1/account"), Some(delete_token.to_string()), None,
-                Some(json!({ "authSecretB64": b64url_encode(&*keys.auth_secret) })), SYNC_HTTP_TIMEOUT,
+                Some(json!({ "authSecretB64": b64url_encode(&*delete_auth_secret) })), SYNC_HTTP_TIMEOUT,
             ).await.map_err(|e| format!("Could not reach sync server: {e}"))?;
             if resp.status < 200 || resp.status >= 300 {
                 return Err(format_sync_http_error(resp.status, &resp.body, is_cloud_sync_url(&server_url), "Failed deleting remote account"));

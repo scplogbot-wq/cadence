@@ -37,12 +37,17 @@ async fn api_get_timeout(client: &Client, path: &str, token: Option<&str>, secs:
         req = req.header(header::AUTHORIZATION, bearer);
     }
     let res = req.send().await.map_err(|e| (0, format!("Request error: {e}")))?;
+    let timeout = std::time::Duration::from_secs(secs);
     if !res.status().is_success() {
         let code = res.status().as_u16();
-        let text = res.text().await.unwrap_or_default();
+        let bytes = crate::http_util::read_body_capped(res, 64 * 1024, timeout).await.unwrap_or_default();
+        let text = String::from_utf8_lossy(&bytes);
         return Err((code, format!("stats.fm HTTP {code}: {}", text.chars().take(180).collect::<String>())));
     }
-    res.json::<Value>().await.map_err(|e| (0, format!("Invalid stats.fm JSON: {e}")))
+    let bytes = crate::http_util::read_body_capped(res, 2 * 1024 * 1024, timeout)
+        .await
+        .map_err(|e| (0, format!("stats.fm read error: {e}")))?;
+    serde_json::from_slice::<Value>(&bytes).map_err(|e| (0, format!("Invalid stats.fm JSON: {e}")))
 }
 
 async fn api_get(client: &Client, path: &str, token: Option<&str>) -> Result<Value, (u16, String)> {
@@ -111,7 +116,11 @@ pub async fn fetch_dashboard(client: &Client, raw_handle: &str, range: &str, tok
     })?;
     let user_item = profile_val.get("item").filter(|v| !v.is_null())
         .ok_or_else(|| format!("No stats.fm user found for '{handle}'."))?;
-    let uid = user_item.get("id").and_then(Value::as_str).unwrap_or(&handle).to_string();
+    let uid = user_item
+        .get("id")
+        .and_then(|v| v.as_str().map(String::from).or_else(|| v.as_u64().map(|n| n.to_string())))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| handle.clone());
     let enc_uid = crate::text_util::percent_encode_path_segment(&uid);
     let custom_id = user_item.get("customId").and_then(Value::as_str).unwrap_or(&uid).to_string();
     let profile = StatsFmProfile {
@@ -141,6 +150,7 @@ pub async fn fetch_dashboard(client: &Client, raw_handle: &str, range: &str, tok
     );
 
     let mut warnings: Vec<String> = Vec::new();
+    let cur_had_401 = matches!(cur_res, Err((401, _)));
     let currently_playing = cur_res.ok().and_then(|v| {
         v.pointer("/item/track").map(|t| {
             parse_track_node(t, "sfm-live", None, v.pointer("/item/platform").and_then(Value::as_str).map(String::from))
@@ -163,7 +173,8 @@ pub async fn fetch_dashboard(client: &Client, raw_handle: &str, range: &str, tok
         }
         Err(_) => StatsFmSummary { count: 0, duration_ms: 0, avg_track_ms: 0, range: vr.into(), privacy_restricted: false },
     };
-    let had_401 = matches!(stats_res, Err((401, _)))
+    let had_401 = cur_had_401
+        || matches!(stats_res, Err((401, _)))
         || matches!(recent_res, Err((401, _)))
         || matches!(tt_res, Err((401, _)))
         || matches!(ta_res, Err((401, _)))
@@ -173,6 +184,8 @@ pub async fn fetch_dashboard(client: &Client, raw_handle: &str, range: &str, tok
     }
     if matches!(recent_res, Err((403, _))) { warnings.push("Recent streams are set to private".into()); }
     if matches!(tt_res, Err((403, _))) { warnings.push("Top tracks are set to private".into()); }
+    if matches!(ta_res, Err((403, _))) { warnings.push("Top artists are set to private".into()); }
+    if matches!(tal_res, Err((403, _))) { warnings.push("Top albums are set to private".into()); }
 
     let recent = items_arr(&recent_res).iter().filter_map(|it| {
         let t = it.get("track")?;

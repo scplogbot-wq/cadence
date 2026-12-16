@@ -104,7 +104,9 @@ export const SheetMusicPane = memo(function SheetMusicPane({
   const tempoRef = useRef<number | null>(null);
   const beatsRef = useRef(4);
   const userScrolledUntilRef = useRef(0);
+  const followTimerRef = useRef<number | null>(null);
   const mountedRef = useRef(true);
+  const [themeRevision, setThemeRevision] = useState(0);
 
   const [renderBusy, setRenderBusy] = useState(false);
   const [renderErr, setRenderErr] = useState<string | null>(null);
@@ -343,14 +345,14 @@ export const SheetMusicPane = memo(function SheetMusicPane({
     };
   }, [effectiveSheet, applyRenderSettings]);
 
-  // Re-apply track selection, StaveProfile, Zoom, Paper-Ink, or Transpose without re-parsing score bytes
+  // Re-apply track selection, StaveProfile, Zoom, Paper-Ink, Transpose, or Theme Palette without re-parsing score bytes
   useEffect(() => {
     const api = apiRef.current;
     const mod = modRef.current;
     const score = scoreRef.current;
     if (!api || !mod || !score || !effectiveSheet || loadedSheetRef.current !== effectiveSheet) return;
     const resolved = resolveSafeStaveProfile(score, selectedTrackIdx, notationMode);
-    const sig = `${resolved.safeTrackIndex}|${notationMode}|${zoom}|${surface}|${transpose}`;
+    const sig = `${resolved.safeTrackIndex}|${notationMode}|${zoom}|${surface}|${transpose}|${themeRevision}`;
     if (lastRenderedSigRef.current === sig) return;
     lastRenderedSigRef.current = sig;
     setRenderErr(null);
@@ -362,13 +364,25 @@ export const SheetMusicPane = memo(function SheetMusicPane({
       setRenderErr(err instanceof Error ? err.message : String(err));
       setRenderBusy(false);
     }
-  }, [applyRenderSettings, selectedTrackIdx, notationMode, zoom, surface, transpose, effectiveSheet]);
+  }, [applyRenderSettings, selectedTrackIdx, notationMode, zoom, surface, transpose, effectiveSheet, themeRevision]);
+
+  // Observe document theme/polarity changes so "ink" surface immediately adapts its SVG colors
+  useEffect(() => {
+    if (typeof MutationObserver === "undefined") return;
+    const obs = new MutationObserver(() => setThemeRevision((v) => v + 1));
+    obs.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "data-polarity", "style"] });
+    return () => obs.disconnect();
+  }, []);
 
   // Dispose alphaTab cleanly on unmount to preserve WebView2 RAM ceiling
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (followTimerRef.current !== null) {
+        window.clearTimeout(followTimerRef.current);
+        followTimerRef.current = null;
+      }
       scoreRef.current = null;
       loadedSheetRef.current = null;
       lastRenderedSigRef.current = "";
@@ -436,7 +450,10 @@ export const SheetMusicPane = memo(function SheetMusicPane({
     const a = document.createElement("a");
     a.href = url;
     a.download = `${(effectiveSheet.title || "score").replace(/[^a-z0-9-_ ]/gi, "_")}.musicxml`;
+    a.style.display = "none";
+    document.body.appendChild(a);
     a.click();
+    a.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   }, [effectiveSheet]);
 
@@ -594,6 +611,11 @@ export const SheetMusicPane = memo(function SheetMusicPane({
         onWheel={() => {
           userScrolledUntilRef.current = performance.now() + 4500;
           setFollowPaused(true);
+          if (followTimerRef.current !== null) window.clearTimeout(followTimerRef.current);
+          followTimerRef.current = window.setTimeout(() => {
+            followTimerRef.current = null;
+            setFollowPaused(false);
+          }, 4500);
         }}
       >
         {(sheetLoading || renderBusy) && !effectiveSheet && (
@@ -657,6 +679,10 @@ export const SheetMusicPane = memo(function SheetMusicPane({
             className="stage-sync-pill sheet-resume-pill"
             onClick={() => {
               userScrolledUntilRef.current = 0;
+              if (followTimerRef.current !== null) {
+                window.clearTimeout(followTimerRef.current);
+                followTimerRef.current = null;
+              }
               setFollowPaused(false);
             }}
           >

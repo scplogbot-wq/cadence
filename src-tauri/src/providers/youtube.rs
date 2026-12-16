@@ -148,9 +148,12 @@ const BANNED_NON_MUSIC_TERMS: &[&str] = &[
 ];
 const BANNED_EXACT_WORDS: &[&str] = &["amv", "shorts", "promo"];
 const SEARCH_SPAM_TERMS: &[&str] = &[
-    "karaoke", "made famous", "in the style of", "ringtone", "reaction", "podcast", "interview",
-    "vlog", "tutorial", "unboxing", "trailer", "teaser", "10 hours", "1 hour", "gameplay",
-    "walkthrough", "playthrough", "#shorts",
+    "karaoke", "made famous", "in the style of", "originally performed by", "ringtone",
+    "reaction", "podcast", "interview", "vlog", "tutorial", "unboxing", "trailer", "teaser",
+    "10 hours", "1 hour", "gameplay", "walkthrough", "playthrough", "#shorts",
+    "instrumental", "off vocal", "no vocal", "backing track", "mr removed",
+    "piano version", "piano cover", "guitar cover", "violin cover", "music box",
+    "slowed", "sped up", "speed up", "nightcore", "8d audio", "bass boosted", "tribute",
 ];
 
 static BANNED_NON_MUSIC_SET: LazyLock<RegexSet> = LazyLock::new(|| {
@@ -224,7 +227,8 @@ pub fn is_allowed_search_track(
     title: &str, artist: &str, album: &str, duration_ms: u64, video_type: Option<&str>, user_query: Option<&str>,
 ) -> bool {
     if video_type == Some("MUSIC_VIDEO_TYPE_PODCAST_EPISODE") { return false; }
-    let q_low = user_query.unwrap_or("").to_lowercase();
+    let q_raw = user_query.unwrap_or("");
+    let q_low = q_raw.to_lowercase();
     if duration_ms > 0 {
         let allow_long = ["hour", "full album", "ost", "mix", "set", "soundtrack"].iter().any(|k| q_low.contains(k));
         if duration_ms < 10_000 || (!allow_long && duration_ms > 1_800_000) { return false; }
@@ -237,7 +241,38 @@ pub fn is_allowed_search_track(
             if core.is_empty() || !q_low.contains(core) { return false; }
         }
     }
+    let q_flags = crate::text_util::detect_variant_flags(q_raw);
+    let cand_flags = crate::text_util::detect_variant_flags(&hay);
+    let extra = cand_flags.extra_over(q_flags);
+    if extra.has(crate::text_util::VariantFlags::INSTRUMENTAL) {
+        return false;
+    }
     true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MusicVideoKind {
+    Atv,
+    Omv,
+    Ugc,
+}
+
+impl MusicVideoKind {
+    pub(crate) fn as_video_type(self) -> Option<&'static str> {
+        match self {
+            Self::Atv => Some("MUSIC_VIDEO_TYPE_ATV"),
+            Self::Omv => Some("MUSIC_VIDEO_TYPE_OMV"),
+            Self::Ugc => None,
+        }
+    }
+
+    pub(crate) fn tier(self) -> u8 {
+        match self {
+            Self::Atv => 2,
+            Self::Omv => 1,
+            Self::Ugc => 0,
+        }
+    }
 }
 
 fn yt_track(vid: String, title: String, artist: String, album: String, duration_ms: u64, artwork_url: String, music_url: bool) -> Track {
@@ -255,9 +290,13 @@ fn yt_track(vid: String, title: String, artist: String, album: String, duration_
 
 fn parse_music_item_with_type(
     item: &Value, user_query: Option<&str>, strict_official: bool, allow_ugc_search: bool,
-) -> Option<(Track, bool)> {
+) -> Option<(Track, MusicVideoKind)> {
     let video_type = extract_music_video_type(item);
-    let is_official_type = matches!(video_type, Some("MUSIC_VIDEO_TYPE_ATV" | "MUSIC_VIDEO_TYPE_OMV"));
+    let kind = match video_type {
+        Some("MUSIC_VIDEO_TYPE_ATV") => MusicVideoKind::Atv,
+        Some("MUSIC_VIDEO_TYPE_OMV") => MusicVideoKind::Omv,
+        _ => MusicVideoKind::Ugc,
+    };
     let video_id = item.pointer("/playlistItemData/videoId").and_then(Value::as_str)
         .or_else(|| item.pointer("/overlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint/watchEndpoint/videoId").and_then(Value::as_str))
         .or_else(|| item.pointer("/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text/runs/0/navigationEndpoint/watchEndpoint/videoId").and_then(Value::as_str))?
@@ -294,17 +333,19 @@ fn parse_music_item_with_type(
     if !strict_official && allow_ugc_search && !is_allowed_search_track(&title, &artist, &album, duration_ms, video_type, user_query) { return None; }
     let art = item.pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails").and_then(Value::as_array)
         .and_then(|a| a.last()).and_then(|t| t.get("url")).and_then(Value::as_str).unwrap_or("");
-    Some((yt_track(video_id, title, artist, album, duration_ms, upgrade_artwork(art), true), is_official_type))
+    Some((yt_track(video_id, title, artist, album, duration_ms, upgrade_artwork(art), true), kind))
 }
 
 pub(crate) struct PreparedQuery {
     q_fold: String,
+    q_flags: crate::text_util::VariantFlags,
     check_toks: Vec<(String, usize)>,
 }
 
 impl PreparedQuery {
     pub(crate) fn new(query: &str) -> Self {
         let q_fold = crate::text_util::fold_diacritics_lower(query.trim());
+        let q_flags = crate::text_util::detect_variant_flags(query);
         let all_toks: Vec<(String, usize)> = q_fold
             .split(|c: char| !c.is_alphanumeric())
             .filter(|w| !w.is_empty())
@@ -312,7 +353,7 @@ impl PreparedQuery {
             .collect();
         let sig: Vec<(String, usize)> = all_toks.iter().filter(|(_, len)| *len >= 2).cloned().collect();
         let check_toks = if sig.is_empty() { all_toks } else { sig };
-        Self { q_fold, check_toks }
+        Self { q_fold, q_flags, check_toks }
     }
 }
 
@@ -321,18 +362,36 @@ pub(crate) fn query_relevance_score_prepared(pq: &PreparedQuery, track: &Track) 
     let hay = crate::text_util::fold_diacritics_lower(&format!("{} {} {}", track.title, track.artist, track.album));
     let t_fold = crate::text_util::fold_diacritics_lower(&track.title);
     let hay_toks: Vec<&str> = hay.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    let mut score = if t_fold == pq.q_fold { 120 } else if t_fold.contains(&pq.q_fold) || hay.contains(&pq.q_fold) { 75 } else { 0 };
+    let mut score = if t_fold == pq.q_fold {
+        120
+    } else if crate::text_util::contains_whole_phrase(&t_fold, &pq.q_fold)
+        || crate::text_util::contains_whole_phrase(&hay, &pq.q_fold)
+    {
+        75
+    } else {
+        0
+    };
     let mut matched = 0usize;
     for (qt, q_char_len) in &pq.check_toks {
         let qts = qt.as_str();
         if hay_toks.iter().any(|&ht| ht == qts) { matched += 1; score += 22; }
-        else if *q_char_len >= 4 && hay.contains(qts) { matched += 1; score += 14; }
+        else if *q_char_len >= 5 && hay.contains(qts) { matched += 1; score += 10; }
     }
     let ratio = (matched * 100) / pq.check_toks.len().max(1);
     score += if ratio == 100 { 55 } else if ratio >= 75 { 30 } else if ratio >= 50 { 12 } else if matched == 0 { -40 } else { 0 };
+    // Demote unrequested instrumental / cover / slowed / remix / live variants in search rankings.
+    let cand_flags = crate::text_util::detect_variant_flags(&hay);
+    let extra = cand_flags.extra_over(pq.q_flags);
+    if extra.has(crate::text_util::VariantFlags::INSTRUMENTAL) { score -= 120; }
+    if extra.has(crate::text_util::VariantFlags::COVER) { score -= 75; }
+    if extra.has(crate::text_util::VariantFlags::TEMPO) { score -= 70; }
+    if extra.has(crate::text_util::VariantFlags::LIVE | crate::text_util::VariantFlags::ACOUSTIC | crate::text_util::VariantFlags::REMIX) {
+        score -= 40;
+    }
     score
 }
 
+#[cfg(test)]
 pub(crate) fn query_relevance_score(query: &str, track: &Track) -> i32 {
     query_relevance_score_prepared(&PreparedQuery::new(query), track)
 }
@@ -352,12 +411,12 @@ async fn search_official_songs(client: &Client, query: &str, limit: usize) -> Re
         .take(limit).collect())
 }
 
-pub async fn search_songs(client: &Client, query: &str, limit: usize) -> Result<Vec<Track>, String> {
+pub(crate) async fn search_songs_with_tiers(client: &Client, query: &str, limit: usize) -> Result<Vec<(Track, u8)>, String> {
     let vid_opt = extract_video_id(query);
     if let Some(list_id) = extract_playlist_id(query) {
         if !(is_dynamic_radio_playlist(&list_id) && vid_opt.is_some()) {
             match fetch_playlist(client, &list_id, limit.max(50)).await {
-                Ok(t) if !t.is_empty() => return Ok(t),
+                Ok(t) if !t.is_empty() => return Ok(t.into_iter().map(|tr| (tr, 1)).collect()),
                 _ if vid_opt.is_some() => {}
                 Err(e) => return Err(e),
                 Ok(_) => return Err("No playable tracks found in that YouTube playlist.".into()),
@@ -365,47 +424,91 @@ pub async fn search_songs(client: &Client, query: &str, limit: usize) -> Result<
         }
     }
     if let Some(vid) = vid_opt {
-        if let Ok(t) = fetch_single_video_meta(client, &vid).await { return Ok(vec![t]); }
+        if let Ok(t) = fetch_single_video_meta(client, &vid).await { return Ok(vec![(t, 1)]); }
     }
     let (songs_res, videos_res) = tokio::join!(
         query_ytm_search_raw(client, query, "EgWKAQIIAWoKEAkQBRAKEAMQBA=="),
         query_ytm_search_raw(client, query, "EgWKAQIQAWoKEAkQBRAKEAMQBA=="),
     );
-    let (mut scored, mut seen_ids, mut seen_sig) = (Vec::new(), HashSet::new(), HashSet::new());
+    let pq = PreparedQuery::new(query);
+    let mut scored: Vec<(i32, u8, usize, Track)> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut seen_sig: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     fn push_scored(
-        query: &str, scored: &mut Vec<(i32, usize, Track)>, seen_ids: &mut HashSet<String>,
-        seen_sig: &mut HashSet<String>, track: Track, official_bonus: i32,
+        pq: &PreparedQuery,
+        scored: &mut Vec<(i32, u8, usize, Track)>,
+        seen_ids: &mut HashSet<String>,
+        seen_sig: &mut std::collections::HashMap<String, usize>,
+        track: Track,
+        tier: u8,
+        official_bonus: i32,
     ) {
-        let sig = format!("{}|{}", track.title.to_lowercase().trim(), track.artist.to_lowercase().trim());
-        if seen_ids.insert(track.source_id.clone()) && seen_sig.insert(sig) {
-            let rel = query_relevance_score(query, &track);
-            let bonus = if rel >= 40 { official_bonus } else { official_bonus / 3 };
-            let idx = scored.len();
-            scored.push((rel + bonus, idx, track));
+        if !seen_ids.insert(track.source_id.clone()) {
+            return;
         }
+        let sig = format!(
+            "{}|{}",
+            crate::text_util::clean_title(&track.title).to_lowercase().trim(),
+            track.artist.to_lowercase().trim()
+        );
+        let rel = query_relevance_score_prepared(pq, &track);
+        let bonus = if rel >= 40 { official_bonus } else { official_bonus / 3 };
+        let total = rel + bonus;
+        if let Some(&existing_idx) = seen_sig.get(&sig) {
+            let (cur_score, cur_tier, cur_ord, _) = &scored[existing_idx];
+            // Prefer studio ATV audio over OMV/UGC even if OMV appeared first.
+            if tier > *cur_tier || (tier == *cur_tier && total > *cur_score) {
+                let ord = *cur_ord;
+                scored[existing_idx] = (total, tier, ord, track);
+            }
+            return;
+        }
+        let idx = scored.len();
+        seen_sig.insert(sig, idx);
+        scored.push((total, tier, idx, track));
     }
     for (res, is_song_tab) in [(&songs_res, true), (&videos_res, false)] {
         if let Ok(body) = res {
             let mut raw = Vec::new();
             collect_renderers(body, "musicResponsiveListItemRenderer", &mut raw);
             for item in raw {
-                if let Some((t, is_off)) = parse_music_item_with_type(item, Some(query), false, true) {
-                    let bonus = if is_song_tab {
-                        if is_off && is_official_music_track(&t.title, &t.artist, &t.album, t.duration_ms, Some("MUSIC_VIDEO_TYPE_ATV"), Some(query)) { 24 } else { 10 }
-                    } else if is_off { 12 } else { 4 };
-                    push_scored(query, &mut scored, &mut seen_ids, &mut seen_sig, t, bonus);
+                if let Some((t, kind)) = parse_music_item_with_type(item, Some(query), false, true) {
+                    let is_official = is_official_music_track(
+                        &t.title,
+                        &t.artist,
+                        &t.album,
+                        t.duration_ms,
+                        kind.as_video_type(),
+                        Some(query),
+                    );
+                    let bonus = match (is_song_tab, kind, is_official) {
+                        (true, MusicVideoKind::Atv, true) => 30,
+                        (true, MusicVideoKind::Atv, false) => 16,
+                        (true, MusicVideoKind::Omv, true) => 14,
+                        (true, _, _) => 6,
+                        (false, MusicVideoKind::Atv, true) => 22,
+                        (false, MusicVideoKind::Omv, true) => 10,
+                        (false, _, _) => 2,
+                    };
+                    push_scored(&pq, &mut scored, &mut seen_ids, &mut seen_sig, t, kind.tier(), bonus);
                 }
             }
         }
     }
-    if scored.iter().filter(|(s, _, _)| *s >= 55).count() < 2 {
+    if scored.iter().filter(|(s, _, _, _)| *s >= 55).count() < 2 {
         if let Ok(web) = search_web_videos(client, query, limit.max(8)).await {
-            for t in web { push_scored(query, &mut scored, &mut seen_ids, &mut seen_sig, t, 0); }
+            for t in web { push_scored(&pq, &mut scored, &mut seen_ids, &mut seen_sig, t, 0, 0); }
         }
     }
-    if scored.is_empty() { return search_web_videos(client, query, limit).await; }
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    Ok(scored.into_iter().take(limit).map(|(_, _, t)| t).collect())
+    if scored.is_empty() {
+        return Ok(search_web_videos(client, query, limit).await?.into_iter().map(|t| (t, 0)).collect());
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
+    Ok(scored.into_iter().take(limit).map(|(_, tier, _, t)| (t, tier)).collect())
+}
+
+pub async fn search_songs(client: &Client, query: &str, limit: usize) -> Result<Vec<Track>, String> {
+    Ok(search_songs_with_tiers(client, query, limit).await?.into_iter().map(|(t, _)| t).collect())
 }
 
 pub async fn search_web_videos(client: &Client, query: &str, limit: usize) -> Result<Vec<Track>, String> {
@@ -413,6 +516,8 @@ pub async fn search_web_videos(client: &Client, query: &str, limit: usize) -> Re
     let body = post_yt_json(client, "https://www.youtube.com/youtubei/v1/search?prettyPrint=false", None, UA_WEB, 20, &payload, "YouTube web search").await?;
     let mut renderers = Vec::new();
     collect_renderers(&body, "videoRenderer", &mut renderers);
+    let q_low = query.to_ascii_lowercase();
+    let allow_live_zero = ["live", "radio", "24/7", "stream"].iter().any(|k| q_low.contains(k));
     let (mut seen, mut out) = (HashSet::new(), Vec::new());
     for vr in renderers {
         let Some(vid) = vr.get("videoId").and_then(Value::as_str) else { continue; };
@@ -421,6 +526,7 @@ pub async fn search_web_videos(client: &Client, query: &str, limit: usize) -> Re
         if title.is_empty() { continue; }
         let artist = crate::text_util::strip_artist_channel_suffix(&runs_text(vr.get("ownerText")));
         let dur = parse_duration_text(vr.pointer("/lengthText/simpleText").and_then(Value::as_str).unwrap_or(""));
+        if dur == 0 && !allow_live_zero { continue; }
         if !is_allowed_search_track(&title, &artist, "", dur, None, Some(query)) { continue; }
         let art = vr.pointer("/thumbnail/thumbnails").and_then(Value::as_array).and_then(|a| a.last())
             .and_then(|t| t.get("url")).and_then(Value::as_str).unwrap_or("").to_string();
@@ -459,7 +565,7 @@ pub async fn fetch_up_next(client: &Client, video_id: &str, limit: usize) -> Res
         let title = runs_text(pv.get("title"));
         if title.is_empty() { continue; }
         let a_raw = runs_text(pv.get("longBylineText"));
-        let artist = a_raw.split('•').next().unwrap_or(&a_raw).trim().to_string();
+        let artist = crate::text_util::strip_artist_channel_suffix(a_raw.split('•').next().unwrap_or(&a_raw).trim());
         let dur = parse_duration_text(&runs_text(pv.get("lengthText")));
         if !is_official_music_track(&title, &artist, "", dur, extract_music_video_type(pv), None) { continue; }
         let art = pv.pointer("/thumbnail/thumbnails").and_then(Value::as_array).and_then(|a| a.last())
@@ -520,7 +626,8 @@ async fn fetch_playlist_with_title(client: &Client, list_id: &str, limit: usize)
         let dur_ms = pv.get("lengthSeconds").and_then(Value::as_str).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0).saturating_mul(1000);
         let art = pv.pointer("/thumbnail/thumbnails").and_then(Value::as_array).and_then(|a| a.last())
             .and_then(|t| t.get("url")).and_then(Value::as_str).unwrap_or("").to_string();
-        out.push(yt_track(vid.into(), title, runs_text(pv.get("shortBylineText")), String::new(), dur_ms, art, false));
+        let artist = crate::text_util::strip_artist_channel_suffix(&runs_text(pv.get("shortBylineText")));
+        out.push(yt_track(vid.into(), title, artist, String::new(), dur_ms, art, false));
         if out.len() >= limit { break; }
     }
     Ok((pl_title, out))
@@ -713,15 +820,13 @@ async fn try_android_player_at(
         }
     }
 
-    let mut had_prog = false;
     if let Some(progs) = body.pointer("/streamingData/formats").and_then(Value::as_array) {
         let mut cands: Vec<(u32, String, String)> = progs.iter().filter_map(|fmt| {
             let url = fmt.get("url").and_then(Value::as_str).filter(|u| !u.is_empty())?;
             let mime = fmt.get("mimeType").and_then(Value::as_str).unwrap_or("video/mp4").split(';').next().unwrap_or("video/mp4").trim().to_string();
             Some((fmt.get("bitrate").and_then(Value::as_u64).unwrap_or(128_000) as u32, mime, url.to_string()))
         }).collect();
-        had_prog = !cands.is_empty();
-        cands.sort_by_key(|c| c.0);
+        cands.sort_by(|a, b| b.0.cmp(&a.0));
         for (br, mime, url) in cands.into_iter().take(2) {
             if let Some((fu, wh)) = probe_and_warm_open_range(media_client, &url, UA_ANDROID, &mime, Duration::from_secs(22)).await {
                 return Ok(yt_resolved(fu, mime, br.clamp(96_000, 192_000), "YouTube · AAC Direct".into(), UA_ANDROID, wh));
@@ -729,7 +834,7 @@ async fn try_android_player_at(
         }
     }
 
-    if !has_auth && !had_prog {
+    if !has_auth {
         if let Some((br, mime, url)) = collect_adaptive_audio(&body).into_iter().next() {
             if let Some((fu, wh)) = probe_and_warm_open_range(media_client, &url, UA_ANDROID, &mime, Duration::from_secs(6)).await {
                 let codec = if mime.contains("webm") { "Opus" } else { "AAC" };

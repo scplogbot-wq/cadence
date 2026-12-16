@@ -2,6 +2,7 @@ import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight, Clock, CloudMoon, Disc3, Flame, Headphones, Moon, Play, Radio, RefreshCw, X, Zap } from "lucide-react";
 import { FeedShelf, ProviderKind, Track } from "../api/bridge";
 import { ArtworkImg } from "../components/ArtworkImg";
+import { CadenceSegmentedTabs } from "../components/CadenceControls";
 import { TrackList } from "../components/TrackList";
 import { prefersReducedMotion } from "../motion/spring";
 import { providerLabel } from "../utils/format";
@@ -58,10 +59,20 @@ export const DiscoverView = memo(function DiscoverView({
       setMoodScroll((p) => (p.left === left && p.right === right ? p : { left, right }));
     };
     sync();
+    const onWheel = (e: WheelEvent) => {
+      if (el.scrollWidth <= el.clientWidth || Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
+      e.preventDefault();
+      el.scrollLeft += e.deltaY;
+    };
     el.addEventListener("scroll", sync, { passive: true });
+    el.addEventListener("wheel", onWheel, { passive: false });
     const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(sync) : null;
     ro?.observe(el);
-    return () => { el.removeEventListener("scroll", sync); ro?.disconnect(); };
+    return () => {
+      el.removeEventListener("scroll", sync);
+      el.removeEventListener("wheel", onWheel);
+      ro?.disconnect();
+    };
   }, []);
 
   const scrollMood = (dir: -1 | 1) => {
@@ -116,12 +127,7 @@ export const DiscoverView = memo(function DiscoverView({
             <ChevronLeft size={14} aria-hidden="true" />
           </button>
         )}
-        <div ref={moodRailRef} className={`mood-rail ${moodFadeCls}`} aria-label="Quick mood and station picks"
-          onWheel={(e) => {
-            const el = moodRailRef.current;
-            if (!el || el.scrollWidth <= el.clientWidth || Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
-            el.scrollLeft += e.deltaY;
-          }}>
+        <div ref={moodRailRef} className={`mood-rail ${moodFadeCls}`} aria-label="Quick mood and station picks">
           {MOOD_CHIPS.map(({ label, query, provider, icon: Icon }) => (
             <button key={label} type="button" className="mood-chip" onClick={() => onQuickSearch(query, provider)}>
               <Icon size={12} aria-hidden="true" /><span>{label}</span>
@@ -169,12 +175,12 @@ export const DiscoverView = memo(function DiscoverView({
       )}
 
       <div className="toolbar-row">
-        <div className="pill-tabs" role="tablist" aria-label="Discover feeds">
-          {tabs.map(([id, label]) => (
-            <button key={id} type="button" role="tab" aria-selected={feedTab === id}
-              className={`pill-tab ${feedTab === id ? "pill-tab--active" : ""}`} onClick={() => switchTab(id)}>{label}</button>
-          ))}
-        </div>
+        <CadenceSegmentedTabs
+          value={feedTab}
+          options={tabs.map(([value, label]) => ({ value, label }))}
+          onChange={switchTab}
+          ariaLabel="Discover feeds"
+        />
         {feedTab === "home" && charts.length > 0 && (
           <button type="button" className="pill-btn pill-btn--sm" onClick={() => onPlayTrack(charts[0], 0, charts)}>
             <Play size={12} fill="currentColor" /><span>Play Top Charts</span>
@@ -191,16 +197,16 @@ export const DiscoverView = memo(function DiscoverView({
                   <div className="section-heading section-heading--flush"><span>Trending Worldwide</span><span className="section-heading__meta">stats.fm</span></div>
                   <div className="featured-grid" role="list">
                     {charts.slice(0, 4).map((track, idx) => (
-                      <div key={`${track.id}-featured-${idx}`} role="listitem" tabIndex={0} className="media-card"
-                        onClick={() => onPlayTrack(track, idx, charts)}
-                        onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); onPlayTrack(track, idx, charts); } }}>
-                        <div className="media-card__art">
-                          <ArtworkImg rawUrl={track.artworkUrl} size="card" eager fallback={<Disc3 size={34} />} />
-                          <span className="media-card__rank mono-num">#{idx + 1}</span>
-                          <span className="media-card__play" aria-hidden="true"><Play size={16} fill="currentColor" /></span>
-                        </div>
-                        <div className="media-card__title" title={track.title}>{track.title}</div>
-                        <div className="media-card__sub" title={track.artist}>{track.artist}</div>
+                      <div key={`${track.id}-featured-${idx}`} role="listitem" className="stagger-card" style={{ ["--stagger-i" as string]: idx }}>
+                        <button type="button" className="media-card" onClick={() => onPlayTrack(track, idx, charts)}>
+                          <div className="media-card__art">
+                            <ArtworkImg rawUrl={track.artworkUrl} size="card" eager fallback={<Disc3 size={34} />} />
+                            <span className="media-card__rank mono-num">#{idx + 1}</span>
+                            <span className="media-card__play" aria-hidden="true"><Play size={16} fill="currentColor" /></span>
+                          </div>
+                          <div className="media-card__title" title={track.title}>{track.title}</div>
+                          <div className="media-card__sub" title={track.artist}>{track.artist}</div>
+                        </button>
                       </div>
                     ))}
                   </div>

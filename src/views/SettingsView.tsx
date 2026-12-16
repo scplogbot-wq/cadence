@@ -1,5 +1,5 @@
-import { memo, useCallback, useEffect, useState } from "react";
-import { Cpu, Eye, Gauge, Guitar, Link2, Lock, LogOut, Music, Palette, Radio, RefreshCw, ShieldCheck, Sliders } from "lucide-react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { Cpu, Eye, Gauge, Guitar, Link2, Lock, LogOut, Music, Palette, Radio, RefreshCw, ShieldCheck, Sliders, Sparkles } from "lucide-react";
 import {
   AccountStatus, AppearanceConfig, ChordInstrument, ChordPitchMode, ChordViewPreference,
   describeAccountSyncState, formatLastSynced, getMemoryStats, LyricsChordConfig, PerformanceMode, RuntimeMemoryStats,
@@ -32,12 +32,30 @@ const PREVIEW_LINES: Array<Array<{ chord?: string; text: string }>> = [
 function RadioPills<T extends string>({ value, options, ariaLabel, onChange }: {
   value: T; options: ReadonlyArray<{ id: T; label: string }>; ariaLabel: string; onChange: (v: T) => void;
 }) {
+  const refs = useRef<Array<HTMLButtonElement | null>>([]);
+  const onKey = (e: React.KeyboardEvent, idx: number) => {
+    let next = -1;
+    if (e.key === "ArrowRight" || e.key === "ArrowDown") next = (idx + 1) % options.length;
+    else if (e.key === "ArrowLeft" || e.key === "ArrowUp") next = (idx - 1 + options.length) % options.length;
+    else if (e.key === "Home") next = 0;
+    else if (e.key === "End") next = options.length - 1;
+    if (next >= 0) {
+      e.preventDefault();
+      onChange(options[next].id);
+      refs.current[next]?.focus();
+    }
+  };
   return (
     <div className="pill-tabs" role="radiogroup" aria-label={ariaLabel}>
-      {options.map((o) => (
-        <button key={o.id} type="button" role="radio" aria-checked={value === o.id}
-          className={`pill-tab ${value === o.id ? "pill-tab--active" : ""}`} onClick={() => onChange(o.id)}>{o.label}</button>
-      ))}
+      {options.map((o, idx) => {
+        const checked = value === o.id;
+        return (
+          <button key={o.id} ref={(el) => { refs.current[idx] = el; }} type="button" role="radio"
+            aria-checked={checked} tabIndex={checked ? 0 : -1}
+            className={`pill-tab ${checked ? "pill-tab--active" : ""}`}
+            onClick={() => onChange(o.id)} onKeyDown={(e) => onKey(e, idx)}>{o.label}</button>
+        );
+      })}
     </div>
   );
 }
@@ -112,6 +130,7 @@ export const SettingsView = memo(function SettingsView({
                   <RefreshCw size={14} className={accountSyncing ? "spin-icon" : ""} /><span>{accountSyncing ? "Syncing…" : "Sync Now"}</span>
                 </button>
               )}
+              <button type="button" className="pill-btn" onClick={() => onNavigate("profile")}><Sparkles size={14} aria-hidden="true" /><span>Customize Profile</span></button>
               <button type="button" className="pill-btn" onClick={() => onOpenAccount("signin")}><Lock size={14} /><span>Manage Account</span></button>
               <button type="button" className="pill-btn" onClick={() => void onSignOutAccount()} disabled={accountSyncing}><LogOut size={14} /><span>Sign Out to Guest</span></button>
             </>
@@ -210,7 +229,7 @@ export const SettingsView = memo(function SettingsView({
             </div>
             <RadioPills value={performanceMode} options={PERF_MODES} ariaLabel="Render efficiency" onChange={onChangePerformanceMode} />
           </div>
-          <div className="settings-mem-bar" aria-live="polite">
+          <div className="settings-mem-bar">
             <div className="settings-mem-head">
               <div className="settings-row-copy">
                 <div className="settings-row-label"><Cpu size={14} className="accent-icon" aria-hidden="true" /><span>Memory Footprint</span></div>

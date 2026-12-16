@@ -62,6 +62,7 @@ export interface PluginHostSnapshot {
 
 interface PersistedUiPluginPrefs {
   activeSkins: string[];
+  enabledWidgets: string[];
   disabledWidgets: string[];
   safeMode: boolean;
   userUiOverrides: UserUiCustomizationState;
@@ -80,10 +81,11 @@ const bytesToB64 = (bytes: Uint8Array) => {
 function loadUiPrefs(): PersistedUiPluginPrefs {
   try {
     const raw = typeof window !== "undefined" ? window.localStorage.getItem(UI_PREFS_STORAGE_KEY) : null;
-    if (!raw) return { activeSkins: [], disabledWidgets: [], safeMode: false, userUiOverrides: { ...EMPTY_USER_UI_OVERRIDES } };
+    if (!raw) return { activeSkins: [], enabledWidgets: [], disabledWidgets: [], safeMode: false, userUiOverrides: { ...EMPTY_USER_UI_OVERRIDES } };
     const p = JSON.parse(raw) as Partial<PersistedUiPluginPrefs>;
     return {
       activeSkins: Array.isArray(p.activeSkins) ? p.activeSkins.map(String) : [],
+      enabledWidgets: Array.isArray(p.enabledWidgets) ? p.enabledWidgets.map(String) : [],
       disabledWidgets: Array.isArray(p.disabledWidgets) ? p.disabledWidgets.map(String) : [],
       safeMode: Boolean(p.safeMode),
       userUiOverrides: {
@@ -95,7 +97,7 @@ function loadUiPrefs(): PersistedUiPluginPrefs {
       },
     };
   } catch {
-    return { activeSkins: [], disabledWidgets: [], safeMode: false, userUiOverrides: { ...EMPTY_USER_UI_OVERRIDES } };
+    return { activeSkins: [], enabledWidgets: [], disabledWidgets: [], safeMode: false, userUiOverrides: { ...EMPTY_USER_UI_OVERRIDES } };
   }
 }
 
@@ -119,6 +121,7 @@ export class PluginHost {
   private skinCssCache = new Map<string, string>();
   private uiPrefs: PersistedUiPluginPrefs = loadUiPrefs();
   private revisionSeq = 0;
+  private catalogSyncSeq = 0;
   private listeners = new Set<() => void>();
   private remoteSyncPromise: Promise<PluginHostSnapshot> | null = null;
 
@@ -143,6 +146,7 @@ export class PluginHost {
    */
   async refreshLocal(opts?: { backgroundSync?: boolean }): Promise<PluginHostSnapshot> {
     if (!PLUGINS_ENABLED) {
+      ++this.catalogSyncSeq;
       this.dispose();
       this.installed = [];
       this.catalog = [];
@@ -182,6 +186,7 @@ export class PluginHost {
   async syncRemoteCatalog(force = false): Promise<PluginHostSnapshot> {
     if (!PLUGINS_ENABLED) return this.snapshot;
     if (this.remoteSyncPromise && !force) return this.remoteSyncPromise;
+    const seq = ++this.catalogSyncSeq;
     let task!: Promise<PluginHostSnapshot>;
     task = (async () => {
       this.catalogSyncing = true;
@@ -189,14 +194,17 @@ export class PluginHost {
       try {
         if (!isTauriRuntime()) {
           const res = await fetch(DEFAULT_MARKETPLACE_CATALOG_URL);
+          if (seq !== this.catalogSyncSeq) return this.snapshot;
           if (res.ok) {
             const json = (await res.json()) as { plugins?: OfficialCatalogEntry[] };
+            if (seq !== this.catalogSyncSeq) return this.snapshot;
             this.catalog = Array.isArray(json.plugins) ? json.plugins : [];
             this.catalogSource = "live";
             this.catalogError = null;
           }
         } else {
           const remote = await invoke<OfficialCatalogResponse>("sync_official_plugin_catalog", { force });
+          if (seq !== this.catalogSyncSeq) return this.snapshot;
           if (remote.entries.length > 0 || this.catalog.length === 0) {
             this.catalog = remote.entries;
           }
@@ -205,16 +213,17 @@ export class PluginHost {
           this.catalogError = remote.error ?? null;
         }
       } catch (err) {
+        if (seq !== this.catalogSyncSeq) return this.snapshot;
         if (this.catalog.length === 0) {
           this.catalogSource = "offline";
           this.catalogError = err instanceof Error ? err.message : String(err);
         }
       } finally {
-        if (this.remoteSyncPromise === task) {
+        if (this.remoteSyncPromise === task && seq === this.catalogSyncSeq) {
           this.catalogSyncing = false;
           this.remoteSyncPromise = null;
+          this.rebuildSnapshot();
         }
-        this.rebuildSnapshot();
       }
       return this.snapshot;
     })();
@@ -289,6 +298,7 @@ export class PluginHost {
     const uiSkins: RegisteredPluginSkin[] = [];
     const widgets: RegisteredPluginWidget[] = [];
     const activeSkinSet = new Set(this.uiPrefs.activeSkins);
+    const enabledWidgetSet = new Set(this.uiPrefs.enabledWidgets);
     const disabledWidgetSet = new Set(this.uiPrefs.disabledWidgets);
 
     for (const p of enabled) {
@@ -346,9 +356,14 @@ export class PluginHost {
         for (const w of c.widgets || []) {
           if (!w.id || !w.entryHtml) continue;
           const key = `${pid}:${w.id}`;
+          const active = disabledWidgetSet.has(key)
+            ? false
+            : enabledWidgetSet.has(key)
+              ? true
+              : w.defaultEnabled !== false;
           widgets.push({
             ...w, key, pluginId: pid, pluginName: pname, approvedPermissions: p.approvedPermissions,
-            active: !disabledWidgetSet.has(key) && (w.defaultEnabled !== false),
+            active,
           });
         }
       }
@@ -430,10 +445,20 @@ export class PluginHost {
   }
 
   setWidgetActive(widgetKey: string, active: boolean): void {
-    const next = new Set(this.uiPrefs.disabledWidgets);
-    if (active) next.delete(widgetKey);
-    else next.add(widgetKey);
-    this.uiPrefs = { ...this.uiPrefs, disabledWidgets: Array.from(next) };
+    const nextDisabled = new Set(this.uiPrefs.disabledWidgets);
+    const nextEnabled = new Set(this.uiPrefs.enabledWidgets);
+    if (active) {
+      nextDisabled.delete(widgetKey);
+      nextEnabled.add(widgetKey);
+    } else {
+      nextEnabled.delete(widgetKey);
+      nextDisabled.add(widgetKey);
+    }
+    this.uiPrefs = {
+      ...this.uiPrefs,
+      enabledWidgets: Array.from(nextEnabled),
+      disabledWidgets: Array.from(nextDisabled),
+    };
     saveUiPrefs(this.uiPrefs);
     this.rebuildSnapshot();
   }
@@ -501,9 +526,19 @@ export class PluginHost {
     if (!PLUGINS_ENABLED || !isTauriRuntime()) return;
     this.sandboxes.get(pluginId)?.terminate(); this.sandboxes.delete(pluginId); this.sandboxSources.delete(pluginId);
     const filteredSkins = this.uiPrefs.activeSkins.filter((k) => !k.startsWith(`${pluginId}:`));
-    const filteredWidgets = this.uiPrefs.disabledWidgets.filter((k) => !k.startsWith(`${pluginId}:`));
-    if (filteredSkins.length !== this.uiPrefs.activeSkins.length || filteredWidgets.length !== this.uiPrefs.disabledWidgets.length) {
-      this.uiPrefs = { ...this.uiPrefs, activeSkins: filteredSkins, disabledWidgets: filteredWidgets };
+    const filteredEnabledWidgets = this.uiPrefs.enabledWidgets.filter((k) => !k.startsWith(`${pluginId}:`));
+    const filteredDisabledWidgets = this.uiPrefs.disabledWidgets.filter((k) => !k.startsWith(`${pluginId}:`));
+    if (
+      filteredSkins.length !== this.uiPrefs.activeSkins.length ||
+      filteredEnabledWidgets.length !== this.uiPrefs.enabledWidgets.length ||
+      filteredDisabledWidgets.length !== this.uiPrefs.disabledWidgets.length
+    ) {
+      this.uiPrefs = {
+        ...this.uiPrefs,
+        activeSkins: filteredSkins,
+        enabledWidgets: filteredEnabledWidgets,
+        disabledWidgets: filteredDisabledWidgets,
+      };
       saveUiPrefs(this.uiPrefs);
     }
     await this.mutateLocal("uninstall_plugin", { pluginId });

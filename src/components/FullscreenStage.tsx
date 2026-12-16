@@ -7,6 +7,7 @@ import {
 import { ChordChartData, LyricsChordConfig, LyricsData, SheetMusicData, Track } from "../api/bridge";
 import { AudioAnalysisFrame, AudioEngine } from "../audio/AudioEngine";
 import { useDialogFocus } from "../hooks/useDialogFocus";
+import { usePresence } from "../hooks/usePresence";
 import { useSleepRemainingSec } from "../hooks/useSleepTimer";
 import { ArtworkImg } from "./ArtworkImg";
 import { ChordLyricsPane } from "./ChordLyricsPane";
@@ -14,7 +15,10 @@ import {
   createSpringDriver, prefersReducedMotion, project, rubberband, SPRING_GESTURE, SPRING_SETTLE,
   SpringConfig, SpringDriverHandle, VelocityTracker,
 } from "../motion/spring";
-import { findActiveLyricIndex, formatClock, parseSyncedLyrics, providerLabel, readSavedLyricOffset, writeSavedLyricOffset } from "../utils/format";
+import {
+  findActiveLyricIndex, formatClock, LYRIC_LEAD_SEC, LYRIC_OFFSET_MAX_SEC,
+  parseSyncedLyrics, providerLabel, readSavedLyricOffset, writeSavedLyricOffset,
+} from "../utils/format";
 
 const SheetMusicPane = lazy(() => import("./SheetMusicPane").then((m) => ({ default: m.SheetMusicPane })));
 
@@ -102,6 +106,9 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
   const lyricScrollDriverRef = useRef<SpringDriverHandle | null>(null);
   const trackerRef = useRef(new VelocityTracker());
   const dragStartY = useRef<number | null>(null);
+  const sheetPointerIdRef = useRef<number | null>(null);
+  const scrubPointerIdRef = useRef<number | null>(null);
+  const volPointerIdRef = useRef<number | null>(null);
   const currentOffsetY = useRef(0);
   const viewportHRef = useRef(typeof window !== "undefined" ? window.innerHeight || 820 : 820);
   const dragPctRef = useRef<number | null>(null);
@@ -125,6 +132,7 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
   const [zenMode, setZenMode] = useState(false);
   const [chromeIdle, setChromeIdle] = useState(false);
   const [ambienceOpen, setAmbienceOpen] = useState(false);
+  const { mounted: ambienceMounted, state: ambienceState } = usePresence(ambienceOpen, 170);
   const [showHairlineViz, setShowHairlineViz] = useState(false);
   const [showRemaining, setShowRemaining] = useState(true);
   const [lyricOffsetSec, setLyricOffsetSec] = useState(() => readOffset(currentTrack?.id));
@@ -196,7 +204,7 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
   }, [lyricsChords, onChangeLyricsChords]);
   const nudgeOffset = useCallback((delta: number) => {
     setLyricOffsetSec((prev) => {
-      const next = Math.max(-2.5, Math.min(2.5, Math.round((prev + delta) * 4) / 4));
+      const next = Math.max(-LYRIC_OFFSET_MAX_SEC, Math.min(LYRIC_OFFSET_MAX_SEC, Math.round((prev + delta) * 4) / 4));
       writeOffset(currentTrack?.id, next);
       return next;
     });
@@ -244,7 +252,7 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
   const paintWords = useCallback((timeSec: number) => {
     const wrap = activeWordsWrapRef.current, idx = live.current.activeLyricIdx, lines = live.current.syncedLines;
     if (!wrap || idx < 0 || idx >= lines.length) return;
-    const words = lines[idx].words, spans = wrap.children, t = timeSec + live.current.lyricOffsetSec;
+    const words = lines[idx].words, spans = wrap.children, t = timeSec + live.current.lyricOffsetSec + LYRIC_LEAD_SEC;
     const cache = wordCacheRef.current;
     if (cache.wrap !== wrap || cache.lines !== lines || cache.idx !== idx) {
       cache.wrap = wrap;
@@ -286,7 +294,7 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
         return;
       }
       const off = live.current.lyricOffsetSec;
-      const before = lines[0].timeSec > 3.2 && t + off + 0.12 < lines[0].timeSec;
+      const before = lines[0].timeSec > 3.2 && t + off + LYRIC_LEAD_SEC < lines[0].timeSec;
       const nextIdx = before ? -1 : findActiveLyricIndex(lines, t, off);
       if (live.current.stageMode === "lyrics" || live.current.stageMode === "sing") {
         setIntroWaiting((v) => (v === before ? v : before));
@@ -312,9 +320,30 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
 
   useEffect(() => {
     if (!ambienceOpen) return;
+    const raf = window.requestAnimationFrame(() => {
+      ambienceRef.current?.querySelector<HTMLElement>(".stage-ambience-menu button:not([disabled])")?.focus({ preventScroll: true });
+    });
     const onDown = (e: PointerEvent) => { if (ambienceRef.current && !ambienceRef.current.contains(e.target as Node)) setAmbienceOpen(false); };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setAmbienceOpen(false);
+        ambienceBtnRef.current?.focus();
+      } else if (e.key === "Tab") {
+        window.requestAnimationFrame(() => {
+          const active = document.activeElement;
+          if (active && ambienceRef.current && !ambienceRef.current.contains(active)) setAmbienceOpen(false);
+        });
+      }
+    };
     window.addEventListener("pointerdown", onDown, true);
-    return () => window.removeEventListener("pointerdown", onDown, true);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.removeEventListener("pointerdown", onDown, true);
+      window.removeEventListener("keydown", onKey, true);
+    };
   }, [ambienceOpen]);
 
   useEffect(() => { if (open) setRendered(true); else setAmbienceOpen(false); }, [open]);
@@ -547,21 +576,23 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
       onFocus={wakeChrome}
       onPointerDown={(e) => {
         wakeChrome();
-        if (e.button !== 0 || (e.target as HTMLElement).closest("button, [role='slider'], .stage-lyrics-scroll, .stage-queue-scroll, .stage-interactive, .stage-ambience-menu")) return;
+        if (sheetPointerIdRef.current !== null || e.button !== 0 || (e.target as HTMLElement).closest("button, [role='slider'], .stage-lyrics-scroll, .stage-queue-scroll, .stage-interactive, .stage-ambience-menu")) return;
+        sheetPointerIdRef.current = e.pointerId;
         e.currentTarget.setPointerCapture(e.pointerId);
         dragStartY.current = e.clientY - currentOffsetY.current;
         trackerRef.current.reset(e.clientY);
       }}
       onPointerMove={(e) => {
         if (chromeIdle) wakeChrome();
-        if (dragStartY.current === null) return;
+        if (dragStartY.current === null || sheetPointerIdRef.current !== e.pointerId) return;
         trackerRef.current.push(e.clientY);
         const raw = e.clientY - dragStartY.current, h = window.innerHeight || 820;
         sheetDriverRef.current?.snap(raw < 0 ? rubberband(raw, h * 0.4, 0.55) : raw);
       }}
       onPointerUp={(e) => {
-        if (dragStartY.current === null) return;
+        if (dragStartY.current === null || sheetPointerIdRef.current !== e.pointerId) return;
         dragStartY.current = null;
+        sheetPointerIdRef.current = null;
         if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
         const vy = trackerRef.current.velocity(), h = (viewportHRef.current = window.innerHeight || 820);
         if (currentOffsetY.current + project(vy, 0.996) > h * 0.28) {
@@ -575,8 +606,9 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
         else sheetDriverRef.current?.setTarget(0, vy);
       }}
       onPointerCancel={(e) => {
-        if (dragStartY.current === null) return;
+        if (dragStartY.current === null || sheetPointerIdRef.current !== e.pointerId) return;
         dragStartY.current = null;
+        sheetPointerIdRef.current = null;
         if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
         sheetDriverRef.current?.setTarget(0);
       }}>
@@ -601,24 +633,40 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
         <div className="stage-grab-pill" title="Drag down to dismiss" />
         <div className="stage-top-right stage-interactive">
           <div className="stage-glass-pill stage-vol-pill">
-            <button type="button" className="stage-vol-btn" onClick={onToggleMute} aria-label={muted ? "Unmute" : "Mute"} title="Mute (M)">
-              {muted || volume === 0 ? <VolumeX size={15} /> : <Volume2 size={15} />}
+            <button
+              type="button"
+              className="stage-vol-btn"
+              onClick={() => {
+                if (volume <= 0.001) {
+                  applyVol(0.5);
+                  onVolumeChange(0.5);
+                } else {
+                  onToggleMute();
+                }
+              }}
+              aria-label={muted || volume <= 0.001 ? "Unmute" : "Mute"}
+              title="Mute (M)"
+            >
+              {muted || volume <= 0.001 ? <VolumeX size={15} /> : <Volume2 size={15} />}
             </button>
             <div ref={volRef} className="volume-track stage-volume-track" role="slider" tabIndex={0} aria-label="Stage Volume"
               aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round((muted ? 0 : volume) * 100)}
               onPointerDown={(e) => {
-                if (!volRef.current) return;
+                if (!volRef.current || volPointerIdRef.current !== null) return;
+                volPointerIdRef.current = e.pointerId;
                 volDragRef.current = true; volRef.current.setPointerCapture(e.pointerId);
                 const v = pctX(volRef.current, e.clientX); applyVol(v); if (muted) onVolumeChange(v);
               }}
-              onPointerMove={(e) => { if (volRef.current && volDragRef.current) applyVol(pctX(volRef.current, e.clientX)); }}
+              onPointerMove={(e) => { if (volRef.current && volDragRef.current && volPointerIdRef.current === e.pointerId) applyVol(pctX(volRef.current, e.clientX)); }}
               onPointerUp={(e) => {
-                if (!volDragRef.current) return;
+                if (!volDragRef.current || volPointerIdRef.current !== e.pointerId) return;
+                volPointerIdRef.current = null;
                 volDragRef.current = false; onVolumeChange(liveVolRef.current);
                 if (volRef.current?.hasPointerCapture(e.pointerId)) volRef.current.releasePointerCapture(e.pointerId);
               }}
               onPointerCancel={(e) => {
-                if (!volDragRef.current) return;
+                if (!volDragRef.current || volPointerIdRef.current !== e.pointerId) return;
+                volPointerIdRef.current = null;
                 volDragRef.current = false; onVolumeChange(liveVolRef.current);
                 if (volRef.current?.hasPointerCapture(e.pointerId)) volRef.current.releasePointerCapture(e.pointerId);
               }}
@@ -634,8 +682,8 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
             <button ref={ambienceBtnRef} type="button" className={`stage-glass-icon ${ambienceOpen ? "stage-glass-icon--active" : ""}`}
               onClick={() => setAmbienceOpen((v) => !v)} aria-label="Stage ambience and lyric timing settings" aria-expanded={ambienceOpen}
               aria-haspopup="dialog" title="Stage Ambience, Shaders & Lyric Sync"><SlidersHorizontal size={15} aria-hidden="true" /></button>
-            {ambienceOpen && (
-              <div className="stage-ambience-menu" role="dialog" aria-label="Stage ambience controls">
+            {ambienceMounted && (
+              <div className="stage-ambience-menu" data-state={ambienceState} role="dialog" aria-label="Stage ambience controls">
                 <div className="stage-menu-section">
                   <div className="stage-menu-label">Backdrop</div>
                   <div className="stage-seg-control">
@@ -660,9 +708,11 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
                     <span className="mono-num">{lyricOffsetSec > 0 ? `+${lyricOffsetSec.toFixed(2)}s` : `${lyricOffsetSec.toFixed(2)}s`}</span>
                   </div>
                   <div className="stage-offset-row">
-                    <button type="button" className="stage-offset-btn" onClick={() => nudgeOffset(-0.25)} aria-label="Delay lyrics by 0.25 seconds" title="Delay lyrics (-0.25s, [)"><Minus size={13} /><span className="mono-num">0.25s</span></button>
+                    <button type="button" className="stage-offset-btn" onClick={() => nudgeOffset(-2)} aria-label="Delay lyrics by 2 seconds" title="Delay lyrics (-2.0s)"><Minus size={11} /><span className="mono-num">2s</span></button>
+                    <button type="button" className="stage-offset-btn" onClick={() => nudgeOffset(-0.25)} aria-label="Delay lyrics by 0.25 seconds" title="Delay lyrics (-0.25s, [)"><Minus size={12} /><span className="mono-num">.25</span></button>
                     <button type="button" className="stage-offset-btn" onClick={resetOffset} disabled={Math.abs(lyricOffsetSec) < 0.01} aria-label="Reset lyric offset" title="Reset to 0.00s"><RotateCcw size={12} /></button>
-                    <button type="button" className="stage-offset-btn" onClick={() => nudgeOffset(0.25)} aria-label="Advance lyrics by 0.25 seconds" title="Advance lyrics (+0.25s, ])"><Plus size={13} /><span className="mono-num">0.25s</span></button>
+                    <button type="button" className="stage-offset-btn" onClick={() => nudgeOffset(0.25)} aria-label="Advance lyrics by 0.25 seconds" title="Advance lyrics (+0.25s, ])"><Plus size={12} /><span className="mono-num">.25</span></button>
+                    <button type="button" className="stage-offset-btn" onClick={() => nudgeOffset(2)} aria-label="Advance lyrics by 2 seconds" title="Advance lyrics (+2.0s)"><Plus size={11} /><span className="mono-num">2s</span></button>
                   </div>
                 </div>
                 <div className="stage-menu-section">
@@ -740,24 +790,29 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
                 <div ref={scrubRef} className={`scrub-track stage-scrub-track ${scrubDragging ? "scrub-track--dragging" : ""}`}
                   role="slider" tabIndex={0} aria-label="Seek stage position" aria-valuemin={0} aria-valuemax={Math.round(totalSec)} aria-valuenow={0}
                   onPointerDown={(e) => {
-                    if (!scrubRef.current || totalSec <= 0) return;
+                    if (!scrubRef.current || totalSec <= 0 || scrubPointerIdRef.current !== null) return;
+                    scrubPointerIdRef.current = e.pointerId;
                     scrubRef.current.setPointerCapture(e.pointerId);
                     const pct = pctX(scrubRef.current, e.clientX);
                     dragPctRef.current = pct; setScrubDragging(true); paintTip(pct); paintProgress(audio.getCurrentTime(), pct);
                   }}
                   onPointerMove={(e) => {
                     if (!scrubRef.current) return;
+                    if (scrubPointerIdRef.current !== null && scrubPointerIdRef.current !== e.pointerId) return;
                     const pct = pctX(scrubRef.current, e.clientX); paintTip(pct);
                     if (dragPctRef.current !== null) { dragPctRef.current = pct; paintProgress(audio.getCurrentTime(), pct); }
                   }}
                   onPointerUp={(e) => {
-                    if (!scrubRef.current || dragPctRef.current === null) return;
+                    if (!scrubRef.current || dragPctRef.current === null || scrubPointerIdRef.current !== e.pointerId) return;
+                    scrubPointerIdRef.current = null;
                     const pct = pctX(scrubRef.current, e.clientX);
                     dragPctRef.current = null; setScrubDragging(false); paintTip(null);
                     onSeek(pct * totalSec); paintProgress(pct * totalSec, null);
                     if (scrubRef.current.hasPointerCapture(e.pointerId)) scrubRef.current.releasePointerCapture(e.pointerId);
                   }}
                   onPointerCancel={(e) => {
+                    if (scrubPointerIdRef.current !== null && scrubPointerIdRef.current !== e.pointerId) return;
+                    scrubPointerIdRef.current = null;
                     dragPctRef.current = null; setScrubDragging(false); paintTip(null); paintProgress(audio.getCurrentTime(), null);
                     if (scrubRef.current?.hasPointerCapture(e.pointerId)) scrubRef.current.releasePointerCapture(e.pointerId);
                   }}
@@ -861,8 +916,8 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
                               <div className={`stage-lyric-dots stage-lyric-dots--mid ${idx === activeLyricIdx + 1 ? "stage-lyric-dots--live" : ""}`} aria-hidden="true"><span /><span /><span /></div>
                             )}
                             <div ref={isActive ? (activeLyricRef as RefObject<HTMLDivElement | null>) : undefined}
-                              className={`stage-lyric-line ${lyricDepthClass(idx)}`} onClick={seekLine}>
-                              <button type="button" className="stage-lyric-seek" onClick={(e) => { e.stopPropagation(); seekLine(); }}>
+                              className={`stage-lyric-line ${lyricDepthClass(idx)}`}>
+                              <button type="button" className="stage-lyric-seek" onClick={seekLine}>
                                 {isActive ? (
                                   <span ref={activeWordsWrapRef} className="stage-lyric-text stage-lyric-text--active">
                                     {line.words.map((w, wi) => <span key={wi} className="stage-word">{w.text}{wi < line.words.length - 1 ? " " : ""}</span>)}
@@ -926,16 +981,18 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
                       {qVisible.map((track, off) => {
                         const idx = qStart + off, isCur = idx === queueIndex;
                         return (
-                          <button key={`${track.id}-stageq-${idx}`} type="button" role="listitem"
-                            className={`stage-queue-row ${isCur ? "stage-queue-row--active" : ""}`} onClick={() => onPlayQueueIndex(idx)}>
-                            <div className="stage-queue-art"><ArtworkImg rawUrl={track.artworkUrl} size="thumb" fallback={<Music size={15} />} /></div>
-                            <div className="stage-queue-row__copy">
-                              <div className="stage-queue-row__title">{track.title}</div>
-                              <div className="stage-queue-row__artist">{track.artist}</div>
-                            </div>
-                            {isCur && playing ? <span className="eq-bars" aria-label="Playing"><span /><span /><span /></span>
-                              : <span className="mono-num stage-queue-row__dur">{track.durationMs > 0 ? formatClock(track.durationMs, true) : "—"}</span>}
-                          </button>
+                          <div key={`${track.id}-stageq-${idx}`} role="listitem">
+                            <button type="button"
+                              className={`stage-queue-row ${isCur ? "stage-queue-row--active" : ""}`} onClick={() => onPlayQueueIndex(idx)}>
+                              <div className="stage-queue-art"><ArtworkImg rawUrl={track.artworkUrl} size="thumb" fallback={<Music size={15} />} /></div>
+                              <div className="stage-queue-row__copy">
+                                <div className="stage-queue-row__title">{track.title}</div>
+                                <div className="stage-queue-row__artist">{track.artist}</div>
+                              </div>
+                              {isCur && playing ? <span className="eq-bars" aria-label="Playing"><span /><span /><span /></span>
+                                : <span className="mono-num stage-queue-row__dur">{track.durationMs > 0 ? formatClock(track.durationMs, true) : "—"}</span>}
+                            </button>
+                          </div>
                         );
                       })}
                     </div>

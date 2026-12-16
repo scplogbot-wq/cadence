@@ -35,20 +35,35 @@ export function buildAllowedOriginSet(
   return new Set(list.map(normalizeOrigin));
 }
 
-export function extractClientIp(req: Request): string {
-  const cfIp = req.headers.get("cf-connecting-ip")?.trim();
-  if (cfIp) return cfIp;
-  const vercelIp = req.headers.get("x-vercel-forwarded-for")?.split(",")[0]?.trim();
-  if (vercelIp) return vercelIp;
-  const realIp = req.headers.get("x-real-ip")?.trim();
-  if (realIp) return realIp;
-  const xff = req.headers.get("x-forwarded-for");
-  if (xff) {
-    const parts = xff
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (parts.length > 0) return parts[parts.length - 1];
+export type TrustedProxyMode = "cloudflare" | "vercel" | "generic" | "none";
+
+export function extractClientIp(req: Request, trustedProxy: TrustedProxyMode = "generic"): string {
+  if (trustedProxy === "none") return "local";
+  if (trustedProxy === "cloudflare") {
+    const cfIp = req.headers.get("cf-connecting-ip")?.trim();
+    if (cfIp) return cfIp;
+  }
+  if (trustedProxy === "vercel") {
+    const vercelIp = req.headers.get("x-vercel-forwarded-for")?.split(",")[0]?.trim();
+    if (vercelIp) return vercelIp;
+    const realIp = req.headers.get("x-real-ip")?.trim();
+    if (realIp) return realIp;
+  }
+  if (trustedProxy === "generic") {
+    const cfIp = req.headers.get("cf-connecting-ip")?.trim();
+    if (cfIp) return cfIp;
+    const vercelIp = req.headers.get("x-vercel-forwarded-for")?.split(",")[0]?.trim();
+    if (vercelIp) return vercelIp;
+    const realIp = req.headers.get("x-real-ip")?.trim();
+    if (realIp) return realIp;
+    const xff = req.headers.get("x-forwarded-for");
+    if (xff) {
+      const parts = xff
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (parts.length > 0) return parts[parts.length - 1];
+    }
   }
   return "local";
 }

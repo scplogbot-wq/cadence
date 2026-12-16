@@ -6,6 +6,7 @@ import { formatClock, SyncedLyricLine } from "../utils/format";
 import { alignChordsToSyncedLyrics } from "../chords/align";
 import { ChordLyricSegment, groupSegmentsIntoWords, parseChordSheet } from "../chords/parser";
 import { previewChordAudio, shouldUseFlatsForKey, transposeChord } from "../chords/theory";
+import { usePresence } from "../hooks/usePresence";
 import { ChordDiagramPopover } from "./ChordDiagramPopover";
 
 interface ChordLyricsPaneProps {
@@ -64,6 +65,7 @@ export const ChordLyricsPane = memo(function ChordLyricsPane({
   const [popover, setPopover] = useState<{ rawSymbol: string; rect: DOMRect } | null>(null);
   const popoverRef = useRef(popover); popoverRef.current = popover;
   const [versionOpen, setVersionOpen] = useState(false);
+  const { mounted: versionMounted, state: versionState } = usePresence(versionOpen, 160);
   const [versionPos, setVersionPos] = useState<{ left: number; top: number } | null>(null);
   const [customQuery, setCustomQuery] = useState("");
   const versionBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -73,6 +75,9 @@ export const ChordLyricsPane = memo(function ChordLyricsPane({
 
   useEffect(() => {
     if (!versionOpen) return;
+    const raf = window.requestAnimationFrame(() => {
+      versionMenuRef.current?.querySelector<HTMLElement>("button, input")?.focus({ preventScroll: true });
+    });
     const close = () => setVersionOpen(false);
     const onDown = (e: PointerEvent) => {
       const t = e.target as Node;
@@ -86,6 +91,7 @@ export const ChordLyricsPane = memo(function ChordLyricsPane({
     window.addEventListener("touchmove", onUserScroll, { capture: true, passive: true });
     window.addEventListener("cadence-close-popovers", close);
     return () => {
+      window.cancelAnimationFrame(raf);
       window.removeEventListener("pointerdown", onDown, true); window.removeEventListener("keydown", onKey, true);
       window.removeEventListener("resize", close);
       window.removeEventListener("wheel", onUserScroll, true);
@@ -286,27 +292,40 @@ export const ChordLyricsPane = memo(function ChordLyricsPane({
                 )}
                 {row.sectionBefore && <div className="chord-section-tag chord-section-tag--inline">{row.sectionBefore}</div>}
                 {row.chordBarBefore?.length ? renderChordBar(row.chordBarBefore, `bar-${idx}`) : null}
-                <div ref={isActive ? (activeLyricRef as RefObject<HTMLDivElement | null>) : undefined} tabIndex={0}
-                  aria-label={`Seek to ${formatClock(row.synced.timeSec, false)}: ${row.synced.text}`}
+                <div ref={isActive ? (activeLyricRef as RefObject<HTMLDivElement | null>) : undefined}
                   className={isStage ? `stage-lyric-line stage-lyric-line--chords ${depthCls}` : `chord-panel-line ${isActive ? "chord-panel-line--active" : ""}`}
-                  onClick={() => onSeek(Math.max(0, row.synced.timeSec - lyricOffsetSec))}
-                  onKeyDown={(e) => {
-                    if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
-                      e.preventDefault(); e.stopPropagation(); onSeek(Math.max(0, row.synced.timeSec - lyricOffsetSec));
-                    }
+                  onClick={(e) => {
+                    if ((e.target as HTMLElement).closest("button")) return;
+                    onSeek(Math.max(0, row.synced.timeSec - lyricOffsetSec));
                   }}>
                   <span className="chord-line-body">
                     <ChordSegmentsRow segments={row.segments} semitones={totalSemitones} preferFlats={preferFlats} hasAnyChord={row.chords.length > 0} onClickChord={handleClickChord} />
                   </span>
-                  {isStage && (
+                  {isStage ? (
                     <span className="stage-lyric-meta">
-                      <span className="stage-lyric-time mono-num">{formatClock(row.synced.timeSec, false)}</span>
+                      <button
+                        type="button"
+                        className="stage-lyric-time mono-num stage-lyric-time-btn"
+                        onClick={() => onSeek(Math.max(0, row.synced.timeSec - lyricOffsetSec))}
+                        aria-label={`Seek to ${formatClock(row.synced.timeSec, false)}: ${row.synced.text}`}
+                      >
+                        {formatClock(row.synced.timeSec, false)}
+                      </button>
                       {onCopyLyric && (
                         <button type="button" className="stage-lyric-copy" onClick={(e) => onCopyLyric(e, row.synced.text, idx)} title="Copy lyric line" aria-label="Copy lyric line">
                           {copiedLineIdx === idx ? <Check size={13} /> : <Copy size={13} />}
                         </button>
                       )}
                     </span>
+                  ) : (
+                    <button
+                      type="button"
+                      className="chord-panel-seek-btn mono-num"
+                      onClick={() => onSeek(Math.max(0, row.synced.timeSec - lyricOffsetSec))}
+                      aria-label={`Seek to ${formatClock(row.synced.timeSec, false)}: ${row.synced.text}`}
+                    >
+                      {formatClock(row.synced.timeSec, false)}
+                    </button>
                   )}
                 </div>
               </div>
@@ -355,8 +374,8 @@ export const ChordLyricsPane = memo(function ChordLyricsPane({
           onChangeInstrument={onInstrument} onClose={() => setPopover(null)} />
       )}
 
-      {versionOpen && versionPos && typeof document !== "undefined" && createPortal(
-        <div ref={versionMenuRef} role="dialog" aria-label="Choose chord chart version" className="chord-version-popover"
+      {versionMounted && versionPos && typeof document !== "undefined" && createPortal(
+        <div ref={versionMenuRef} role="dialog" aria-label="Choose chord chart version" data-state={versionState} className="chord-version-popover"
           style={{ left: `${versionPos.left}px`, top: `${versionPos.top}px` }}
           onPointerDown={(e) => e.stopPropagation()} onClick={(e) => e.stopPropagation()}>
           {chordChart && (

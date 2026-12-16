@@ -11,6 +11,7 @@ import {
   readJsonObjectWithLimit,
   safeJsonParse,
   sha256Hex,
+  type TrustedProxyMode,
 } from "../_shared/edge";
 import { UpstashClient, type UpstashClientOptions } from "../_shared/upstash";
 
@@ -72,6 +73,7 @@ export interface SyncHandlerOptions {
   rateLimitDisabled?: boolean;
   allowedOrigins?: string[];
   requireStrongPepper?: boolean;
+  trustedProxy?: TrustedProxyMode;
 }
 
 const DEFAULT_KDF: KdfParams = { alg: "argon2id", m: 49152, t: 3, p: 1 };
@@ -423,6 +425,7 @@ export function createSyncHandler(opts: SyncHandlerOptions): (req: Request) => P
     pepper = "cadence-sync-pepper-v1",
     rateLimitDisabled = false,
     requireStrongPepper = false,
+    trustedProxy = "generic",
   } = opts;
   const isStorageConfigured = (opts.storageConfigured ?? true) && Boolean(storage);
   const allowedOriginsSet = buildAllowedOriginSet(opts.allowedOrigins, DEFAULT_SYNC_ALLOWED_ORIGINS);
@@ -491,7 +494,7 @@ export function createSyncHandler(opts: SyncHandlerOptions): (req: Request) => P
       const url = new URL(req.url);
       const rawPath = url.pathname.replace(/\/+$/, "") || "/";
       const path = rawPath.startsWith("/api/sync") ? rawPath.slice("/api/sync".length) || "/" : rawPath;
-      const ip = extractClientIp(req);
+      const ip = extractClientIp(req, trustedProxy);
 
       if (req.method === "GET" && (path === "/v1/health" || path === "/health")) {
         return jsonResp(200, {
@@ -634,6 +637,7 @@ export function createSyncHandler(opts: SyncHandlerOptions): (req: Request) => P
         const account = await storage.getAccount(username);
         if (!account) {
           await hashAuthSecretV2(pepper, authSecret, randomBytes(16));
+          await recordLoginFailure(username);
           return jsonResp(401, { error: "Invalid username or password" });
         }
         const checked = await verifyAccountAuthSecret(account, pepper, authSecret);
@@ -841,6 +845,7 @@ export function createSyncHandler(opts: SyncHandlerOptions): (req: Request) => P
         }
         await storage.deleteSession(auth.tokenHash);
         await storage.deleteAccount(auth.account.username);
+        await clearLoginFailures(auth.account.username);
         return jsonResp(200, { ok: true });
       }
 

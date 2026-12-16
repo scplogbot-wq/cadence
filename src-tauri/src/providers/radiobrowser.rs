@@ -148,23 +148,28 @@ pub async fn resolve_audio_stream(client: &Client, stream_url: &str) -> Result<R
     };
     let code = resp.status().as_u16();
     if !resp.status().is_success() && code != 206 { return Err(format!("Radio station HTTP {code}")); }
+    if !crate::stream_proxy::is_response_public_ip(&resp) {
+        return Err("Radio station redirected to disallowed private host".into());
+    }
     let mut final_url = resp.url().to_string();
-    crate::stream_proxy::validate_public_http_url_dns(&final_url).await?;
+    crate::stream_proxy::validate_public_http_url(&final_url)?;
     let mut ct = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("audio/mpeg")
         .split(';').next().unwrap_or("audio/mpeg").trim().to_string();
     let ct_low = ct.to_ascii_lowercase();
     if ct_low.starts_with("text/html") || ct_low.starts_with("application/json") {
         return Err("Radio station returned non-audio page".into());
     }
-    let url_low = final_url.to_ascii_lowercase();
-    let is_plain_m3u = (url_low.ends_with(".m3u") || ct_low == "audio/x-mpegurl")
-        && !url_low.contains(".m3u8") && !ct_low.contains("vnd.apple.mpegurl");
-    let is_pls = url_low.ends_with(".pls") || ct_low == "audio/x-scpls";
+    let path_low = url::Url::parse(&final_url)
+        .map(|u| u.path().to_ascii_lowercase())
+        .unwrap_or_else(|_| final_url.to_ascii_lowercase());
+    let is_plain_m3u = (path_low.ends_with(".m3u") || ct_low == "audio/x-mpegurl")
+        && !path_low.ends_with(".m3u8") && !ct_low.contains("vnd.apple.mpegurl");
+    let is_pls = path_low.ends_with(".pls") || ct_low == "audio/x-scpls";
     drop(resp);
 
     if is_plain_m3u || is_pls {
         if let Ok(r) = client.get(&final_url).timeout(Duration::from_secs(6)).header("User-Agent", "Cadence/1.0").send().await {
-            if r.status().is_success() {
+            if r.status().is_success() && crate::stream_proxy::is_response_public_ip(&r) {
                 if let Ok(body) = crate::stream_proxy::read_text_capped(r, 64 * 1024, Duration::from_secs(5)).await {
                     if !body.contains("#EXT-X-") {
                         let target = if is_pls {
@@ -189,8 +194,11 @@ pub async fn resolve_audio_stream(client: &Client, stream_url: &str) -> Result<R
             }
         }
     }
+    let final_path_low = url::Url::parse(&final_url)
+        .map(|u| u.path().to_ascii_lowercase())
+        .unwrap_or_else(|_| final_url.to_ascii_lowercase());
     let is_hls = ct.to_ascii_lowercase().contains("vnd.apple.mpegurl")
-        || final_url.to_ascii_lowercase().contains(".m3u8");
+        || final_path_low.ends_with(".m3u8");
     Ok(ResolvedStream {
         url: final_url, mime_type: ct, bitrate: 128_000, is_hls,
         quality_label: "Live Radio · Stream".into(), user_agent: "Cadence/1.0".into(),

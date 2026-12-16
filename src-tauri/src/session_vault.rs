@@ -92,12 +92,7 @@ impl SessionVault {
         if state.appearance.performance_mode.eq_ignore_ascii_case("feather") {
             state.appearance.performance_mode = "balanced".into();
         }
-        if !plugins::PLUGINS_ENABLED && state.plugins.is_empty() {
-            let existing_plugins = self.store.get().plugins;
-            if !existing_plugins.is_empty() {
-                state.plugins = existing_plugins;
-            }
-        }
+        state.user_profile.sanitize();
         let _auth_read = self.auth_transition.read().await;
         let seq = self.store.next_save_seq();
         let store_epoch = self.store.current_session_epoch();
@@ -106,6 +101,12 @@ impl SessionVault {
         if let Some(expected) = expected_signed_in {
             if expected != is_signed_in {
                 return Ok(());
+            }
+        }
+        if !plugins::PLUGINS_ENABLED && state.plugins.is_empty() {
+            let existing_plugins = self.store.get().plugins;
+            if !existing_plugins.is_empty() {
+                state.plugins = existing_plugins;
             }
         }
         let store = Arc::clone(&self.store);
@@ -213,7 +214,7 @@ impl SessionVault {
         if let Some(ref mut st) = res.state {
             // Re-apply latest Device Preferences so local adjustments made mid-sync are never reverted.
             self.store.device_prefs().apply_onto(st);
-            self.store.set_active_in_memory(st.clone());
+            self.store.update_active_from_sync(st.clone());
         }
         Ok(res)
     }

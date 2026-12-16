@@ -20,16 +20,21 @@ pub struct ConvertedTab {
 fn label_to_midi(lbl: &str, idx: usize, total: usize) -> u8 {
     let clean = lbl.trim();
     let guitar_std = [64u8, 59, 55, 50, 45, 40];
+    let guitar7_std = [64u8, 59, 55, 50, 45, 40, 35];
     let bass_std = [43u8, 38, 33, 28];
+    let bass5_std = [43u8, 38, 33, 28, 23];
     let uke_std = [69u8, 64, 60, 67];
-    let default_midi = if total == 4 {
-        if clean.eq_ignore_ascii_case("A") && idx == 0 {
-            uke_std[idx]
-        } else {
-            bass_std[idx]
+    let default_midi = match total {
+        4 => {
+            if clean.eq_ignore_ascii_case("A") && idx == 0 {
+                uke_std[idx]
+            } else {
+                bass_std[idx]
+            }
         }
-    } else {
-        guitar_std[idx.min(5)]
+        5 => bass5_std[idx.min(4)],
+        7 => guitar7_std[idx.min(6)],
+        _ => guitar_std[idx.min(5)],
     };
     if clean.is_empty() {
         return default_midi;
@@ -112,29 +117,29 @@ pub fn ascii_tab_to_musicxml(raw_tab: &str, title: &str, artist: &str, is_bass_h
     let cleaned = raw_tab.replace("[tab]", "").replace("[/tab]", "");
     let lines: Vec<&str> = cleaned.lines().collect();
 
-    // Group contiguous tab lines into blocks of 6 (guitar) or 4 (bass/uke)
+    // Group contiguous tab lines into blocks of 4, 5, 6, or 7 strings (bass/uke/guitar/7-string)
     let mut blocks: Vec<Vec<(String, String)>> = Vec::new();
     let mut cur_block: Vec<(String, String)> = Vec::new();
 
     for line in lines {
         if let Some(parsed) = parse_tab_line(line) {
             cur_block.push(parsed);
-            if cur_block.len() == 6 {
+            if cur_block.len() == 7 {
                 blocks.push(std::mem::take(&mut cur_block));
             }
         } else {
-            if cur_block.len() == 6 || cur_block.len() == 4 {
+            if matches!(cur_block.len(), 4 | 5 | 6 | 7) {
                 blocks.push(std::mem::take(&mut cur_block));
             } else {
                 cur_block.clear();
             }
         }
     }
-    if cur_block.len() == 6 || cur_block.len() == 4 {
+    if matches!(cur_block.len(), 4 | 5 | 6 | 7) {
         blocks.push(cur_block);
     }
     if blocks.is_empty() {
-        return Err("No valid 6-string or 4-string ASCII tablature staves found.".into());
+        return Err("No valid 4/5/6/7-string ASCII tablature staves found.".into());
     }
 
     let string_count = blocks[0].len();
@@ -143,9 +148,9 @@ pub fn ascii_tab_to_musicxml(raw_tab: &str, title: &str, artist: &str, is_bass_h
         .enumerate()
         .map(|(i, (lbl, _))| label_to_midi(lbl, i, string_count))
         .collect();
-    let is_bass = is_bass_hint || (string_count == 4 && tuning[0] <= 48);
+    let is_bass = is_bass_hint || (matches!(string_count, 4 | 5) && tuning[0] <= 48);
 
-    // Extract vertical slices grouped into measures (split on '|' or every 8 beats)
+    // Extract vertical slices grouped into measures (split on '|' or every 16 hits)
     let mut measures: Vec<Vec<Vec<TabHit>>> = Vec::new();
 
     for block in &blocks {
@@ -155,6 +160,7 @@ pub fn ascii_tab_to_musicxml(raw_tab: &str, title: &str, artist: &str, is_bass_h
         let max_len = block.iter().map(|(_, b)| b.len()).max().unwrap_or(0);
         let grids: Vec<Vec<u8>> = block.iter().map(|(_, b)| b.as_bytes().to_vec()).collect();
         let mut cur_measure: Vec<Vec<TabHit>> = Vec::new();
+        let mut consumed_until = vec![0usize; string_count];
         let mut col = 0usize;
 
         while col < max_len && measures.len() < 160 {
@@ -169,16 +175,19 @@ pub fn ascii_tab_to_musicxml(raw_tab: &str, title: &str, artist: &str, is_bass_h
             }
 
             let mut hits = Vec::new();
-            let mut advance = 1usize;
             for s in 0..string_count {
+                if col < consumed_until[s] {
+                    continue;
+                }
                 let b0 = grids[s].get(col).copied().unwrap_or(b'-');
                 if b0.is_ascii_digit() {
                     let b1 = grids[s].get(col + 1).copied().unwrap_or(b'-');
                     let (fret, next_col) = if b1.is_ascii_digit() {
                         let val = ((b0 - b'0') * 10 + (b1 - b'0')).min(24);
-                        advance = 2;
+                        consumed_until[s] = col + 2;
                         (val, col + 2)
                     } else {
+                        consumed_until[s] = col + 1;
                         (b0 - b'0', col + 1)
                     };
                     let tech = grids[s].get(next_col).copied().and_then(|tb| {
@@ -194,7 +203,7 @@ pub fn ascii_tab_to_musicxml(raw_tab: &str, title: &str, artist: &str, is_bass_h
                     measures.push(std::mem::take(&mut cur_measure));
                 }
             }
-            col += advance;
+            col += 1;
         }
         if !cur_measure.is_empty() {
             measures.push(cur_measure);
@@ -227,6 +236,7 @@ pub fn ascii_tab_to_musicxml(raw_tab: &str, title: &str, artist: &str, is_bass_h
         "</creator></identification>\n  <part-list><score-part id=\"P1\"><part-name>{inst_name}</part-name><midi-instrument id=\"P1-I1\"><midi-channel>1</midi-channel><midi-program>{midi_prog}</midi-program></midi-instrument></score-part></part-list>\n  <part id=\"P1\">\n"
     );
 
+    let mut pending_tech: Vec<Option<char>> = vec![None; string_count];
     for (m_idx, slots) in measures.iter().enumerate() {
         let _ = writeln!(xml, "    <measure number=\"{}\">", m_idx + 1);
         if m_idx == 0 {
@@ -262,6 +272,7 @@ pub fn ascii_tab_to_musicxml(raw_tab: &str, title: &str, artist: &str, is_bass_h
             for (ci, hit) in slot.iter().enumerate() {
                 let midi = tuning[hit.string_idx].saturating_add(hit.fret).min(108);
                 let (step, alter, oct) = midi_to_pitch(midi);
+                let stop_tech = pending_tech[hit.string_idx].take();
                 xml.push_str("      <note>");
                 if ci > 0 { xml.push_str("<chord/>"); }
                 let _ = write!(xml, "<pitch><step>{step}</step>");
@@ -274,15 +285,30 @@ pub fn ascii_tab_to_musicxml(raw_tab: &str, title: &str, artist: &str, is_bass_h
                     hit.string_idx + 1,
                     hit.fret
                 );
+                match stop_tech {
+                    Some('h') => xml.push_str("<hammer-on type=\"stop\"/>"),
+                    Some('p') => xml.push_str("<pull-off type=\"stop\"/>"),
+                    _ => {}
+                }
                 match hit.technique {
-                    Some('h') => xml.push_str("<hammer-on type=\"start\">H</hammer-on>"),
-                    Some('p') => xml.push_str("<pull-off type=\"start\">P</pull-off>"),
+                    Some('h') => {
+                        xml.push_str("<hammer-on type=\"start\">H</hammer-on>");
+                        pending_tech[hit.string_idx] = Some('h');
+                    }
+                    Some('p') => {
+                        xml.push_str("<pull-off type=\"start\">P</pull-off>");
+                        pending_tech[hit.string_idx] = Some('p');
+                    }
                     Some('b') => xml.push_str("<bend><bend-alter>2</bend-alter></bend>"),
                     _ => {}
                 }
                 xml.push_str("</technical>");
+                if matches!(stop_tech, Some('/') | Some('\\')) {
+                    xml.push_str("<slide type=\"stop\"/>");
+                }
                 if matches!(hit.technique, Some('/') | Some('\\')) {
                     xml.push_str("<slide type=\"start\"/>");
+                    pending_tech[hit.string_idx] = hit.technique;
                 }
                 xml.push_str("</notations></note>\n");
             }

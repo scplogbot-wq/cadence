@@ -41,8 +41,11 @@ pub async fn resolve_audio_stream(client: &Client, audio_url: &str) -> Result<Re
     if ct.starts_with("text/") || ct.starts_with("application/json") || ct.starts_with("application/xml") {
         return Err("Jamendo returned non-audio content".into());
     }
+    if !crate::stream_proxy::is_response_public_ip(&resp) {
+        return Err("Jamendo redirected to disallowed private host".into());
+    }
     let fu = resp.url().to_string();
-    crate::stream_proxy::validate_public_http_url_dns(&fu).await?;
+    crate::stream_proxy::validate_public_http_url(&fu)?;
     if code == 206 { let _ = tokio::time::timeout(Duration::from_secs(5), resp.bytes()).await; }
     let mime = ct.split(';').next().map(str::trim).filter(|s| s.starts_with("audio/")).unwrap_or("audio/mpeg");
     Ok(ResolvedStream {

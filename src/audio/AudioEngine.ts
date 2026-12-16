@@ -136,6 +136,7 @@ export class AudioEngine {
   private _embedPauseIntent = false;
   private embedCurrentTime = 0;
   private embedDuration = 0;
+  private embedLastTickPerfMs = 0;
   private embedMsgHandler: ((ev: MessageEvent) => void) | null = null;
 
   private listeners = new Set<() => void>();
@@ -215,6 +216,7 @@ export class AudioEngine {
     }, { signal });
     el.addEventListener("durationchange", () => { this.syncPositionState(true); this.notify(); this.notifyTime(); }, { signal });
     el.addEventListener("ended", () => {
+      this.cancelPendingFadeIn();
       this.scheduleIdleSuspend();
       this._buffering = false;
       this.updatePlaybackState("paused");
@@ -223,6 +225,7 @@ export class AudioEngine {
     }, { signal });
     el.addEventListener("error", () => {
       if (this._switching || this._loadingStream || !this._hasActiveSrc || this.embedActive) return;
+      this.cancelPendingFadeIn();
       this.scheduleIdleSuspend();
       this._buffering = false;
       const c = this.audio.error?.code;
@@ -560,6 +563,18 @@ export class AudioEngine {
 
   private effectiveVolume(): number { return (this.muted ? 0 : this.volume) * this.sleepFadeFactor; }
 
+  private cancelPendingFadeIn(): void {
+    if (!this._pendingFadeIn) return;
+    this._pendingFadeIn = false;
+    if (this.gainNode && this.ctx) {
+      const now = this.ctx.currentTime;
+      try { this.gainNode.gain.cancelScheduledValues(now); } catch { /* ignore */ }
+      this.gainNode.gain.setValueAtTime(this.effectiveVolume(), now);
+    } else if (this.gainNode) {
+      this.gainNode.gain.value = this.effectiveVolume();
+    }
+  }
+
   private applyLimiterParams(node: DynamicsCompressorNode, enabled: boolean): void {
     node.threshold.value = enabled ? -1.0 : 0.0;
     node.knee.value = enabled ? 6.0 : 0.0;
@@ -597,9 +612,19 @@ export class AudioEngine {
     this._lastTrackKey = key;
     if (!("mediaSession" in navigator)) return;
     try {
+      let artEntry: MediaImage[] = [];
+      if (meta.artwork) {
+        const pathLow = meta.artwork.split(/[?#]/)[0].toLowerCase();
+        const inferredType = pathLow.endsWith(".png") ? "image/png"
+          : pathLow.endsWith(".webp") ? "image/webp"
+          : pathLow.endsWith(".avif") ? "image/avif"
+          : pathLow.endsWith(".jpg") || pathLow.endsWith(".jpeg") ? "image/jpeg"
+          : undefined;
+        artEntry = [inferredType ? { src: meta.artwork, sizes: "512x512", type: inferredType } : { src: meta.artwork, sizes: "512x512" }];
+      }
       navigator.mediaSession.metadata = new MediaMetadata({
         title: meta.title, artist: meta.artist, album: meta.album || "Cadence",
-        artwork: meta.artwork ? [{ src: meta.artwork, sizes: "512x512", type: "image/jpeg" }] : [],
+        artwork: artEntry,
       });
     } catch { /* optional */ }
   }
@@ -639,7 +664,7 @@ export class AudioEngine {
     }
     this.embedOrigin = "";
     this.embedActive = this.embedPlaying = this._embedPauseIntent = false;
-    this.embedCurrentTime = this.embedDuration = 0;
+    this.embedCurrentTime = this.embedDuration = this.embedLastTickPerfMs = 0;
   }
 
   private postEmbed(payload: Record<string, unknown>): void {
@@ -650,7 +675,15 @@ export class AudioEngine {
 
   hasSource(): boolean { return this._hasActiveSrc; }
   isPlaying(): boolean { return this.embedActive ? this.embedPlaying && this._hasActiveSrc : !this.audio.paused && !this.audio.ended && this._hasActiveSrc; }
-  getCurrentTime(): number { return this.embedActive ? this.embedCurrentTime : this.audio.currentTime || 0; }
+  getCurrentTime(): number {
+    if (!this.embedActive) return this.audio.currentTime || 0;
+    if (this.embedPlaying && !this._buffering && this.embedLastTickPerfMs > 0 && typeof performance !== "undefined") {
+      const elapsed = Math.min(0.6, Math.max(0, (performance.now() - this.embedLastTickPerfMs) / 1000)) * this.playbackRate;
+      const interp = this.embedCurrentTime + elapsed;
+      return this.embedDuration > 0 ? Math.min(this.embedDuration, interp) : interp;
+    }
+    return this.embedCurrentTime;
+  }
   getDuration(): number { const d = this.embedActive ? this.embedDuration : this.audio.duration; return Number.isFinite(d) && d > 0 ? d : 0; }
 
   async playStream(streamUrl: string, isHls = false, seekToSec = 0, isEmbed = false): Promise<void> {
@@ -658,6 +691,7 @@ export class AudioEngine {
     this._switching = true;
     this._loadingStream = true;
     const hadHls = this.hls !== null;
+    this.cancelPendingFadeIn();
     this.abortPendingPlay();
     this.clearDetachTimers();
     this.destroyEmbed();
@@ -805,7 +839,10 @@ export class AudioEngine {
         const d = ev.data as { source?: string; kind?: string; currentTime?: number; duration?: number; playing?: boolean; buffering?: boolean; code?: number } | null;
         if (!d || d.source !== "cadence-yt-embed") return;
         if (typeof d.duration === "number" && Number.isFinite(d.duration) && d.duration > 0) this.embedDuration = d.duration;
-        if (typeof d.currentTime === "number" && Number.isFinite(d.currentTime) && d.currentTime >= 0) this.embedCurrentTime = d.currentTime;
+        if (typeof d.currentTime === "number" && Number.isFinite(d.currentTime) && d.currentTime >= 0) {
+          this.embedCurrentTime = d.currentTime;
+          if (typeof performance !== "undefined") this.embedLastTickPerfMs = performance.now();
+        }
 
         if (d.kind === "ready") {
           this.postEmbed({ action: "volume", volume: Math.round(this.effectiveVolume() * 100) });
@@ -932,12 +969,17 @@ export class AudioEngine {
           return this.audio.play().then(finishOk).catch((err) => {
             if (seq !== this._playSeq) return finishOk();
             const message = err instanceof Error ? err.message : String(err);
-            const isAbort = (err instanceof DOMException && err.name === "AbortError") || message.toLowerCase().includes("abort");
-            if (isAbort) {
+            const isAbortOrAutoplay =
+              (err instanceof DOMException && (err.name === "AbortError" || err.name === "NotAllowedError"))
+              || message.toLowerCase().includes("abort");
+            if (isAbortOrAutoplay) {
+              this.cancelPendingFadeIn();
               this._buffering = false;
+              this.updatePlaybackState("paused");
               this.notify();
               finishOk();
             } else {
+              this.cancelPendingFadeIn();
               if (this._abortPendingHls === finishOk) this._abortPendingHls = null;
               this.destroyHls();
               finishErr(message);
@@ -1014,6 +1056,7 @@ export class AudioEngine {
       if (!this._hasActiveSrc) return false;
       this._embedPauseIntent = false;
       this.postEmbed({ action: "play" }); this.embedPlaying = true;
+      if (typeof performance !== "undefined") this.embedLastTickPerfMs = performance.now();
       this.updatePlaybackState("playing"); this.notify();
       return true;
     }
@@ -1036,7 +1079,10 @@ export class AudioEngine {
   }
 
   pause(): void {
+    this.cancelPendingFadeIn();
     if (this.embedActive) {
+      this.embedCurrentTime = this.getCurrentTime();
+      this.embedLastTickPerfMs = 0;
       this._embedPauseIntent = true;
       this.postEmbed({ action: "pause" }); this.embedPlaying = false;
       this._buffering = false;
@@ -1049,7 +1095,8 @@ export class AudioEngine {
   stop(keepMetadata = false): void {
     ++this._playSeq;
     this._switching = true;
-    this._loadingStream = this._pendingFadeIn = this._hasActiveSrc = false;
+    this.cancelPendingFadeIn();
+    this._loadingStream = this._hasActiveSrc = false;
     this.abortPendingPlay(); this.clearDetachTimers(); this.destroyEmbed(); this.destroyHls(); this.resetVisualFft();
     this.audio.pause(); this.audio.removeAttribute("src"); this.audio.load();
     this._switching = this._buffering = false;
@@ -1070,6 +1117,7 @@ export class AudioEngine {
     if (this.embedActive) {
       const clamped = this.embedDuration > 0 ? clamp(seconds, 0, this.embedDuration) : Math.max(0, seconds);
       this.embedCurrentTime = clamped;
+      if (typeof performance !== "undefined") this.embedLastTickPerfMs = performance.now();
       this.postEmbed({ action: "seek", seconds: clamped });
       this.syncPositionState(true); this.notifyTime();
       return;
@@ -1100,9 +1148,19 @@ export class AudioEngine {
   setSleepFadeFactor(factor: number): void {
     this.sleepFadeFactor = clamp(factor, 0, 1);
     const target = this.effectiveVolume();
-    if (this.embedActive) { this.postEmbed({ action: "volume", volume: Math.round(target * 100) }); return; }
-    if (this.gainNode && this.ctx) { this.audio.volume = 1.0; this.applyParam(this.gainNode.gain, target, 0.08); }
-    else this.audio.volume = target;
+    if (this.embedActive) {
+      this.postEmbed({ action: "volume", volume: Math.round(target * 100) });
+      this.postEmbed({ action: "mute", muted: this.muted });
+      return;
+    }
+    if (this.gainNode && this.ctx) {
+      this.audio.volume = 1.0;
+      this.audio.muted = false;
+      this.applyParam(this.gainNode.gain, target, 0.08);
+    } else {
+      this.audio.volume = target;
+      this.audio.muted = this.muted;
+    }
   }
 
   setEq(enabled: boolean, bands: number[], preampDb?: number, autoHeadroom?: boolean): void {

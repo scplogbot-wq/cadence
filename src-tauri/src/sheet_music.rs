@@ -42,6 +42,30 @@ static MUTOPIA_MID_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)href="(https?://www\.mutopiaproject\.org/ftp/[^"]+\.mid|ftp/[^"]+\.mid)""#)
         .expect("mutopia regex")
 });
+static SCORE_PART_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?is)<score-part\b[^>]*>.*?<part-name[^>]*>(.*?)</part-name>.*?</score-part>"#)
+        .expect("score-part regex")
+});
+
+fn extract_mutopia_composer(url: &str) -> String {
+    let Some(after_ftp) = url.split("/ftp/").nth(1) else {
+        return String::new();
+    };
+    let slug = after_ftp.split('/').next().unwrap_or("").trim();
+    if slug.is_empty() {
+        return String::new();
+    }
+    // Split camel-case Mutopia composer folder names like "BachJS" / "ChopinFF" / "BeethovenLv"
+    let mut out = String::with_capacity(slug.len() + 4);
+    let chars: Vec<char> = slug.chars().collect();
+    for (idx, &ch) in chars.iter().enumerate() {
+        if idx > 0 && ch.is_uppercase() && chars[idx - 1].is_lowercase() {
+            out.push(' ');
+        }
+        out.push(ch);
+    }
+    out.replace('_', " ").replace('-', " ").trim().to_string()
+}
 
 fn validate_sheet_url(raw: &str) -> Result<url::Url, String> {
     let parsed = url::Url::parse(raw.trim()).map_err(|_| "Invalid sheet music URL".to_string())?;
@@ -125,8 +149,9 @@ fn score_candidate(
     } else {
         let last_word = target_artist.split_whitespace().last().unwrap_or(target_artist);
         let direct = token_similarity(target_artist, cand_artist);
-        let surname_hit = if last_word.len() >= 4
-            && combined.to_ascii_lowercase().contains(&last_word.to_ascii_lowercase())
+        let last_low = last_word.to_ascii_lowercase();
+        let surname_hit = if last_low.len() >= 4
+            && crate::chords::normalize_tokens(&combined).iter().any(|tok| tok == &last_low)
         {
             0.85
         } else {
@@ -218,12 +243,13 @@ async fn probe_mutopia(
         };
         if !seen.insert(full.clone()) { continue; }
         let fname = full.rsplit('/').next().unwrap_or("score.mid").to_string();
-        let Some((base_score, conf)) = score_candidate(target_title, target_artist, &fname, target_artist, manual) else { continue };
+        let composer = extract_mutopia_composer(&full);
+        let Some((base_score, conf)) = score_candidate(target_title, target_artist, &fname, &composer, manual) else { continue };
         out.push(Candidate {
             version: SheetMusicVersion {
                 id: format!("mutopia:{fname}"),
                 title: fname.trim_end_matches(".mid").replace('-', " ").replace('_', " "),
-                artist: target_artist.to_string(),
+                artist: if composer.is_empty() { "Classical".into() } else { composer },
                 source: "Mutopia · Typeset".into(),
                 url: full,
                 format: "midi".into(),
@@ -344,11 +370,16 @@ async fn materialize_candidate(
             let abc_body = setting.get("abc").and_then(Value::as_str).unwrap_or("");
             let key = setting.get("key").and_then(Value::as_str).unwrap_or("C");
             let meter = val.get("type").and_then(Value::as_str).map(|t| match t {
-                "jig" | "slip jig" => "6/8",
-                "waltz" => "3/4",
+                "jig" => "6/8",
+                "slip jig" => "9/8",
+                "waltz" | "mazurka" => "3/4",
+                "polka" => "2/4",
+                "slide" => "12/8",
+                "three-two" => "3/2",
                 _ => "4/4",
             }).unwrap_or("4/4");
-            let full_abc = format!("X:1\nT:{}\nM:{meter}\nL:1/8\nK:{key}\n{abc_body}", cand.version.title);
+            let safe_title: String = cand.version.title.chars().filter(|&c| c != '\r' && c != '\n').collect();
+            let full_abc = format!("X:1\nT:{safe_title}\nM:{meter}\nL:1/8\nK:{key}\n{abc_body}");
             let t = cand.version.title.clone();
             let conv = tokio::task::spawn_blocking(move || abc_to_musicxml(&full_abc, &t, "Traditional"))
                 .await
@@ -558,14 +589,26 @@ async fn fetch_sheet_music_uncached(
             .await
             .unwrap_or_default();
         let host = parsed.host_str().unwrap_or("");
+        let inherited_is_bass = inherited_versions
+            .iter()
+            .find(|v| v.url == parsed.as_str())
+            .map(|v| v.source.to_ascii_lowercase().contains("bass"))
+            .unwrap_or(false)
+            || parsed.path().to_ascii_lowercase().contains("-bass-");
         let (kind, source, fmt) = if host.contains("bitmidi") {
             ("bitmidi", "BitMidi · Multi-Track", "midi")
         } else if host.contains("mutopia") {
             ("mutopia", "Mutopia · Typeset", "midi")
         } else if host.contains("thesession") {
             ("thesession", "TheSession · ABC", "abc")
+        } else if host == "tabs.ultimate-guitar.com" {
+            if inherited_is_bass {
+                ("ug-bass", "Ultimate Guitar · Bass Tab", "tab")
+            } else {
+                ("ug-tab", "Ultimate Guitar · Tab", "tab")
+            }
         } else {
-            ("ug-tab", "Ultimate Guitar · Tab", "tab")
+            return Err("Direct fetch is not supported for this sheet music host — download the score and open it locally.".into());
         };
         let cand = Candidate {
             version: SheetMusicVersion {
@@ -575,7 +618,7 @@ async fn fetch_sheet_music_uncached(
                 source: source.into(),
                 url: parsed.as_str().to_string(),
                 format: fmt.into(),
-                has_tab: kind == "bitmidi" || kind == "ug-tab",
+                has_tab: matches!(kind, "bitmidi" | "ug-tab" | "ug-bass"),
                 has_sheet: true,
             },
             score: 10.0,
@@ -650,6 +693,31 @@ pub fn load_local_score_bytes(file_name: &str, bytes: &[u8]) -> Result<SheetMusi
             }
             let has_grand = text.contains("<staves>2</staves>");
             let has_tab = text.contains("<fret>") || text.contains("<sign>TAB</sign>");
+            let mut parsed_tracks: Vec<SheetMusicTrackInfo> = SCORE_PART_RE
+                .captures_iter(&text)
+                .enumerate()
+                .map(|(idx, cap)| {
+                    let raw_name = cap.get(1).map(|m| m.as_str()).unwrap_or("").trim();
+                    let name = crate::text_util::decode_html_entities(raw_name);
+                    let display = if name.is_empty() { format!("Part {}", idx + 1) } else { name };
+                    SheetMusicTrackInfo {
+                        index: idx,
+                        instrument: display.clone(),
+                        name: display,
+                        is_grand_staff: has_grand && idx == 0,
+                        has_tab,
+                    }
+                })
+                .collect();
+            if parsed_tracks.is_empty() {
+                parsed_tracks.push(SheetMusicTrackInfo {
+                    index: 0,
+                    name: "Full Score".into(),
+                    instrument: "Score".into(),
+                    is_grand_staff: has_grand,
+                    has_tab,
+                });
+            }
             Ok(SheetMusicData {
                 title: stem,
                 artist: "Local File".into(),
@@ -664,13 +732,7 @@ pub fn load_local_score_bytes(file_name: &str, bytes: &[u8]) -> Result<SheetMusi
                 match_confidence: "local".into(),
                 has_tab,
                 has_grand_staff: has_grand,
-                tracks: vec![SheetMusicTrackInfo {
-                    index: 0,
-                    name: "Full Score".into(),
-                    instrument: "Score".into(),
-                    is_grand_staff: has_grand,
-                    has_tab,
-                }],
+                tracks: parsed_tracks,
                 versions: Vec::new(),
             })
         }

@@ -26,6 +26,7 @@ export const PlaylistsView = memo(function PlaylistsView({
   const [importing, setImporting] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const confirmTimerRef = useRef<number | null>(null);
+  const favoritesBtnRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => () => {
     if (confirmTimerRef.current !== null) window.clearTimeout(confirmTimerRef.current);
@@ -44,6 +45,7 @@ export const PlaylistsView = memo(function PlaylistsView({
       clearDeleteConfirm();
       onDeletePlaylist(pl.id);
       setSelectedId("favorites");
+      window.requestAnimationFrame(() => favoritesBtnRef.current?.focus({ preventScroll: true }));
       return;
     }
     clearDeleteConfirm();
@@ -127,7 +129,7 @@ export const PlaylistsView = memo(function PlaylistsView({
       </div>
 
       <div className="collection-pills-row">
-        <button type="button" className={`pill-btn pill-btn--sm ${effectiveId === "favorites" ? "pill-btn--accent" : ""}`} onClick={() => { clearDeleteConfirm(); setSelectedId("favorites"); }}>
+        <button ref={favoritesBtnRef} type="button" className={`pill-btn pill-btn--sm ${effectiveId === "favorites" ? "pill-btn--accent" : ""}`} onClick={() => { clearDeleteConfirm(); setSelectedId("favorites"); }}>
           <Heart size={13} fill={effectiveId === "favorites" ? "currentColor" : "none"} /><span>Favorites ({favorites.length})</span>
         </button>
         {playlists.map((pl) => (

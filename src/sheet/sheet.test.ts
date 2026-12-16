@@ -9,6 +9,7 @@ import {
   estimateMeasureStartSec,
   findActiveMeasureIndex,
   normalizeScoreStaves,
+  qualityToMusicXmlKind,
   resolveSafeStaveProfile,
 } from "./leadSheet.ts";
 
@@ -133,4 +134,36 @@ test("normalizeScoreStaves rejects empty scores cleanly instead of crashing", ()
   assert.equal(normalizeScoreStaves(null), false);
   assert.equal(normalizeScoreStaves({ tracks: [], masterBars: [] }), false);
   assert.equal(normalizeScoreStaves({ tracks: [{ staves: [] }], masterBars: [{}] }), false);
+});
+
+test("Bug #81: Major shorthand chords (M, M7, M9) stay major and never become minor in MusicXML lead sheets", () => {
+  assert.equal(qualityToMusicXmlKind("M"), "major");
+  assert.equal(qualityToMusicXmlKind("M7"), "major-seventh");
+  assert.equal(qualityToMusicXmlKind("M9"), "major-ninth");
+  assert.equal(qualityToMusicXmlKind("m"), "minor");
+  assert.equal(qualityToMusicXmlKind("m7"), "minor-seventh");
+  assert.equal(qualityToMusicXmlKind("m9"), "minor-ninth");
+
+  const majorCaseChart: ChordChartData = {
+    ...SAMPLE_CHART,
+    key: "C",
+    content: "[Verse]\n[ch]CM[/ch] Bright [ch]CM7[/ch] morning [ch]CM9[/ch] sky [ch]Cm7[/ch] shadows",
+  };
+  const sheet = buildLeadSheetFromChords(majorCaseChart, "Case Test", "Tester")!;
+  assert.ok(sheet);
+  assert.ok(sheet.data.includes('<kind text="CM">major</kind>'));
+  assert.ok(sheet.data.includes('<kind text="CM7">major-seventh</kind>'));
+  assert.ok(sheet.data.includes('<kind text="CM9">major-ninth</kind>'));
+  assert.ok(sheet.data.includes('<kind text="Cm7">minor-seventh</kind>'));
+
+  // Measure 1 (CM) and Measure 2 (CM7) must spell E natural (major 3rd), NOT Eb (alter -1)
+  const measures = sheet.data.split("<measure ");
+  assert.ok(measures[1].includes("<step>E</step><octave>3</octave>"), "CM measure must voice major 3rd E natural");
+  assert.ok(!measures[1].includes("<alter>-1</alter>"), "CM measure must not voice Eb");
+  assert.ok(measures[2].includes("<step>E</step><octave>3</octave>"), "CM7 measure must voice major 3rd E natural");
+  assert.ok(measures[4].includes("<step>E</step><alter>-1</alter>"), "Cm7 measure must voice minor 3rd Eb");
+
+  // Headless alphaTab renders the generated MusicXML cleanly
+  const { svgChars } = renderHeadlessSvg(decodeScoreBytes(sheet), 0, "scoreTab");
+  assert.ok(svgChars > 1000);
 });

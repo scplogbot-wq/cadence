@@ -1,12 +1,21 @@
 import { memo, type ReactNode } from "react";
-import { Activity, Compass, Link2, ListMusic, ListOrdered, Palette, Puzzle, Settings, ShieldCheck, Sliders, User } from "lucide-react";
-import { AccountStatus, describeAccountSyncState, StatsFmProfile, Track } from "../api/bridge";
+import {
+  Activity, Compass, Link2, ListMusic, ListOrdered, Palette, Puzzle,
+  Settings, ShieldCheck, Sliders, Sparkles, User,
+} from "lucide-react";
+import {
+  AccountStatus, DEFAULT_USER_PROFILE, describeAccountSyncState,
+  StatsFmProfile, Track, UserProfile,
+} from "../api/bridge";
 import type { RegisteredPluginApp } from "../plugins/PluginHost";
 import { PLUGINS_ENABLED } from "../plugins/types";
 import { ArtworkImg } from "./ArtworkImg";
+import { ProfileAvatar } from "./ProfileAvatar";
 import { renderPluginAppIcon } from "../plugins/icons";
 
-export type NavSection = "discover" | "statsfm" | "accounts" | "playlists" | "queue" | "equalizer" | "themes" | "plugins" | "plugin-app" | "settings";
+export type NavSection =
+  | "discover" | "statsfm" | "accounts" | "playlists" | "queue"
+  | "equalizer" | "themes" | "plugins" | "plugin-app" | "settings" | "profile";
 
 interface SidebarRailProps {
   active: NavSection; onSelect: (section: NavSection) => void; queueCount: number; favoritesCount: number;
@@ -14,16 +23,22 @@ interface SidebarRailProps {
   activePluginAppKey?: string | null; onLaunchPluginApp?: (pluginId: string, appId: string) => void;
   statsfmProfile: StatsFmProfile | null; statsfmCurrent: Track | null; linkedHandle: string;
   accountStatus: AccountStatus; accountSyncing: boolean; onOpenAccount: () => void;
+  userProfile?: UserProfile;
   sidebarWidgetSlot?: ReactNode;
 }
 
 export const SidebarRail = memo(function SidebarRail({
   active, onSelect, queueCount, favoritesCount, linkedAccountsCount, pluginsCount = 0,
   pluginApps = [], activePluginAppKey = null, onLaunchPluginApp,
-  statsfmProfile, statsfmCurrent, linkedHandle, accountStatus, accountSyncing, onOpenAccount, sidebarWidgetSlot,
+  statsfmProfile, statsfmCurrent, linkedHandle, accountStatus, accountSyncing, onOpenAccount,
+  userProfile = DEFAULT_USER_PROFILE, sidebarWidgetSlot,
 }: SidebarRailProps) {
   const syncMeta = describeAccountSyncState(accountStatus);
-  const initials = (accountStatus.username || "G").slice(0, 2).toUpperCase();
+  const displayName = userProfile.displayName.trim() || (accountStatus.username ? `@${accountStatus.username}` : "Guest Mode");
+  const statusLine = userProfile.statusText.trim()
+    ? `${userProfile.statusEmoji ? `${userProfile.statusEmoji} ` : ""}${userProfile.statusText.trim()}`
+    : accountSyncing ? "Syncing vault…" : syncMeta.shortLabel;
+
   const groups: Array<{ label: string; items: Array<{ id: NavSection; label: string; icon: typeof Compass; badge?: number }> }> = [
     { label: "Browse", items: [
       { id: "discover", label: "Discover", icon: Compass },
@@ -31,6 +46,7 @@ export const SidebarRail = memo(function SidebarRail({
       { id: "queue", label: "Up Next & Notation", icon: ListOrdered, badge: queueCount || undefined },
     ]},
     { label: "Library", items: [
+      { id: "profile", label: "Profile", icon: Sparkles },
       { id: "statsfm", label: "stats.fm", icon: Activity },
       { id: "accounts", label: "Sources & Links", icon: Link2, badge: linkedAccountsCount || undefined },
     ]},
@@ -80,18 +96,48 @@ export const SidebarRail = memo(function SidebarRail({
       </nav>
       {sidebarWidgetSlot}
       <div className="sidebar-footer">
-        <button type="button" className={`sidebar-account-pill sidebar-account-pill--${syncMeta.tone}`} onClick={() => onOpenAccount()}
-          title={accountStatus.signedIn ? `Cadence Account @${accountStatus.username} (${syncMeta.label})` : "Guest Mode · Optional encrypted account sync"}
-          aria-label={accountStatus.signedIn ? `Manage Cadence account ${accountStatus.username}` : "Sign in or create encrypted Cadence account"}>
-          <span className="sidebar-account-avatar" aria-hidden="true">
-            {accountStatus.signedIn ? initials : <ShieldCheck size={15} strokeWidth={2.1} />}
-            <span className={`account-status-dot account-status-dot--${syncMeta.tone} ${accountSyncing ? "account-status-dot--pulse" : ""}`} />
-          </span>
-          <div className="profile-meta">
-            <div className="profile-meta__name">{accountStatus.signedIn ? `@${accountStatus.username}` : "Guest Mode"}</div>
-            <div className="profile-meta__sub">{accountSyncing ? "Syncing vault…" : syncMeta.shortLabel}</div>
+        {accountStatus.signedIn ? (
+          <div className={`sidebar-identity-card sidebar-identity-card--${syncMeta.tone} ${active === "profile" ? "sidebar-identity-card--active" : ""}`}>
+            <button
+              type="button"
+              className="sidebar-identity-card__main"
+              onClick={() => onSelect("profile")}
+              title={`Open ${displayName}'s profile studio`}
+              aria-label={`Open ${displayName} profile`}
+            >
+              <span className="sidebar-identity-card__avatar">
+                <ProfileAvatar profile={userProfile} username={accountStatus.username} size="sm" />
+                <span className={`account-status-dot account-status-dot--${syncMeta.tone} ${accountSyncing ? "account-status-dot--pulse" : ""}`} />
+              </span>
+              <span className="profile-meta">
+                <span className="profile-meta__name">{displayName}</span>
+                <span className="profile-meta__sub">{statusLine}</span>
+              </span>
+            </button>
+            <button
+              type="button"
+              className="sidebar-identity-card__acct"
+              onClick={onOpenAccount}
+              title={`Cadence Account @${accountStatus.username} (${syncMeta.label})`}
+              aria-label={`Manage Cadence account ${accountStatus.username}`}
+            >
+              <ShieldCheck size={14} strokeWidth={2.1} aria-hidden="true" />
+            </button>
           </div>
-        </button>
+        ) : (
+          <button type="button" className="sidebar-account-pill sidebar-account-pill--guest" onClick={onOpenAccount}
+            title="Guest Mode · Sign in to sync & customize your profile"
+            aria-label="Sign in or create encrypted Cadence account">
+            <span className="sidebar-account-avatar" aria-hidden="true">
+              <ShieldCheck size={15} strokeWidth={2.1} />
+              <span className="account-status-dot account-status-dot--guest" />
+            </span>
+            <div className="profile-meta">
+              <div className="profile-meta__name">Guest Mode</div>
+              <div className="profile-meta__sub">Sign in to customize</div>
+            </div>
+          </button>
+        )}
         <button type="button" className="sidebar-profile" onClick={() => onSelect("statsfm")}
           title={linkedHandle ? `stats.fm linked: ${linkedHandle}` : "Link your stats.fm account"}>
           <div className="avatar-squircle">

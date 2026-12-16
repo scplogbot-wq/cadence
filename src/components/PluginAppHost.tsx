@@ -7,6 +7,50 @@ import { pluginHost, type RegisteredPluginApp } from "../plugins/PluginHost";
 import type { PluginHttpRequest, UserUiCustomizationState } from "../plugins/types";
 import { sanitizeSafeImageUrl, sanitizeSingleLine } from "../utils/sanitize";
 
+const MAX_WALLPAPER_DATA_URL_BYTES = 192 * 1024;
+const MAX_CUSTOM_CSS_CHARS = 64 * 1024;
+const SAFE_WALLPAPER_DATA_URL_RE = /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i;
+const EMPTY_TRACK_STATE = { playing: false, title: "", artist: "", album: "", artworkUrl: "" };
+const utf8Encoder = new TextEncoder();
+
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  return Boolean(v) && typeof v === "object" && !Array.isArray(v);
+}
+
+function sanitizeUiOverridePatch(raw: unknown): Partial<UserUiCustomizationState> {
+  if (!isPlainRecord(raw)) return {};
+  const src = raw as Partial<UserUiCustomizationState>;
+  const out: Partial<UserUiCustomizationState> = {};
+  if (isPlainRecord(src.layout)) out.layout = src.layout as UserUiCustomizationState["layout"];
+  if (isPlainRecord(src.typography)) out.typography = src.typography as UserUiCustomizationState["typography"];
+  if (isPlainRecord(src.tokens)) out.tokens = src.tokens as UserUiCustomizationState["tokens"];
+  if (isPlainRecord(src.surface)) {
+    const surface = { ...(src.surface as UserUiCustomizationState["surface"]) };
+    if ("wallpaperDataUrl" in surface) {
+      const wp = surface.wallpaperDataUrl;
+      if (wp === undefined || wp === null || wp === "") {
+        surface.wallpaperDataUrl = undefined;
+      } else if (typeof wp !== "string") {
+        throw new Error("Invalid wallpaper image data URL.");
+      } else {
+        const trimmed = wp.trim();
+        if (utf8Encoder.encode(trimmed).byteLength > MAX_WALLPAPER_DATA_URL_BYTES) {
+          throw new Error("Wallpaper image exceeds the 192 KiB limit.");
+        }
+        if (!SAFE_WALLPAPER_DATA_URL_RE.test(trimmed)) {
+          throw new Error("Wallpaper image must be a PNG, JPEG, WebP, or GIF base64 data URL.");
+        }
+        surface.wallpaperDataUrl = trimmed;
+      }
+    }
+    out.surface = surface;
+  }
+  if (typeof src.customCss === "string") {
+    out.customCss = src.customCss.slice(0, MAX_CUSTOM_CSS_CHARS);
+  }
+  return out;
+}
+
 const SYNCED_VARS = [
   "--accent", "--accent-ink", "--accent-soft", "--bg", "--bg-elevated", "--bg-0", "--bg-1",
   "--surface", "--surface-raised", "--surface-interactive", "--ink", "--ink-muted", "--border-soft",
@@ -184,8 +228,8 @@ const SinglePluginStage = memo(function SinglePluginStage({
           theme: collectThemeTokens(),
           proxyBase: allowEmbed ? resolvedProxy : "",
           visible: latest.current.visible,
-          track: allowReactive || allowControl ? trackInfo : { playing: false, title: "", artist: "", album: "", artworkUrl: "" },
-          audio: { ...trackInfo, bass: 0, mid: 0, treble: 0, beatPulse: 0 },
+          track: allowReactive || allowControl ? trackInfo : EMPTY_TRACK_STATE,
+          audio: { ...(allowReactive ? trackInfo : EMPTY_TRACK_STATE), bass: 0, mid: 0, treble: 0, beatPulse: 0 },
         });
         return;
       }
@@ -212,7 +256,11 @@ const SinglePluginStage = memo(function SinglePluginStage({
             const st = await getAccountStatus().catch(() => null);
             reply({ signedIn: Boolean(st?.signedIn), handle: st?.signedIn && st?.username ? st.username : null });
           } else if (m === "audio.getState") {
-            reply({ playing: latest.current.isPlaying, ...latest.current.trackMeta });
+            if (allowReactive || allowControl) {
+              reply({ playing: latest.current.isPlaying, ...latest.current.trackMeta });
+            } else {
+              reply(EMPTY_TRACK_STATE);
+            }
           } else if (m === "audio.pause") {
             if (!allowControl) throw new Error("Plugin lacks 'audio:control' permission.");
             latest.current.onPauseMusic();
@@ -245,7 +293,7 @@ const SinglePluginStage = memo(function SinglePluginStage({
             });
           } else if (m === "ui.applyOverrides") {
             if (!allowUiCustomize) throw new Error("Plugin lacks 'ui:customize' permission.");
-            const patch = (p.patch && typeof p.patch === "object" ? p.patch : {}) as Partial<UserUiCustomizationState>;
+            const patch = sanitizeUiOverridePatch(p.patch);
             pluginHost.updateUserUiOverrides(patch);
             reply({ ok: true, userUiOverrides: pluginHost.getSnapshot().userUiOverrides });
           } else if (m === "ui.resetOverrides") {

@@ -78,6 +78,28 @@ export class KvSyncStorage implements SyncStorage {
   async deleteSession(tokenHash: string): Promise<void> {
     await this.kv.delete(`sess:${tokenHash}`);
   }
+
+  async incrementRateLimit(key: string, windowSec: number): Promise<number> {
+    const kvKey = `rl:${key}`;
+    const now = Date.now();
+    const raw = safeJsonParse<{ count: number; resetAt: number }>(await this.kv.get(kvKey));
+    const next = !raw || now >= raw.resetAt
+      ? { count: 1, resetAt: now + windowSec * 1000 }
+      : { count: raw.count + 1, resetAt: raw.resetAt };
+    const ttl = Math.max(60, Math.ceil((next.resetAt - now) / 1000));
+    await this.kv.put(kvKey, JSON.stringify(next), { expirationTtl: ttl });
+    return next.count;
+  }
+
+  async getRateLimitCount(key: string): Promise<number> {
+    const raw = safeJsonParse<{ count: number; resetAt: number }>(await this.kv.get(`rl:${key}`));
+    if (!raw || Date.now() >= raw.resetAt) return 0;
+    return raw.count;
+  }
+
+  async clearRateLimit(key: string): Promise<void> {
+    await this.kv.delete(`rl:${key}`);
+  }
 }
 
 const getWorkerHandler = createMemoizedEdgeHandler(
@@ -90,6 +112,7 @@ const getWorkerHandler = createMemoizedEdgeHandler(
       pepper,
       allowedOrigins,
       requireStrongPepper: true,
+      trustedProxy: "cloudflare",
     }),
   (kv) => kv,
 );

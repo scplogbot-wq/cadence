@@ -297,11 +297,21 @@ pub fn open_device_secret(data_dir: &Path, blob: &[u8]) -> Result<Vec<u8>, Strin
     Err("Unknown sealed secret format".into())
 }
 
+fn looks_like_sealed_secret_field(raw: &str) -> bool {
+    let Some(encoded) = raw.strip_prefix(SECRET_FIELD_PREFIX) else {
+        return false;
+    };
+    let Ok(blob) = b64url_decode(encoded) else {
+        return false;
+    };
+    blob.len() >= 14 && (blob.starts_with(DPAPI_MAGIC) || blob.starts_with(DKEY_MAGIC))
+}
+
 pub fn try_encrypt_secret_field(data_dir: &Path, plain: &str) -> Result<String, String> {
     let trimmed = plain.trim();
     if trimmed.is_empty() { return Ok(String::new()); }
-    // Only treat as already encrypted when it begins directly with SECRET_FIELD_PREFIX (no leading whitespace)
-    if plain.starts_with(SECRET_FIELD_PREFIX) {
+    // Only treat as already encrypted when it carries a valid sealed DPAPI1/DKEY1 envelope.
+    if looks_like_sealed_secret_field(plain) {
         return Ok(trimmed.to_string());
     }
     let sealed = seal_device_secret(data_dir, plain.as_bytes())?;
@@ -309,7 +319,10 @@ pub fn try_encrypt_secret_field(data_dir: &Path, plain: &str) -> Result<String, 
 }
 
 pub fn encrypt_secret_field(data_dir: &Path, plain: &str) -> String {
-    try_encrypt_secret_field(data_dir, plain).unwrap_or_default()
+    try_encrypt_secret_field(data_dir, plain).unwrap_or_else(|e| {
+        eprintln!("[cadence] secret field encryption failed: {e}");
+        String::new()
+    })
 }
 
 pub fn try_decrypt_secret_field(data_dir: &Path, stored: &str) -> Result<String, String> {

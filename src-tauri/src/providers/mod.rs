@@ -18,7 +18,10 @@ use crate::cache::{FlightSlot, SingleFlight, SingleFlightCache};
 pub(crate) use crate::http_util::enc_query as enc_q;
 use crate::listenbrainz;
 use crate::models::{ImportedPlaylist, LinkedAccounts, ProviderHealth, ProviderKind, ResolvedStream, Track};
-use crate::text_util::{ascii_lower_with, base_title_without_version, fold_diacritics_lower};
+use crate::text_util::{
+    ascii_lower_with, base_title_without_version, contains_whole_phrase, detect_variant_flags,
+    fold_diacritics_lower, VariantFlags,
+};
 
 #[cfg(target_os = "macos")]
 pub(crate) const UA_WEB: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -179,22 +182,31 @@ fn primary_artist_slice(artist: &str) -> &str {
 }
 
 #[inline]
-fn has_norm_word(norm: &str, word: &str) -> bool {
-    norm.split(' ').any(|tok| tok == word)
-}
-
-#[inline]
-fn score_norm(t_fold: &str, pa_fold: &str, target_duration_ms: u64, cand: &Track) -> i32 {
+fn score_norm_with_target_raw(
+    target_raw: &str, t_fold: &str, pa_fold: &str, target_duration_ms: u64, cand: &Track,
+) -> i32 {
     let (mut cb1, mut cb2) = ([0u8; 256], [0u8; 256]);
     let ct_n = normalize_alnum_fast(&cand.title, &mut cb1);
     let ca_n = normalize_alnum_fast(strip_channel_suffix_slice(&cand.artist), &mut cb2);
     let (c_title, c_artist) = (ct_n.as_str(), ca_n.as_str());
+
+    // Strict variant gate across candidate title, artist, and album (Bugs #1, #2, #3):
+    // Hard-reject undesired instrumentals / off-vocals / karaoke / piano covers / backing tracks.
+    let target_flags = detect_variant_flags(target_raw);
+    let cand_flags = detect_variant_flags(&cand.title)
+        .union(detect_variant_flags(&cand.artist))
+        .union(detect_variant_flags(&cand.album));
+    let extra = cand_flags.extra_over(target_flags);
+    if extra.has(VariantFlags::INSTRUMENTAL) {
+        return -500;
+    }
+
     let mut score: i32 = 0;
 
     if !t_fold.is_empty() && !c_title.is_empty() {
         if c_title == t_fold {
             score += 65;
-        } else if c_title.contains(t_fold) || t_fold.contains(c_title) {
+        } else if contains_whole_phrase(c_title, t_fold) || contains_whole_phrase(t_fold, c_title) {
             score += 42;
         } else {
             let mut overlap = 0i32;
@@ -208,55 +220,41 @@ fn score_norm(t_fold: &str, pa_fold: &str, target_duration_ms: u64, cand: &Track
             score += overlap * 12;
         }
     }
-    if !pa_fold.is_empty() && (c_artist.contains(pa_fold) || c_title.contains(pa_fold)) {
+    if !pa_fold.is_empty()
+        && (contains_whole_phrase(c_artist, pa_fold) || contains_whole_phrase(c_title, pa_fold))
+    {
         score += 34;
     }
     if target_duration_ms > 0 && cand.duration_ms > 0 {
         let diff = target_duration_ms.abs_diff(cand.duration_ms);
-        if diff <= 5_000 { score += 24; }
-        else if diff <= 15_000 { score += 14; }
-        else if diff > 90_000 { score -= 22; }
-    }
-    // CE-11a fix: compare both candidate and target in the same normalized alnum space.
-    // Single-pass token & phrase scanner (replaces 13 full-string scans per candidate).
-    if c_title != t_fold {
-        let mut seen_words = 0u8;
-        let mut prev_tok = "";
-        let mut prev2_tok = "";
-        let mut seen_phrases = 0u8;
-        for tok in c_title.split(' ') {
-            let bit = match tok {
-                "karaoke" => 1u8 << 0,
-                "live" => 1u8 << 1,
-                "cover" => 1u8 << 2,
-                "slowed" => 1u8 << 3,
-                "nightcore" => 1u8 << 4,
-                "instrumental" => 1u8 << 5,
-                "tribute" => 1u8 << 6,
-                _ => 0,
-            };
-            if bit != 0 && (seen_words & bit) == 0 {
-                seen_words |= bit;
-                if !has_norm_word(t_fold, tok) { score -= 55; }
-            }
-            let pbit = match (prev_tok, tok) {
-                ("sped", "up") => (1u8 << 0, "sped up"),
-                ("8d", "audio") => (1u8 << 1, "8d audio"),
-                ("bass", "boosted") => (1u8 << 2, "bass boosted"),
-                ("performed", "by") if prev2_tok == "originally" => (1u8 << 3, "originally performed by"),
-                ("style", "of") if prev2_tok == "the" => (1u8 << 4, "in the style of"),
-                ("famous", "by") if prev2_tok == "made" => (1u8 << 5, "made famous by"),
-                _ => (0, ""),
-            };
-            if pbit.0 != 0 && (seen_phrases & pbit.0) == 0 {
-                seen_phrases |= pbit.0;
-                if !t_fold.contains(pbit.1) && (pbit.0 != (1 << 4) || c_title.contains("in the style of")) {
-                    score -= 75;
-                }
-            }
-            prev2_tok = prev_tok;
-            prev_tok = tok;
+        if diff <= 5_000 {
+            score += 24;
+        } else if diff <= 10_000 {
+            score += 14;
+        } else if diff <= 15_000 {
+            score += 4;
+        } else if diff <= 25_000 {
+            score -= 18;
+        } else if target_duration_ms > 30_000 && diff > 35_000 {
+            // Hard-reject candidates whose duration diverges drastically (>35s) from known studio duration.
+            return -250;
+        } else {
+            score -= 36;
         }
+    }
+    if extra.has(VariantFlags::COVER) { score -= 110; }
+    if extra.has(VariantFlags::TEMPO) { score -= 110; }
+    if extra.has(VariantFlags::LIVE) { score -= 75; }
+    if extra.has(VariantFlags::ACOUSTIC) { score -= 65; }
+    if extra.has(VariantFlags::REMIX) { score -= 70; }
+    if extra.has(
+        VariantFlags::LANG_JP
+            | VariantFlags::LANG_EN
+            | VariantFlags::LANG_KR
+            | VariantFlags::LANG_ZH
+            | VariantFlags::LANG_ES,
+    ) {
+        score -= 75;
     }
     score
 }
@@ -265,7 +263,7 @@ pub fn score_candidate(target_title: &str, target_artist: &str, target_duration_
     let (mut tb1, mut tb2) = ([0u8; 256], [0u8; 256]);
     let t_fold = normalize_alnum_fast(target_title, &mut tb1);
     let pa_fold = normalize_alnum_fast(primary_artist_slice(target_artist), &mut tb2);
-    score_norm(t_fold.as_str(), pa_fold.as_str(), target_duration_ms, cand)
+    score_norm_with_target_raw(target_title, t_fold.as_str(), pa_fold.as_str(), target_duration_ms, cand)
 }
 
 pub(crate) fn passes_candidate_match(clean_t: &str, pa_fold: &str, primary_raw_len: usize, score: i32, cand: &Track) -> bool {
@@ -274,10 +272,18 @@ pub(crate) fn passes_candidate_match(clean_t: &str, pa_fold: &str, primary_raw_l
     let ct_n = normalize_alnum_fast(&cand.title, &mut cb1);
     let ca_n = normalize_alnum_fast(strip_channel_suffix_slice(&cand.artist), &mut cb2);
     let (c_title, c_artist) = (ct_n.as_str(), ca_n.as_str());
-    let title_ok = !clean_t.is_empty() && !c_title.is_empty() && (c_title.contains(clean_t) || clean_t.contains(c_title)
-        || clean_t.split(' ').filter(|w| w.chars().count() >= 3).any(|tw| c_title.split(' ').any(|cw| cw == tw)));
+    let title_ok = !clean_t.is_empty() && !c_title.is_empty() && (
+        contains_whole_phrase(c_title, clean_t)
+            || contains_whole_phrase(clean_t, c_title)
+            || clean_t.split(' ').filter(|w| w.chars().count() >= 3).any(|tw| c_title.split(' ').any(|cw| cw == tw))
+    );
     if !title_ok { return false; }
-    if primary_raw_len >= 2 && score < 55 && !pa_fold.is_empty() && !c_artist.contains(pa_fold) && !c_title.contains(pa_fold) {
+    if primary_raw_len >= 2
+        && score < 55
+        && !pa_fold.is_empty()
+        && !contains_whole_phrase(c_artist, pa_fold)
+        && !contains_whole_phrase(c_title, pa_fold)
+    {
         return false;
     }
     true
@@ -381,12 +387,19 @@ pub async fn search_streaming<F>(
             }
 
             let q_low = trimmed.to_lowercase();
+            let q_flags = detect_variant_flags(trimmed);
             let prepared_q = youtube::PreparedQuery::new(trimmed);
             let filter_non_yt = |list: Vec<Track>| -> Vec<Track> {
                 list.into_iter().filter(|t| {
-                    let hay = format!("{} {}", t.title, t.artist).to_lowercase();
-                    !["karaoke", "ringtone", "originally performed by", "in the style of"]
+                    let hay = format!("{} {} {}", t.title, t.artist, t.album).to_lowercase();
+                    if ["karaoke", "ringtone", "originally performed by", "in the style of"]
                         .iter().any(|spam| hay.contains(spam) && !q_low.contains(spam))
+                    {
+                        return false;
+                    }
+                    let extra = detect_variant_flags(&hay).extra_over(q_flags);
+                    !extra.has(VariantFlags::INSTRUMENTAL)
+                        && !extra.has(VariantFlags::TEMPO)
                 }).collect()
             };
             let (mut yt, mut sc, mut js, mut au, mut dz, mut jm) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -508,7 +521,12 @@ fn build_clean_fallback_query(track: &Track) -> Option<String> {
     (!clean_q.is_empty() && !clean_q.eq_ignore_ascii_case(&build_search_query(track))).then_some(clean_q)
 }
 
-fn rank_matching_candidates(candidates: Vec<Track>, track: &Track, skip_ids: Option<&HashSet<String>>) -> Vec<Track> {
+pub(crate) fn rank_matching_candidates(candidates: Vec<Track>, track: &Track, skip_ids: Option<&HashSet<String>>) -> Vec<Track> {
+    let tagged: Vec<(Track, i32)> = candidates.into_iter().map(|c| (c, 0)).collect();
+    rank_matching_candidates_with_bonus(tagged, track, skip_ids)
+}
+
+fn rank_matching_candidates_with_bonus(candidates: Vec<(Track, i32)>, track: &Track, skip_ids: Option<&HashSet<String>>) -> Vec<Track> {
     let (mut tb1, mut tb2, mut tb3) = ([0u8; 256], [0u8; 256], [0u8; 256]);
     let t_fold = normalize_alnum_fast(&track.title, &mut tb1);
     let pa_raw = primary_artist_slice(&track.artist);
@@ -518,10 +536,13 @@ fn rank_matching_candidates(candidates: Vec<Track>, track: &Track, skip_ids: Opt
 
     let mut seen = HashSet::new();
     let mut ranked: Vec<(i32, Track)> = candidates.into_iter()
-        .filter(|c| skip_ids.map(|s| !s.contains(&c.source_id)).unwrap_or(true) && seen.insert(c.source_id.clone()))
-        .filter_map(|c| {
-            let s = score_norm(t_fold.as_str(), pa_fold.as_str(), track.duration_ms, &c);
-            passes_candidate_match(clean_t.as_str(), pa_fold.as_str(), pa_raw.len(), s, &c).then_some((s, c))
+        .filter(|(c, _)| skip_ids.map(|s| !s.contains(&c.source_id)).unwrap_or(true) && seen.insert(c.source_id.clone()))
+        .filter_map(|(c, bonus)| {
+            let base_score = score_norm_with_target_raw(&track.title, t_fold.as_str(), pa_fold.as_str(), track.duration_ms, &c);
+            if !passes_candidate_match(clean_t.as_str(), pa_fold.as_str(), pa_raw.len(), base_score, &c) {
+                return None;
+            }
+            Some((base_score + bonus, c))
         })
         .collect();
     ranked.sort_by(|a, b| b.0.cmp(&a.0));
@@ -550,23 +571,42 @@ async fn resolve_via_provider_inner(
             if track.provider == ProviderKind::Youtube { tried.insert(track.source_id.clone()); }
             let audio_q = format!("{query} audio");
             let (s_res, w_res) = tokio::join!(
-                tokio::time::timeout(Duration::from_secs(20), youtube::search_songs(client, &query, 6)),
+                tokio::time::timeout(Duration::from_secs(20), youtube::search_songs_with_tiers(client, &query, 8)),
                 tokio::time::timeout(Duration::from_secs(20), youtube::search_web_videos(client, &audio_q, 6)),
             );
-            let mut combined = Vec::new();
+            let mut combined: Vec<(Track, i32)> = Vec::new();
             let mut err: Option<String> = None;
-            for (r, label) in [(s_res, "YouTube Music search timed out"), (w_res, "YouTube web search timed out")] {
-                match r {
-                    Ok(Ok(c)) => combined.extend(c),
-                    Ok(Err(e)) => if err.is_none() { err = Some(e); },
-                    Err(_) => if err.is_none() { err = Some(label.into()); },
+            match s_res {
+                Ok(Ok(items)) => {
+                    for (t, tier) in items {
+                        // Prefer official studio audio (ATV) over music videos (OMV with long intros) and UGC.
+                        let bonus = match tier {
+                            2 => 24,
+                            1 => 4,
+                            _ => -18,
+                        };
+                        combined.push((t, bonus));
+                    }
                 }
+                Ok(Err(e)) => if err.is_none() { err = Some(e); },
+                Err(_) => if err.is_none() { err = Some("YouTube Music search timed out".into()); },
             }
-            let mut ranked = rank_matching_candidates(combined, track, Some(&tried));
+            match w_res {
+                Ok(Ok(items)) => {
+                    for t in items {
+                        let bonus = if t.artist.to_ascii_lowercase().ends_with(" - topic") { 16 } else { -18 };
+                        combined.push((t, bonus));
+                    }
+                }
+                Ok(Err(e)) => if err.is_none() { err = Some(e); },
+                Err(_) => if err.is_none() { err = Some("YouTube web search timed out".into()); },
+            }
+            let mut ranked = rank_matching_candidates_with_bonus(combined, track, Some(&tried));
             if ranked.is_empty() {
                 if let Some(ref cq) = clean_q {
-                    if let Ok(Ok(c)) = tokio::time::timeout(Duration::from_secs(12), youtube::search_songs(client, cq, 6)).await {
-                        ranked = rank_matching_candidates(c, track, Some(&tried));
+                    if let Ok(Ok(c)) = tokio::time::timeout(Duration::from_secs(12), youtube::search_songs_with_tiers(client, cq, 6)).await {
+                        let tagged = c.into_iter().map(|(t, tier)| (t, if tier == 2 { 24 } else if tier == 1 { 4 } else { -18 })).collect();
+                        ranked = rank_matching_candidates_with_bonus(tagged, track, Some(&tried));
                     }
                 }
             }
@@ -636,7 +676,14 @@ async fn resolve_via_provider_inner(
             let mut tried = HashSet::new();
             if track.provider == ProviderKind::Jamendo { tried.insert(track.source_id.clone()); }
             let skip_opt = (!tried.is_empty()).then_some(&tried);
-            let ranked = rank_matching_candidates(jamendo::search(client, &query, 5, accounts).await?, track, skip_opt);
+            let mut ranked = rank_matching_candidates(jamendo::search(client, &query, 5, accounts).await?, track, skip_opt);
+            if ranked.is_empty() {
+                if let Some(ref cq) = clean_q {
+                    if let Ok(c) = jamendo::search(client, cq, 5, accounts).await {
+                        ranked = rank_matching_candidates(c, track, skip_opt);
+                    }
+                }
+            }
             if let Some(best) = ranked.into_iter().next() { return jamendo::resolve_audio_stream(media_client, &best.source_id).await; }
             Err("No Jamendo stream matched".into())
         }
@@ -644,8 +691,17 @@ async fn resolve_via_provider_inner(
             let mut tried = HashSet::new();
             if track.provider == ProviderKind::Archive { tried.insert(track.source_id.clone()); }
             let skip_opt = (!tried.is_empty()).then_some(&tried);
-            let ranked = rank_matching_candidates(archive::search(client, &query, 4).await?, track, skip_opt);
-            if let Some(best) = ranked.into_iter().next() { return archive::resolve_audio_stream_with_media(client, media_client, &best.source_id).await; }
+            let mut ranked = rank_matching_candidates(archive::search(client, &query, 4).await?, track, skip_opt);
+            if ranked.is_empty() {
+                if let Some(ref cq) = clean_q {
+                    if let Ok(c) = archive::search(client, cq, 4).await {
+                        ranked = rank_matching_candidates(c, track, skip_opt);
+                    }
+                }
+            }
+            if let Some(best) = ranked.into_iter().next() {
+                return archive::resolve_audio_stream_for_title(client, media_client, &best.source_id, Some(&track.title)).await;
+            }
             Err("No Archive.org stream matched".into())
         }
         _ => Err(format!("Unsupported provider: {provider_id}")),
@@ -696,7 +752,23 @@ async fn resolve_track_stream_internal(
     accounts: &LinkedAccounts, force_refresh: bool, preferred_provider: Option<&str>,
     generation: Option<u64>, total_budget: Duration,
 ) -> Result<ResolvedStream, String> {
-    let cache_key = format!("{:?}:{}:{}", track.provider, track.id, preferred_provider.unwrap_or("auto"));
+    let raw_order_for_key = if accounts.provider_order.is_empty() {
+        LinkedAccounts::default().provider_order
+    } else {
+        accounts.provider_order.clone()
+    };
+    let enabled_sig: String = raw_order_for_key
+        .iter()
+        .filter(|p| is_provider_enabled(accounts, p))
+        .map(|p| p.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join(",");
+    let cache_key = format!(
+        "{:?}:{}:{}:{enabled_sig}",
+        track.provider,
+        track.id,
+        preferred_provider.unwrap_or("auto")
+    );
     let now = epoch_now();
     if force_refresh {
         cache.write().await.remove(&cache_key);
@@ -792,7 +864,7 @@ async fn resolve_track_stream_internal(
             let hedged = tokio::select! {
                 y = &mut yt_f => match y { Ok(s) => Ok(s), Err(ye) => sc_f.await.map_err(|se| (ye, se)) },
                 s = &mut sc_f => match s {
-                    Ok(sc_s) => match tokio::time::timeout(Duration::from_millis(450), &mut yt_f).await {
+                    Ok(sc_s) => match tokio::time::timeout(Duration::from_millis(1_400), &mut yt_f).await {
                         Ok(Ok(yt_s)) => Ok(yt_s),
                         _ => Ok(sc_s),
                     },
@@ -937,16 +1009,8 @@ pub async fn find_alternate_sources(client: &Client, track: &Track, accounts: &L
         run_if(is_provider_enabled(accounts, "jiosaavn"), jiosaavn::search(client, &q, 4)),
         run_if(is_provider_enabled(accounts, "audius"), audius::search(client, &q, 4)),
     );
-    let (mut tb1, mut tb2) = ([0u8; 256], [0u8; 256]);
-    let t_fold = normalize_alnum_fast(&track.title, &mut tb1);
-    let pa_fold = normalize_alnum_fast(primary_artist_slice(&track.artist), &mut tb2);
-    let mut seen = HashSet::new();
-    let mut ranked: Vec<(i32, Track)> = a.into_iter().chain(b).chain(c).chain(d).chain(e)
-        .filter(|t| seen.insert(t.id.clone()))
-        .map(|t| (score_norm(t_fold.as_str(), pa_fold.as_str(), track.duration_ms, &t), t))
-        .collect();
-    ranked.sort_by(|x, y| y.0.cmp(&x.0));
-    Ok(ranked.into_iter().take(16).map(|(_, t)| t).collect())
+    let raw_cands: Vec<Track> = a.into_iter().chain(b).chain(c).chain(d).chain(e).collect();
+    Ok(rank_matching_candidates(raw_cands, track, None).into_iter().take(16).collect())
 }
 
 async fn probe_vec<F>(id: &str, name: &str, ok_msg: String, empty_msg: &str, fut: F) -> ProviderHealth

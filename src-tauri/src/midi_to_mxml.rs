@@ -204,9 +204,12 @@ const GUITAR_TUNING: [u8; 6] = [64, 59, 55, 50, 45, 40];
 /// Bass 4-string standard tuning (G2=43 down to E1=28, strings 1..=4)
 const BASS_TUNING: [u8; 4] = [43, 38, 33, 28];
 
-fn choose_fret(midi: u8, tuning: &[u8], prev_fret: i32) -> Option<(usize, u8)> {
+fn choose_fret(midi: u8, tuning: &[u8], prev_fret: i32, used_strings: u8) -> Option<(usize, u8)> {
     let mut best: Option<(usize, u8, i32)> = None;
     for (idx, &open) in tuning.iter().enumerate() {
+        if idx < 8 && (used_strings & (1u8 << idx)) != 0 {
+            continue;
+        }
         if midi < open {
             continue;
         }
@@ -326,7 +329,8 @@ pub fn midi_bytes_to_musicxml(bytes: &[u8], title: &str, artist: &str) -> Result
                     let ch = status & 0x0f;
                     let (Some(pitch), Some(_vel)) = (tr.read_u8(), tr.read_u8()) else { break };
                     if let Some(starts) = active.get_mut(&(ch, pitch)) {
-                        if let Some((st, vel)) = starts.pop() {
+                        if !starts.is_empty() {
+                            let (st, vel) = starts.remove(0);
                             let end = tick.max(st + (ppq / 8).max(1));
                             notes_by_chan.entry(ch).or_default().push(RawNote {
                                 start_tick: st,
@@ -342,7 +346,8 @@ pub fn midi_bytes_to_musicxml(bytes: &[u8], title: &str, artist: &str) -> Result
                     let (Some(pitch), Some(vel)) = (tr.read_u8(), tr.read_u8()) else { break };
                     if vel == 0 {
                         if let Some(starts) = active.get_mut(&(ch, pitch)) {
-                            if let Some((st, v0)) = starts.pop() {
+                            if !starts.is_empty() {
+                                let (st, v0) = starts.remove(0);
                                 let end = tick.max(st + (ppq / 8).max(1));
                                 notes_by_chan.entry(ch).or_default().push(RawNote {
                                     start_tick: st,
@@ -732,10 +737,11 @@ pub fn midi_bytes_to_musicxml(bytes: &[u8], title: &str, artist: &str) -> Result
                     for (seg_idx, &(len, typ, dot)) in segs.iter().enumerate() {
                         let seg_tie_start = seg_idx + 1 < segs.len();
                         let seg_tie_stop = seg_idx > 0;
+                        let mut used_strings = 0u8;
                         for (ci, qn) in unique_chord.iter().enumerate() {
                             let (step, alter, oct) = pitch_to_step_alter_octave(qn.pitch, prefer_flats);
-                            let t_start = qn.tie_start || seg_tie_start;
-                            let t_stop = qn.tie_stop || seg_tie_stop;
+                            let t_start = (seg_idx + 1 == segs.len() && qn.tie_start) || seg_tie_start;
+                            let t_stop = (seg_idx == 0 && qn.tie_stop) || seg_tie_stop;
                             xml.push_str("      <note>");
                             if ci > 0 {
                                 xml.push_str("<chord/>");
@@ -759,7 +765,11 @@ pub fn midi_bytes_to_musicxml(bytes: &[u8], title: &str, artist: &str) -> Result
                                 let _ = write!(xml, "<staff>{staff_num}</staff>");
                             }
                             let tech = tuning.and_then(|tun| {
-                                let chosen = choose_fret(qn.pitch, tun, prev_fret)?;
+                                let chosen = choose_fret(qn.pitch, tun, prev_fret, used_strings)
+                                    .or_else(|| choose_fret(qn.pitch, tun, prev_fret, 0))?;
+                                if chosen.0 >= 1 && chosen.0 <= 8 {
+                                    used_strings |= 1u8 << (chosen.0 - 1);
+                                }
                                 prev_fret = chosen.1 as i32;
                                 Some(chosen)
                             });

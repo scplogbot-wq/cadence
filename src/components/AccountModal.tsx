@@ -1,23 +1,26 @@
 import { FormEvent, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  CheckCircle2, ChevronDown, ChevronUp, Cloud, CloudOff, Eye, EyeOff, KeyRound,
-  Laptop, Lock, LogOut, RefreshCw, Server, ShieldCheck, Trash2, UserCheck, X,
+  CheckCircle2, Cloud, CloudOff, Eye, EyeOff, KeyRound,
+  Laptop, Lock, LogOut, RefreshCw, Server, ShieldCheck, Sparkles, Trash2, UserCheck, X,
 } from "lucide-react";
 import {
   AccountAuthResponse, AccountStatus, AccountSyncMode, changeAccountPassword,
-  checkSyncServerHealth, connectAccountSync, deleteAccount, describeAccountSyncState,
-  formatLastSynced, registerAccount, setSyncConfig, signInAccount, signOutAccount,
-  syncAccountNow, SyncResult, SyncServerHealth,
+  checkSyncServerHealth, connectAccountSync, DEFAULT_USER_PROFILE, deleteAccount,
+  describeAccountSyncState, formatLastSynced, registerAccount, setSyncConfig,
+  signInAccount, signOutAccount, syncAccountNow, SyncResult, SyncServerHealth, UserProfile,
 } from "../api/bridge";
 import { createSpringDriver, prefersReducedMotion, project, rubberband, SPRING_SETTLE, SpringDriverHandle, VelocityTracker } from "../motion/spring";
 import { useDialogFocus } from "../hooks/useDialogFocus";
+import { usePresence } from "../hooks/usePresence";
 import { sanitizeExternalUrl, validateNewPasswordStrength } from "../utils/sanitize";
-import { CadenceSwitch } from "./CadenceControls";
+import { CadenceDisclosure, CadenceSegmentedTabs, CadenceSwitch } from "./CadenceControls";
+import { ProfileAvatar } from "./ProfileAvatar";
 
 export type AccountModalTab = "signin" | "register";
 interface AccountModalProps {
   open: boolean; initialTab?: AccountModalTab; status: AccountStatus; hasGuestData: boolean;
-  syncing: boolean; onClose: () => void; onAuthComplete: (res: AccountAuthResponse, message: string) => void;
+  syncing: boolean; userProfile?: UserProfile; onClose: () => void; onOpenProfile?: () => void;
+  onAuthComplete: (res: AccountAuthResponse, message: string) => void;
   onSyncComplete: (res: SyncResult, silent?: boolean) => void; onStatusChange: (status: AccountStatus, message?: string) => void;
 }
 
@@ -93,7 +96,8 @@ function SyncModeFields({
 }
 
 export const AccountModal = memo(function AccountModal({
-  open, initialTab = "signin", status, hasGuestData, syncing, onClose, onAuthComplete, onSyncComplete, onStatusChange,
+  open, initialTab = "signin", status, hasGuestData, syncing, userProfile = DEFAULT_USER_PROFILE,
+  onClose, onOpenProfile, onAuthComplete, onSyncComplete, onStatusChange,
 }: AccountModalProps) {
   const [tab, setTab] = useState<AccountModalTab>(initialTab);
   const [username, setUsername] = useState("");
@@ -121,22 +125,34 @@ export const AccountModal = memo(function AccountModal({
   const usernameRef = useRef<HTMLInputElement | null>(null);
   const sheetRef = useRef<HTMLDivElement | null>(null);
   const dragDriverRef = useRef<SpringDriverHandle | null>(null);
-  const dragRef = useRef({ active: false, startY: 0, offset: 0 });
+  const dragRef = useRef<{ active: boolean; pointerId: number | null; startY: number; offset: number }>({
+    active: false, pointerId: null, startY: 0, offset: 0,
+  });
   const velRef = useRef(new VelocityTracker());
   const wasOpenRef = useRef(false);
   const testReqIdRef = useRef(0);
   const isWorking = busy || syncing;
   const isWorkingRef = useRef(isWorking);
   isWorkingRef.current = isWorking;
+  const { mounted, state: presenceState } = usePresence(open, 220);
 
   const requestClose = useCallback(() => {
     if (!isWorkingRef.current) onClose();
   }, [onClose]);
 
   useEffect(() => {
+    if (!mounted && sheetRef.current) {
+      sheetRef.current.style.transform = "";
+      dragRef.current = { active: false, pointerId: null, startY: 0, offset: 0 };
+    }
+  }, [mounted]);
+
+  useEffect(() => {
     const justOpened = open && !wasOpenRef.current;
     wasOpenRef.current = open;
     if (!justOpened) return;
+    if (sheetRef.current) sheetRef.current.style.transform = "";
+    dragRef.current = { active: false, pointerId: null, startY: 0, offset: 0 };
     setTab(initialTab); setIncludeGuestData(initialTab === "register" && hasGuestData);
     setSyncMode(status.syncMode || "cloud"); setCustomUrlInput(status.customSyncServerUrl || "");
     setServerExpanded(false); setHealthCheck(null); setError(null); setInfo(null);
@@ -163,25 +179,31 @@ export const AccountModal = memo(function AccountModal({
   }, []);
 
   const onGrabDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
-    if (window.innerWidth > 768) return;
+    if (window.innerWidth > 768 || dragRef.current.active) return;
     dragDriverRef.current?.cancel();
-    dragRef.current = { active: true, startY: e.clientY, offset: 0 };
+    dragRef.current = { active: true, pointerId: e.pointerId, startY: e.clientY, offset: 0 };
     velRef.current.reset(e.clientY);
     e.currentTarget.setPointerCapture(e.pointerId);
   }, []);
   const onGrabMove = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
-    if (!dragRef.current.active) return;
+    if (!dragRef.current.active || dragRef.current.pointerId !== e.pointerId) return;
     const raw = e.clientY - dragRef.current.startY;
     velRef.current.push(e.clientY);
     applyOffset(raw < 0 ? -rubberband(-raw, 180, 0.35) : raw);
   }, [applyOffset]);
   const onGrabUp = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
-    if (!dragRef.current.active) return;
+    if (!dragRef.current.active || dragRef.current.pointerId !== e.pointerId) return;
     dragRef.current.active = false;
+    dragRef.current.pointerId = null;
     try { e.currentTarget.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
     const vy = velRef.current.velocity(), projected = dragRef.current.offset + project(vy, 0.994);
     if (!isWorkingRef.current && (projected > Math.min(130, (sheetRef.current?.offsetHeight || 420) * 0.28) || vy > 720)) {
-      applyOffset(0); onClose(); return;
+      if (sheetRef.current && !prefersReducedMotion()) {
+        sheetRef.current.style.transition = "transform 200ms var(--ease-drawer), opacity 180ms ease";
+        sheetRef.current.style.transform = `translate3d(0, ${Math.max(dragRef.current.offset + 120, 260)}px, 0)`;
+      }
+      onClose();
+      return;
     }
     if (prefersReducedMotion()) { applyOffset(0); return; }
     if (!dragDriverRef.current) dragDriverRef.current = createSpringDriver(dragRef.current.offset, SPRING_SETTLE, applyOffset);
@@ -313,12 +335,11 @@ export const AccountModal = memo(function AccountModal({
     });
   };
 
-  if (!open) return null;
-  const initials = (status.username || "G").slice(0, 2).toUpperCase();
+  if (!mounted) return null;
 
   return (
-    <div className="account-backdrop" role="dialog" aria-modal="true" aria-labelledby="account-modal-title" onClick={requestClose}>
-      <div ref={sheetRef} className="glass-panel glass-panel--solid account-modal" onClick={(e) => e.stopPropagation()}>
+    <div className="account-backdrop" data-state={presenceState} role="dialog" aria-modal="true" aria-labelledby="account-modal-title" onClick={requestClose}>
+      <div ref={sheetRef} className="glass-panel glass-panel--solid account-modal" data-state={presenceState} onClick={(e) => e.stopPropagation()}>
         <div className="account-sheet-grabber" onPointerDown={onGrabDown} onPointerMove={onGrabMove} onPointerUp={onGrabUp} onPointerCancel={onGrabUp} aria-hidden="true">
           <span className="account-sheet-grabber__bar" />
         </div>
@@ -340,15 +361,16 @@ export const AccountModal = memo(function AccountModal({
         <div className="account-modal__body">
           {!status.signedIn ? (
             <>
-              <div className="pill-tabs account-modal__tabs" role="tablist" aria-label="Account mode">
-                {(["signin", "register"] as const).map((t) => (
-                  <button key={t} type="button" role="tab" aria-selected={tab === t}
-                    className={`pill-tab ${tab === t ? "pill-tab--active" : ""}`}
-                    onClick={() => { setTab(t); setError(null); setInfo(null); setIncludeGuestData(t === "register" && hasGuestData); }}>
-                    {t === "signin" ? "Sign In" : "Create Account"}
-                  </button>
-                ))}
-              </div>
+              <CadenceSegmentedTabs
+                value={tab}
+                options={[
+                  { value: "signin" as const, label: "Sign In" },
+                  { value: "register" as const, label: "Create Account" },
+                ]}
+                onChange={(t) => { setTab(t); setError(null); setInfo(null); setIncludeGuestData(t === "register" && hasGuestData); }}
+                ariaLabel="Account mode"
+                className="account-modal__tabs"
+              />
               <form className="account-form" onSubmit={handleAuthSubmit}>
                 <label className="account-field">
                   <span className="account-field__label">Username</span>
@@ -392,19 +414,18 @@ export const AccountModal = memo(function AccountModal({
                   </div>
                   <CadenceSwitch size="md" checked={rememberDevice} onChange={setRememberDevice} ariaLabel="Stay signed in on this device" disabled={isWorking} />
                 </div>
-                <div className="account-disclosure">
-                  <button type="button" className="account-disclosure__trigger" onClick={() => setServerExpanded((v) => !v)} aria-expanded={serverExpanded}>
-                    <span className="account-disclosure__label"><SyncModeIcon mode={syncMode} /><span>Advanced · Sync Mode ({syncModeLabel(syncMode)})</span></span>
-                    {serverExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-                  </button>
-                  {serverExpanded && (
-                    <div className="account-disclosure__body">
-                      <SyncModeFields syncMode={syncMode} setSyncMode={setSyncMode} customUrlInput={customUrlInput} setCustomUrlInput={setCustomUrlInput}
-                        healthCheck={healthCheck} setHealthCheck={setHealthCheck} healthBusy={healthBusy} isWorking={isWorking}
-                        onTest={() => void handleTestServer()} clearError={() => setError(null)} />
-                    </div>
-                  )}
-                </div>
+                <CadenceDisclosure
+                  open={serverExpanded}
+                  onToggle={setServerExpanded}
+                  className="account-disclosure"
+                  title={<span className="account-disclosure__label"><SyncModeIcon mode={syncMode} /><span>Advanced · Sync Mode ({syncModeLabel(syncMode)})</span></span>}
+                >
+                  <div className="account-disclosure__body">
+                    <SyncModeFields syncMode={syncMode} setSyncMode={setSyncMode} customUrlInput={customUrlInput} setCustomUrlInput={setCustomUrlInput}
+                      healthCheck={healthCheck} setHealthCheck={setHealthCheck} healthBusy={healthBusy} isWorking={isWorking}
+                      onTest={() => void handleTestServer()} clearError={() => setError(null)} />
+                  </div>
+                </CadenceDisclosure>
                 {error && <div className="account-alert account-alert--error" role="alert" aria-live="polite">{error}</div>}
                 <button type="submit" className="pill-btn pill-btn--accent account-submit-btn" disabled={isWorking}>
                   <Lock size={14} />
@@ -423,15 +444,26 @@ export const AccountModal = memo(function AccountModal({
           ) : (
             <>
               <div className="account-summary-card">
-                <div className="account-avatar-badge" aria-hidden="true">{initials}</div>
+                <ProfileAvatar profile={userProfile} username={status.username} size="md" />
                 <div className="account-summary-meta">
                   <div className="account-summary-top">
-                    <span className="account-summary-name">@{status.username}</span>
+                    <span className="account-summary-name">{userProfile.displayName.trim() || `@${status.username}`}</span>
                     <span className={`account-status-pill account-status-pill--${syncBadge.tone}`}><span className="account-status-dot" aria-hidden="true" />{syncBadge.label}</span>
                   </div>
-                  <div className="account-summary-sub mono-num"><span>Rev {status.revision}</span><span>·</span><span>{formatLastSynced(status.lastSyncedAt)}</span></div>
+                  <div className="account-summary-sub mono-num"><span>@{status.username}</span><span>·</span><span>Rev {status.revision}</span><span>·</span><span>{formatLastSynced(status.lastSyncedAt)}</span></div>
                 </div>
               </div>
+              {onOpenProfile && (
+                <button
+                  type="button"
+                  className="pill-btn pill-btn--ghost account-customize-profile-btn"
+                  onClick={() => { onClose(); onOpenProfile(); }}
+                  disabled={isWorking}
+                >
+                  <Sparkles size={14} aria-hidden="true" />
+                  <span>Customize Your Profile</span>
+                </button>
+              )}
               <div className="account-actions-grid">
                 <button type="button" className="pill-btn pill-btn--accent" onClick={handleManualSync}
                   disabled={isWorking || !status.syncServerUrl || status.needsCloudLink}
@@ -466,54 +498,48 @@ export const AccountModal = memo(function AccountModal({
                   <span>{error || info}</span>
                 </div>
               )}
-              <div className="account-section-card">
-                <button type="button" className="account-disclosure__trigger" aria-expanded={serverExpanded}
-                  onClick={() => { setServerExpanded((v) => !v); setChangePwOpen(false); setDeleteOpen(false); setError(null); }}>
-                  <span className="account-disclosure__label"><SyncModeIcon mode={status.syncMode} /><span>Sync Mode · {syncModeLabel(status.syncMode)}</span></span>
-                  {serverExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-                </button>
-                {serverExpanded && (
-                  <div className="account-subform">
-                    <SyncModeFields syncMode={syncMode} setSyncMode={setSyncMode} customUrlInput={customUrlInput} setCustomUrlInput={setCustomUrlInput}
-                      healthCheck={healthCheck} setHealthCheck={setHealthCheck} healthBusy={healthBusy} isWorking={isWorking}
-                      onTest={() => void handleTestServer()} clearError={() => setError(null)} />
-                    <button type="button" className="pill-btn pill-btn--accent" onClick={handleSaveSyncMode} disabled={isWorking}>Save Sync Mode</button>
-                  </div>
-                )}
-              </div>
-              <div className="account-section-card">
-                <button type="button" className="account-disclosure__trigger" aria-expanded={changePwOpen}
-                  onClick={() => { setChangePwOpen((v) => !v); setDeleteOpen(false); setError(null); }}>
-                  <span className="account-disclosure__label"><KeyRound size={14} /><span>Change Password</span></span>
-                  {changePwOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-                </button>
-                {changePwOpen && (
-                  <form className="account-subform" onSubmit={handleChangePassword}>
-                    <input type="password" className="account-input" value={curPw} onChange={(e) => setCurPw(e.target.value)} aria-label="Current password" placeholder="Current password" autoComplete="current-password" disabled={isWorking} />
-                    <input type="password" className="account-input" value={newPw} onChange={(e) => setNewPw(e.target.value)} aria-label="New password" placeholder="New password (min 10 characters)" autoComplete="new-password" disabled={isWorking} />
-                    {newPw.length > 0 && <StrengthMeter strength={newStrength} />}
-                    <input type="password" className="account-input" value={confirmNewPw} onChange={(e) => setConfirmNewPw(e.target.value)} aria-label="Confirm new password" placeholder="Confirm new password" autoComplete="new-password" disabled={isWorking} />
-                    <button type="submit" className="pill-btn pill-btn--accent" disabled={isWorking}>Re-Encrypt &amp; Update Password</button>
-                  </form>
-                )}
-              </div>
-              <div className="account-section-card account-section-card--danger">
-                <button type="button" className="account-disclosure__trigger" aria-expanded={deleteOpen}
-                  onClick={() => { setDeleteOpen((v) => !v); setChangePwOpen(false); setError(null); }}>
-                  <span className="account-disclosure__label account-disclosure__label--danger"><Trash2 size={14} /><span>Delete Account</span></span>
-                  {deleteOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-                </button>
-                {deleteOpen && (
-                  <form className="account-subform" onSubmit={handleDelete}>
-                    <p className="account-field__hint">Permanently deletes your encrypted vault from this device and the sync server. Your local Guest library stays intact.</p>
-                    <input type="password" className="account-input" value={deletePw} onChange={(e) => setDeletePw(e.target.value)} aria-label="Confirm password to delete account" placeholder="Confirm your password to delete" autoComplete="current-password" disabled={isWorking} />
-                    <button type="submit" className="pill-btn account-danger-btn" disabled={isWorking}>Permanently Delete Account</button>
-                  </form>
-                )}
-              </div>
+              <CadenceDisclosure
+                open={serverExpanded}
+                onToggle={(v) => { setServerExpanded(v); if (v) { setChangePwOpen(false); setDeleteOpen(false); setError(null); } }}
+                className="account-section-card"
+                title={<span className="account-disclosure__label"><SyncModeIcon mode={status.syncMode} /><span>Sync Mode · {syncModeLabel(status.syncMode)}</span></span>}
+              >
+                <div className="account-subform">
+                  <SyncModeFields syncMode={syncMode} setSyncMode={setSyncMode} customUrlInput={customUrlInput} setCustomUrlInput={setCustomUrlInput}
+                    healthCheck={healthCheck} setHealthCheck={setHealthCheck} healthBusy={healthBusy} isWorking={isWorking}
+                    onTest={() => void handleTestServer()} clearError={() => setError(null)} />
+                  <button type="button" className="pill-btn pill-btn--accent" onClick={handleSaveSyncMode} disabled={isWorking}>Save Sync Mode</button>
+                </div>
+              </CadenceDisclosure>
+              <CadenceDisclosure
+                open={changePwOpen}
+                onToggle={(v) => { setChangePwOpen(v); if (v) { setDeleteOpen(false); setServerExpanded(false); setError(null); } }}
+                className="account-section-card"
+                title={<span className="account-disclosure__label"><KeyRound size={14} /><span>Change Password</span></span>}
+              >
+                <form className="account-subform" onSubmit={handleChangePassword}>
+                  <input type="password" className="account-input" value={curPw} onChange={(e) => setCurPw(e.target.value)} aria-label="Current password" placeholder="Current password" autoComplete="current-password" disabled={isWorking} />
+                  <input type="password" className="account-input" value={newPw} onChange={(e) => setNewPw(e.target.value)} aria-label="New password" placeholder="New password (min 10 characters)" autoComplete="new-password" disabled={isWorking} />
+                  {newPw.length > 0 && <StrengthMeter strength={newStrength} />}
+                  <input type="password" className="account-input" value={confirmNewPw} onChange={(e) => setConfirmNewPw(e.target.value)} aria-label="Confirm new password" placeholder="Confirm new password" autoComplete="new-password" disabled={isWorking} />
+                  <button type="submit" className="pill-btn pill-btn--accent" disabled={isWorking}>Re-Encrypt &amp; Update Password</button>
+                </form>
+              </CadenceDisclosure>
+              <CadenceDisclosure
+                open={deleteOpen}
+                onToggle={(v) => { setDeleteOpen(v); if (v) { setChangePwOpen(false); setServerExpanded(false); setError(null); } }}
+                className="account-section-card account-section-card--danger"
+                title={<span className="account-disclosure__label account-disclosure__label--danger"><Trash2 size={14} /><span>Delete Account</span></span>}
+              >
+                <form className="account-subform" onSubmit={handleDelete}>
+                  <p className="account-field__hint">Permanently deletes your encrypted vault from this device and the sync server. Your local Guest library stays intact.</p>
+                  <input type="password" className="account-input" value={deletePw} onChange={(e) => setDeletePw(e.target.value)} aria-label="Confirm password to delete account" placeholder="Confirm your password to delete" autoComplete="current-password" disabled={isWorking} />
+                  <button type="submit" className="pill-btn account-danger-btn" disabled={isWorking}>Permanently Delete Account</button>
+                </form>
+              </CadenceDisclosure>
               <div className="account-trust-note">
                 <Lock size={13} style={{ flexShrink: 0, color: "var(--accent)" }} />
-                <span>Portable sync: favorites, playlists, themes, shaders, EQ, lyrics chords &amp; linked sources. Volume and device performance mode stay local.</span>
+                <span>Portable sync: custom profile, favorites, playlists, themes, shaders, EQ, lyrics chords &amp; linked sources. Volume and device performance mode stay local.</span>
               </div>
             </>
           )}

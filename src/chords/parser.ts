@@ -142,7 +142,7 @@ export function groupSegmentsIntoWords(segments: ChordLyricSegment[]): ChordWord
 }
 
 function parseChordProLine(rawLine: string): { lyric: string; chords: ChordAnchor[]; segments: ChordLyricSegment[] } | null {
-  if (!/\[[A-G][#b]?[^\]]*\]/.test(rawLine)) return null;
+  if (!/\[(?:\s*[A-G][#b]?[^\]]*|\s*[Nn]\.?[Cc]\.?\s*)\]/.test(rawLine)) return null;
   let lyric = "";
   const chords: ChordAnchor[] = [];
   for (const part of rawLine.split(/(\[[^\]]+\])/g)) {

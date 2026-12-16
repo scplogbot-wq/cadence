@@ -1,6 +1,7 @@
-import { memo, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { memo, ReactNode, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Check, ChevronDown } from "lucide-react";
+import { usePresence } from "../hooks/usePresence";
 
 function snapToStep(raw: number, min: number, max: number, step: number): number {
   const clamped = Math.min(max, Math.max(min, Number.isFinite(raw) ? raw : min));
@@ -21,6 +22,7 @@ export const CadenceSlider = memo(function CadenceSlider({
 }: CadenceSliderProps) {
   const trackRef = useRef<HTMLDivElement | null>(null);
   const draggingRef = useRef(false);
+  const pointerIdRef = useRef<number | null>(null);
   const [dragging, setDragging] = useState(false);
   const range = Math.max(1e-6, max - min);
   const clamped = Math.min(max, Math.max(min, value));
@@ -34,8 +36,10 @@ export const CadenceSlider = memo(function CadenceSlider({
   }, [max, min, onChange, range, step, value]);
 
   const endDrag = (pointerId: number) => {
-    if (!draggingRef.current) return;
-    draggingRef.current = false; setDragging(false);
+    if (!draggingRef.current || pointerIdRef.current !== pointerId) return;
+    draggingRef.current = false;
+    pointerIdRef.current = null;
+    setDragging(false);
     if (trackRef.current?.hasPointerCapture(pointerId)) trackRef.current.releasePointerCapture(pointerId);
   };
 
@@ -48,11 +52,13 @@ export const CadenceSlider = memo(function CadenceSlider({
       title={defaultValue !== undefined ? "Drag to adjust · Double-click to reset" : undefined}
       onDoubleClick={() => !disabled && defaultValue !== undefined && onChange(snapToStep(defaultValue, min, max, step))}
       onPointerDown={(e) => {
-        if (disabled || !trackRef.current) return;
-        draggingRef.current = true; setDragging(true);
+        if (disabled || !trackRef.current || pointerIdRef.current !== null) return;
+        draggingRef.current = true;
+        pointerIdRef.current = e.pointerId;
+        setDragging(true);
         trackRef.current.setPointerCapture(e.pointerId); commit(e.clientX);
       }}
-      onPointerMove={(e) => { if (draggingRef.current && !disabled) commit(e.clientX); }}
+      onPointerMove={(e) => { if (draggingRef.current && pointerIdRef.current === e.pointerId && !disabled) commit(e.clientX); }}
       onPointerUp={(e) => endDrag(e.pointerId)}
       onPointerCancel={(e) => endDrag(e.pointerId)}
       onKeyDown={(e) => {
@@ -86,9 +92,16 @@ export function CadenceSelect<T extends string = string>({
   const [pos, setPos] = useState<{ left: number; top: number; minWidth: number; upward: boolean } | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const pointerMovedRef = useRef(false);
   const listboxId = useId();
+  const { mounted, state: presenceState } = usePresence(open, 160);
   const selectedIndex = Math.max(0, options.findIndex((o) => o.value === value));
   const current = options[selectedIndex] ?? options[0];
+
+  useEffect(() => {
+    if (options.length === 0) setActiveIdx(0);
+    else setActiveIdx((prev) => Math.max(0, Math.min(prev, options.length - 1)));
+  }, [options.length]);
 
   const computePos = useCallback(() => {
     const r = triggerRef.current?.getBoundingClientRect();
@@ -101,7 +114,13 @@ export function CadenceSelect<T extends string = string>({
     setPos({ left, top: upward ? Math.max(10, r.top - estH - 6) : r.bottom + 6, minWidth, upward });
   }, [align, options, variant]);
 
-  useLayoutEffect(() => { if (open) { setActiveIdx(selectedIndex); computePos(); } }, [open, selectedIndex, computePos]);
+  useLayoutEffect(() => {
+    if (open) {
+      pointerMovedRef.current = false;
+      setActiveIdx(selectedIndex);
+      computePos();
+    }
+  }, [open, selectedIndex, computePos]);
 
   useEffect(() => {
     if (!open) return;
@@ -119,10 +138,10 @@ export function CadenceSelect<T extends string = string>({
       if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); setOpen(false); triggerRef.current?.focus(); }
       else if (e.key === "Tab") { setOpen(false); }
       else if (options.length === 0) return;
-      else if (e.key === "ArrowDown") { e.preventDefault(); e.stopPropagation(); setActiveIdx((i) => (i + 1) % options.length); }
-      else if (e.key === "ArrowUp") { e.preventDefault(); e.stopPropagation(); setActiveIdx((i) => (i - 1 + options.length) % options.length); }
-      else if (e.key === "Home") { e.preventDefault(); e.stopPropagation(); setActiveIdx(0); }
-      else if (e.key === "End") { e.preventDefault(); e.stopPropagation(); setActiveIdx(options.length - 1); }
+      else if (e.key === "ArrowDown") { pointerMovedRef.current = false; e.preventDefault(); e.stopPropagation(); setActiveIdx((i) => (i + 1) % options.length); }
+      else if (e.key === "ArrowUp") { pointerMovedRef.current = false; e.preventDefault(); e.stopPropagation(); setActiveIdx((i) => (i - 1 + options.length) % options.length); }
+      else if (e.key === "Home") { pointerMovedRef.current = false; e.preventDefault(); e.stopPropagation(); setActiveIdx(0); }
+      else if (e.key === "End") { pointerMovedRef.current = false; e.preventDefault(); e.stopPropagation(); setActiveIdx(options.length - 1); }
       else if (e.key === "Enter" || e.key === " ") {
         e.preventDefault(); e.stopPropagation();
         const picked = options[activeIdx];
@@ -161,8 +180,10 @@ export function CadenceSelect<T extends string = string>({
         <span className="cadence-select__label">{current?.label ?? ""}</span>
         <ChevronDown size={13} className="cadence-select__chevron" aria-hidden="true" />
       </button>
-      {open && pos && createPortal(
+      {mounted && pos && createPortal(
         <div ref={menuRef} id={listboxId} role="listbox" aria-label={ariaLabel}
+          data-state={presenceState}
+          onPointerMove={() => { pointerMovedRef.current = true; }}
           className={`cadence-select-menu ${pos.upward ? "cadence-select-menu--up" : ""}`}
           style={{ left: pos.left, top: pos.top, minWidth: pos.minWidth, transformOrigin: `${pos.upward ? "bottom" : "top"} ${align}` }}>
           {options.map((opt, idx) => {
@@ -170,7 +191,7 @@ export function CadenceSelect<T extends string = string>({
             return (
               <button key={opt.value} id={`${listboxId}-opt-${idx}`} type="button" role="option" aria-selected={selected}
                 className={`cadence-select-option ${selected ? "cadence-select-option--selected" : ""} ${idx === activeIdx ? "cadence-select-option--focused" : ""}`}
-                onMouseEnter={() => setActiveIdx(idx)}
+                onMouseEnter={() => { if (pointerMovedRef.current) setActiveIdx(idx); }}
                 onClick={() => { onChange(opt.value); setOpen(false); triggerRef.current?.focus(); }}>
                 <span className="cadence-select-option__copy">
                   <span className="cadence-select-option__label">{opt.label}</span>
@@ -195,5 +216,148 @@ export const CadenceSwitch = memo(function CadenceSwitch({ checked, onChange, ar
       onClick={() => onChange(!checked)}>
       <span className="cadence-switch__thumb" />
     </button>
+  );
+});
+
+export interface SegmentedTabOption<T extends string = string> {
+  value: T;
+  label: string;
+  badge?: number | string;
+  icon?: ReactNode;
+}
+
+export interface CadenceSegmentedTabsProps<T extends string = string> {
+  value: T;
+  options: ReadonlyArray<SegmentedTabOption<T>>;
+  onChange: (next: T) => void;
+  ariaLabel: string;
+  size?: "sm" | "md";
+  className?: string;
+}
+
+export function CadenceSegmentedTabs<T extends string = string>({
+  value,
+  options,
+  onChange,
+  ariaLabel,
+  size = "md",
+  className = "",
+}: CadenceSegmentedTabsProps<T>) {
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const [pill, setPill] = useState<{ left: number; width: number; ready: boolean }>({ left: 0, width: 0, ready: false });
+  const activeIndex = Math.max(0, options.findIndex((o) => o.value === value));
+
+  const measure = useCallback(() => {
+    const el = tabRefs.current[activeIndex];
+    const list = listRef.current;
+    if (!el || !list) return;
+    setPill({ left: el.offsetLeft, width: el.offsetWidth, ready: true });
+  }, [activeIndex]);
+
+  useLayoutEffect(() => {
+    measure();
+  }, [measure, options.length]);
+
+  useEffect(() => {
+    const list = listRef.current;
+    if (!list || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(list);
+    return () => ro.disconnect();
+  }, [measure]);
+
+  const handleKeyDown = (e: React.KeyboardEvent, idx: number) => {
+    if (options.length === 0) return;
+    let nextIdx = -1;
+    if (e.key === "ArrowRight") nextIdx = (idx + 1) % options.length;
+    else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + options.length) % options.length;
+    else if (e.key === "Home") nextIdx = 0;
+    else if (e.key === "End") nextIdx = options.length - 1;
+    if (nextIdx >= 0) {
+      e.preventDefault();
+      onChange(options[nextIdx].value);
+      tabRefs.current[nextIdx]?.focus();
+    }
+  };
+
+  return (
+    <div
+      ref={listRef}
+      role="tablist"
+      aria-label={ariaLabel}
+      className={`cadence-seg cadence-seg--${size} ${className}`.trim()}
+    >
+      <span
+        className={`cadence-seg__pill ${pill.ready ? "cadence-seg__pill--ready" : ""}`}
+        aria-hidden="true"
+        style={{
+          width: pill.width,
+          transform: `translate3d(${pill.left}px, 0, 0)`,
+        }}
+      />
+      {options.map((opt, idx) => {
+        const selected = opt.value === value;
+        return (
+          <button
+            key={opt.value}
+            ref={(el) => { tabRefs.current[idx] = el; }}
+            type="button"
+            role="tab"
+            aria-selected={selected}
+            tabIndex={selected ? 0 : -1}
+            className={`cadence-seg__tab ${selected ? "cadence-seg__tab--active" : ""}`}
+            onClick={() => onChange(opt.value)}
+            onKeyDown={(e) => handleKeyDown(e, idx)}
+          >
+            {opt.icon}
+            <span>{opt.label}</span>
+            {opt.badge !== undefined && opt.badge !== 0 && (
+              <span className="cadence-seg__badge">{opt.badge}</span>
+            )}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+export interface CadenceDisclosureProps {
+  open: boolean;
+  onToggle: (next: boolean) => void;
+  title: ReactNode;
+  subtitle?: ReactNode;
+  className?: string;
+  children: ReactNode;
+}
+
+export const CadenceDisclosure = memo(function CadenceDisclosure({
+  open,
+  onToggle,
+  title,
+  subtitle,
+  className = "",
+  children,
+}: CadenceDisclosureProps) {
+  const panelId = useId();
+  return (
+    <div className={`cadence-disclosure ${open ? "cadence-disclosure--open" : ""} ${className}`.trim()}>
+      <button
+        type="button"
+        className="cadence-disclosure__trigger"
+        aria-expanded={open}
+        aria-controls={panelId}
+        onClick={() => onToggle(!open)}
+      >
+        <span className="cadence-disclosure__copy">
+          <span className="cadence-disclosure__title">{title}</span>
+          {subtitle && <span className="cadence-disclosure__sub">{subtitle}</span>}
+        </span>
+        <ChevronDown size={15} className="cadence-disclosure__chevron" aria-hidden="true" />
+      </button>
+      <div id={panelId} className="cadence-disclosure__body" aria-hidden={!open}>
+        <div className="cadence-disclosure__inner">{children}</div>
+      </div>
+    </div>
   );
 });

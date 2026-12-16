@@ -117,7 +117,6 @@ pub struct ArtworkCache {
 impl ArtworkCache {
     pub(crate) fn new() -> Self { Self { inner: BoundedLru::with_capacity(MAX_ARTWORK_CACHE_ENTRIES), total_bytes: 0 } }
     pub(crate) fn peek(&self, key: &str) -> Option<(String, Bytes)> { self.inner.map.get(key).cloned() }
-    #[cfg(test)]
     pub(crate) fn get(&mut self, key: &str) -> Option<(String, Bytes)> { self.inner.get_cloned(key) }
     pub(crate) fn insert(&mut self, key: String, ct: String, bytes: Bytes) {
         let len = bytes.len();
@@ -422,21 +421,37 @@ async fn serve_local_file(state: &ProxyState, req_headers: &HeaderMap, local_pat
     if !meta.is_file() { return cors_error(state, req_headers, StatusCode::FORBIDDEN, "Not a regular audio file"); }
     let total = meta.len();
     if total == 0 { return cors_error(state, req_headers, StatusCode::NO_CONTENT, "Empty audio file"); }
-    let (start, end_incl, is_partial) = if let Some(rest) = range_hdr.and_then(|r| r.trim().strip_prefix("bytes=")) {
-        if let Some((a, b)) = rest.split(',').next().unwrap_or("").trim().split_once('-') {
-            let (a, b) = (a.trim(), b.trim());
-            if a.is_empty() {
-                let suf = b.parse::<u64>().unwrap_or(0);
-                if suf == 0 { return cors_error(state, req_headers, StatusCode::RANGE_NOT_SATISFIABLE, "Invalid suffix range"); }
-                (total.saturating_sub(suf), total - 1, true)
+    let (start, end_incl, is_partial) = if let Some(raw_range) = range_hdr {
+        let Some(rest) = raw_range.trim().strip_prefix("bytes=") else {
+            return cors_error(state, req_headers, StatusCode::RANGE_NOT_SATISFIABLE, "Unsupported range unit");
+        };
+        if rest.contains(',') {
+            return cors_error(state, req_headers, StatusCode::RANGE_NOT_SATISFIABLE, "Multi-range not supported");
+        }
+        let Some((a, b)) = rest.trim().split_once('-') else {
+            return cors_error(state, req_headers, StatusCode::RANGE_NOT_SATISFIABLE, "Malformed range header");
+        };
+        let (a, b) = (a.trim(), b.trim());
+        if a.is_empty() {
+            let Ok(suf) = b.parse::<u64>() else {
+                return cors_error(state, req_headers, StatusCode::RANGE_NOT_SATISFIABLE, "Invalid suffix range");
+            };
+            if suf == 0 { return cors_error(state, req_headers, StatusCode::RANGE_NOT_SATISFIABLE, "Invalid suffix range"); }
+            (total.saturating_sub(suf), total - 1, true)
+        } else {
+            let Ok(s) = a.parse::<u64>() else { return cors_error(state, req_headers, StatusCode::RANGE_NOT_SATISFIABLE, "Invalid range start"); };
+            if s >= total { return cors_error(state, req_headers, StatusCode::RANGE_NOT_SATISFIABLE, "Range out of bounds"); }
+            let e = if b.is_empty() {
+                total - 1
             } else {
-                let Ok(s) = a.parse::<u64>() else { return cors_error(state, req_headers, StatusCode::RANGE_NOT_SATISFIABLE, "Invalid range start"); };
-                if s >= total { return cors_error(state, req_headers, StatusCode::RANGE_NOT_SATISFIABLE, "Range out of bounds"); }
-                let e = if b.is_empty() { total - 1 } else { b.parse::<u64>().unwrap_or(total - 1).min(total - 1) };
-                if e < s { return cors_error(state, req_headers, StatusCode::RANGE_NOT_SATISFIABLE, "Invalid range end"); }
-                (s, e, true)
-            }
-        } else { (0, total - 1, false) }
+                let Ok(parsed_e) = b.parse::<u64>() else {
+                    return cors_error(state, req_headers, StatusCode::RANGE_NOT_SATISFIABLE, "Invalid range end");
+                };
+                parsed_e.min(total - 1)
+            };
+            if e < s { return cors_error(state, req_headers, StatusCode::RANGE_NOT_SATISFIABLE, "Invalid range end"); }
+            (s, e, true)
+        }
     } else { (0, total - 1, false) };
 
     let content_len = end_incl - start + 1;
@@ -546,7 +561,7 @@ async fn serve_stream(method: Method, State(state): State<ProxyState>, Path(toke
         return cors_error(&state, &headers, StatusCode::FORBIDDEN, "Disallowed stream redirect host");
     }
     let raw_status = upstream.status().as_u16();
-    if matches!(raw_status, 403 | 404 | 410) {
+    if matches!(raw_status, 401 | 403 | 404 | 410) {
         let mut hdrs = cors_headers_for(&state, &headers);
         copy_header_str(&mut hdrs, header::HeaderName::from_static("x-cadence-upstream-status"), &raw_status.to_string());
         return (StatusCode::BAD_GATEWAY, hdrs, "Upstream stream expired").into_response();
@@ -554,8 +569,15 @@ async fn serve_stream(method: Method, State(state): State<ProxyState>, Path(toke
     let status = StatusCode::from_u16(raw_status).unwrap_or(StatusCode::OK);
     let mut out = cors_headers_for(&state, &headers);
     if let Some(ct) = upstream.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
-        let low = ct.to_ascii_lowercase();
-        if !low.starts_with("text/") && !low.starts_with("application/octet-stream") { copy_header_str(&mut out, header::CONTENT_TYPE, ct); }
+        let low = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+        if (low.starts_with("text/") || low == "application/json" || low == "application/xml" || low == "text/xml")
+            && !low.contains("mpegurl")
+        {
+            let mut hdrs = cors_headers_for(&state, &headers);
+            hdrs.insert(header::HeaderName::from_static("x-cadence-upstream-error"), HeaderValue::from_static("non-audio"));
+            return (StatusCode::BAD_GATEWAY, hdrs, "Upstream returned non-audio content").into_response();
+        }
+        if !low.starts_with("application/octet-stream") { copy_header_str(&mut out, header::CONTENT_TYPE, ct); }
     }
     if !out.contains_key(header::CONTENT_TYPE) { copy_header_str(&mut out, header::CONTENT_TYPE, &spec.mime_type); }
     let cr_str = upstream.headers().get(reqwest::header::CONTENT_RANGE).and_then(|v| v.to_str().ok()).map(str::to_string);
@@ -639,6 +661,13 @@ async fn serve_stream(method: Method, State(state): State<ProxyState>, Path(toke
             if !check_redirect_safe(&nr, state_c.allow_loopback_upstream || reconn_plugin) { break; }
             let nr_code = nr.status().as_u16();
             if matches!(nr_code, 429 | 500 | 502 | 503 | 504) { continue; }
+            if matches!(nr_code, 401 | 403 | 410) {
+                let _ = tx.send(Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("Upstream stream expired (HTTP {nr_code})"),
+                ))).await;
+                return;
+            }
             if nr_code != 206 { break; }
             let aligned = nr.headers().get(reqwest::header::CONTENT_RANGE).and_then(|v| v.to_str().ok())
                 .and_then(parse_content_range_bounds).map(|(s, e, _)| s == cursor && e >= cursor).unwrap_or(false);
@@ -973,12 +1002,13 @@ async fn serve_yt_embed(State(state): State<ProxyState>, Path(video_id): Path<St
 var VIDEO_ID="{video_id}",HOST_ORIGIN={host_js},START_SEC={start_sec},ALLOWED={allowed_js},player=null,ready=false,pending=[],tickId=0;
 function okO(o){{return !!o&&ALLOWED.indexOf(String(o).replace(/\/+$/,"").toLowerCase())!==-1}}
 function emit(k,d){{if(!HOST_ORIGIN)return;try{{window.parent.postMessage(Object.assign({{source:"cadence-yt-embed",videoId:VIDEO_ID,kind:k}},d||{{}}),HOST_ORIGIN)}}catch(_){{}}}}
-function startTick(){{if(tickId)return;tickId=setInterval(function(){{if(!player||!ready)return;try{{emit("time",{{currentTime:Number(player.getCurrentTime())||0,duration:Number(player.getDuration())||0}})}}catch(_){{}}}},250)}}
+function startTick(){{if(tickId)return;tickId=setInterval(function(){{if(!player||!ready)return;try{{var st=typeof player.getPlayerState==="function"?player.getPlayerState():1;emit("time",{{currentTime:Number(player.getCurrentTime())||0,duration:Number(player.getDuration())||0,playing:st===1,buffering:st===3}})}}catch(_){{}}}},100)}}
 function stopTick(){{if(tickId){{clearInterval(tickId);tickId=0}}}}
-function runCmd(c){{if(!player||!ready){{pending.push(c);return}}try{{if(c.action==="play")player.playVideo();else if(c.action==="pause")player.pauseVideo();else if(c.action==="stop"){{stopTick();player.stopVideo()}}else if(c.action==="seek"){{var s=Number(c.seconds);if(Number.isFinite(s)&&s>=0)player.seekTo(s,true)}}else if(c.action==="volume")player.setVolume(Math.max(0,Math.min(100,Math.round(Number(c.volume)||0))));else if(c.action==="mute"){{if(c.muted)player.mute();else player.unMute()}}else if(c.action==="rate"){{var r=Number(c.rate);if(Number.isFinite(r)&&r>0)player.setPlaybackRate(r)}}}}catch(_){{}}}}
+function emitNowTime(){{if(!player||!ready)return;try{{var st=typeof player.getPlayerState==="function"?player.getPlayerState():2;emit("time",{{currentTime:Number(player.getCurrentTime())||0,duration:Number(player.getDuration())||0,playing:st===1,buffering:st===3}})}}catch(_){{}}}}
+function runCmd(c){{if(!player||!ready){{pending.push(c);return}}try{{if(c.action==="play")player.playVideo();else if(c.action==="pause")player.pauseVideo();else if(c.action==="stop"){{stopTick();player.stopVideo()}}else if(c.action==="seek"){{var s=Number(c.seconds);if(Number.isFinite(s)&&s>=0){{player.seekTo(s,true);emit("time",{{currentTime:s,duration:Number(player.getDuration())||0}});setTimeout(emitNowTime,80)}}}}else if(c.action==="volume")player.setVolume(Math.max(0,Math.min(100,Math.round(Number(c.volume)||0))));else if(c.action==="mute"){{if(c.muted)player.mute();else player.unMute()}}else if(c.action==="rate"){{var r=Number(c.rate);if(Number.isFinite(r)&&r>0)player.setPlaybackRate(r)}}}}catch(_){{}}}}
 window.addEventListener("message",function(ev){{if(ev.source!==window.parent)return;if(HOST_ORIGIN&&ev.origin!==HOST_ORIGIN)return;if(!HOST_ORIGIN&&!okO(ev.origin))return;if(!HOST_ORIGIN&&ev.origin)HOST_ORIGIN=ev.origin;var d=ev&&ev.data;if(d&&d.target==="cadence-yt-embed")runCmd(d)}});
-window.onYouTubeIframeAPIReady=function(){{var pVars={{autoplay:START_SEC>0?0:1,controls:0,disablekb:1,fs:0,modestbranding:1,playsinline:1,rel:0,enablejsapi:1,origin:window.location.origin}};if(START_SEC>0)pVars.start=START_SEC;player=new YT.Player("p",{{width:"100%",height:"100%",videoId:VIDEO_ID,playerVars:pVars,events:{{
-onReady:function(ev){{ready=true;var dur=0;try{{dur=Number(ev.target.getDuration())||0}}catch(_){{}}emit("ready",{{duration:dur}});while(pending.length)runCmd(pending.shift());if(START_SEC===0){{try{{ev.target.playVideo()}}catch(_){{}}}}startTick()}},
+window.onYouTubeIframeAPIReady=function(){{var pVars={{autoplay:1,controls:0,disablekb:1,fs:0,modestbranding:1,playsinline:1,rel:0,enablejsapi:1,origin:window.location.origin}};if(START_SEC>0)pVars.start=START_SEC;player=new YT.Player("p",{{width:"100%",height:"100%",videoId:VIDEO_ID,playerVars:pVars,events:{{
+onReady:function(ev){{ready=true;var dur=0;try{{dur=Number(ev.target.getDuration())||0}}catch(_){{}}emit("ready",{{duration:dur}});while(pending.length)runCmd(pending.shift());try{{ev.target.playVideo()}}catch(_){{}}startTick()}},
 onStateChange:function(ev){{var st=ev.data,cur=0,dur=0;try{{cur=Number(player.getCurrentTime())||0;dur=Number(player.getDuration())||0}}catch(_){{}}if(st===0){{stopTick();emit("ended",{{currentTime:cur,duration:dur}})}}else{{if(st===1)startTick();else if(st===2)stopTick();emit("state",{{state:st,playing:st===1,buffering:st===3,currentTime:cur,duration:dur}})}}}},
 onError:function(ev){{stopTick();emit("error",{{code:ev.data}})}}}}}})}};
 var s=document.createElement("script");s.src="https://www.youtube.com/iframe_api";s.onerror=function(){{emit("error",{{code:-1}})}};document.head.appendChild(s);
@@ -1005,27 +1035,28 @@ const PLUGIN_APP_BRIDGE_JS_BODY: &str = r#"function okO(o){return !!o&&ALLOWED.i
 var rawH=String(params.get("hostOrigin")||"").trim().replace(/\/+$/,""),HOST_ORIGIN=okO(rawH)?rawH:"";
 var m=String(window.location.href||"").match(/^(https?:\/\/127\.0\.0\.1:\d+\/[a-f0-9]+)\/plugin-app\//i);
 var PROXY_BASE=(m&&m[1])||"";
-var seq=1,pending=new Map(),themeLs=new Set(),energyLs=new Set(),trackLs=new Set(),visLs=new Set(),curTheme={},curAudio={playing:false,title:"",artist:"",album:"",artworkUrl:"",bass:0,mid:0,treble:0,beatPulse:0},curTrack={playing:false,title:"",artist:"",album:"",artworkUrl:""},curVisible=true,readyRes=null,readyDone=false,handshakeVerified=false;
+var seq=1,pending=new Map(),queuedRpcs=[],themeLs=new Set(),energyLs=new Set(),trackLs=new Set(),visLs=new Set(),curTheme={},curAudio={playing:false,title:"",artist:"",album:"",artworkUrl:"",bass:0,mid:0,treble:0,beatPulse:0},curTrack={playing:false,title:"",artist:"",album:"",artworkUrl:""},curVisible=true,readyRes=null,readyDone=false,handshakeVerified=false;
 var readyPromise=new Promise(function(r){readyRes=r});
 function post(p){if(!TOKEN||!HOST_ORIGIN||!window.parent||window.parent===window)return;window.parent.postMessage(p,HOST_ORIGIN)}
+function flushQueuedRpcs(){if(!HOST_ORIGIN||!queuedRpcs.length)return;var q=queuedRpcs.splice(0,queuedRpcs.length);for(var i=0;i<q.length;i++)post(q[i])}
 function applyTheme(t){if(!t||typeof t!=="object")return;curTheme=t;var root=document.documentElement,r=root.style;for(var k in t)if(Object.prototype.hasOwnProperty.call(t,k)&&k.indexOf("--")===0)r.setProperty(k,String(t[k]));if(t["--polarity"])root.dataset.polarity=String(t["--polarity"]);themeLs.forEach(function(fn){try{fn(t)}catch(_){}})}
 function applyTrack(tr){if(!tr||typeof tr!=="object")return;curTrack=tr;trackLs.forEach(function(fn){try{fn(tr)}catch(_){}})}
-function rpc(method,payload,ms){return new Promise(function(resolve,reject){if(!TOKEN){reject(new Error("Missing Cadence bridge session token"));return}if(!HOST_ORIGIN){reject(new Error("Cadence host origin not verified yet"));return}var id=seq++,timer=setTimeout(function(){pending.delete(id);reject(new Error("Cadence bridge timeout: "+method))},ms||18000);pending.set(id,{resolve:resolve,reject:reject,timer:timer});post({source:"cadence-plugin-app",token:TOKEN,kind:"rpc",id:id,method:method,params:payload||{}})})}
+function rpc(method,payload,ms){return new Promise(function(resolve,reject){if(!TOKEN){reject(new Error("Missing Cadence bridge session token"));return}var id=seq++,timer=setTimeout(function(){pending.delete(id);reject(new Error("Cadence bridge timeout: "+method))},ms||18000);pending.set(id,{resolve:resolve,reject:reject,timer:timer});var frame={source:"cadence-plugin-app",token:TOKEN,kind:"rpc",id:id,method:method,params:payload||{}};if(HOST_ORIGIN&&handshakeVerified)post(frame);else queuedRpcs.push(frame)})}
 window.addEventListener("message",function(ev){
   if(!TOKEN||ev.source!==window.parent)return;if(HOST_ORIGIN&&ev.origin!==HOST_ORIGIN)return;if(!HOST_ORIGIN&&!okO(ev.origin))return;
   var msg=ev&&ev.data;if(!msg||msg.source!=="cadence-host"||msg.token!==TOKEN)return;if(!HOST_ORIGIN&&ev.origin)HOST_ORIGIN=ev.origin;
-  if(msg.kind==="host-hello"){handshakeVerified=true;if(!readyDone)post({source:"cadence-plugin-app",token:TOKEN,kind:"ready"});return}
+  if(msg.kind==="host-hello"){handshakeVerified=true;flushQueuedRpcs();if(!readyDone)post({source:"cadence-plugin-app",token:TOKEN,kind:"ready"});return}
   if(msg.kind==="rpc-reply"){var e=pending.get(msg.id);if(!e)return;pending.delete(msg.id);clearTimeout(e.timer);if(msg.error)e.reject(new Error(String(msg.error)));else e.resolve(msg.result)}
-  else if(msg.kind==="ready-ack"){handshakeVerified=true;if(msg.theme)applyTheme(msg.theme);if(msg.audio)curAudio=msg.audio;if(msg.track)applyTrack(msg.track);if(typeof msg.visible==="boolean")curVisible=msg.visible;if(typeof msg.proxyBase==="string"){var nb=msg.proxyBase.trim().replace(/\/+$/,"");if(/^http:\/\/127\.0\.0\.1:\d+\/[a-f0-9]+$/i.test(nb))PROXY_BASE=nb}if(!readyDone){readyDone=true;readyRes({theme:curTheme,audio:curAudio,track:curTrack,visible:curVisible,proxyBase:PROXY_BASE,verified:true})}}
+  else if(msg.kind==="ready-ack"){handshakeVerified=true;flushQueuedRpcs();if(msg.theme)applyTheme(msg.theme);if(msg.audio)curAudio=msg.audio;if(msg.track)applyTrack(msg.track);if(typeof msg.visible==="boolean")curVisible=msg.visible;if(typeof msg.proxyBase==="string"){var nb=msg.proxyBase.trim().replace(/\/+$/,"");if(/^http:\/\/127\.0\.0\.1:\d+\/[a-f0-9]+$/i.test(nb))PROXY_BASE=nb}if(!readyDone){readyDone=true;readyRes({theme:curTheme,audio:curAudio,track:curTrack,visible:curVisible,proxyBase:PROXY_BASE,verified:true})}}
   else if(msg.kind==="theme")applyTheme(msg.theme);
   else if(msg.kind==="track")applyTrack(msg.track);
   else if(msg.kind==="visibility"){var nv=!!msg.visible;if(nv!==curVisible){curVisible=nv;visLs.forEach(function(fn){try{fn(curVisible)}catch(_){}})}}
   else if(msg.kind==="audio-energy"){curAudio=msg.frame||curAudio;energyLs.forEach(function(fn){try{fn(curAudio)}catch(_){}})}
 });
 var readyTries=0;
-function sendReady(){if(readyDone||!TOKEN)return;if(HOST_ORIGIN)post({source:"cadence-plugin-app",token:TOKEN,kind:"ready"});if(++readyTries<14)setTimeout(sendReady,110)}
+function sendReady(){if(readyDone||!TOKEN)return;if(HOST_ORIGIN)post({source:"cadence-plugin-app",token:TOKEN,kind:"ready"});readyTries++;var delay=readyTries<10?120:readyTries<20?300:1000;if(readyTries<40)setTimeout(sendReady,delay)}
 if(TOKEN)sendReady();
-setTimeout(function(){if(!readyDone){readyDone=true;readyRes({theme:curTheme,audio:curAudio,track:curTrack,visible:curVisible,proxyBase:PROXY_BASE,verified:handshakeVerified})}},1800);
+setTimeout(function(){if(!readyDone){readyDone=true;readyRes({theme:curTheme,audio:curAudio,track:curTrack,visible:curVisible,proxyBase:PROXY_BASE,verified:handshakeVerified})}},8000);
 function normalizeHttpReq(a,b){if(typeof a==="string"){var o=b&&typeof b==="object"?Object.assign({},b):{};o.url=a;return o}return a&&typeof a==="object"?a:{}}
 window.cadenceApp=Object.freeze({
   ready:function(){return readyPromise},
@@ -1193,7 +1224,7 @@ async fn serve_artwork(State(state): State<ProxyState>, method: Method, Query(q)
     };
     let cache_key = parsed.as_str().to_string();
     // Only validated URLs enter artwork_cache, so a cache hit skips DNS validation safely.
-    if let Some((ct, bytes)) = state.artwork_cache.read().await.peek(&cache_key) {
+    if let Some((ct, bytes)) = state.artwork_cache.write().await.get(&cache_key) {
         let out = art_headers(&ct, Some(bytes.len()));
         return (StatusCode::OK, out, if method == Method::HEAD { Body::empty() } else { Body::from(bytes) }).into_response();
     }

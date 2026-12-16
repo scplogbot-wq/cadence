@@ -1,13 +1,13 @@
 import { type ComponentType, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { Radio, X } from "lucide-react";
+import { ListPlus, Radio, X } from "lucide-react";
 import {
   AppearanceConfig, CustomThemePreset, DEFAULT_ACCOUNT_STATUS, DEFAULT_PERSISTED_STATE, FeedShelf,
   fetchAudiusTrending, fetchFeaturedRadio, fetchStatsFmCharts, fetchStatsFmDashboard, fetchYouTubeHomeFeed,
   findAlternateSources, getProxyBaseUrl, ImportedPlaylist, importPlaylistUrl, isTauriRuntime, LinkedAccounts,
   LyricsChordConfig, PerformanceMode, PersistedState, ProviderKind, quitApp, resolveArtworkUrl,
-  resolveCorsArtworkUrl, searchTracks, StatsFmDashboard, Track, trimRuntimeMemory,
+  resolveCorsArtworkUrl, searchTracks, StatsFmDashboard, Track, trimRuntimeMemory, UserProfile,
 } from "./api/bridge";
 import { AudioAnalysisFrame, AudioEngine } from "./audio/AudioEngine";
 import { getEnabledProviders, PlaybackQueueController } from "./core/playbackQueue";
@@ -16,13 +16,16 @@ import { createTauriHostTransport } from "./core/tauriHostTransport";
 import { TrackNotationController } from "./core/trackNotation";
 import { sleepTimerStore } from "./hooks/useSleepTimer";
 import { useDialogFocus } from "./hooks/useDialogFocus";
+import { usePresence } from "./hooks/usePresence";
 import { useTrackNotation } from "./hooks/useTrackNotation";
 import { closeChordPreviewAudio, setChordPreviewAudioPrefs } from "./chords/theory";
 import type { AccountModalTab } from "./components/AccountModal";
+import { setArtworkProxyBase } from "./components/ArtworkImg";
 import type { PaletteAction } from "./components/CommandPalette";
 import type { StageBackdropMode } from "./components/FullscreenStage";
 import { NavSection, SidebarRail } from "./components/SidebarRail";
 import { TitleBar } from "./components/TitleBar";
+import { ToastHost, type ToastItem, type ToastTone } from "./components/ToastHost";
 import { TransportDock } from "./components/TransportDock";
 import { pluginHost, type PluginEqPreset, type RegisteredPluginApp } from "./plugins/PluginHost";
 import { applyUiCustomizations } from "./plugins/UiCustomizationEngine";
@@ -55,6 +58,7 @@ const EqualizerView = lazyNamed(() => import("./views/EqualizerView"), "Equalize
 const ThemesShadersView = lazyNamed(() => import("./views/ThemesShadersView"), "ThemesShadersView");
 const PluginsView = lazyNamed(() => import("./views/PluginsView"), "PluginsView");
 const PluginStagePool = lazyNamed(() => import("./components/PluginAppHost"), "PluginStagePool");
+const ProfileView = lazyNamed(() => import("./views/ProfileView"), "ProfileView");
 const SettingsView = lazyNamed(() => import("./views/SettingsView"), "SettingsView");
 
 const DISCOVER_CACHE_KEY = "cadence.cache.discover.v1";
@@ -236,6 +240,7 @@ export default function App() {
   } = useSyncExternalStore(playbackQueue.subscribe, playbackQueue.getSnapshot);
 
   const [accountModalOpen, setAccountModalOpen] = useState(false);
+  const [accountModalLoaded, setAccountModalLoaded] = useState(false);
   const [accountModalTab, setAccountModalTab] = useState<AccountModalTab>("signin");
   const quittingRef = useRef(false);
 
@@ -255,6 +260,9 @@ export default function App() {
   const [sourcePickerOpen, setSourcePickerOpen] = useState(false);
   const [altSources, setAltSources] = useState<Track[]>([]);
   const [altSourcesLoading, setAltSourcesLoading] = useState(false);
+  const [playlistPickerTrack, setPlaylistPickerTrack] = useState<Track | null>(null);
+  const playlistPickerLastRef = useRef<Track | null>(null);
+  if (playlistPickerTrack) playlistPickerLastRef.current = playlistPickerTrack;
 
   const [searchQuery, setSearchQuery] = useState("");
   const [submittedQuery, setSubmittedQuery] = useState("");
@@ -316,9 +324,8 @@ export default function App() {
   const stageVisualTickRef = useRef<((frame: AudioAnalysisFrame) => void) | null>(null);
   const wakeShaderLoopRef = useRef<(() => void) | null>(null);
   const prevStageOpenForResizeRef = useRef(false);
-  const [toast, setToast] = useState<{ msg: string; isError: boolean } | null>(null);
-  const toastTimer = useRef<number | null>(null);
-  const toastHoverRef = useRef(false);
+  const [toastItem, setToastItem] = useState<ToastItem | null>(null);
+  const toastSeqRef = useRef(0);
   const searchReqIdRef = useRef(0);
   const searchDebounceRef = useRef<number | null>(null);
   const searchCacheRef = useRef<Map<string, { ts: number; rows: Track[] }>>(new Map());
@@ -374,27 +381,27 @@ export default function App() {
     return () => {
       window.removeEventListener("pointerdown", onPointerDown, true);
       window.removeEventListener("keydown", onNavKey, true);
-      if (toastTimer.current) window.clearTimeout(toastTimer.current);
     };
   }, []);
 
   const dismissToast = useCallback(() => {
-    if (toastTimer.current) { window.clearTimeout(toastTimer.current); toastTimer.current = null; }
-    setToast(null);
+    setToastItem(null);
   }, []);
 
-  const scheduleToastDismiss = useCallback((ms: number) => {
-    if (toastTimer.current) window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => { if (!toastHoverRef.current) setToast(null); }, ms);
-  }, []);
-
-  const showToast = useCallback((msg: string) => {
+  const showToast = useCallback((msg: string, toneOverride?: ToastTone) => {
     const low = msg.toLowerCase();
-    const isError = ["no playable stream", "failed", "timed out", "error", "interrupted", "expired", "unavailable"]
-      .some((k) => low.includes(k));
-    setToast({ msg, isError });
-    scheduleToastDismiss(isError ? 5600 : 3400);
-  }, [scheduleToastDismiss]);
+    const inferredTone: ToastTone = toneOverride ?? (
+      ["no playable stream", "failed", "timed out", "error", "interrupted", "expired", "unavailable"]
+        .some((k) => low.includes(k))
+        ? "error"
+        : ["saved", "created", "synced", "copied", "added", "updated", "restored"]
+          .some((k) => low.includes(k))
+          ? "success"
+          : "info"
+    );
+    const id = ++toastSeqRef.current;
+    setToastItem({ id, message: msg, tone: inferredTone, durationMs: inferredTone === "error" ? 5600 : 3400 });
+  }, []);
   showToastRef.current = showToast;
 
   const nextPlaylistId = useCallback(() => `pl-${Date.now()}-${playlistSeqRef.current++}`, []);
@@ -478,10 +485,18 @@ export default function App() {
   const handleOpenAccount = useCallback((tab: AccountModalTab = "signin") => {
     const safeTab: AccountModalTab = tab === "register" ? "register" : "signin";
     setAccountModalTab(safeTab);
+    setAccountModalLoaded(true);
     setAccountModalOpen(true);
   }, []);
   const handleCloseAccount = useCallback(() => setAccountModalOpen(false), []);
   const handleSyncAccountNow = useCallback(async () => { await stateSync.syncNow(false); }, [stateSync]);
+  const handleSaveUserProfile = useCallback((nextProfile: UserProfile) => {
+    if (!accountStatus.signedIn) {
+      handleOpenAccount("signin");
+      return;
+    }
+    setState((prev) => ({ ...prev, userProfile: nextProfile }));
+  }, [accountStatus.signedIn, handleOpenAccount, setState]);
 
   const loadAudiusFeed = useCallback((force = false) => {
     if (!force && audiusFetchedRef.current) return;
@@ -743,6 +758,22 @@ export default function App() {
   }, []);
 
   const effectiveProxyBase = proxyBase || pluginSnap.proxyBase;
+
+  // Keep ArtworkImg proxy fallback synchronized (Bug #122)
+  useEffect(() => {
+    setArtworkProxyBase(effectiveProxyBase);
+  }, [effectiveProxyBase]);
+
+  useEffect(() => {
+    if (!isTauriRuntime() || effectiveProxyBase) return;
+    let cancelled = false;
+    void getProxyBaseUrl()
+      .then((base) => {
+        if (!cancelled && base) setProxyBase((prev) => prev || base);
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [effectiveProxyBase]);
 
   // Apply active UI skins, layout overrides, wallpapers, and sanitized user CSS live
   useEffect(() => {
@@ -1023,7 +1054,8 @@ export default function App() {
         if (lastScheduledUncapped && windowFocused && audio.isPlaying() && !shaderPausedRef.current) {
           const dtMs = rawDt * 1000;
           if (dtMs > 4 && dtMs < 250) {
-            engine.reportFrameDeltaMs(dtMs);
+            const targetFrameMs = mode === "eco" || throttled30 ? 33.3 : 16.7;
+            engine.reportFrameDeltaMs(dtMs, targetFrameMs);
             frameDeltaEmaMs = frameDeltaEmaMs * 0.88 + dtMs * 0.12;
             if (frameDeltaEmaMs > 28) {
               fastDrawStreak = 0;
@@ -1172,8 +1204,13 @@ export default function App() {
     engine.resize(window.innerWidth, window.innerHeight, targetScale);
   }, [audio, shaderReadySeq, state.shader, state.appearance.performanceMode, stageOpen, stageBackdropMode, pluginNeedsAudio, pluginSnap.shaderSources]);
 
-  // 7. Audio discrete snapshots, gapless prefetch & playback queue events
+  // 7. Audio discrete snapshots, duration-driven lyrics resync (Bug #18), gapless prefetch & playback queue events
   useEffect(() => audio.subscribe(() => setAudioSnap(audio.getSnapshot())), [audio]);
+
+  useEffect(() => {
+    if (!currentTrack || !(audioSnap.duration > 0)) return;
+    notation.resyncLyricsForDuration(currentTrack, Math.round(audioSnap.duration * 1000));
+  }, [notation, currentTrack, audioSnap.duration]);
 
   useEffect(() => {
     const nextTrack = playbackQueue.planNextTrackForPrefetch();
@@ -1367,45 +1404,77 @@ export default function App() {
   }, [stateSync]);
 
   const handleToggleFavorite = useCallback((track: Track) => {
-    const prev = stateRef.current;
-    const wasRemoved = prev.favorites.some((f) => f.id === track.id);
-    const next: PersistedState = {
-      ...prev,
-      favorites: wasRemoved
-        ? prev.favorites.filter((f) => f.id !== track.id)
-        : [track, ...prev.favorites.filter((f) => f.id !== track.id)],
+    let wasRemoved = false;
+    setState((prev) => {
+      wasRemoved = prev.favorites.some((f) => f.id === track.id);
+      return {
+        ...prev,
+        favorites: wasRemoved
+          ? prev.favorites.filter((f) => f.id !== track.id)
+          : [track, ...prev.favorites.filter((f) => f.id !== track.id)],
+      };
+    });
+    showToast(wasRemoved ? `Removed "${track.title}" from Favorites` : `Saved "${track.title}" to Favorites`, wasRemoved ? "info" : "success");
+  }, [setState, showToast]);
+
+  const handleCommitAddToPlaylist = useCallback((playlistId: string, track: Track) => {
+    const outcome: { status: "added" | "duplicate" | "missing"; playlistName: string } = {
+      status: "missing",
+      playlistName: "",
     };
-    stateRef.current = next;
-    setState(next);
-    showToast(wasRemoved ? `Removed "${track.title}" from Favorites` : `Saved "${track.title}" to Favorites`);
-  }, [showToast]);
+    const nowMs = Date.now();
+    setState((prev) => {
+      const target = prev.playlists.find((p) => p.id === playlistId);
+      if (!target) return prev;
+      outcome.playlistName = target.name;
+      if (target.tracks.some((t) => t.id === track.id)) {
+        outcome.status = "duplicate";
+        return prev;
+      }
+      outcome.status = "added";
+      return {
+        ...prev,
+        playlists: prev.playlists.map((pl) => pl.id === playlistId
+          ? { ...pl, updatedAtMs: nowMs, tracks: [...pl.tracks, track] }
+          : pl),
+      };
+    });
+    if (outcome.status === "duplicate") showToast(`Already in "${outcome.playlistName}"`, "info");
+    else if (outcome.status === "added") showToast(`Added "${track.title}" to ${outcome.playlistName}`, "success");
+    setPlaylistPickerTrack(null);
+  }, [setState, showToast]);
 
   const handleAddToPlaylist = useCallback((track: Track) => {
-    const prev = stateRef.current;
-    if (prev.playlists.length === 0) {
-      const next: PersistedState = {
-        ...prev,
-        playlists: [{ id: nextPlaylistId(), name: "Saved Mix", createdAt: new Date().toISOString(), updatedAtMs: Date.now(), tracks: [track] }],
-      };
-      stateRef.current = next;
-      setState(next);
-      showToast(`Added "${track.title}" to Saved Mix`);
+    const currentPlaylists = stateRef.current.playlists;
+    if (currentPlaylists.length > 1) {
+      setPlaylistPickerTrack(track);
       return;
     }
-    const first = prev.playlists[0];
-    if (first.tracks.some((t) => t.id === track.id)) {
-      showToast(`Already in "${first.name}"`);
+    if (currentPlaylists.length === 0) {
+      const createdId = nextPlaylistId();
+      const nowIso = new Date().toISOString();
+      const nowMs = Date.now();
+      setState((prev) => {
+        if (prev.playlists.length > 0) {
+          const first = prev.playlists[0];
+          if (first.tracks.some((t) => t.id === track.id)) return prev;
+          return {
+            ...prev,
+            playlists: prev.playlists.map((pl) => pl.id === first.id
+              ? { ...pl, updatedAtMs: nowMs, tracks: [...pl.tracks, track] }
+              : pl),
+          };
+        }
+        return {
+          ...prev,
+          playlists: [{ id: createdId, name: "Saved Mix", createdAt: nowIso, updatedAtMs: nowMs, tracks: [track] }],
+        };
+      });
+      showToast(`Added "${track.title}" to Saved Mix`, "success");
       return;
     }
-    const nowMs = Date.now();
-    const next: PersistedState = {
-      ...prev,
-      playlists: prev.playlists.map((pl) => pl.id === first.id ? { ...pl, updatedAtMs: nowMs, tracks: [...pl.tracks, track] } : pl),
-    };
-    stateRef.current = next;
-    setState(next);
-    showToast(`Added "${track.title}" to ${first.name}`);
-  }, [nextPlaylistId, showToast]);
+    handleCommitAddToPlaylist(currentPlaylists[0].id, track);
+  }, [handleCommitAddToPlaylist, nextPlaylistId, setState, showToast]);
 
   const handleSelectTheme = useCallback((themeId: string) => {
     const chosen = getThemeById(themeId, stateRef.current.appearance.customThemes);
@@ -1422,7 +1491,14 @@ export default function App() {
     const cur = stateRef.current;
     const pool = getAllThemes(cur.appearance.customThemes);
     const next = pool[(pool.findIndex((t) => t.id === cur.themeId) + 1) % pool.length];
-    setState((prev) => ({ ...prev, themeId: next.id, appearance: { ...prev.appearance, customAccent: "" } }));
+    setState((prev) => ({
+      ...prev,
+      themeId: next.id,
+      appearance: { ...prev.appearance, customAccent: "" },
+      shader: next.id === "chameleon"
+        ? { ...prev.shader, paused: false }
+        : { ...prev.shader, id: next.defaultShader, paused: false },
+    }));
     showToast(`Theme: ${next.name}`);
   }, [showToast]);
 
@@ -1549,22 +1625,27 @@ export default function App() {
 
   const scrollRegionRef = useRef<HTMLDivElement | null>(null);
   const sourcePickerRef = useRef<HTMLDivElement | null>(null);
+  const playlistPickerRef = useRef<HTMLDivElement | null>(null);
+  const sourcePickerPresence = usePresence(sourcePickerOpen && Boolean(currentTrack), 200);
+  const playlistPickerPresence = usePresence(Boolean(playlistPickerTrack), 200);
   useDialogFocus(sourcePickerOpen && Boolean(currentTrack), sourcePickerRef);
+  useDialogFocus(Boolean(playlistPickerTrack), playlistPickerRef);
   useEffect(() => {
     if (scrollRegionRef.current) scrollRegionRef.current.scrollTop = 0;
   }, [activeNav]);
 
   // Global keyboard shortcuts
   useEffect(() => {
+    const hasOpenModalDialog = () => Boolean(document.querySelector('[role="dialog"][aria-modal="true"]:not(.stage-overlay)'));
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && !e.altKey) {
         const lk = e.key.toLowerCase();
         if (lk === "p") {
-          if (accountModalOpen || sourcePickerOpen || stageOpen) return;
+          if (accountModalOpen || sourcePickerOpen || Boolean(playlistPickerTrack) || stageOpen || hasOpenModalDialog()) return;
           e.preventDefault(); setPaletteOpen((v) => !v); return;
         }
         if (lk === "k") {
-          if (accountModalOpen || paletteOpen || sourcePickerOpen || stageOpen) return;
+          if (accountModalOpen || paletteOpen || sourcePickerOpen || Boolean(playlistPickerTrack) || stageOpen || hasOpenModalDialog()) return;
           e.preventDefault(); searchInputRef.current?.focus(); searchInputRef.current?.select(); return;
         }
         if (e.shiftKey && (e.code === "Digit0" || e.key === ")" || e.key === "0")) {
@@ -1582,12 +1663,13 @@ export default function App() {
       }
       if (e.key === "Escape") {
         if (accountModalOpen) return;
-        if (paletteOpen) setPaletteOpen(false);
+        if (playlistPickerTrack) setPlaylistPickerTrack(null);
+        else if (paletteOpen) setPaletteOpen(false);
         else if (sourcePickerOpen) setSourcePickerOpen(false);
         else if (stageOpen) setStageOpen(false);
         return;
       }
-      if (accountModalOpen || paletteOpen || sourcePickerOpen || activeNav === "plugin-app" || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (accountModalOpen || paletteOpen || sourcePickerOpen || Boolean(playlistPickerTrack) || hasOpenModalDialog() || activeNav === "plugin-app" || e.ctrlKey || e.metaKey || e.altKey) return;
 
       const lower = e.key.toLowerCase();
       if (e.key === "/") { if (stageOpen) return; e.preventDefault(); searchInputRef.current?.focus(); }
@@ -1615,12 +1697,13 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [audio, playbackQueue, handleTogglePlay, handleToggleMute, cycleTheme, cycleShader, handleToggleUiSafeMode, setState, stageOpen, sourcePickerOpen, paletteOpen, accountModalOpen, activeNav]);
+  }, [audio, playbackQueue, handleTogglePlay, handleToggleMute, cycleTheme, cycleShader, handleToggleUiSafeMode, setState, stageOpen, sourcePickerOpen, playlistPickerTrack, paletteOpen, accountModalOpen, activeNav]);
 
   const paletteActions = useMemo<PaletteAction[]>(() => {
     if (!paletteOpen) return [];
     const navItems: Array<[NavSection, string]> = [
-      ["discover", "Go to Discover"], ["statsfm", "Go to stats.fm"],
+      ["discover", "Go to Discover"], ["profile", "Go to Profile & Customization"],
+      ["statsfm", "Go to stats.fm"],
       ["accounts", "Go to Sources & Links"], ["playlists", "Go to Playlists"],
       ["queue", "Go to Up Next & Notation"], ["equalizer", "Go to Equalizer"],
       ["themes", "Go to Themes & Shaders"],
@@ -1792,6 +1875,7 @@ export default function App() {
           statsfmProfile={statsDashboard?.profile ?? (cachedStatsProfile && cachedStatsProfile.handle === state.statsfmHandle ? cachedStatsProfile.profile : null)}
           statsfmCurrent={statsDashboard?.currentlyPlaying ?? null} linkedHandle={state.statsfmHandle}
           accountStatus={accountStatus} accountSyncing={accountSyncing} onOpenAccount={handleOpenAccount}
+          userProfile={state.userProfile}
           sidebarWidgetSlot={sidebarWidgetSlot}
         />
 
@@ -1810,6 +1894,24 @@ export default function App() {
             )}
 
             <Suspense fallback={viewFallback}>
+              {activeNav === "profile" && (
+                <ProfileView
+                  accountStatus={accountStatus}
+                  accountSyncing={accountSyncing}
+                  profile={state.userProfile}
+                  themeBgHex={activeTheme.tokens.bg}
+                  currentTrack={currentTrack}
+                  isPlaying={audioSnap.playing}
+                  favorites={state.favorites}
+                  playlists={state.playlists}
+                  onSaveProfile={handleSaveUserProfile}
+                  onOpenAccount={() => handleOpenAccount("signin")}
+                  onPlayTrack={(t, list) => playbackQueue.playTrack(t, 0, list ?? [t])}
+                  onOpenPlaylists={() => setActiveNav("playlists")}
+                  onNotify={showToast}
+                />
+              )}
+
               {activeNav === "statsfm" && (
                 <StatsFmView
                   linkedHandle={state.statsfmHandle} linkedToken={state.statsfmToken} range={statsRange} dashboard={statsDashboard}
@@ -1936,11 +2038,13 @@ export default function App() {
         </Suspense>
       )}
 
-      {accountModalOpen && (
+      {(accountModalLoaded || accountModalOpen) && (
         <Suspense fallback={null}>
           <AccountModal
             open={accountModalOpen} initialTab={accountModalTab} status={accountStatus} hasGuestData={hasGuestData}
-            syncing={accountSyncing} onClose={handleCloseAccount} onAuthComplete={stateSync.applyAuthComplete}
+            syncing={accountSyncing} userProfile={state.userProfile} onClose={handleCloseAccount}
+            onOpenProfile={() => setActiveNav("profile")}
+            onAuthComplete={stateSync.applyAuthComplete}
             onSyncComplete={stateSync.applySyncResult} onStatusChange={stateSync.setAccountStatus}
           />
         </Suspense>
@@ -1970,14 +2074,26 @@ export default function App() {
             onSelectChordVersion={handleSelectChordVersion} onSearchCustomChordChart={handleSearchCustomChordChart}
             onSelectSheetVersion={selectSheetVersion} onSearchCustomSheet={searchCustomSheet}
             onOpenLocalScore={openLocalScore} onRetrySheet={retrySheet}
-            modalOpen={paletteOpen || sourcePickerOpen || accountModalOpen}
+            modalOpen={paletteOpen || sourcePickerOpen || accountModalOpen || Boolean(playlistPickerTrack)}
           />
         </Suspense>
       )}
 
-      {sourcePickerOpen && currentTrack && (
-        <div role="dialog" aria-modal="true" aria-label="Switch Audio Source" className="modal-backdrop" onClick={() => setSourcePickerOpen(false)}>
-          <div ref={sourcePickerRef} className="glass-panel glass-panel--solid modal-dialog source-picker-dialog" onClick={(e) => e.stopPropagation()}>
+      {sourcePickerPresence.mounted && currentTrack && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Switch Audio Source"
+          className="modal-backdrop"
+          data-state={sourcePickerPresence.state}
+          onClick={() => setSourcePickerOpen(false)}
+        >
+          <div
+            ref={sourcePickerRef}
+            className="glass-panel glass-panel--solid modal-dialog source-picker-dialog"
+            data-state={sourcePickerPresence.state}
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="source-picker-dialog__head">
               <div className="source-picker-dialog__copy">
                 <div className="source-picker-dialog__title">Switch Audio Source</div>
@@ -2039,20 +2155,59 @@ export default function App() {
         </div>
       )}
 
-      {toast && (
+      {playlistPickerPresence.mounted && playlistPickerLastRef.current && (
         <div
-          className={`toast-pill ${toast.isError ? "toast-pill--error" : ""}`}
-          role={toast.isError ? "alert" : "status"}
-          aria-live={toast.isError ? "assertive" : "polite"}
-          onMouseEnter={() => { toastHoverRef.current = true; }}
-          onMouseLeave={() => { toastHoverRef.current = false; scheduleToastDismiss(2200); }}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Add to Playlist"
+          className="modal-backdrop"
+          data-state={playlistPickerPresence.state}
+          onClick={() => setPlaylistPickerTrack(null)}
         >
-          <span className="toast-pill__body">{toast.msg}</span>
-          <button type="button" className="toast-pill__dismiss" onClick={dismissToast} aria-label="Dismiss notification">
-            <X size={14} />
-          </button>
+          <div
+            ref={playlistPickerRef}
+            className="glass-panel glass-panel--solid modal-dialog source-picker-dialog"
+            data-state={playlistPickerPresence.state}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="source-picker-dialog__head">
+              <div className="source-picker-dialog__copy">
+                <div className="source-picker-dialog__title">Add to Playlist</div>
+                <div className="source-picker-dialog__sub">
+                  {playlistPickerLastRef.current.title} — {playlistPickerLastRef.current.artist}
+                </div>
+              </div>
+              <button type="button" className="icon-circle icon-circle--sm" onClick={() => setPlaylistPickerTrack(null)} aria-label="Close playlist picker">
+                <X size={15} />
+              </button>
+            </div>
+            <div className="source-picker-list">
+              {state.playlists.map((pl) => {
+                const targetTrack = playlistPickerLastRef.current!;
+                const alreadyIn = pl.tracks.some((t) => t.id === targetTrack.id);
+                return (
+                  <button
+                    key={pl.id}
+                    type="button"
+                    className="track-row source-picker-row"
+                    disabled={alreadyIn}
+                    onClick={() => handleCommitAddToPlaylist(pl.id, targetTrack)}
+                  >
+                    <ListPlus size={14} aria-hidden="true" />
+                    <div className="track-primary">
+                      <div className="track-title">{pl.name}</div>
+                      <div className="track-artist">{pl.tracks.length} {pl.tracks.length === 1 ? "track" : "tracks"}</div>
+                    </div>
+                    <span className="provider-pill">{alreadyIn ? "Added" : "Add"}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
         </div>
       )}
+
+      <ToastHost toast={toastItem} onDismiss={dismissToast} />
     </div>
   );
 }

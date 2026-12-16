@@ -103,7 +103,19 @@ export const ChordDiagramPopover = memo(function ChordDiagramPopover({
   symbol, anchorRect, instrument, preferFlats, chartVoicings, useChartVoicing, onChangeInstrument, onClose,
 }: ChordDiagramPopoverProps) {
   const popRef = useRef<HTMLDivElement | null>(null);
+  const prevFocusRef = useRef<HTMLElement | null>(null);
   const [pos, setPos] = useState({ left: anchorRect.left, top: anchorRect.bottom + 8, placedAbove: false, originX: 118 });
+
+  useEffect(() => {
+    prevFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const raf = window.requestAnimationFrame(() => {
+      popRef.current?.querySelector<HTMLElement>("button:not([disabled])")?.focus({ preventScroll: true });
+    });
+    return () => {
+      window.cancelAnimationFrame(raf);
+      prevFocusRef.current?.focus({ preventScroll: true });
+    };
+  }, []);
 
   useLayoutEffect(() => {
     const popW = popRef.current?.offsetWidth || 236, popH = popRef.current?.offsetHeight || 228, pad = 12;

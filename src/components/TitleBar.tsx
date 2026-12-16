@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ArrowRight, AudioLines, ChevronRight, Command, Layers, Maximize2, Minimize2, Minus, Palette, Search, ShieldAlert, X } from "lucide-react";
 import { isTauriRuntime, ProviderKind } from "../api/bridge";
+import { usePresence } from "../hooks/usePresence";
 import { PLUGINS_ENABLED } from "../plugins/types";
 import { CadenceSelect, CadenceSwitch } from "./CadenceControls";
 
@@ -37,6 +38,7 @@ export const TitleBar = memo(function TitleBar({
   const [maximized, setMaximized] = useState(false);
   const [appearanceOpen, setAppearanceOpen] = useState(false);
   const [popoverPos, setPopoverPos] = useState<{ right: number; top: number } | null>(null);
+  const { mounted: appearanceMounted, state: appearanceState } = usePresence(appearanceOpen, 170);
   const mountedRef = useRef(true);
   const btnRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
@@ -63,7 +65,15 @@ export const TitleBar = memo(function TitleBar({
     setPopoverPos({ right, top });
   }, []);
 
-  useLayoutEffect(() => { if (appearanceOpen) syncPos(); }, [appearanceOpen, syncPos]);
+  useLayoutEffect(() => {
+    if (appearanceOpen) {
+      syncPos();
+      const raf = window.requestAnimationFrame(() => {
+        menuRef.current?.querySelector<HTMLElement>("button:not([disabled]), [tabindex='0']")?.focus({ preventScroll: true });
+      });
+      return () => window.cancelAnimationFrame(raf);
+    }
+  }, [appearanceOpen, syncPos]);
 
   useEffect(() => {
     if (!appearanceOpen) return;
@@ -156,8 +166,8 @@ export const TitleBar = memo(function TitleBar({
         </div>
       </div>
 
-      {appearanceOpen && popoverPos && createPortal(
-        <div ref={menuRef} role="dialog" aria-label="Quick appearance" className="quick-appearance-popover"
+      {appearanceMounted && popoverPos && createPortal(
+        <div ref={menuRef} role="dialog" aria-label="Quick appearance" data-state={appearanceState} className="quick-appearance-popover"
           style={{ top: popoverPos.top, right: popoverPos.right }}>
           <div className="quick-appearance-popover__header">
             <span className="quick-appearance-popover__title">Atmosphere</span>

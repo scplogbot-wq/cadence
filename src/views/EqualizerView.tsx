@@ -21,6 +21,8 @@ export const EqualizerView = memo(function EqualizerView({
 }: EqualizerViewProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const draggingBandRef = useRef<number | null>(null);
+  const faderPointerIdRef = useRef<number | null>(null);
+  const drawRef = useRef<() => void>(() => {});
   const themeRef = useRef({ key: "", accent: "#e87a3e", muted: "#999" });
   const pendingDragRef = useRef<{ index: number; db: number } | null>(null);
   const dragRafRef = useRef<number | null>(null);
@@ -78,11 +80,17 @@ export const EqualizerView = memo(function EqualizerView({
       ctx.fillStyle = accent;
       for (const pt of pts) { ctx.beginPath(); ctx.arc(pt.x, pt.y, 3.75, 0, Math.PI * 2); ctx.fill(); }
     };
+    drawRef.current = draw;
     draw();
-    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(draw) : null;
-    ro?.observe(canvas);
-    return () => ro?.disconnect();
   }, [eq, themeKey]);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => drawRef.current());
+    ro.observe(canvas);
+    return () => ro.disconnect();
+  }, []);
 
   const cancelPendingDrag = () => {
     if (dragRafRef.current !== null) {
@@ -109,7 +117,7 @@ export const EqualizerView = memo(function EqualizerView({
         enabled: true,
         preset: name,
         bands: EQ_FREQUENCIES.map((_, i) => Math.max(-12, Math.min(12, Number.isFinite(vals[i]) ? vals[i] : 0))),
-        preampDb: typeof customPreampDb === "number" && Number.isFinite(customPreampDb) ? customPreampDb : name === "Flat" ? 0 : (cur.preampDb ?? 0),
+        preampDb: typeof customPreampDb === "number" && Number.isFinite(customPreampDb) ? customPreampDb : 0,
       });
     }
   };
@@ -195,8 +203,9 @@ export const EqualizerView = memo(function EqualizerView({
             const val = Math.max(-12, Math.min(12, Number.isFinite(rawVal) ? rawVal : 0));
             const pct = ((val + 12) / 24) * 100;
             const release = (e: React.PointerEvent<HTMLDivElement>) => {
-              if (draggingBandRef.current === i) {
+              if (draggingBandRef.current === i && faderPointerIdRef.current === e.pointerId) {
                 draggingBandRef.current = null;
+                faderPointerIdRef.current = null;
                 const pending = pendingDragRef.current;
                 cancelPendingDrag();
                 if (pending && pending.index === i) updateBand(pending.index, pending.db);
@@ -209,8 +218,14 @@ export const EqualizerView = memo(function EqualizerView({
                 <div className="eq-fader-track" role="slider" tabIndex={0} aria-orientation="vertical" aria-label={`${fmtFreq(hz)} Hz band`}
                   aria-valuemin={-12} aria-valuemax={12} aria-valuenow={val} aria-valuetext={`${val > 0 ? `+${val.toFixed(1)}` : val.toFixed(1)} dB`} title="Drag to adjust · Double-click to reset to 0 dB"
                   onDoubleClick={() => updateBand(i, 0)}
-                  onPointerDown={(e) => { draggingBandRef.current = i; e.currentTarget.setPointerCapture(e.pointerId); onFader(i, e.currentTarget, e.clientY, true); }}
-                  onPointerMove={(e) => { if (draggingBandRef.current === i) onFader(i, e.currentTarget, e.clientY); }}
+                  onPointerDown={(e) => {
+                    if (faderPointerIdRef.current !== null) return;
+                    faderPointerIdRef.current = e.pointerId;
+                    draggingBandRef.current = i;
+                    e.currentTarget.setPointerCapture(e.pointerId);
+                    onFader(i, e.currentTarget, e.clientY, true);
+                  }}
+                  onPointerMove={(e) => { if (draggingBandRef.current === i && faderPointerIdRef.current === e.pointerId) onFader(i, e.currentTarget, e.clientY); }}
                   onPointerUp={release} onPointerCancel={release}
                   onKeyDown={(e) => {
                     const next = e.key === "ArrowUp" || e.key === "ArrowRight" ? val + 0.5 : e.key === "ArrowDown" || e.key === "ArrowLeft" ? val - 0.5

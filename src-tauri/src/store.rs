@@ -55,6 +55,24 @@ impl Fnv64 {
         self.str(&t.source_id); self.str(&t.external_url);
         self.opt_str(&t.played_at); self.opt_str(&t.platform);
     }
+    fn user_profile(&mut self, p: &crate::models::UserProfile) {
+        self.str(&p.display_name); self.str(&p.pronouns); self.str(&p.bio);
+        self.str(&p.status_emoji); self.str(&p.status_text); self.str(&p.location);
+        self.u64(p.favorite_genres.len() as u64); for g in &p.favorite_genres { self.str(g); }
+        self.u64(p.badges.len() as u64); for b in &p.badges { self.str(b); }
+        self.str(&p.avatar_mode); self.str(&p.avatar_image); self.str(&p.avatar_emoji);
+        self.str(&p.avatar_gradient); self.str(&p.avatar_shape); self.str(&p.avatar_frame);
+        self.str(&p.banner_mode); self.str(&p.banner_image); self.str(&p.banner_gradient);
+        self.u32(p.banner_focal_y as u32); self.str(&p.profile_accent); self.str(&p.card_style);
+        match &p.pinned_track {
+            Some(t) => { self.bytes(&[1]); self.track(t); }
+            None => self.bytes(&[0]),
+        }
+        self.u64(p.pinned_playlist_ids.len() as u64); for id in &p.pinned_playlist_ids { self.str(id); }
+        self.u64(p.social_links.len() as u64);
+        for l in &p.social_links { self.str(&l.label); self.str(&l.url); }
+        self.u32(((p.show_now_playing as u32) << 1) | (p.show_stats_summary as u32));
+    }
 }
 
 fn state_plaintext_sig(s: &PersistedState) -> (u64, usize) {
@@ -110,6 +128,7 @@ fn state_plaintext_sig(s: &PersistedState) -> (u64, usize) {
             }
         }
     }
+    h.user_profile(&s.user_profile);
     (h.0, s.favorites.len().wrapping_mul(31).wrapping_add(s.playlists.len()))
 }
 
@@ -237,6 +256,7 @@ fn load_state_file(path: &Path, dir: &Path) -> (PersistedState, bool, [Option<St
     let mut migrated = has_plaintext_secrets(&loaded);
     let preserved = decrypt_state_secrets(dir, &mut loaded);
     sanitize_state_secrets(&mut loaded);
+    loaded.user_profile.sanitize();
     if loaded.appearance.performance_mode.eq_ignore_ascii_case("feather") {
         loaded.appearance.performance_mode = "balanced".into();
         migrated = true;
@@ -319,6 +339,7 @@ impl Store {
 
     pub fn set_active_in_memory(&self, mut next: PersistedState) {
         sanitize_state_secrets(&mut next);
+        next.user_profile.sanitize();
         let seq = self.next_save_seq();
         if let Ok(mut guard_io) = self.io_lock.lock() {
             if seq > guard_io.last_seq { guard_io.last_seq = seq; }
@@ -328,6 +349,15 @@ impl Store {
             self.session_epoch.fetch_add(1, Ordering::SeqCst);
             if let Ok(mut g) = self.state.write() { *g = next; }
         }
+    }
+
+    /// Updates active in-memory state after a background sync pull/merge WITHOUT bumping
+    /// `session_epoch` or `last_seq`, so concurrent in-flight user saves are not dropped.
+    pub fn update_active_from_sync(&self, mut next: PersistedState) {
+        sanitize_state_secrets(&mut next);
+        next.user_profile.sanitize();
+        let _guard_io = self.io_lock.lock();
+        if let Ok(mut g) = self.state.write() { *g = next; }
     }
 
     pub fn get(&self) -> PersistedState { self.state.read().map(|g| g.clone()).unwrap_or_default() }
@@ -354,11 +384,12 @@ impl Store {
         if unchanged_fast {
             guard_io.last_seq = seq;
         } else {
-            let mut guest = self.read_guest_from_disk();
+            let (mut guest, _, mut guest_preserved) = load_state_file(&self.path, &self.dir);
             let guest_prefs = DevicePrefs::from_state(&guest);
             if !guest_prefs.matches_state(active_next) {
                 DevicePrefs::from_state(active_next).apply_onto(&mut guest);
-                self.write_disk_locked(&mut guard_io, seq, &guest)?;
+                self.write_disk_locked_with_preserved(&mut guard_io, seq, &guest, &mut guest_preserved)?;
+                guard_io.preserved_secrets = guest_preserved;
             } else {
                 guard_io.last_seq = seq;
                 guard_io.last_guest_device_local = Some(guest_prefs);
@@ -366,11 +397,25 @@ impl Store {
         }
         let mut normalized = active_next.clone();
         sanitize_state_secrets(&mut normalized);
+        normalized.user_profile.sanitize();
         if let Ok(mut g) = self.state.write() { *g = normalized; }
         Ok(())
     }
 
     fn write_disk_locked(&self, guard_io: &mut IoLockState, seq: u64, state_to_write: &PersistedState) -> Result<bool, String> {
+        let mut preserved = std::mem::take(&mut guard_io.preserved_secrets);
+        let res = self.write_disk_locked_with_preserved(guard_io, seq, state_to_write, &mut preserved);
+        guard_io.preserved_secrets = preserved;
+        res
+    }
+
+    fn write_disk_locked_with_preserved(
+        &self,
+        guard_io: &mut IoLockState,
+        seq: u64,
+        state_to_write: &PersistedState,
+        preserved: &mut [Option<String>; 7],
+    ) -> Result<bool, String> {
         if seq < guard_io.last_seq { return Ok(false); }
         // Zero-clone canonical plaintext hash BEFORE DPAPI (DPAPI uses random salt per call!).
         // last_disk_sig is only Some(sig) after open_at confirmed path.exists() or after atomic_replace_file succeeded.
@@ -381,7 +426,7 @@ impl Store {
             return Ok(true);
         }
         // encrypt_state_secrets clones once and sanitizes every secret field before encryption.
-        let encrypted = encrypt_state_secrets(&self.dir, state_to_write, &mut guard_io.preserved_secrets)?;
+        let encrypted = encrypt_state_secrets(&self.dir, state_to_write, preserved)?;
         let json = serde_json::to_vec(&encrypted).map_err(|e| format!("Failed serializing state: {e}"))?;
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("Failed creating data dir: {e}"))?;
@@ -405,6 +450,7 @@ impl Store {
 
     pub fn save_with_seq_epoch(&self, seq: u64, expected_epoch: u64, mut next: PersistedState) -> Result<(), String> {
         sanitize_state_secrets(&mut next);
+        next.user_profile.sanitize();
         let mut guard_io = self.io_lock.lock().map_err(|_| "State persistence lock poisoned".to_string())?;
         if self.session_epoch.load(Ordering::SeqCst) != expected_epoch || seq < guard_io.last_seq {
             return Ok(());

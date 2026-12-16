@@ -25,7 +25,7 @@ export interface ParsedChord {
 }
 
 /** Case-sensitive minor check: `"M"`/`"M7"`/`"M9"`/`"maj"` are MAJOR, `"m"`/`"min"`/`"-"` are minor (TS-CE1/2/3). */
-function isMinorQuality(quality: string): boolean {
+export function isMinorQuality(quality: string): boolean {
   if (!quality) return false;
   if (quality.startsWith("M") || quality.startsWith("Δ")) return false;
   const low = quality.toLowerCase();
@@ -176,13 +176,35 @@ export function getGuitarFrets(symbol: string): number[] {
     ?? GUITAR_OPEN[`${pcToNote(parsed.rootPc, true)}${parsed.quality}`];
   if (hit) return hit;
 
-  const minor = isMinorQuality(parsed.quality);
-  const maj7 = parsed.quality.toLowerCase().includes("maj7") || parsed.quality.includes("M7") || parsed.quality.includes("Δ7");
-  const dom7 = parsed.quality.includes("7") && !maj7;
+  const qRaw = parsed.quality;
+  const qLow = qRaw.toLowerCase();
+  const isHalfDim = qLow.includes("m7b5") || qLow.includes("m7(b5)") || qRaw.includes("ø");
+  const isDim7 = !isHalfDim && (qLow.includes("dim7") || qRaw.includes("°7"));
+  const isDim = !isHalfDim && !isDim7 && (qLow.includes("dim") || qRaw.includes("°"));
+  const minor = isMinorQuality(qRaw);
+  const isAug = qLow.includes("aug") || (qRaw.includes("+") && !minor);
+  const isSus2 = qLow.includes("sus2");
+  const isSus4 = !isSus2 && (qLow.includes("sus4") || qLow === "sus");
+  const maj7 = qLow.includes("maj7") || qRaw.includes("M7") || qRaw.includes("Δ");
+  const dom7 = qRaw.includes("7") && !maj7 && !isDim7 && !isHalfDim;
+
+  if (isSus2) {
+    const fA = (parsed.rootPc - 9 + 12) % 12;
+    const fD = (parsed.rootPc - 2 + 12) % 12;
+    if (fA <= fD) return [-1, fA, fA + 2, fA + 2, fA, fA];
+    return [-1, -1, fD, fD + 2, fD + 3, fD];
+  }
+
   const fretE = (parsed.rootPc - 4 + 12) % 12 || 12;
   const fretA = (parsed.rootPc - 9 + 12) % 12 || 12;
   if (fretA < fretE && fretA <= 7) {
     const f = fretA;
+    if (isHalfDim) return [-1, f, f + 1, f, f + 1, -1];
+    if (isDim7) return [-1, f, f + 1, f - 1, f + 1, -1];
+    if (isDim) return [-1, f, f + 1, f + 2, f + 1, -1];
+    if (isAug) return [-1, f, f + 3, f + 2, f + 2, -1];
+    if (isSus4 && dom7) return [-1, f, f + 2, f, f + 3, f];
+    if (isSus4) return [-1, f, f + 2, f + 2, f + 3, f];
     if (minor && dom7) return [-1, f, f + 2, f, f + 1, f];
     if (minor) return [-1, f, f + 2, f + 2, f + 1, f];
     if (maj7) return [-1, f, f + 2, f + 1, f + 2, f];
@@ -190,6 +212,12 @@ export function getGuitarFrets(symbol: string): number[] {
     return [-1, f, f + 2, f + 2, f + 2, f];
   }
   const f = fretE;
+  if (isHalfDim) return [f, -1, f, f, f - 1, -1];
+  if (isDim7) return [f, -1, f - 1, f, f - 1, -1];
+  if (isDim) return [f, f + 1, f + 2, f, -1, -1];
+  if (isAug) return [f, -1, f + 2, f + 1, f + 1, -1];
+  if (isSus4 && dom7) return [f, f + 2, f, f + 2, f, f];
+  if (isSus4) return [f, f + 2, f + 2, f + 2, f, f];
   if (minor && dom7) return [f, f + 2, f, f, f, f];
   if (minor) return [f, f + 2, f + 2, f, f, f];
   if (maj7) return [f, f + 2, f + 1, f + 1, f, f];
@@ -205,16 +233,96 @@ export function getPianoChordKeys(symbol: string): number[] {
   return Array.from(pcs).sort((a, b) => a - b);
 }
 
-/** TS-CE4 fix: searches full chromatic octave (frets 0..11) so every string strictly sounds a chord tone. */
+const UKE_OPEN_PCS = [7, 0, 4, 9] as const;
+
+/** TS-CE4 / Bug #80: searches chromatic frets 0..11 with ergonomic scoring so every string sounds a chord tone while covering root + 3rd + 7th. */
 export function getUkuleleVoicing(symbol: string): number[] {
   if (UKULELE_OPEN[symbol]) return UKULELE_OPEN[symbol];
   const parsed = parseChordSymbol(symbol);
   if (!parsed) return [0, 0, 0, 3];
-  const chordPcs = new Set(getChordIntervals(parsed.quality).map((i) => (parsed.rootPc + i) % 12));
-  return [7, 0, 4, 9].map((pc) => {
-    for (let fret = 0; fret < 12; fret++) if (chordPcs.has((pc + fret) % 12)) return fret;
-    return -1;
+  const openHit = UKULELE_OPEN[`${pcToNote(parsed.rootPc, false)}${parsed.quality}`]
+    ?? UKULELE_OPEN[`${pcToNote(parsed.rootPc, true)}${parsed.quality}`];
+  if (openHit) return openHit;
+
+  const intervals = getChordIntervals(parsed.quality);
+  const intervalMod = new Set(intervals.map((iv) => ((iv % 12) + 12) % 12));
+  const chordPcs = new Set(intervals.map((iv) => (parsed.rootPc + iv) % 12));
+  const rootPc = parsed.rootPc;
+  const thirdPc = intervalMod.has(3)
+    ? (rootPc + 3) % 12
+    : intervalMod.has(4)
+      ? (rootPc + 4) % 12
+      : intervalMod.has(2)
+        ? (rootPc + 2) % 12
+        : intervalMod.has(5)
+          ? (rootPc + 5) % 12
+          : null;
+  const seventhPc = intervalMod.has(10)
+    ? (rootPc + 10) % 12
+    : intervalMod.has(11)
+      ? (rootPc + 11) % 12
+      : intervalMod.has(9)
+        ? (rootPc + 9) % 12
+        : null;
+  const alteredFifthPc = intervalMod.has(6)
+    ? (rootPc + 6) % 12
+    : intervalMod.has(8)
+      ? (rootPc + 8) % 12
+      : null;
+  const fifthPc = intervalMod.has(7) ? (rootPc + 7) % 12 : null;
+
+  const candidates: number[][] = UKE_OPEN_PCS.map((openPc) => {
+    const frets: number[] = [];
+    for (let fret = 0; fret < 12; fret++) {
+      if (chordPcs.has((openPc + fret) % 12)) frets.push(fret);
+    }
+    return frets.length > 0 ? frets : [-1];
   });
+
+  let best: number[] = [candidates[0][0], candidates[1][0], candidates[2][0], candidates[3][0]];
+  let bestScore = -Infinity;
+
+  for (const f0 of candidates[0]) {
+    for (const f1 of candidates[1]) {
+      for (const f2 of candidates[2]) {
+        for (const f3 of candidates[3]) {
+          let minPos = Infinity;
+          let maxPos = 0;
+          let maxFret = 0;
+          let openCount = 0;
+          let fretSum = 0;
+          const sounded = new Set<number>();
+          const fs = [f0, f1, f2, f3];
+          for (let s = 0; s < 4; s++) {
+            const f = fs[s];
+            if (f >= 0) {
+              sounded.add((UKE_OPEN_PCS[s] + f) % 12);
+              fretSum += f;
+              if (f > maxFret) maxFret = f;
+              if (f === 0) openCount++;
+              else {
+                if (f < minPos) minPos = f;
+                if (f > maxPos) maxPos = f;
+              }
+            }
+          }
+          const span = minPos === Infinity ? 0 : maxPos - minPos;
+          let score = sounded.size * 12 + openCount * 2 - maxFret * 2.5 - span * 3 - fretSum * 0.4;
+          if (span > 4) score -= 120 * (span - 4);
+          if (sounded.has(rootPc)) score += 42;
+          if (thirdPc !== null && sounded.has(thirdPc)) score += 40;
+          if (seventhPc !== null && sounded.has(seventhPc)) score += 38;
+          if (alteredFifthPc !== null && sounded.has(alteredFifthPc)) score += 32;
+          if (fifthPc !== null && sounded.has(fifthPc)) score += 10;
+          if (score > bestScore) {
+            bestScore = score;
+            best = fs;
+          }
+        }
+      }
+    }
+  }
+  return best;
 }
 
 let previewCtx: AudioContext | null = null;
@@ -269,7 +377,7 @@ export function previewChordAudio(symbol: string, instrument: ChordInstrument): 
     if (previewSuspendTimer !== null) window.clearTimeout(previewSuspendTimer);
     previewSuspendTimer = window.setTimeout(() => {
       previewSuspendTimer = null;
-      if (previewCtx && previewCtx.state === "running") void previewCtx.suspend();
+      if (previewCtx && previewCtx.state === "running") void previewCtx.suspend().catch(() => {});
     }, 3000);
   };
   if (ctx.state === "suspended") void ctx.resume().then(schedule).catch(() => {});

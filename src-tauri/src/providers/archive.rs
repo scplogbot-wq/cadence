@@ -45,6 +45,12 @@ pub async fn resolve_audio_stream(client: &Client, identifier: &str) -> Result<R
 }
 
 pub async fn resolve_audio_stream_with_media(client: &Client, media_client: &Client, identifier: &str) -> Result<ResolvedStream, String> {
+    resolve_audio_stream_for_title(client, media_client, identifier, None).await
+}
+
+pub async fn resolve_audio_stream_for_title(
+    client: &Client, media_client: &Client, identifier: &str, target_title: Option<&str>,
+) -> Result<ResolvedStream, String> {
     let trimmed = identifier.trim();
     if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains("..") {
         return Err("Invalid Archive.org item identifier".into());
@@ -55,18 +61,25 @@ pub async fn resolve_audio_stream_with_media(client: &Client, media_client: &Cli
     if !resp.status().is_success() { return Err(format!("Archive HTTP {}", resp.status().as_u16())); }
     let body: Value = resp.json().await.map_err(|e| format!("Archive JSON error: {e}"))?;
     let files = body.get("files").and_then(Value::as_array).ok_or_else(|| "Archive item has no audio files".to_string())?;
-    let mut cands: Vec<(u8, &str, &'static str, &'static str)> = files.iter().filter_map(|f| {
+    let target_tokens: Vec<String> = target_title
+        .map(|t| crate::text_util::fold_diacritics_lower(t).split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() >= 2).map(String::from).collect())
+        .unwrap_or_default();
+    let mut cands: Vec<(i32, u8, &str, &'static str, &'static str)> = files.iter().filter_map(|f| {
         let name = f.get("name").and_then(Value::as_str)?;
         let low = name.to_ascii_lowercase();
-        let (prio, mime, lbl) = if low.ends_with(".mp3") { (0, "audio/mpeg", "Archive.org · Open MP3") }
-            else if low.ends_with(".m4a") { (1, "audio/mp4", "Archive.org · Open AAC") }
-            else if low.ends_with(".ogg") { (2, "audio/ogg", "Archive.org · Open OGG") }
+        let (prio, mime, lbl) = if low.ends_with(".flac") { (0, "audio/flac", "Archive.org · Lossless FLAC") }
+            else if low.ends_with(".mp3") { (1, "audio/mpeg", "Archive.org · Open MP3") }
+            else if low.ends_with(".m4a") { (2, "audio/mp4", "Archive.org · Open AAC") }
+            else if low.ends_with(".ogg") { (3, "audio/ogg", "Archive.org · Open OGG") }
             else { return None; };
-        Some((prio, name, mime, lbl))
+        let ftitle = f.get("title").and_then(Value::as_str).unwrap_or("");
+        let hay = crate::text_util::fold_diacritics_lower(&format!("{name} {ftitle}"));
+        let title_hits = target_tokens.iter().filter(|tok| crate::text_util::contains_whole_phrase(&hay, tok)).count() as i32;
+        Some((title_hits, prio, name, mime, lbl))
     }).collect();
-    cands.sort_by_key(|c| c.0);
+    cands.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
-    for (_, name, mime, label) in cands.into_iter().take(5) {
+    for (_, _, name, mime, label) in cands.into_iter().take(5) {
         let enc_name: String = name.split('/').map(crate::text_util::percent_encode_path_segment).collect::<Vec<_>>().join("/");
         let dl = format!("https://archive.org/download/{enc_id}/{enc_name}");
         if let Ok(probe) = media_client.get(&dl).timeout(Duration::from_secs(14)).header("User-Agent", "Cadence/1.0").header("Range", "bytes=0-1").send().await {
@@ -75,6 +88,7 @@ pub async fn resolve_audio_stream_with_media(client: &Client, media_client: &Cli
             let ct = probe.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
             if (code == 200 || code == 206) && !ct.starts_with("text/") && !ct.starts_with("application/json")
                 && crate::stream_proxy::validate_public_http_url(&fu).is_ok()
+                && crate::stream_proxy::is_response_public_ip(&probe)
             {
                 if code == 206 { let _ = tokio::time::timeout(Duration::from_secs(5), probe.bytes()).await; }
                 return Ok(ResolvedStream {

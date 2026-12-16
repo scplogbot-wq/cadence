@@ -2,6 +2,7 @@ import { FormEvent, memo, useEffect, useMemo, useState } from "react";
 import { Disc3, ExternalLink, KeyRound, Link2, Play, RefreshCw, ShieldAlert, User } from "lucide-react";
 import { openStatsFmAuthWindow, StatsFmDashboard, Track } from "../api/bridge";
 import { ArtworkImg } from "../components/ArtworkImg";
+import { CadenceSegmentedTabs } from "../components/CadenceControls";
 import { TrackList } from "../components/TrackList";
 import { useConfirmAction } from "../hooks/useConfirmAction";
 import { formatClock, formatHoursTotal } from "../utils/format";
@@ -132,15 +133,18 @@ export const StatsFmView = memo(function StatsFmView({
                   <span className="profile-hero__name">{dashboard.profile.displayName}</span>
                   {dashboard.profile.isPlus && <span className="provider-pill provider-pill--accent">Plus</span>}
                 </div>
-                <div className="profile-hero__sub">@{dashboard.profile.customId}{dashboard.profile.bio ? ` · ${dashboard.profile.bio}` : ""}</div>
+                <div className="profile-hero__sub">
+                  {[dashboard.profile.customId ? `@${dashboard.profile.customId}` : "", dashboard.profile.bio || ""].filter(Boolean).join(" · ")}
+                </div>
               </div>
             </div>
-            <div className="pill-tabs" role="tablist" aria-label="Time range">
-              {RANGES.map((r) => (
-                <button key={r.id} type="button" role="tab" aria-selected={range === r.id}
-                  className={`pill-tab ${range === r.id ? "pill-tab--active" : ""}`} onClick={() => onRangeChange(r.id)}>{r.label}</button>
-              ))}
-            </div>
+            <CadenceSegmentedTabs
+              size="sm"
+              value={range}
+              options={RANGES.map((r) => ({ value: r.id, label: r.label }))}
+              onChange={onRangeChange}
+              ariaLabel="Time range"
+            />
           </div>
 
           {dashboard.warnings.length > 0 && (
@@ -173,15 +177,17 @@ export const StatsFmView = memo(function StatsFmView({
           </div>
 
           <div className="toolbar-row">
-            <div className="pill-tabs" role="tablist" aria-label="stats.fm feeds">
-              {([
-                ["topTracks", `Top Tracks (${topTracks.length})`], ["recent", `Recently Played (${recentTracks.length})`],
-                ["artists", `Top Artists (${dashboard.topArtists.length})`], ["albums", `Top Albums (${dashboard.topAlbums.length})`],
-              ] as const).map(([id, label]) => (
-                <button key={id} type="button" role="tab" aria-selected={activeTab === id}
-                  className={`pill-tab ${activeTab === id ? "pill-tab--active" : ""}`} onClick={() => setActiveTab(id)}>{label}</button>
-              ))}
-            </div>
+            <CadenceSegmentedTabs
+              value={activeTab}
+              options={[
+                { value: "topTracks" as const, label: `Top Tracks (${topTracks.length})` },
+                { value: "recent" as const, label: `Recently Played (${recentTracks.length})` },
+                { value: "artists" as const, label: `Top Artists (${dashboard.topArtists.length})` },
+                { value: "albums" as const, label: `Top Albums (${dashboard.topAlbums.length})` },
+              ]}
+              onChange={setActiveTab}
+              ariaLabel="stats.fm feeds"
+            />
             {activeTab === "topTracks" && topTracks.length > 0 && (
               <button type="button" className="pill-btn pill-btn--accent pill-btn--sm" onClick={() => onPlayTrack(topTracks[0], 0, topTracks)}><Play size={13} fill="currentColor" /><span>Play Top Tracks</span></button>
             )}
@@ -198,12 +204,17 @@ export const StatsFmView = memo(function StatsFmView({
           ) : (
             <div className="card-grid">
               {dashboard.topArtists.map((art, idx) => (
-                <div key={`${art.position}-${art.name}-${idx}`} role="button" tabIndex={0} className="media-card" onClick={() => onSearchArtistOrAlbum(art.name)}
-                  onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); onSearchArtistOrAlbum(art.name); } }}>
+                <button
+                  key={`${art.position}-${art.name}-${idx}`}
+                  type="button"
+                  className="media-card"
+                  aria-label={`Search top artist #${art.position} ${art.name}`}
+                  onClick={() => onSearchArtistOrAlbum(art.name)}
+                >
                   <div className="media-card__art media-card__art--round"><ArtworkImg rawUrl={art.image} size="card" alt={art.name} fallback={<User size={34} />} /></div>
                   <div className="media-card__title" title={`#${art.position} · ${art.name}`}>#{art.position} · {art.name}</div>
                   <div className="media-card__sub" title={`${art.streams} streams · ${formatHoursTotal(art.playedMs)}`}>{art.streams} streams · {formatHoursTotal(art.playedMs)}</div>
-                </div>
+                </button>
               ))}
             </div>
           ))}
@@ -215,12 +226,17 @@ export const StatsFmView = memo(function StatsFmView({
               {dashboard.topAlbums.map((alb, idx) => {
                 const q = `${alb.name} ${alb.artist}`.trim();
                 return (
-                  <div key={`${alb.position}-${alb.artist}-${alb.name}-${idx}`} role="button" tabIndex={0} className="media-card" onClick={() => onSearchArtistOrAlbum(q)}
-                    onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); onSearchArtistOrAlbum(q); } }}>
+                  <button
+                    key={`${alb.position}-${alb.artist}-${alb.name}-${idx}`}
+                    type="button"
+                    className="media-card"
+                    aria-label={`Search top album #${alb.position} ${alb.name} by ${alb.artist}`}
+                    onClick={() => onSearchArtistOrAlbum(q)}
+                  >
                     <div className="media-card__art"><ArtworkImg rawUrl={alb.image} size="card" alt={alb.name} fallback={<Disc3 size={34} />} /><span className="media-card__rank mono-num">#{alb.position}</span></div>
                     <div className="media-card__title" title={alb.name}>{alb.name}</div>
                     <div className="media-card__sub" title={`${alb.artist} · ${alb.streams} streams`}>{alb.artist} · {alb.streams} streams</div>
-                  </div>
+                  </button>
                 );
               })}
             </div>

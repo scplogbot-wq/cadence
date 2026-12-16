@@ -11,10 +11,12 @@ export function CommandPalette({ open, onClose, actions }: CommandPaletteProps) 
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
+  const pointerMovedRef = useRef(false);
   const listId = useId();
 
   useEffect(() => {
     if (!open) return;
+    pointerMovedRef.current = false;
     setQuery(""); setSelected(0);
   }, [open]);
 
@@ -60,8 +62,8 @@ export function CommandPalette({ open, onClose, actions }: CommandPaletteProps) 
             role="combobox" aria-expanded={true} aria-autocomplete="list" aria-controls={listId}
             aria-activedescendant={filtered[safeSelected] ? `${listId}-opt-${safeSelected}` : undefined}
             onKeyDown={(e) => {
-              if (e.key === "ArrowDown") { e.preventDefault(); if (filtered.length) setSelected((i) => Math.min(filtered.length - 1, i + 1)); }
-              else if (e.key === "ArrowUp") { e.preventDefault(); setSelected((i) => Math.max(0, i - 1)); }
+              if (e.key === "ArrowDown") { pointerMovedRef.current = false; e.preventDefault(); if (filtered.length) setSelected((i) => Math.min(filtered.length - 1, i + 1)); }
+              else if (e.key === "ArrowUp") { pointerMovedRef.current = false; e.preventDefault(); setSelected((i) => Math.max(0, i - 1)); }
               else if (e.key === "Enter") { e.preventDefault(); execute(filtered[safeSelected]); }
               else if (e.key === "Escape") { e.preventDefault(); onClose(); }
             }}
@@ -69,7 +71,7 @@ export function CommandPalette({ open, onClose, actions }: CommandPaletteProps) 
           <span className="mono-num palette-shortcut">Ctrl+P</span>
           <button type="button" className="icon-circle icon-circle--xs" onClick={onClose} aria-label="Close command palette"><X size={14} aria-hidden="true" /></button>
         </div>
-        <div ref={listRef} id={listId} role="listbox" aria-label="Commands" className="palette-list">
+        <div ref={listRef} id={listId} role="listbox" aria-label="Commands" className="palette-list" onPointerMove={() => { pointerMovedRef.current = true; }}>
           {filtered.length === 0 ? (
             <div className="palette-empty">No matching commands for &ldquo;{query}&rdquo;</div>
           ) : filtered.map((item, idx) => {
@@ -77,7 +79,7 @@ export function CommandPalette({ open, onClose, actions }: CommandPaletteProps) 
             return (
               <button key={item.id} id={`${listId}-opt-${idx}`} type="button" role="option" aria-selected={active}
                 className={`palette-item ${active ? "palette-item--active" : ""}`}
-                onMouseEnter={() => setSelected(idx)} onClick={() => execute(item)}>
+                onMouseEnter={() => { if (pointerMovedRef.current) setSelected(idx); }} onClick={() => execute(item)}>
                 <div className="palette-item__copy">
                   <div className="palette-item__label">{item.label}</div>
                   {item.hint && <div className="palette-item__hint">{item.hint}</div>}

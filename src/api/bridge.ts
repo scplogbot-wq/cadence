@@ -170,11 +170,80 @@ export interface EqConfig {
   playbackRate: number; preservesPitch: boolean; crossfadeSec: number; preampDb?: number; autoHeadroom?: boolean;
 }
 export interface PluginStateEntry { id: string; enabled: boolean; approvedPermissions: string[]; settings: Record<string, unknown>; }
+
+export type ProfileAvatarMode = "initials" | "image" | "emoji" | "gradient";
+export type ProfileAvatarShape = "squircle" | "circle" | "rounded" | "hex";
+export type ProfileAvatarFrame = "none" | "accent-ring" | "aurora-ring" | "vinyl-groove" | "glass-halo";
+export type ProfileBannerMode = "shader" | "gradient" | "image" | "solid";
+export type ProfileCardStyle = "glass" | "elevated" | "minimal" | "spotlight";
+
+export interface ProfileSocialLink {
+  label: string;
+  url: string;
+}
+
+export interface UserProfile {
+  displayName: string;
+  pronouns: string;
+  bio: string;
+  statusEmoji: string;
+  statusText: string;
+  location: string;
+  favoriteGenres: string[];
+  badges: string[];
+  avatarMode: ProfileAvatarMode;
+  avatarImage: string;
+  avatarEmoji: string;
+  avatarGradient: string;
+  avatarShape: ProfileAvatarShape;
+  avatarFrame: ProfileAvatarFrame;
+  bannerMode: ProfileBannerMode;
+  bannerImage: string;
+  bannerGradient: string;
+  bannerFocalY: number;
+  profileAccent: string;
+  cardStyle: ProfileCardStyle;
+  pinnedTrack: Track | null;
+  pinnedPlaylistIds: string[];
+  socialLinks: ProfileSocialLink[];
+  showNowPlaying: boolean;
+  showStatsSummary: boolean;
+}
+
+export const DEFAULT_USER_PROFILE: UserProfile = {
+  displayName: "",
+  pronouns: "",
+  bio: "",
+  statusEmoji: "",
+  statusText: "",
+  location: "",
+  favoriteGenres: [],
+  badges: [],
+  avatarMode: "initials",
+  avatarImage: "",
+  avatarEmoji: "",
+  avatarGradient: "sunset",
+  avatarShape: "squircle",
+  avatarFrame: "none",
+  bannerMode: "gradient",
+  bannerImage: "",
+  bannerGradient: "aurora",
+  bannerFocalY: 50,
+  profileAccent: "",
+  cardStyle: "glass",
+  pinnedTrack: null,
+  pinnedPlaylistIds: [],
+  socialLinks: [],
+  showNowPlaying: true,
+  showStatsSummary: true,
+};
+
 export interface PersistedState {
   themeId: string; shader: ShaderConfig; appearance: AppearanceConfig; eq: EqConfig;
   lyricsChords: LyricsChordConfig; volume: number; muted: boolean; shuffle: boolean;
   repeat: "off" | "all" | "one"; statsfmHandle: string; statsfmToken: string;
   accounts: LinkedAccounts; favorites: Track[]; playlists: Playlist[]; recentSearches: string[]; plugins?: PluginStateEntry[];
+  userProfile: UserProfile;
 }
 export const DEFAULT_PERSISTED_STATE: PersistedState = {
   themeId: "obsidian-ember",
@@ -184,6 +253,7 @@ export const DEFAULT_PERSISTED_STATE: PersistedState = {
   lyricsChords: DEFAULT_LYRICS_CHORDS,
   volume: 0.85, muted: false, shuffle: false, repeat: "off", statsfmHandle: "", statsfmToken: "",
   accounts: DEFAULT_LINKED_ACCOUNTS, favorites: [], playlists: [], recentSearches: [], plugins: [],
+  userProfile: DEFAULT_USER_PROFILE,
 };
 
 export const isTauriRuntime = (): boolean => typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -357,6 +427,68 @@ function mergePersisted(src: Partial<PersistedState>): PersistedState {
     autoRadio: typeof rawAcc.autoRadio === "boolean" ? rawAcc.autoRadio : true,
   };
 
+  const rawProf = (src.userProfile && typeof src.userProfile === "object" ? src.userProfile : {}) as Partial<UserProfile>;
+  const safeStr = (v: unknown, max: number) => typeof v === "string" ? v.trim().slice(0, max) : "";
+  const safeImg = (v: unknown, maxDataBytes: number) => {
+    if (typeof v !== "string") return "";
+    const t = v.trim();
+    if (!t) return "";
+    if (/^data:image\/(?:webp|jpeg|png);base64,/i.test(t) && t.length <= maxDataBytes) return t;
+    if (t.length <= 512 && t.startsWith("https://")) {
+      try { if (new URL(t).protocol === "https:") return t; } catch { /* ignore */ }
+    }
+    return "";
+  };
+  const rawAccent = typeof rawProf.profileAccent === "string" ? rawProf.profileAccent.trim() : "";
+  const userProfile: UserProfile = {
+    displayName: safeStr(rawProf.displayName, 48),
+    pronouns: safeStr(rawProf.pronouns, 24),
+    bio: typeof rawProf.bio === "string" ? rawProf.bio.trim().slice(0, 280) : "",
+    statusEmoji: safeStr(rawProf.statusEmoji, 8),
+    statusText: safeStr(rawProf.statusText, 60),
+    location: safeStr(rawProf.location, 48),
+    favoriteGenres: Array.isArray(rawProf.favoriteGenres)
+      ? rawProf.favoriteGenres.map((g) => safeStr(g, 24)).filter(Boolean).slice(0, 6)
+      : [],
+    badges: Array.isArray(rawProf.badges)
+      ? rawProf.badges.map((b) => safeStr(b, 24)).filter(Boolean).slice(0, 4)
+      : [],
+    avatarMode: (["initials", "image", "emoji", "gradient"] as const).includes(rawProf.avatarMode as ProfileAvatarMode)
+      ? (rawProf.avatarMode as ProfileAvatarMode) : "initials",
+    avatarImage: safeImg(rawProf.avatarImage, 96 * 1024),
+    avatarEmoji: safeStr(rawProf.avatarEmoji, 8),
+    avatarGradient: safeStr(rawProf.avatarGradient, 40) || "sunset",
+    avatarShape: (["squircle", "circle", "rounded", "hex"] as const).includes(rawProf.avatarShape as ProfileAvatarShape)
+      ? (rawProf.avatarShape as ProfileAvatarShape) : "squircle",
+    avatarFrame: (["none", "accent-ring", "aurora-ring", "vinyl-groove", "glass-halo"] as const).includes(rawProf.avatarFrame as ProfileAvatarFrame)
+      ? (rawProf.avatarFrame as ProfileAvatarFrame) : "none",
+    bannerMode: (["shader", "gradient", "image", "solid"] as const).includes(rawProf.bannerMode as ProfileBannerMode)
+      ? (rawProf.bannerMode as ProfileBannerMode) : "gradient",
+    bannerImage: safeImg(rawProf.bannerImage, 170 * 1024),
+    bannerGradient: safeStr(rawProf.bannerGradient, 40) || "aurora",
+    bannerFocalY: Math.round(finiteOr(rawProf.bannerFocalY, 50, 0, 100)),
+    profileAccent: /^#[0-9a-fA-F]{6}$/.test(rawAccent) ? rawAccent : "",
+    cardStyle: (["glass", "elevated", "minimal", "spotlight"] as const).includes(rawProf.cardStyle as ProfileCardStyle)
+      ? (rawProf.cardStyle as ProfileCardStyle) : "glass",
+    pinnedTrack: rawProf.pinnedTrack && typeof rawProf.pinnedTrack === "object" && typeof rawProf.pinnedTrack.id === "string"
+      ? rawProf.pinnedTrack : null,
+    pinnedPlaylistIds: Array.isArray(rawProf.pinnedPlaylistIds)
+      ? rawProf.pinnedPlaylistIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0).slice(0, 4)
+      : [],
+    socialLinks: Array.isArray(rawProf.socialLinks)
+      ? rawProf.socialLinks
+        .filter((l): l is ProfileSocialLink => Boolean(l && typeof l === "object"))
+        .map((l) => ({ label: safeStr(l.label, 24), url: safeStr(l.url, 512) }))
+        .filter((l) => {
+          if (!l.label || !l.url.startsWith("https://")) return false;
+          try { return new URL(l.url).protocol === "https:"; } catch { return false; }
+        })
+        .slice(0, 4)
+      : [],
+    showNowPlaying: typeof rawProf.showNowPlaying === "boolean" ? rawProf.showNowPlaying : true,
+    showStatsSummary: typeof rawProf.showStatsSummary === "boolean" ? rawProf.showStatsSummary : true,
+  };
+
   return {
     ...DEFAULT_PERSISTED_STATE,
     ...src,
@@ -376,6 +508,7 @@ function mergePersisted(src: Partial<PersistedState>): PersistedState {
     eq,
     lyricsChords,
     accounts,
+    userProfile,
   };
 }
 

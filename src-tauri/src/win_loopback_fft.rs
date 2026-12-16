@@ -1,7 +1,7 @@
 //! Optional read-only Windows WASAPI loopback FFT streamer for YouTube Embed playback.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use tauri::{AppHandle, Emitter};
 
 #[cfg(any(target_os = "windows", test))]
@@ -70,6 +70,7 @@ pub(crate) fn decode_pcm_frames_to_mono_ring(
 pub struct WinLoopbackFftController {
     running: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
+    wake: Arc<(Mutex<u64>, Condvar)>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     toggle_lock: Mutex<()>,
 }
@@ -79,9 +80,17 @@ impl WinLoopbackFftController {
         Self {
             running: Arc::new(AtomicBool::new(false)),
             generation: Arc::new(AtomicU64::new(0)),
+            wake: Arc::new((Mutex::new(0), Condvar::new())),
             worker: Mutex::new(None),
             toggle_lock: Mutex::new(()),
         }
+    }
+
+    fn signal_wake(&self) {
+        let (lock, cv) = &*self.wake;
+        let mut seq = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *seq = seq.wrapping_add(1);
+        cv.notify_all();
     }
 
     pub fn set_active(&self, active: bool, app: AppHandle) {
@@ -89,12 +98,14 @@ impl WinLoopbackFftController {
         if !active {
             self.generation.fetch_add(1, Ordering::SeqCst);
             let was_running = self.running.swap(false, Ordering::SeqCst);
+            self.signal_wake();
             if was_running {
                 let _ = app.emit("cadence://embed-fft", &[0u8; 64][..]);
             }
             return;
         }
         if self.running.load(Ordering::SeqCst) { return; }
+        self.signal_wake();
         // Join any exiting capture thread before starting a new WASAPI session (prevents concurrent capture overlap).
         if let Some(prev) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = prev.join();
@@ -105,9 +116,10 @@ impl WinLoopbackFftController {
         {
             let flag = Arc::clone(&self.running);
             let gen_arc = Arc::clone(&self.generation);
+            let wake_arc = Arc::clone(&self.wake);
             match std::thread::Builder::new()
                 .name("cadence-wasapi-fft".into())
-                .spawn(move || run_wasapi_loopback(flag, gen_arc, my_gen, app))
+                .spawn(move || run_wasapi_loopback(flag, gen_arc, wake_arc, my_gen, app))
             {
                 Ok(handle) => {
                     *self.worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
@@ -128,7 +140,29 @@ impl WinLoopbackFftController {
 }
 
 #[cfg(target_os = "windows")]
-fn run_wasapi_loopback(running: Arc<AtomicBool>, generation: Arc<AtomicU64>, my_gen: u64, app: AppHandle) {
+fn wait_interruptible(
+    wake: &(Mutex<u64>, Condvar),
+    running: &AtomicBool,
+    generation: &AtomicU64,
+    my_gen: u64,
+    dur: std::time::Duration,
+) {
+    let (lock, cv) = wake;
+    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let start_seq = *guard;
+    let _ = cv.wait_timeout_while(guard, dur, |seq| {
+        *seq == start_seq && running.load(Ordering::Relaxed) && generation.load(Ordering::SeqCst) == my_gen
+    });
+}
+
+#[cfg(target_os = "windows")]
+fn run_wasapi_loopback(
+    running: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
+    wake: Arc<(Mutex<u64>, Condvar)>,
+    my_gen: u64,
+    app: AppHandle,
+) {
     use std::ffi::c_void;
     use std::ptr;
     use std::time::{Duration, Instant};
@@ -227,7 +261,7 @@ fn run_wasapi_loopback(running: Arc<AtomicBool>, generation: Arc<AtomicU64>, my_
             if ((**(enumerator.0 as *const *const EnumVtbl)).get_default)(enumerator.0, 0, 0, &mut raw_dev) < 0 || raw_dev.is_null() {
                 init_failures += 1;
                 if init_failures >= 5 { break; }
-                std::thread::sleep(Duration::from_millis(350));
+                wait_interruptible(&wake, &running, &generation, my_gen, Duration::from_millis(350));
                 continue;
             }
             drop(enumerator);
@@ -236,7 +270,7 @@ fn run_wasapi_loopback(running: Arc<AtomicBool>, generation: Arc<AtomicU64>, my_
             if ((**(device.0 as *const *const DevVtbl)).activate)(device.0, &IID_IAUDIO_CLIENT, CLSCTX_ALL, ptr::null_mut(), &mut raw_ac) < 0 || raw_ac.is_null() {
                 init_failures += 1;
                 if init_failures >= 5 { break; }
-                std::thread::sleep(Duration::from_millis(350));
+                wait_interruptible(&wake, &running, &generation, my_gen, Duration::from_millis(350));
                 continue;
             }
             drop(device);
@@ -246,7 +280,7 @@ fn run_wasapi_loopback(running: Arc<AtomicBool>, generation: Arc<AtomicU64>, my_
             if ((*ac_vtbl).get_mix)(audio_client.0, &mut mix_fmt) < 0 || mix_fmt.is_null() {
                 init_failures += 1;
                 if init_failures >= 5 { break; }
-                std::thread::sleep(Duration::from_millis(350));
+                wait_interruptible(&wake, &running, &generation, my_gen, Duration::from_millis(350));
                 continue;
             }
             let (fmt_tag, channels, bits, block_align, cb_size) = (
@@ -256,46 +290,55 @@ fn run_wasapi_loopback(running: Arc<AtomicBool>, generation: Arc<AtomicU64>, my_
                 (*mix_fmt).n_block_align as usize,
                 (*mix_fmt).cb_size,
             );
-            // Inspect WAVEFORMATEXTENSIBLE SubFormat GUID so 24/32-bit integer PCM is never misread as f32
+            // Inspect WAVEFORMATEXTENSIBLE SubFormat GUID via unaligned read BEFORE initializing IAudioClient.
             let sample_fmt = match (fmt_tag, bits) {
                 (3, 32) => Some(SampleFmt::F32),
                 (1, 16) => Some(SampleFmt::I16),
                 (1, 24) => Some(SampleFmt::I24),
                 (1, 32) => Some(SampleFmt::I32),
                 (0xfffe, 32) if cb_size >= 22 => {
-                    let sub = (*(mix_fmt as *const WaveFormatExtensible)).sub_format;
+                    let sub = ptr::read_unaligned(ptr::addr_of!((*(mix_fmt as *const WaveFormatExtensible)).sub_format));
                     if sub == SUBFORMAT_IEEE_FLOAT { Some(SampleFmt::F32) }
                     else if sub == SUBFORMAT_PCM { Some(SampleFmt::I32) }
                     else { None }
                 }
                 (0xfffe, 24) if cb_size >= 22 => {
-                    if (*(mix_fmt as *const WaveFormatExtensible)).sub_format == SUBFORMAT_PCM { Some(SampleFmt::I24) } else { None }
+                    let sub = ptr::read_unaligned(ptr::addr_of!((*(mix_fmt as *const WaveFormatExtensible)).sub_format));
+                    if sub == SUBFORMAT_PCM { Some(SampleFmt::I24) } else { None }
                 }
                 (0xfffe, 16) if cb_size >= 22 => {
-                    if (*(mix_fmt as *const WaveFormatExtensible)).sub_format == SUBFORMAT_PCM { Some(SampleFmt::I16) } else { None }
+                    let sub = ptr::read_unaligned(ptr::addr_of!((*(mix_fmt as *const WaveFormatExtensible)).sub_format));
+                    if sub == SUBFORMAT_PCM { Some(SampleFmt::I16) } else { None }
                 }
                 _ => None,
             };
-            let hr_init = ((*ac_vtbl).init)(audio_client.0, 0, 0x0002_0000, 1_000_000, 0, mix_fmt, ptr::null());
-            CoTaskMemFree(mix_fmt as *const c_void);
-            let Some(sample_fmt) = sample_fmt.filter(|_| hr_init >= 0) else {
+            let Some(sample_fmt) = sample_fmt else {
+                CoTaskMemFree(mix_fmt as *const c_void);
                 init_failures += 1;
                 if init_failures >= 5 { break; }
-                std::thread::sleep(Duration::from_millis(350));
+                wait_interruptible(&wake, &running, &generation, my_gen, Duration::from_millis(350));
                 continue;
             };
+            let hr_init = ((*ac_vtbl).init)(audio_client.0, 0, 0x0002_0000, 1_000_000, 0, mix_fmt, ptr::null());
+            CoTaskMemFree(mix_fmt as *const c_void);
+            if hr_init < 0 {
+                init_failures += 1;
+                if init_failures >= 5 { break; }
+                wait_interruptible(&wake, &running, &generation, my_gen, Duration::from_millis(350));
+                continue;
+            }
             let mut raw_cap = ptr::null_mut();
             if ((*ac_vtbl).get_svc)(audio_client.0, &IID_IAUDIO_CAPTURE_CLIENT, &mut raw_cap) < 0 || raw_cap.is_null() {
                 init_failures += 1;
                 if init_failures >= 5 { break; }
-                std::thread::sleep(Duration::from_millis(350));
+                wait_interruptible(&wake, &running, &generation, my_gen, Duration::from_millis(350));
                 continue;
             }
             let capture = ComPtr(raw_cap);
             if ((*ac_vtbl).start)(audio_client.0) < 0 {
                 init_failures += 1;
                 if init_failures >= 5 { break; }
-                std::thread::sleep(Duration::from_millis(350));
+                wait_interruptible(&wake, &running, &generation, my_gen, Duration::from_millis(350));
                 continue;
             }
 
@@ -356,7 +399,7 @@ fn run_wasapi_loopback(running: Arc<AtomicBool>, generation: Arc<AtomicU64>, my_
             init_failures += 1;
             if init_failures >= 5 { break; }
             ring.fill(0.0);
-            std::thread::sleep(Duration::from_millis(350));
+            wait_interruptible(&wake, &running, &generation, my_gen, Duration::from_millis(350));
         }
         if generation.load(Ordering::SeqCst) == my_gen {
             running.store(false, Ordering::SeqCst);

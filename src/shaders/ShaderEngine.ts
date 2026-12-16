@@ -63,6 +63,7 @@ export class ShaderEngine {
   private lastResizeArgs: [number, number, number] | null = null;
 
   private activeId = "liquid-glass";
+  private requestedShaderId = "liquid-glass";
   private lastDrawnId = "liquid-glass";
   private time = 0;
   private paused = false;
@@ -164,18 +165,21 @@ export class ShaderEngine {
   setOnDirty(cb?: () => void): void { this.onDirty = cb; }
   setOnContextRestored(cb?: () => void): void { this.onContextRestored = cb; }
 
-  reportFrameDeltaMs(dtMs: number): void {
+  reportFrameDeltaMs(dtMs: number, targetFrameMs = 16.7): void {
     if (this.paused || this.contextLost || this.backbufferSuspended) return;
     if (!Number.isFinite(dtMs) || dtMs <= 0 || dtMs > 250) return;
+    const safeTarget = Number.isFinite(targetFrameMs) && targetFrameMs > 4 ? targetFrameMs : 16.7;
+    const slowThreshold = Math.max(26, safeTarget * 1.45);
+    const recoverThreshold = Math.max(19.5, safeTarget * 1.15);
     this.frameDeltaEmaMs = this.frameDeltaEmaMs * 0.88 + dtMs * 0.12;
-    if (this.frameDeltaEmaMs > 26) {
+    if (this.frameDeltaEmaMs > slowThreshold) {
       this.fastFrameStreak = 0;
       if (++this.slowFrameStreak >= 18 && this.adaptiveScale > 0.72) {
         this.adaptiveScale = Math.max(0.72, Number((this.adaptiveScale * 0.84).toFixed(2)));
         this.slowFrameStreak = 0;
         if (this.lastResizeArgs) this.resize(...this.lastResizeArgs);
       }
-    } else if (this.frameDeltaEmaMs < 19.5 && this.adaptiveScale < 1.0) {
+    } else if (this.frameDeltaEmaMs < recoverThreshold && this.adaptiveScale < 1.0) {
       this.slowFrameStreak = 0;
       if (++this.fastFrameStreak >= 180) {
         this.adaptiveScale = 1.0; this.fastFrameStreak = 0;
@@ -223,6 +227,13 @@ export class ShaderEngine {
         this.sourceCache.set(id, src); this.failedIds.delete(id); this.evictProgram(id);
         if (this.activeId === id) this.dirty = true;
       }
+    }
+    // Promote pending requested plugin shader once its GLSL source finishes hydrating.
+    if (this.requestedShaderId && this.activeId !== this.requestedShaderId && sources.has(this.requestedShaderId)) {
+      this.activeId = this.requestedShaderId;
+      this.failedIds.delete(this.requestedShaderId);
+      if (this.lastResizeArgs) this.resize(...this.lastResizeArgs);
+      this.dirty = true;
     }
     if (this.dirty) this.onDirty?.();
   }
@@ -286,7 +297,8 @@ export class ShaderEngine {
   }
 
   setActiveShader(id: string): void {
-    const resolved = getShaderPresetById(id) ? id : "liquid-glass";
+    this.requestedShaderId = id;
+    const resolved = (getShaderPresetById(id) || this.sourceCache.has(id)) ? id : "liquid-glass";
     const changed = this.activeId !== resolved;
     this.activeId = resolved;
     this.ensureSourceLoaded(resolved);

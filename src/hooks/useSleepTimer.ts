@@ -11,6 +11,7 @@ class SleepTimerStore {
   private endsAt: number | null = null;
   private remainingSec: number | null = null;
   private timerId: number | null = null;
+  private fadeResetTimerId: number | null = null;
   private listeners = new Set<Listener>();
   private audio: AudioEngine | null = null;
   private onFinish: (() => void) | null = null;
@@ -35,6 +36,10 @@ class SleepTimerStore {
     if (this.timerId !== null) {
       window.clearInterval(this.timerId);
       this.timerId = null;
+    }
+    if (this.fadeResetTimerId !== null) {
+      window.clearTimeout(this.fadeResetTimerId);
+      this.fadeResetTimerId = null;
     }
     if (!minutes || minutes <= 0) {
       this.endsAt = null;
@@ -73,8 +78,13 @@ class SleepTimerStore {
       }
       this.endsAt = null;
       this.remainingSec = null;
+      this.audio?.setSleepFadeFactor(0);
       this.audio?.pause();
-      this.audio?.setSleepFadeFactor(1.0);
+      if (this.fadeResetTimerId !== null) window.clearTimeout(this.fadeResetTimerId);
+      this.fadeResetTimerId = window.setTimeout(() => {
+        this.fadeResetTimerId = null;
+        if (this.endsAt === null) this.audio?.setSleepFadeFactor(1.0);
+      }, 60);
       this.emit();
       this.onFinish?.();
       return;

@@ -25,6 +25,7 @@ const getSyncHandler = createMemoizedEdgeHandler(
       pepper,
       allowedOrigins,
       requireStrongPepper: true,
+      trustedProxy: "vercel",
     }),
 );
 

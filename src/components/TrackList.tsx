@@ -57,23 +57,23 @@ export function useVirtualWindow(
 }
 
 interface TrackRowProps {
-  track: Track; idx: number; tracks: Track[]; isCurrent: boolean; isPlaying: boolean; isFav: boolean;
+  track: Track; displayIdx: number; playIdx: number; tracks: Track[]; isCurrent: boolean; isPlaying: boolean; isFav: boolean;
   onPlayTrack: (track: Track, index: number, list: Track[]) => void;
   onAddToQueue: (track: Track) => void; onToggleFavorite: (track: Track) => void;
   onAddToPlaylist?: (track: Track) => void; onRemoveTrack?: (track: Track, index: number) => void;
 }
 
 const TrackRow = memo(function TrackRow({
-  track, idx, tracks, isCurrent, isPlaying, isFav,
+  track, displayIdx, playIdx, tracks, isCurrent, isPlaying, isFav,
   onPlayTrack, onAddToQueue, onToggleFavorite, onAddToPlaylist, onRemoveTrack,
 }: TrackRowProps) {
   const secondary = [track.artist, track.playedAt ? formatRelativeIso(track.playedAt) : ""].filter(Boolean).join(" · ");
   return (
     <div role="listitem" tabIndex={0} className={`track-row ${isCurrent ? "track-row--active" : ""}`}
-      onClick={() => onPlayTrack(track, idx, tracks)}
-      onKeyDown={(e) => { if (e.target === e.currentTarget && e.key === "Enter") { e.preventDefault(); e.stopPropagation(); onPlayTrack(track, idx, tracks); } }}>
+      onClick={() => onPlayTrack(track, playIdx, tracks)}
+      onKeyDown={(e) => { if (e.target === e.currentTarget && e.key === "Enter") { e.preventDefault(); e.stopPropagation(); onPlayTrack(track, playIdx, tracks); } }}>
       <div className="track-index">
-        {isCurrent && isPlaying ? <span className="eq-bars" aria-label="Playing"><span /><span /><span /></span> : <span>{String(idx + 1).padStart(2, "0")}</span>}
+        {isCurrent && isPlaying ? <span className="eq-bars" aria-label="Playing"><span /><span /><span /></span> : <span>{String(displayIdx + 1).padStart(2, "0")}</span>}
       </div>
       <div className="track-art">
         <ArtworkImg rawUrl={track.artworkUrl} size="thumb" fallback={<Music size={17} />} />
@@ -96,7 +96,7 @@ const TrackRow = memo(function TrackRow({
             aria-label={`Save ${track.title} to playlist`} title="Save to playlist"><Plus size={15} aria-hidden="true" /></button>
         )}
         {onRemoveTrack && (
-          <button type="button" className="icon-circle icon-circle--sm track-action-reveal" onClick={() => onRemoveTrack(track, idx)}
+          <button type="button" className="icon-circle icon-circle--sm track-action-reveal" onClick={() => onRemoveTrack(track, playIdx)}
             aria-label={`Remove ${track.title} from playlist`} title="Remove from playlist"><Trash2 size={14} aria-hidden="true" /></button>
         )}
         <button type="button" className={`icon-circle icon-circle--sm track-action-fav ${isFav ? "icon-circle--active track-action-fav--pinned" : ""}`}
@@ -130,9 +130,11 @@ export const TrackList = memo(function TrackList({
     <div ref={listRef} className="track-list" role="list"
       style={padTop || padBottom ? { paddingTop: padTop, paddingBottom: padBottom } : undefined}>
       {visible.map((track, off) => {
-        const idx = start + off, isCurrent = currentTrackId === track.id;
+        const displayIdx = start + off, isCurrent = currentTrackId === track.id;
+        const resolvedIdx = contextList && contextList !== tracks ? contextList.findIndex((t) => t.id === track.id) : displayIdx;
+        const playIdx = resolvedIdx >= 0 ? resolvedIdx : displayIdx;
         return (
-          <TrackRow key={`${track.id}-${idx}`} track={track} idx={idx} tracks={playbackList} isCurrent={isCurrent}
+          <TrackRow key={`${track.id}-${displayIdx}`} track={track} displayIdx={displayIdx} playIdx={playIdx} tracks={playbackList} isCurrent={isCurrent}
             isPlaying={isCurrent && isPlaying} isFav={favoriteIds.has(track.id)} onPlayTrack={onPlayTrack}
             onAddToQueue={onAddToQueue} onToggleFavorite={onToggleFavorite} onAddToPlaylist={onAddToPlaylist}
             onRemoveTrack={onRemoveTrack} />

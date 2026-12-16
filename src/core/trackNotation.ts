@@ -160,6 +160,7 @@ export class TrackNotationController {
   private sheetReqId = 0;
 
   private lastLyricsSyncSig = "";
+  private lastResyncedDurKey = "";
   private lastChordsSyncSig = "";
   private lastSheetSyncSig = "";
 
@@ -278,7 +279,7 @@ export class TrackNotationController {
       } else {
         const cached = this.lyricsStore.peekFresh(lyricsCacheKey(track));
         if (cached) {
-          this.update({ lyrics: cached.data, lyricsTrackId: trackId, lyricsError: null, lyricsLoading: false });
+          this.update({ lyrics: cached.data, lyricsTrackId: trackId, lyricsError: cached.error ?? null, lyricsLoading: false });
         } else {
           this.update({ lyrics: null, lyricsTrackId: null, lyricsError: null, lyricsLoading: true });
           void this.fetchLyricsCached(track)
@@ -383,6 +384,31 @@ export class TrackNotationController {
     if (chordsEnabled) void this.fetchChordsCached(track);
   }
 
+  /**
+   * Re-fetches synced lyrics when actual playback duration diverges significantly (> 4s)
+   * from pre-playback metadata durationMs (e.g. MV vs studio duration mismatch).
+   */
+  resyncLyricsForDuration(track: Track | null, actualDurationMs: number): void {
+    if (!track || track.provider === "radio" || !this.activeTrack || this.activeTrack.id !== track.id) return;
+    if (!Number.isFinite(actualDurationMs) || actualDurationMs < 15_000) return;
+    const metaMs = track.durationMs || 0;
+    if (metaMs > 0 && Math.abs(actualDurationMs - metaMs) <= 4_000) return;
+    const bucket = Math.round(actualDurationMs / 5_000);
+    const durKey = `${track.id}|${bucket}`;
+    if (durKey === this.lastResyncedDurKey) return;
+    this.lastResyncedDurKey = durKey;
+    const adjusted: Track = { ...track, durationMs: Math.round(actualDurationMs) };
+    const reqId = ++this.lyricsReqId;
+    void this.fetchLyricsCached(adjusted)
+      .then((res) => {
+        if (reqId !== this.lyricsReqId || this.activeTrack?.id !== track.id) return;
+        if (res.data?.syncedLyrics || (!this.snap.lyrics?.syncedLyrics && res.data)) {
+          this.update({ lyrics: res.data, lyricsTrackId: track.id, lyricsError: res.error, lyricsLoading: false });
+        }
+      })
+      .catch(() => {});
+  }
+
   retryLyrics = (): void => {
     const track = this.activeTrack;
     if (!track || track.provider === "radio") return;
@@ -443,7 +469,33 @@ export class TrackNotationController {
   selectSheetVersion = (url: string): void => {
     const track = this.activeTrack;
     if (!track?.title) return;
-    this.runSheetFetch(track.title, track.artist, url);
+    const existingVersions = this.snap.sheetData?.versions ?? [];
+    const reqId = ++this.sheetReqId;
+    const key = chartCacheKey(track.title, track.artist, url, "");
+    const hit = this.sheetStore.peekFresh(key);
+    if (hit) {
+      const merged =
+        hit.data && hit.data.versions.length === 0 && existingVersions.length > 0
+          ? { ...hit.data, versions: existingVersions }
+          : hit.data;
+      this.update({ sheetData: merged, sheetError: hit.error ?? null, sheetLoading: false });
+      return;
+    }
+    this.update({ sheetLoading: true, sheetError: null });
+    void this.fetchSheetCached(track.title, track.artist, url)
+      .then((res) => {
+        if (reqId !== this.sheetReqId) return;
+        const merged =
+          res.data && res.data.versions.length === 0 && existingVersions.length > 0
+            ? { ...res.data, versions: existingVersions }
+            : res.data;
+        this.update({ sheetData: merged, sheetError: res.error, sheetLoading: false });
+      })
+      .catch((err) => {
+        if (reqId === this.sheetReqId) {
+          this.update({ sheetError: err instanceof Error ? err.message : String(err), sheetLoading: false });
+        }
+      });
   };
 
   searchCustomSheet = (query: string): void => {

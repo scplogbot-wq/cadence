@@ -1,5 +1,6 @@
 //! Pure-Rust ABC Notation -> MusicXML 4.0 Converter (for TheSession.org & local .abc scores).
 
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use crate::models::SheetMusicTrackInfo;
@@ -88,10 +89,28 @@ fn dur_to_type(units: u32) -> (&'static str, bool) {
 struct AbcNote {
     step: Option<char>,
     alter: i8,
+    explicit_accidental: Option<i8>,
     octave: i8,
     units: u32,
     chord_cont: bool,
     tie_start: bool,
+}
+
+#[derive(Clone, Default)]
+struct AbcMeasure {
+    notes: Vec<AbcNote>,
+    key_change: Option<(i8, bool)>,
+    meter_change: Option<(u8, u8)>,
+}
+
+fn accidental_xml_name(alter: i8) -> &'static str {
+    match alter {
+        -2 => "flat-flat",
+        -1 => "flat",
+        0 => "natural",
+        1 => "sharp",
+        _ => "double-sharp",
+    }
 }
 
 pub fn abc_to_musicxml(abc: &str, fallback_title: &str, fallback_artist: &str) -> Result<ConvertedAbc, String> {
@@ -160,8 +179,10 @@ pub fn abc_to_musicxml(abc: &str, fallback_title: &str, fallback_artist: &str) -
         return Err("ABC tune contains no musical notes.".into());
     }
 
-    let base_units = ((DIVISIONS * 4 * default_len_num) / default_len_den.max(1)).max(1);
-    let mut measures: Vec<Vec<AbcNote>> = vec![Vec::new()];
+    let mut base_units = ((DIVISIONS * 4 * default_len_num) / default_len_den.max(1)).max(1);
+    let mut cur_fifths = fifths;
+    let mut measures: Vec<AbcMeasure> = vec![AbcMeasure::default()];
+    let mut measure_accs: HashMap<(char, i8), i8> = HashMap::new();
     let bytes = body.as_bytes();
     let mut i = 0usize;
     let mut in_chord = false;
@@ -187,15 +208,57 @@ pub fn abc_to_musicxml(abc: &str, fallback_title: &str, fallback_artist: &str) -
                 while i < bytes.len() && matches!(bytes[i], b'|' | b':' | b']' | b'[' | b'1' | b'2') {
                     i += 1;
                 }
-                if !measures.last().map(|m| m.is_empty()).unwrap_or(true) {
-                    measures.push(Vec::new());
+                measure_accs.clear();
+                if !measures.last().map(|m| m.notes.is_empty()).unwrap_or(true) {
+                    measures.push(AbcMeasure::default());
                 }
             }
             '[' => {
                 if i + 2 < bytes.len() && bytes[i + 2] == b':' {
-                    // Inline field like [K:G] or [M:6/8]
+                    // Apply inline field like [K:G], [M:6/8], [L:1/16]
+                    let field_start = i + 1;
                     while i < bytes.len() && bytes[i] != b']' { i += 1; }
+                    let field_end = i;
                     if i < bytes.len() { i += 1; }
+                    if field_end > field_start + 1 {
+                        let tag = bytes[field_start] as char;
+                        let val = body[field_start + 2..field_end].trim();
+                        match tag {
+                            'K' => {
+                                let (f, m, _) = parse_abc_key(val);
+                                cur_fifths = f;
+                                measure_accs.clear();
+                                if let Some(cur_m) = measures.last_mut() {
+                                    cur_m.key_change = Some((f, m));
+                                }
+                            }
+                            'M' => {
+                                let parsed = if val == "C" {
+                                    Some((4u8, 4u8))
+                                } else if val == "C|" {
+                                    Some((2u8, 2u8))
+                                } else if let Some((a, b)) = val.split_once('/') {
+                                    Some((
+                                        a.trim().parse::<u8>().unwrap_or(4).clamp(1, 16),
+                                        b.trim().parse::<u8>().unwrap_or(4).clamp(1, 16),
+                                    ))
+                                } else {
+                                    None
+                                };
+                                if let (Some(meter), Some(cur_m)) = (parsed, measures.last_mut()) {
+                                    cur_m.meter_change = Some(meter);
+                                }
+                            }
+                            'L' => {
+                                if let Some((a, b)) = val.split_once('/') {
+                                    let num = a.trim().parse::<u32>().unwrap_or(1).clamp(1, 8);
+                                    let den = b.trim().parse::<u32>().unwrap_or(8).clamp(1, 32);
+                                    base_units = ((DIVISIONS * 4 * num) / den.max(1)).max(1);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                 } else {
                     in_chord = true;
                     chord_first = true;
@@ -258,15 +321,24 @@ pub fn abc_to_musicxml(abc: &str, fallback_title: &str, fallback_artist: &str) -
                     i += 1;
                 }
                 let units = ((base_units * mult) / div.max(1)).clamp(1, 32);
-                let alter = if let Some(s) = step {
-                    explicit_acc.unwrap_or_else(|| key_default_alter(s, fifths)).clamp(-2, 2)
+                let (alter, explicit_accidental) = if let Some(s) = step {
+                    if let Some(acc) = explicit_acc {
+                        let clamped = acc.clamp(-2, 2);
+                        measure_accs.insert((s, octave), clamped);
+                        (clamped, Some(clamped))
+                    } else if let Some(&persisted) = measure_accs.get(&(s, octave)) {
+                        (persisted, None)
+                    } else {
+                        (key_default_alter(s, cur_fifths).clamp(-2, 2), None)
+                    }
                 } else {
-                    0
+                    (0, None)
                 };
                 if let Some(m) = measures.last_mut() {
-                    m.push(AbcNote {
+                    m.notes.push(AbcNote {
                         step,
                         alter,
+                        explicit_accidental,
                         octave,
                         units,
                         chord_cont: in_chord && !chord_first,
@@ -279,7 +351,7 @@ pub fn abc_to_musicxml(abc: &str, fallback_title: &str, fallback_artist: &str) -
         }
     }
 
-    measures.retain(|m| !m.is_empty());
+    measures.retain(|m| !m.notes.is_empty());
     if measures.is_empty() {
         return Err("No playable notes parsed from ABC notation.".into());
     }
@@ -294,7 +366,7 @@ pub fn abc_to_musicxml(abc: &str, fallback_title: &str, fallback_artist: &str) -
     xml.push_str(&xml_escape(&composer));
     xml.push_str("</creator></identification>\n  <part-list><score-part id=\"P1\"><part-name>Melody</part-name></score-part></part-list>\n  <part id=\"P1\">\n");
 
-    let mut prev_tie = false;
+    let mut active_ties: HashSet<(char, i8, i8)> = HashSet::new();
     for (m_idx, m) in measures.iter().enumerate() {
         let _ = writeln!(xml, "    <measure number=\"{}\">", m_idx + 1);
         if m_idx == 0 {
@@ -307,9 +379,25 @@ pub fn abc_to_musicxml(abc: &str, fallback_title: &str, fallback_artist: &str) -
                 xml,
                 "      <direction placement=\"above\"><direction-type><metronome><beat-unit>quarter</beat-unit><per-minute>{tempo_bpm}</per-minute></metronome></direction-type><sound tempo=\"{tempo_bpm}\"/></direction>"
             );
+        } else if m.key_change.is_some() || m.meter_change.is_some() {
+            xml.push_str("      <attributes>");
+            if let Some((kf, km)) = m.key_change {
+                let _ = write!(xml, "<key><fifths>{kf}</fifths><mode>{}</mode></key>", if km { "minor" } else { "major" });
+            }
+            if let Some((mb, mbt)) = m.meter_change {
+                let _ = write!(xml, "<time><beats>{mb}</beats><beat-type>{mbt}</beat-type></time>");
+            }
+            xml.push_str("</attributes>\n");
         }
-        for n in m {
+        for n in &m.notes {
             let (typ, dot) = dur_to_type(n.units);
+            let pitch_key = n.step.map(|s| (s, n.alter, n.octave));
+            let tie_stop = pitch_key.map(|k| active_ties.remove(&k)).unwrap_or(false);
+            if n.tie_start {
+                if let Some(k) = pitch_key {
+                    active_ties.insert(k);
+                }
+            }
             xml.push_str("      <note>");
             if n.chord_cont { xml.push_str("<chord/>"); }
             if let Some(step) = n.step {
@@ -321,17 +409,20 @@ pub fn abc_to_musicxml(abc: &str, fallback_title: &str, fallback_artist: &str) -
             } else {
                 xml.push_str("<rest/>");
             }
-            let _ = write!(xml, "<duration>{}</duration><voice>1</voice><type>{typ}</type>", n.units);
+            let _ = write!(xml, "<duration>{}</duration>", n.units);
+            if tie_stop { xml.push_str("<tie type=\"stop\"/>"); }
+            if n.tie_start { xml.push_str("<tie type=\"start\"/>"); }
+            let _ = write!(xml, "<voice>1</voice><type>{typ}</type>");
             if dot { xml.push_str("<dot/>"); }
-            if prev_tie || n.tie_start {
-                if prev_tie { xml.push_str("<tie type=\"stop\"/>"); }
-                if n.tie_start { xml.push_str("<tie type=\"start\"/>"); }
+            if let Some(acc) = n.explicit_accidental {
+                let _ = write!(xml, "<accidental>{}</accidental>", accidental_xml_name(acc));
+            }
+            if tie_stop || n.tie_start {
                 xml.push_str("<notations>");
-                if prev_tie { xml.push_str("<tied type=\"stop\"/>"); }
+                if tie_stop { xml.push_str("<tied type=\"stop\"/>"); }
                 if n.tie_start { xml.push_str("<tied type=\"start\"/>"); }
                 xml.push_str("</notations>");
             }
-            prev_tie = n.tie_start;
             xml.push_str("</note>\n");
         }
         xml.push_str("    </measure>\n");

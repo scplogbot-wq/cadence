@@ -43,8 +43,8 @@ static CE_CHORD_INLINE_RE: LazyLock<Regex> = re!(r#"(?is)<span[^>]*class="[^"]*h
 static CE_SECTION_LABEL_RE: LazyLock<Regex> = re!(r"(?i)^(intro|verse|pre-?chorus|post-?chorus|chorus|bridge|outro|interlude|instrumental|solo|hook|refrain|tag|coda|ending|rap|break|pre-?bridge)(?:\s+\d+)?(?:\s*[-–—:(].*)?$");
 static GG_SEARCH_ROW_RE: LazyLock<Regex> = re!(r#"(?is)<tr>\s*<td>\s*<a[^>]+href="(https?://(?:www\.)?gitagram\.com/chords/[^"]+)"[^>]*>.*?<span[^>]*class="[^"]*title[^"]*"[^>]*>(.*?)</span>.*?<span[^>]*class="[^"]*subtitle[^"]*"[^>]*>(.*?)</span>.*?</tr>"#);
 static GG_PRE_RE: LazyLock<Regex> = re!(r#"(?is)<pre(?:[^>]*data-key="([^"]{1,12})")?[^>]*>(.*?)</pre>"#);
-static CHORD_TOKEN_RE: LazyLock<Regex> = re!(r"^[A-G][#b]?(?:maj|min|m|dim|aug|sus|add|M)?\d*(?:sus[24]|add\d+|maj\d+)?(?:/[A-G][#b]?)?$");
-static CHORDPRO_BRACKET_RE: LazyLock<Regex> = re!(r"\[([A-G][#b]?(?:maj|min|m|dim|aug|sus|add|M)?\d*(?:sus[24]|add\d+|maj\d+)?(?:/[A-G][#b]?)?)\]");
+static CHORD_TOKEN_RE: LazyLock<Regex> = re!(r"^(?:[A-G][#b]?(?:maj|min|mMaj|mmaj|m|M|dim|aug|sus|add|[°ø+])?\d*(?:(?:sus[24]|add\d+|maj\d+|dim\d*|aug|alt|[#b](?:5|9|11|13)|\([#b]?(?:5|9|11|13)\)|/9|6/9))*(?:/[A-G][#b]?)?|N\.?C\.?)$");
+static CHORDPRO_BRACKET_RE: LazyLock<Regex> = re!(r"\[((?:[A-G][#b]?(?:maj|min|mMaj|mmaj|m|M|dim|aug|sus|add|[°ø+])?\d*(?:(?:sus[24]|add\d+|maj\d+|dim\d*|aug|alt|[#b](?:5|9|11|13)|\([#b]?(?:5|9|11|13)\)|/9|6/9))*(?:/[A-G][#b]?)?|N\.?C\.?))\]");
 static ARTIST_SPLIT_RE: LazyLock<Regex> = re!(r"(?i)\s*(?:,|;|&|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|\band\b|\bx\b)\s*");
 
 #[derive(Debug, Clone)]
@@ -106,7 +106,9 @@ pub(crate) fn artist_similarity(target_artist: &str, cand_artist: &str) -> f64 {
             best = best.max(token_similarity(tp, cp));
             if best < 0.85 && tp_low.len() >= 3 && cp.len() >= 3 {
                 let cp_low = cp.to_ascii_lowercase();
-                if tp_low.contains(&cp_low) || cp_low.contains(&tp_low) {
+                if crate::text_util::contains_whole_phrase(&tp_low, &cp_low)
+                    || crate::text_util::contains_whole_phrase(&cp_low, &tp_low)
+                {
                     best = 0.85;
                 }
             }
@@ -280,7 +282,7 @@ pub(crate) fn parse_ug_applicature(tab_view: &Value) -> HashMap<String, Vec<Chor
             let barres = variant.get("listCapos").and_then(Value::as_array).map(|capos| {
                 capos.iter().filter_map(|c| {
                     let raw_fret = c.get("fret").and_then(Value::as_u64).unwrap_or(0).min(24) as u8;
-                    let fret = if fret_shift > 0 && raw_fret > 0 && raw_fret <= 5 {
+                    let fret = if fret_shift > 0 && raw_fret > 0 && raw_fret < raw_base {
                         raw_fret.saturating_add(fret_shift)
                     } else { raw_fret };
                     let s = c.get("startString").and_then(Value::as_u64).unwrap_or(0) as u8;
@@ -322,8 +324,16 @@ fn count_plain_chords(content: &str) -> usize {
     }).sum()
 }
 
+#[cfg(test)]
 pub(crate) fn parse_ug_tab_page(
     store: &Value, source_url: &str, match_confidence: &str, versions: Vec<ChordChartVersion>,
+) -> Result<ChordChartData, String> {
+    parse_ug_tab_page_with_fallback(store, source_url, match_confidence, versions, "", "")
+}
+
+pub(crate) fn parse_ug_tab_page_with_fallback(
+    store: &Value, source_url: &str, match_confidence: &str, versions: Vec<ChordChartVersion>,
+    fallback_title: &str, fallback_artist: &str,
 ) -> Result<ChordChartData, String> {
     let tab_view = store.pointer("/store/page/data/tab_view").ok_or_else(|| "Missing tab_view payload".to_string())?;
     let tab = store.pointer("/store/page/data/tab");
@@ -339,9 +349,11 @@ pub(crate) fn parse_ug_tab_page(
         .or_else(|| tab.and_then(|t| t.get("capo")).and_then(Value::as_u64))
         .map(|n| n.min(12) as u8).filter(|&n| n > 0)
         .unwrap_or_else(|| parse_capo_from_text(&content));
+    let parsed_title = tab.and_then(|t| t.get("song_name")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let parsed_artist = tab.and_then(|t| t.get("artist_name")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
     Ok(ChordChartData {
-        title: tab.and_then(|t| t.get("song_name")).and_then(Value::as_str).unwrap_or("").trim().into(),
-        artist: tab.and_then(|t| t.get("artist_name")).and_then(Value::as_str).unwrap_or("").trim().into(),
+        title: parsed_title.unwrap_or(fallback_title.trim()).into(),
+        artist: parsed_artist.unwrap_or(fallback_artist.trim()).into(),
         source: "Ultimate Guitar".into(),
         source_url: source_url.into(),
         key, capo,
@@ -642,7 +654,7 @@ async fn try_ug_full(
     for c in ug_cands.iter().take(3) {
         if let Ok(h) = fetch_url_text(client, &c.version.url).await {
             if let Ok(store) = extract_ug_store_json(&h) {
-                if let Ok(parsed) = parse_ug_tab_page(&store, &c.version.url, c.match_confidence, versions.clone()) {
+                if let Ok(parsed) = parse_ug_tab_page_with_fallback(&store, &c.version.url, c.match_confidence, versions.clone(), &c.version.title, &c.version.artist) {
                     return Some(parsed);
                 }
             }
@@ -694,7 +706,7 @@ async fn fetch_chords_uncached(
             FetchErr::Network | FetchErr::Decode => "Could not load that chord chart version on this network.".into(),
         })?;
         let data = match validated.host_str() {
-            Some("tabs.ultimate-guitar.com") => parse_ug_tab_page(&extract_ug_store_json(&html)?, validated.as_str(), "exact", inherited_versions)?,
+            Some("tabs.ultimate-guitar.com") => parse_ug_tab_page_with_fallback(&extract_ug_store_json(&html)?, validated.as_str(), "exact", inherited_versions, clean_t, raw_a)?,
             Some("chordseasy.com" | "www.chordseasy.com") => parse_chordseasy_html(&html, clean_t, raw_a, validated.as_str(), "exact", inherited_versions)?,
             Some("www.gitagram.com" | "gitagram.com") => parse_gitagram_html(&html, clean_t, raw_a, validated.as_str(), "exact", inherited_versions)?,
             _ => parse_guitaretab_html(&html, clean_t, clean_a, validated.as_str(), "exact", inherited_versions)?,

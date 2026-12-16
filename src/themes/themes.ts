@@ -210,6 +210,16 @@ export function getThemeById(id: string, customThemes?: CustomThemePreset[]): Th
 
 const lastCssVars = new Map<string, string>();
 const lastDataset = new Map<string, string>();
+export function invalidateThemeVarCache(props?: Iterable<string>): void {
+  if (!props) {
+    lastCssVars.clear();
+    lastDataset.clear();
+    return;
+  }
+  for (const prop of props) {
+    lastCssVars.delete(prop);
+  }
+}
 const setRootDataset = (root: HTMLElement, key: string, val: string) => {
   if (lastDataset.get(key) !== val) { lastDataset.set(key, val); root.dataset[key] = val; }
 };
@@ -393,7 +403,9 @@ export async function extractAlbumTheme(
       return Math.max(r, g, b) - Math.min(r, g, b) > 35 && lum > 0.14 && lum < 0.78;
     }) ?? palette[0];
     const secondaryEntry = palette.find((p) => Math.hypot(p.rgb[0] - accentEntry.rgb[0], p.rgb[1] - accentEntry.rgb[1], p.rgb[2] - accentEntry.rgb[2]) > 70) ?? accentEntry;
-    const base = palette[palette.length - 1].rgb;
+    // Pick the highest-weight dark bucket (or darkened dominant color) instead of lowest-weight noise pixel.
+    const darkBucket = palette.find(({ rgb: [r, g, b] }) => relativeLuminance(r, g, b) < 0.22);
+    const base = darkBucket ? darkBucket.rgb : palette[0].rgb;
     const bgRgb: RgbTriple = [Math.min(28, Math.round(base[0] * 0.22 + 8)), Math.min(28, Math.round(base[1] * 0.22 + 8)), Math.min(32, Math.round(base[2] * 0.22 + 10))];
     const [ar, ag, ab] = clampAccentForPolarity(accentEntry.rgb, bgRgb, "dark");
     const accentHex = rgbToHex(ar, ag, ab), bgHex = rgbToHex(...bgRgb);

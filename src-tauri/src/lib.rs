@@ -166,15 +166,16 @@ async fn search_tracks(
 ) -> Result<Vec<Track>, String> {
     let query = sanitize_short_text(&query, 200);
     if query.is_empty() { return Ok(Vec::new()); }
-    if provider_filter.as_deref().map(|p| p.eq_ignore_ascii_case("local") || p.eq_ignore_ascii_case("plugin")).unwrap_or(false) {
+    if provider_filter.as_deref().map(|p| p.eq_ignore_ascii_case("plugin")).unwrap_or(false) {
+        return Ok(Vec::new());
+    }
+    if provider_filter.as_deref().map(|p| p.eq_ignore_ascii_case("local")).unwrap_or(false) {
         if !plugins::PLUGINS_ENABLED {
             return Ok(Vec::new());
         }
-        if provider_filter.as_deref().map(|p| p.eq_ignore_ascii_case("local")).unwrap_or(false) {
-            let rt = Arc::clone(&*runtime);
-            return tokio::task::spawn_blocking(move || rt.plugins.scan_local_library(Some(&query)))
-                .await.map_err(|e| format!("Local library scan failed: {e}"))?;
-        }
+        let rt = Arc::clone(&*runtime);
+        return tokio::task::spawn_blocking(move || rt.plugins.scan_local_library(Some(&query)))
+            .await.map_err(|e| format!("Local library scan failed: {e}"))?;
     }
     let accounts = runtime.vault.get_accounts();
     let include_local = plugins::PLUGINS_ENABLED
@@ -260,6 +261,11 @@ async fn pick_local_score_file() -> Result<Option<SheetMusicData>, String> {
     let path = file.path().to_path_buf();
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("score.xml").to_string();
     let loaded = tokio::task::spawn_blocking(move || {
+        const MAX_LOCAL_SCORE_BYTES: u64 = 8 * 1024 * 1024;
+        let meta = std::fs::metadata(&path).map_err(|e| format!("Failed inspecting score file: {e}"))?;
+        if meta.len() > MAX_LOCAL_SCORE_BYTES {
+            return Err("Score file exceeds the 8 MiB size limit.".into());
+        }
         let bytes = std::fs::read(&path).map_err(|e| format!("Failed reading score file: {e}"))?;
         sheet_music::load_local_score_bytes(&name, &bytes)
     })
@@ -286,8 +292,12 @@ async fn youtube_up_next(runtime: State<'_, Arc<AppRuntime>>, track: Track, limi
         && track.source_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
     let vid = if valid_yt_id { track.source_id }
     else {
-        providers::youtube::search_songs(&runtime.client, &format!("{} {}", track.title, track.artist), 1).await?
-            .first().map(|t| t.source_id.clone()).ok_or_else(|| "Could not seed YouTube Auto-Radio for this track".to_string())?
+        let cands = providers::youtube::search_songs(&runtime.client, &format!("{} {}", track.title, track.artist), 6).await?;
+        providers::rank_matching_candidates(cands, &track, None)
+            .into_iter()
+            .next()
+            .map(|t| t.source_id)
+            .ok_or_else(|| "Could not seed YouTube Auto-Radio for this track".to_string())?
     };
     providers::youtube::fetch_up_next(&runtime.client, &vid, limit.unwrap_or(12)).await
 }
@@ -638,10 +648,9 @@ async fn trim_runtime_memory(
         use windows_sys::Win32::System::Threading::MEMORY_PRIORITY_NORMAL;
         if hidden {
             let gen = TRIM_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+            // Lower WebView2 memory level and trim working set without TrySuspend,
+            // preserving Windows SMTC hardware Media Keys (Play/Pause/Next/Prev) while hidden.
             set_webview_memory_level(&app, is_paused);
-            if do_purge && is_paused {
-                set_webview_suspended(&app, true);
-            }
             tokio::time::sleep(Duration::from_millis(300)).await;
             if TRIM_GENERATION.load(Ordering::SeqCst) != gen { return Ok(()); }
             let extra: Vec<u32> = query_webview_process_infos(&app).await.into_iter().map(|(p, _)| p).collect();
@@ -1171,12 +1180,20 @@ pub fn run() {
                     "next" => emit_tray_action(app, "next"),
                     "prev" => emit_tray_action(app, "prev"),
                     "quit" => {
-                        emit_tray_action(app, "quit");
-                        let fb = app.clone();
-                        tauri::async_runtime::spawn(async move {
-                            tokio::time::sleep(Duration::from_millis(3500)).await;
-                            if !ALLOW_EXIT.load(Ordering::SeqCst) { exit_app(&fb); }
-                        });
+                        #[cfg(target_os = "windows")]
+                        let was_suspended = WEBVIEW_SUSPEND_STATE.load(Ordering::SeqCst) != 0;
+                        #[cfg(not(target_os = "windows"))]
+                        let was_suspended = false;
+                        if was_suspended {
+                            exit_app(app);
+                        } else {
+                            emit_tray_action(app, "quit");
+                            let fb = app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(800)).await;
+                                if !ALLOW_EXIT.load(Ordering::SeqCst) { exit_app(&fb); }
+                            });
+                        }
                     }
                     _ => {}
                 })

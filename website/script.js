@@ -183,13 +183,53 @@ initShaCopy();
 
 /* ------------------------------------------------------------------ Releases Hub */
 const RELEASES_API = "https://api.github.com/repos/scplogbot-wq/cadence/releases?per_page=30";
-const RELEASES_CACHE_KEY = "cadence_releases_cache_v10";
+const RELEASES_CACHE_KEY = "cadence_releases_cache_v11";
 const RELEASES_CACHE_TTL_MS = 5 * 60 * 1000;
 const LOCAL_ASSET_OVERRIDES = {
-  "v1.4.0::Cadence-1.4.0-Setup.exe": "downloads/Cadence-1.4.0-Setup.exe",
+  "v1.5.0::Cadence-1.5.0-Setup.exe": "downloads/Cadence-1.5.0-Setup.exe",
 };
 
 const FALLBACK_RELEASES = [
+  {
+    tag_name: "v1.5.0",
+    name: "Cadence v1.5.0",
+    published_at: "2026-12-16T00:00:00Z",
+    prerelease: false,
+    html_url: "https://github.com/scplogbot-wq/cadence/releases/tag/v1.5.0",
+    assets: [
+      {
+        name: "Cadence-1.5.0-Setup.exe",
+        size: 7774201,
+        browser_download_url: "https://github.com/scplogbot-wq/cadence/releases/download/v1.5.0/Cadence-1.5.0-Setup.exe",
+      },
+      {
+        name: "cadence.exe",
+        size: 12922880,
+        browser_download_url: "https://github.com/scplogbot-wq/cadence/releases/download/v1.5.0/cadence.exe",
+      },
+    ],
+    body: [
+      "## Cadence v1.5.0 (140 Bug Fixes, Emil Motion System, UI Polish & Free Signed-In Profile Studio)",
+      "",
+      "### Vocal Matching & Lyrics Sync Overhaul",
+      "- **4-Layer Studio Vocal & Sync Fix (e.g. BTS *SWIM*):** Hardened candidate scoring & YouTube search relevance so official ATV/studio vocal tracks always beat Instrumental, Off Vocal, MR, Karaoke, Piano Cover, and Slowed+Reverb uploads.",
+      "- **Strict LRCLIB Filtering & Auto-Resync:** Skips `instrumental: true` entries and duration-drifted matches for vocal tracks, automatically re-syncs lyrics when actual decoded playback duration diverges from metadata, supports LRC `[offset:±ms]` & `[mm:ss:xx]` timestamps, and expands sync offset controls to `±30s` with fine/coarse steppers.",
+      "",
+      "### 140 Verified Bug Fixes Across Rust, Audio, Plugins, Sync & Frontend",
+      "- **Backend, Proxy, Vault & Plugins:** Resolved bugs across all audio providers, HTTP 206 stream proxy, chord/sheet converters, encrypted Argon2id + AES-256-GCM Session Vault & CRDT sync, plugin ZIP/SSRF/audio-tag parsing (MP3 ID3v2/Xing, WAV LIST/INFO, M4A, OGG/Opus), and Vercel/Cloudflare Edge sync-server lockout & proxy trust.",
+      "- **Frontend Reliability:** Fixed functional favorite/playlist state updates, added a multi-playlist target picker modal, synced default shaders on theme cycling, isolated modal keyboard shortcuts, added `ArtworkImg` proxy fallback, calibrated Eco-mode shader frame targets, fixed `pointerId` drag tracking, mute-from-zero restore, and `prefers-reduced-motion` switch state.",
+      "",
+      "### Emil Kowalski Motion System & Clean UI Polish",
+      "- **Fluid, Interruptible Motion:** Added symmetric `usePresence` enter/exit transitions on modals, popovers, selects, and toasts, sliding `CadenceSegmentedTabs`, grid-row `CadenceDisclosure` accordions, hover/visibility-pausing top-edge `ToastHost`, GPU-only `scaleY` scrub/slider rails, Play/Pause blur crossfade, favorite heart pop, and instant `0ms` Command Palette.",
+      "",
+      "### Free Signed-In Profile Studio (End-to-End Encrypted Sync)",
+      "- **Customize Everything When Signed In:** Built a live-preview `ProfileView` Studio & sidebar identity card supporting compressed photo/emoji/gradient/initials avatars, 4 shapes, 5 frames, cover banner upload + focal-Y slider + WCAG AA scrim, custom accent with live contrast readout, 4 card styles, badges, genres, playable Signature Anthem, pinned playlists, and verified `https://` links — synced automatically inside your Argon2id + AES-256-GCM CRDT vault (Guest Mode displays a clean locked preview).",
+      "",
+      "### Windows Checksums (SHA-256)",
+      "- `Cadence-1.5.0-Setup.exe` (`7,774,201` bytes · `7.41 MiB`): `00950ACBB8E27B95ECCCBCE667377D570683A08050574D8F019788E94712A7DF`",
+      "- `cadence.exe` (`12,922,880` bytes · `12.32 MiB`): `873C7A69127B6524F33013721DF16EE2DDE63D567C5CB4373C894BD2C2A9622F`",
+    ].join("\n"),
+  },
   {
     tag_name: "v1.4.0",
     name: "Cadence v1.4.0",

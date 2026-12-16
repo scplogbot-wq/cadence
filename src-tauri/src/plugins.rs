@@ -4,18 +4,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use url::Url;
 
 use crate::account_crypto::{decrypt_secret_field, random_hex_128, sha256_hex, try_encrypt_secret_field, SECRET_FIELD_PREFIX};
 use crate::models::{PluginStateEntry, ProviderKind, ResolvedStream, Track};
 use crate::providers::epoch_now;
 use crate::store::atomic_replace_file;
-use crate::stream_proxy::{is_private_or_local_host, is_private_or_local_ip, validate_public_http_url, validate_public_http_url_dns};
+use crate::stream_proxy::{is_private_or_local_host, is_private_or_local_ip, is_response_public_ip, validate_public_http_url, validate_public_http_url_dns};
 
 pub const PLUGINS_ENABLED: bool = true;
 pub const BUILTIN_MARKETPLACE_URL: &str = "https://cadence-self-omega.vercel.app/api/marketplace/v1/catalog";
@@ -254,6 +254,12 @@ fn is_valid_host_pattern(pattern: &str) -> bool {
     }
 }
 
+fn is_valid_hex_color(raw: &str) -> bool {
+    let s = raw.trim();
+    let Some(hex) = s.strip_prefix('#') else { return false; };
+    (hex.len() == 3 || hex.len() == 6) && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 pub fn validate_manifest(m: &PluginManifest) -> Result<(), String> {
     if m.schema_version != PLUGIN_SCHEMA_VERSION {
         return Err(format!("Unsupported plugin schemaVersion {} (expected {PLUGIN_SCHEMA_VERSION}).", m.schema_version));
@@ -277,6 +283,20 @@ pub fn validate_manifest(m: &PluginManifest) -> Result<(), String> {
     }
     for host in &m.allowed_hosts {
         if !is_valid_host_pattern(host) { return Err(format!("Invalid allowedHost pattern: '{host}'")); }
+    }
+    for th in &m.contributions.themes {
+        if th.id.trim().is_empty() || th.name.trim().is_empty() {
+            return Err("Plugin theme contribution must define non-empty id and name.".into());
+        }
+        let pol = th.polarity.trim();
+        if !pol.is_empty() && pol != "dark" && pol != "light" {
+            return Err(format!("Plugin theme '{}' has invalid polarity '{}'.", th.id, th.polarity));
+        }
+        if !is_valid_hex_color(&th.accent) || !is_valid_hex_color(&th.base)
+            || (!th.secondary.trim().is_empty() && !is_valid_hex_color(&th.secondary))
+        {
+            return Err(format!("Plugin theme '{}' must use valid hex colors (#RGB or #RRGGBB).", th.id));
+        }
     }
     for eq in &m.contributions.eq_presets {
         if eq.name.trim().is_empty() || eq.bands.len() != 10 {
@@ -399,20 +419,24 @@ pub fn extract_zip_package(zip_bytes: &[u8], dest_dir: &Path) -> Result<(), Stri
     if zip_bytes.len() < 22 { return Err("Archive is too small to be a valid .cadence-plugin zip package.".into()); }
     let min_eocd = zip_bytes.len().saturating_sub(65_557);
     let eocd = (min_eocd..=zip_bytes.len() - 22).rev()
-        .find(|&i| zip_bytes[i..i + 4] == [0x50, 0x4b, 0x05, 0x06])
-        .ok_or_else(|| "Invalid .cadence-plugin zip archive (missing EOCD).".to_string())?;
+        .find(|&i| {
+            zip_bytes[i..i + 4] == [0x50, 0x4b, 0x05, 0x06]
+                && i + 22 + (le16(zip_bytes, i + 20) as usize) == zip_bytes.len()
+        })
+        .ok_or_else(|| "Invalid .cadence-plugin zip archive (missing or malformed EOCD).".to_string())?;
     let total_entries = le16(zip_bytes, eocd + 10) as usize;
     let cd_size = le32(zip_bytes, eocd + 12) as usize;
     let cd_offset = le32(zip_bytes, eocd + 16) as usize;
     if total_entries == 0 || total_entries > MAX_ZIP_ENTRIES {
         return Err(format!("Plugin archive entry count out of bounds ({total_entries})."));
     }
-    if cd_offset.checked_add(cd_size).map(|e| e > zip_bytes.len()).unwrap_or(true) {
+    if cd_offset.checked_add(cd_size).map(|e| e > eocd).unwrap_or(true) {
         return Err("Corrupted plugin zip central directory bounds.".into());
     }
     fs::create_dir_all(dest_dir).map_err(|e| format!("Failed creating plugin dir: {e}"))?;
     let mut cursor = cd_offset;
     let mut total_written = 0usize;
+    let mut seen_paths: HashSet<String> = HashSet::with_capacity(total_entries);
 
     for _ in 0..total_entries {
         if cursor + 46 > cd_offset + cd_size || zip_bytes[cursor..cursor + 4] != [0x50, 0x4b, 0x01, 0x02] {
@@ -439,6 +463,10 @@ pub fn extract_zip_package(zip_bytes: &[u8], dest_dir: &Path) -> Result<(), Stri
         }
         if raw_name.ends_with('/') { continue; }
         let rel = validate_relative_subpath(raw_name)?;
+        let norm_key = rel.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+        if !seen_paths.insert(norm_key) {
+            return Err(format!("Duplicate entry rejected in plugin archive: {raw_name}"));
+        }
         // CE-9 fix: bound comp_size BEFORE allocating (prevents Store-method RAM DoS on spoofed uncomp_size).
         if uncomp_size > MAX_ZIP_FILE_BYTES || comp_size > MAX_ZIP_FILE_BYTES {
             return Err(format!("Plugin file exceeds 10 MiB cap: {raw_name}"));
@@ -493,6 +521,44 @@ struct CachedLocalTrack {
     search_haystack: String,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedLocalTrackEntry {
+    path: String,
+    canonical_path: String,
+    mtime_secs: u64,
+    mtime_nanos: u32,
+    file_len: u64,
+    mime: String,
+    track: Track,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedLocalIndexFile {
+    version: u32,
+    root: String,
+    read_tags: bool,
+    entries: Vec<PersistedLocalTrackEntry>,
+}
+
+fn system_time_to_pair(t: Option<SystemTime>) -> Option<(u64, u32)> {
+    let d = t?.duration_since(UNIX_EPOCH).ok()?;
+    Some((d.as_secs(), d.subsec_nanos()))
+}
+
+fn pair_to_system_time(secs: u64, nanos: u32) -> SystemTime {
+    UNIX_EPOCH + Duration::new(secs, nanos)
+}
+
+fn static_mime_for_str(raw: &str) -> &'static str {
+    AUDIO_EXTENSIONS
+        .iter()
+        .find(|(_, m)| m.eq_ignore_ascii_case(raw))
+        .map(|(_, m)| *m)
+        .unwrap_or("audio/mpeg")
+}
+
 struct LocalLibraryCache {
     root: PathBuf,
     dir_mtimes: Vec<(PathBuf, Option<SystemTime>)>,
@@ -538,7 +604,79 @@ impl PluginManager {
             http_rate: Mutex::new(HashMap::new()), no_redirect_client, allow_loopback_catalog: AtomicBool::new(false),
         };
         pm.migrate_plaintext_secret_settings();
+        pm.hydrate_persisted_local_index();
         pm
+    }
+
+    fn local_index_path(&self) -> PathBuf {
+        self.plugins_dir.join("local_index.json")
+    }
+
+    fn hydrate_persisted_local_index(&self) {
+        let Ok(raw) = fs::read_to_string(self.local_index_path()) else { return; };
+        let Ok(file) = serde_json::from_str::<PersistedLocalIndexFile>(&raw) else { return; };
+        if file.version != 1 { return; }
+        let mut idx = HashMap::with_capacity(file.entries.len());
+        for e in file.entries {
+            idx.insert(e.track.source_id, (PathBuf::from(e.canonical_path), e.mime));
+        }
+        if let Ok(mut g) = self.local_track_index.write() {
+            *g = idx;
+        }
+    }
+
+    fn load_persisted_local_entries(&self, root: &Path, read_tags: bool) -> HashMap<PathBuf, CachedLocalTrack> {
+        let Ok(raw) = fs::read_to_string(self.local_index_path()) else { return HashMap::new(); };
+        let Ok(file) = serde_json::from_str::<PersistedLocalIndexFile>(&raw) else { return HashMap::new(); };
+        if file.version != 1 || file.read_tags != read_tags || Path::new(&file.root) != root {
+            return HashMap::new();
+        }
+        let mut out = HashMap::with_capacity(file.entries.len());
+        for e in file.entries {
+            let hay = format!("{} {} {}", e.track.title, e.track.artist, e.track.album).to_ascii_lowercase();
+            out.insert(
+                PathBuf::from(e.path),
+                CachedLocalTrack {
+                    mtime: Some(pair_to_system_time(e.mtime_secs, e.mtime_nanos)),
+                    file_len: e.file_len,
+                    canonical_path: PathBuf::from(e.canonical_path),
+                    mime: static_mime_for_str(&e.mime),
+                    track: e.track,
+                    search_haystack: hay,
+                },
+            );
+        }
+        out
+    }
+
+    fn save_persisted_local_index(&self, root: &Path, read_tags: bool, entries: &HashMap<PathBuf, CachedLocalTrack>) {
+        let persisted = PersistedLocalIndexFile {
+            version: 1,
+            root: root.to_string_lossy().into_owned(),
+            read_tags,
+            entries: entries
+                .iter()
+                .filter_map(|(path, item)| {
+                    let (secs, nanos) = system_time_to_pair(item.mtime)?;
+                    Some(PersistedLocalTrackEntry {
+                        path: path.to_string_lossy().into_owned(),
+                        canonical_path: item.canonical_path.to_string_lossy().into_owned(),
+                        mtime_secs: secs,
+                        mtime_nanos: nanos,
+                        file_len: item.file_len,
+                        mime: item.mime.to_string(),
+                        track: item.track.clone(),
+                    })
+                })
+                .collect(),
+        };
+        if let Ok(bytes) = serde_json::to_vec(&persisted) {
+            let _ = fs::create_dir_all(&self.plugins_dir);
+            let tmp = self.plugins_dir.join("local_index.json.tmp");
+            if fs::write(&tmp, &bytes).is_ok() {
+                let _ = atomic_replace_file(&tmp, &self.local_index_path());
+            }
+        }
     }
 
     pub fn set_bundled_dir(&self, dir: PathBuf) {
@@ -771,12 +909,14 @@ impl PluginManager {
         arr.iter().take(128).filter_map(|item| {
             let mut manifest: PluginManifest = serde_json::from_value(item.get("manifest").cloned().unwrap_or_else(|| item.clone())).ok()?;
             if !seen.insert(manifest.id.clone()) || validate_manifest(&manifest).is_err() { return None; }
-            let du = item.get("downloadUrl").and_then(Value::as_str).map(str::to_string);
+            let mut du = item.get("downloadUrl").and_then(Value::as_str).map(str::to_string);
             if !is_bundled_source {
                 let Some(ref url_s) = du else { return None; };
                 self.validate_catalog_endpoint(url_s).ok()?;
             } else if let Some(ref url_s) = du {
-                let _ = self.validate_catalog_endpoint(url_s);
+                if self.validate_catalog_endpoint(url_s).is_err() {
+                    du = None;
+                }
             }
             if manifest.sha256.is_none() { manifest.sha256 = item.get("sha256").and_then(Value::as_str).map(str::to_string); }
             manifest.official = true;
@@ -919,6 +1059,9 @@ impl PluginManager {
                 "Received 304 Not Modified without cached catalog.".into()
             }
             Ok(resp) if resp.status().is_success() => {
+                if !self.allow_loopback_catalog.load(Ordering::SeqCst) && !is_response_public_ip(&resp) {
+                    return fallback("Official marketplace resolved to a non-public IP address.".into(), catalog_url);
+                }
                 let etag = resp.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_string);
                 match crate::http_util::read_body_capped(resp, MAX_CATALOG_BYTES, Duration::from_secs(12)).await {
                     Err(e) => if e.contains("size limit") { "Marketplace catalog exceeds 2 MiB size cap.".into() } else { format!("Failed reading marketplace catalog body: {e}") },
@@ -953,9 +1096,27 @@ impl PluginManager {
 
     pub async fn install_official(&self, client: &Client, plugin_id: &str, approved_permissions: Vec<String>) -> Result<InstalledPluginRecord, String> {
         validate_plugin_id(plugin_id)?;
-        // Fast path: check bundled/cached catalog first without stalling on a redundant HTTP catalog fetch.
-        let fast = self.get_cached_or_bundled_catalog();
-        let entry_opt = fast.entries.into_iter().find(|e| e.manifest.id == plugin_id);
+        // Check fresh in-memory remote catalog first so an already-synced newer remote release
+        // beats a stale bundled/disk entry, then fall back to disk/bundled cache and live sync.
+        let mut entry_opt: Option<OfficialCatalogEntry> = None;
+        if let Ok(g) = self.remote_cache.read() {
+            if let Some((at, _, ref val)) = *g {
+                if at.elapsed() < Duration::from_secs(CATALOG_CACHE_TTL_SECS) {
+                    let installed = self.installed_versions_map();
+                    let bundled_val = self.load_bundled_catalog_value();
+                    let merged = self.merge_bundled_and_remote(
+                        self.parse_catalog_value_with_installed(val, false, &installed),
+                        bundled_val.as_ref(),
+                        &installed,
+                    );
+                    entry_opt = merged.into_iter().find(|e| e.manifest.id == plugin_id);
+                }
+            }
+        }
+        if entry_opt.is_none() {
+            let fast = self.get_cached_or_bundled_catalog();
+            entry_opt = fast.entries.into_iter().find(|e| e.manifest.id == plugin_id);
+        }
         let entry = match entry_opt {
             Some(e) => e,
             None => {
@@ -985,6 +1146,9 @@ impl PluginManager {
             .ok_or_else(|| format!("Marketplace entry '{plugin_id}' is missing a valid SHA-256 checksum."))?;
         let resp = client.get(parsed.as_str()).timeout(Duration::from_secs(25)).header("User-Agent", "Cadence/1.4")
             .send().await.map_err(|e| format!("Failed downloading official plugin package: {e}"))?;
+        if !self.allow_loopback_catalog.load(Ordering::SeqCst) && !is_response_public_ip(&resp) {
+            return Err("Plugin package host resolved to a non-public IP address.".into());
+        }
         if !resp.status().is_success() { return Err(format!("Plugin download returned HTTP {}", resp.status().as_u16())); }
         let bytes = crate::http_util::read_body_capped(resp, MAX_ZIP_TOTAL_BYTES, Duration::from_secs(25))
             .await
@@ -1091,8 +1255,17 @@ impl PluginManager {
             let _ = fs::remove_dir_all(&stage);
             return Err(format!("Failed moving plugin into place: {e}"));
         }
-        if let Some(bak) = backup { let _ = fs::remove_dir_all(&bak); }
-        self.register_installed_dir(m, source.into(), target, approved_permissions)
+        match self.register_installed_dir(m, source.into(), target.clone(), approved_permissions) {
+            Ok(rec) => {
+                if let Some(bak) = backup { let _ = fs::remove_dir_all(&bak); }
+                Ok(rec)
+            }
+            Err(e) => {
+                let _ = fs::remove_dir_all(&target);
+                if let Some(bak) = backup { let _ = fs::rename(&bak, &target); }
+                Err(e)
+            }
+        }
     }
 
     pub fn install_from_local_folder(&self, folder_path: &str, approved_permissions: Vec<String>) -> Result<InstalledPluginRecord, String> {
@@ -1151,9 +1324,13 @@ impl PluginManager {
             let managed = self.plugins_dir.join(plugin_id);
             if managed.starts_with(&self.plugins_dir) && managed.exists() { let _ = fs::remove_dir_all(&managed); }
         }
+        let storage_dir = self.plugins_dir.join(".storage");
+        let _ = fs::remove_file(storage_dir.join(format!("{plugin_id}.json")));
+        let _ = fs::remove_file(storage_dir.join(format!("{plugin_id}.json.tmp")));
         if plugin_id == "cadence.local-library" {
             if let Ok(mut idx) = self.local_track_index.write() { idx.clear(); }
             self.invalidate_local_library_cache();
+            let _ = fs::remove_file(self.local_index_path());
         }
         Ok(())
     }
@@ -1447,7 +1624,7 @@ impl PluginManager {
         }
 
         // Snapshot previous entry metadata so unchanged files skip open(), canonicalize(), SHA-256, and tag parsing.
-        let prev_entries: HashMap<PathBuf, CachedLocalTrack> = self
+        let mut prev_entries: HashMap<PathBuf, CachedLocalTrack> = self
             .local_library_cache
             .read()
             .ok()
@@ -1461,6 +1638,9 @@ impl PluginManager {
                 })
             })
             .unwrap_or_default();
+        if prev_entries.is_empty() {
+            prev_entries = self.load_persisted_local_entries(&root, read_tags);
+        }
 
         let mut files = Vec::with_capacity(prev_entries.len().max(64));
         let mut dir_mtimes = Vec::with_capacity(16);
@@ -1470,6 +1650,7 @@ impl PluginManager {
         let mut new_index = HashMap::with_capacity(files.len());
         let mut sorted_tracks = Vec::with_capacity(files.len());
         let mut scratch = Vec::with_capacity(8192);
+        let mut any_changed = prev_entries.len() != files.len();
 
         for (path, mtime, file_len, ext, mime) in files {
             if let Some(prev) = prev_entries.get(&path) {
@@ -1480,6 +1661,7 @@ impl PluginManager {
                     continue;
                 }
             }
+            any_changed = true;
             let Ok(canon) = fs::canonicalize(&path) else { continue; };
             if !canon.starts_with(&root) { continue; }
             let key = sha256_hex(canon.to_string_lossy().as_bytes())[..16].to_string();
@@ -1509,6 +1691,9 @@ impl PluginManager {
         }
         sorted_tracks.sort_by(|a, b| a.0.title.to_ascii_lowercase().cmp(&b.0.title.to_ascii_lowercase()));
         let filtered = filter_cached_local_tracks(&sorted_tracks, &tokens);
+        if any_changed || !self.local_index_path().is_file() {
+            self.save_persisted_local_index(&root, read_tags, &new_entries);
+        }
         if let Ok(mut idx) = self.local_track_index.write() { *idx = new_index; }
         if let Ok(mut cache_guard) = self.local_library_cache.write() {
             *cache_guard = Some(LocalLibraryCache {
@@ -1650,35 +1835,176 @@ fn read_into_buf_up_to(f: &mut fs::File, buf: &mut Vec<u8>, target: usize) -> st
     Ok(())
 }
 
+fn parse_vorbis_comments(block: &[u8], tags: &mut LocalAudioTags) {
+    if block.len() < 8 { return; }
+    let vlen = u32::from_le_bytes([block[0], block[1], block[2], block[3]]) as usize;
+    let mut p = 4usize.saturating_add(vlen);
+    if p + 4 > block.len() { return; }
+    let count = u32::from_le_bytes([block[p], block[p + 1], block[p + 2], block[p + 3]]) as usize;
+    p += 4;
+    for _ in 0..count.min(64) {
+        if p + 4 > block.len() { break; }
+        let clen = u32::from_le_bytes([block[p], block[p + 1], block[p + 2], block[p + 3]]) as usize;
+        p += 4;
+        if p + clen > block.len() { break; }
+        if let Ok(kv) = std::str::from_utf8(&block[p..p + clen]) {
+            if let Some((k, v)) = kv.split_once('=') {
+                if k.eq_ignore_ascii_case("TITLE") { tags.title = clean_tag_str(v); }
+                else if k.eq_ignore_ascii_case("ARTIST") { tags.artist = clean_tag_str(v); }
+                else if k.eq_ignore_ascii_case("ALBUM") { tags.album = clean_tag_str(v); }
+            }
+        }
+        p += clen;
+    }
+}
+
+fn estimate_mp3_duration_ms(f: &mut fs::File, audio_start: u64, file_len: u64) -> u64 {
+    if file_len <= audio_start + 4 { return 0; }
+    if f.seek(SeekFrom::Start(audio_start)).is_err() { return 0; }
+    let mut probe = Vec::with_capacity(8192);
+    if read_into_buf_up_to(f, &mut probe, 8192).is_err() || probe.len() < 4 { return 0; }
+    const BR_V1_L3: [u32; 16] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0];
+    const BR_V2_L3: [u32; 16] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0];
+    for i in 0..probe.len().saturating_sub(4) {
+        if probe[i] != 0xff || (probe[i + 1] & 0xe0) != 0xe0 { continue; }
+        let ver_bits = (probe[i + 1] >> 3) & 0x03;
+        let layer_bits = (probe[i + 1] >> 1) & 0x03;
+        if ver_bits == 1 || layer_bits != 1 { continue; } // Require Layer III (MP3)
+        let br_idx = ((probe[i + 2] >> 4) & 0x0f) as usize;
+        let sr_idx = ((probe[i + 2] >> 2) & 0x03) as usize;
+        if br_idx == 0 || br_idx == 15 || sr_idx == 3 { continue; }
+        let bitrate_kbps = if ver_bits == 3 { BR_V1_L3[br_idx] } else { BR_V2_L3[br_idx] } as u64;
+        let sr: u64 = match (ver_bits, sr_idx) {
+            (3, 0) => 44_100, (3, 1) => 48_000, (3, 2) => 32_000,
+            (2, 0) => 22_050, (2, 1) => 24_000, (2, 2) => 16_000,
+            (0, 0) => 11_025, (0, 1) => 12_000, (0, 2) => 8_000,
+            _ => continue,
+        };
+        if bitrate_kbps == 0 { continue; }
+        let samples_per_frame: u64 = if ver_bits == 3 { 1152 } else { 576 };
+        let mono = ((probe[i + 3] >> 6) & 0x03) == 3;
+        let xing_off = i + 4 + match (ver_bits == 3, mono) {
+            (true, false) => 32,
+            (true, true) => 17,
+            (false, false) => 17,
+            (false, true) => 9,
+        };
+        if xing_off + 12 <= probe.len() && (&probe[xing_off..xing_off + 4] == b"Xing" || &probe[xing_off..xing_off + 4] == b"Info") {
+            let flags = u32::from_be_bytes([probe[xing_off + 4], probe[xing_off + 5], probe[xing_off + 6], probe[xing_off + 7]]);
+            if (flags & 0x01) != 0 {
+                let frames = u32::from_be_bytes([probe[xing_off + 8], probe[xing_off + 9], probe[xing_off + 10], probe[xing_off + 11]]) as u64;
+                if frames > 0 {
+                    return frames.saturating_mul(samples_per_frame).saturating_mul(1000) / sr;
+                }
+            }
+        }
+        let audio_bytes = file_len.saturating_sub(audio_start + i as u64);
+        return audio_bytes.saturating_mul(8) / bitrate_kbps;
+    }
+    0
+}
+
+fn parse_mp4_moov(moov: &[u8], tags: &mut LocalAudioTags) {
+    fn walk_boxes(buf: &[u8], tags: &mut LocalAudioTags, depth: usize) {
+        if depth > 6 { return; }
+        let mut pos = 0usize;
+        while pos + 8 <= buf.len() {
+            let size = u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
+            let btype = &buf[pos + 4..pos + 8];
+            let end = if size == 0 { buf.len() } else { pos.saturating_add(size).min(buf.len()) };
+            if end < pos + 8 { break; }
+            let body = &buf[pos + 8..end];
+            match btype {
+                b"mvhd" => {
+                    if body.len() >= 20 && body[0] == 0 {
+                        let ts = u32::from_be_bytes([body[12], body[13], body[14], body[15]]) as u64;
+                        let dur = u32::from_be_bytes([body[16], body[17], body[18], body[19]]) as u64;
+                        if ts > 0 && dur > 0 { tags.duration_ms = dur.saturating_mul(1000) / ts; }
+                    } else if body.len() >= 32 && body[0] == 1 {
+                        let ts = u32::from_be_bytes([body[20], body[21], body[22], body[23]]) as u64;
+                        let dur = u64::from_be_bytes([body[24], body[25], body[26], body[27], body[28], body[29], body[30], body[31]]);
+                        if ts > 0 && dur > 0 { tags.duration_ms = dur.saturating_mul(1000) / ts; }
+                    }
+                }
+                b"udta" | b"ilst" => walk_boxes(body, tags, depth + 1),
+                b"meta" if body.len() > 4 => walk_boxes(&body[4..], tags, depth + 1),
+                b"\xa9nam" | b"\xa9ART" | b"\xa9alb" => {
+                    let mut p = 0usize;
+                    while p + 8 <= body.len() {
+                        let s = u32::from_be_bytes([body[p], body[p + 1], body[p + 2], body[p + 3]]) as usize;
+                        let e = if s == 0 { body.len() } else { p.saturating_add(s).min(body.len()) };
+                        if e < p + 8 { break; }
+                        if &body[p + 4..p + 8] == b"data" && e >= p + 16 {
+                            let val = clean_tag_str(&String::from_utf8_lossy(&body[p + 16..e]));
+                            match btype {
+                                b"\xa9nam" => tags.title = val,
+                                b"\xa9ART" => tags.artist = val,
+                                b"\xa9alb" => tags.album = val,
+                                _ => {}
+                            }
+                            break;
+                        }
+                        if s < 8 { break; }
+                        p = e;
+                    }
+                }
+                _ => {}
+            }
+            if size < 8 { break; }
+            pos = end;
+        }
+    }
+    walk_boxes(moov, tags, 0);
+}
+
 fn read_local_audio_tags_buf(path: &Path, ext: &str, file_len_hint: u64, buf: &mut Vec<u8>) -> Option<LocalAudioTags> {
-    if !matches!(ext, "mp3" | "flac" | "wav") {
+    if !matches!(ext, "mp3" | "flac" | "wav" | "m4a" | "ogg" | "opus") {
         return None;
     }
     let mut f = fs::File::open(path).ok()?;
     let file_len = if file_len_hint > 0 { file_len_hint } else { f.metadata().ok().map(|m| m.len()).unwrap_or(0) };
     let max_cap = (file_len as usize).min(262_144);
     let init_cap = match ext {
-        "wav" => max_cap.min(64),
+        "wav" => max_cap.min(65_536),
+        "ogg" | "opus" => max_cap.min(65_536),
+        "m4a" => 0,
         _ => max_cap.min(8192),
     };
     buf.clear();
-    read_into_buf_up_to(&mut f, buf, init_cap).ok()?;
+    if init_cap > 0 {
+        read_into_buf_up_to(&mut f, buf, init_cap).ok()?;
+    }
     let mut tags = LocalAudioTags { title: None, artist: None, album: None, duration_ms: 0 };
 
     match ext {
         "mp3" => {
+            let mut audio_start = 0u64;
             if buf.len() >= 10 && &buf[0..3] == b"ID3" {
                 let ver = buf[3];
+                let flags = buf[5];
                 let tag_size = (((buf[6] & 0x7f) as usize) << 21)
                     | (((buf[7] & 0x7f) as usize) << 14)
                     | (((buf[8] & 0x7f) as usize) << 7)
                     | ((buf[9] & 0x7f) as usize);
+                audio_start = 10u64.saturating_add(tag_size as u64);
                 let needed = (10usize.saturating_add(tag_size)).min(max_cap);
                 if needed > buf.len() {
                     let _ = read_into_buf_up_to(&mut f, buf, needed);
                 }
                 let end = (10usize.saturating_add(tag_size)).min(buf.len());
                 let mut pos = 10usize;
+                // Skip optional ID3v2.3 / ID3v2.4 extended header when flag bit 6 (0x40) is set.
+                if (flags & 0x40) != 0 && pos + 4 <= end {
+                    let ext_skip = if ver == 4 {
+                        (((buf[pos] & 0x7f) as usize) << 21)
+                            | (((buf[pos + 1] & 0x7f) as usize) << 14)
+                            | (((buf[pos + 2] & 0x7f) as usize) << 7)
+                            | ((buf[pos + 3] & 0x7f) as usize)
+                    } else {
+                        4usize.saturating_add(u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize)
+                    };
+                    pos = pos.saturating_add(ext_skip).min(end);
+                }
                 while pos + 10 <= end {
                     let fid = &buf[pos..pos + 4];
                     if fid.iter().all(|&b| b == 0) { break; }
@@ -1706,6 +2032,9 @@ fn read_local_audio_tags_buf(path: &Path, ext: &str, file_len_hint: u64, buf: &m
                     }
                     pos += fsize;
                 }
+            }
+            if tags.duration_ms == 0 {
+                tags.duration_ms = estimate_mp3_duration_ms(&mut f, audio_start, file_len);
             }
         }
         "flac" => {
@@ -1736,27 +2065,8 @@ fn read_local_audio_tags_buf(path: &Path, ext: &str, file_len_hint: u64, buf: &m
                         if sr > 0 && samples > 0 {
                             tags.duration_ms = samples.saturating_mul(1000) / sr;
                         }
-                    } else if btype == 4 && block.len() >= 8 {
-                        let vlen = u32::from_le_bytes([block[0], block[1], block[2], block[3]]) as usize;
-                        let mut p = 4usize.saturating_add(vlen);
-                        if p + 4 <= block.len() {
-                            let count = u32::from_le_bytes([block[p], block[p + 1], block[p + 2], block[p + 3]]) as usize;
-                            p += 4;
-                            for _ in 0..count.min(64) {
-                                if p + 4 > block.len() { break; }
-                                let clen = u32::from_le_bytes([block[p], block[p + 1], block[p + 2], block[p + 3]]) as usize;
-                                p += 4;
-                                if p + clen > block.len() { break; }
-                                if let Ok(kv) = std::str::from_utf8(&block[p..p + clen]) {
-                                    if let Some((k, v)) = kv.split_once('=') {
-                                        if k.eq_ignore_ascii_case("TITLE") { tags.title = clean_tag_str(v); }
-                                        else if k.eq_ignore_ascii_case("ARTIST") { tags.artist = clean_tag_str(v); }
-                                        else if k.eq_ignore_ascii_case("ALBUM") { tags.album = clean_tag_str(v); }
-                                    }
-                                }
-                                p += clen;
-                            }
-                        }
+                    } else if btype == 4 {
+                        parse_vorbis_comments(block, &mut tags);
                     }
                     pos += blen;
                     if last { break; }
@@ -1768,10 +2078,107 @@ fn read_local_audio_tags_buf(path: &Path, ext: &str, file_len_hint: u64, buf: &m
             }
         }
         "wav" => {
-            if buf.len() >= 44 && &buf[0..4] == b"RIFF" && &buf[8..12] == b"WAVE" {
-                let byte_rate = u32::from_le_bytes([buf[28], buf[29], buf[30], buf[31]]) as u64;
-                if byte_rate > 0 && file_len > 44 {
-                    tags.duration_ms = (file_len - 44).saturating_mul(1000) / byte_rate;
+            if buf.len() >= 12 && &buf[0..4] == b"RIFF" && &buf[8..12] == b"WAVE" {
+                let mut pos = 12usize;
+                let mut byte_rate = 0u64;
+                let mut data_bytes = 0u64;
+                while pos + 8 <= buf.len() {
+                    let cid = &buf[pos..pos + 4];
+                    let csz = u32::from_le_bytes([buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]]) as usize;
+                    pos += 8;
+                    if cid == b"fmt " && pos + 12 <= buf.len() {
+                        byte_rate = u32::from_le_bytes([buf[pos + 8], buf[pos + 9], buf[pos + 10], buf[pos + 11]]) as u64;
+                    } else if cid == b"data" {
+                        data_bytes = csz as u64;
+                        if byte_rate > 0 { break; }
+                    } else if cid == b"LIST" && pos + 4 <= buf.len() && &buf[pos..pos + 4] == b"INFO" {
+                        let list_end = pos.saturating_add(csz).min(buf.len());
+                        let mut p = pos + 4;
+                        while p + 8 <= list_end {
+                            let sid = &buf[p..p + 4];
+                            let ssz = u32::from_le_bytes([buf[p + 4], buf[p + 5], buf[p + 6], buf[p + 7]]) as usize;
+                            p += 8;
+                            if p + ssz > list_end { break; }
+                            let raw = String::from_utf8_lossy(buf[p..p + ssz].split(|&b| b == 0).next().unwrap_or(&[]));
+                            match sid {
+                                b"INAM" => tags.title = clean_tag_str(&raw),
+                                b"IART" => tags.artist = clean_tag_str(&raw),
+                                b"IPRD" => tags.album = clean_tag_str(&raw),
+                                _ => {}
+                            }
+                            p = p.saturating_add(ssz).saturating_add(ssz & 1);
+                        }
+                    }
+                    let advance = csz.saturating_add(csz & 1);
+                    if advance == 0 || pos.saturating_add(advance) > buf.len() { break; }
+                    pos += advance;
+                }
+                if byte_rate > 0 {
+                    let eff_bytes = if data_bytes > 0 { data_bytes } else { file_len.saturating_sub(44) };
+                    tags.duration_ms = eff_bytes.saturating_mul(1000) / byte_rate;
+                }
+            }
+        }
+        "m4a" => {
+            let mut offset = 0u64;
+            let mut hdr = [0u8; 16];
+            for _ in 0..64 {
+                if offset + 8 > file_len || f.seek(SeekFrom::Start(offset)).is_err() { break; }
+                if f.read_exact(&mut hdr[..8]).is_err() { break; }
+                let raw_size = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+                let btype = [hdr[4], hdr[5], hdr[6], hdr[7]];
+                let (box_size, header_len) = if raw_size == 1 {
+                    if f.read_exact(&mut hdr[8..16]).is_err() { break; }
+                    (u64::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15]]), 16u64)
+                } else if raw_size == 0 {
+                    (file_len.saturating_sub(offset), 8u64)
+                } else {
+                    (raw_size, 8u64)
+                };
+                if box_size < header_len { break; }
+                if &btype == b"moov" {
+                    let body_len = (box_size - header_len).min(512 * 1024) as usize;
+                    buf.clear();
+                    if read_into_buf_up_to(&mut f, buf, body_len).is_ok() {
+                        parse_mp4_moov(buf, &mut tags);
+                    }
+                    break;
+                }
+                offset = offset.saturating_add(box_size);
+            }
+        }
+        "ogg" | "opus" => {
+            if buf.len() >= 27 && &buf[0..4] == b"OggS" {
+                let mut sr = 0u64;
+                if let Some(p) = buf.windows(8).position(|w| w == b"OpusHead") {
+                    if p + 16 <= buf.len() { sr = 48_000; }
+                } else if let Some(p) = buf.windows(7).position(|w| w == b"\x01vorbis") {
+                    if p + 16 <= buf.len() {
+                        sr = u32::from_le_bytes([buf[p + 12], buf[p + 13], buf[p + 14], buf[p + 15]]) as u64;
+                    }
+                }
+                if let Some(p) = buf.windows(8).position(|w| w == b"OpusTags") {
+                    parse_vorbis_comments(&buf[p + 8..], &mut tags);
+                } else if let Some(p) = buf.windows(7).position(|w| w == b"\x03vorbis") {
+                    parse_vorbis_comments(&buf[p + 7..], &mut tags);
+                }
+                if sr > 0 {
+                    let tail_start = file_len.saturating_sub(65_536);
+                    let mut tail = Vec::new();
+                    if f.seek(SeekFrom::Start(tail_start)).is_ok() && read_into_buf_up_to(&mut f, &mut tail, 65_536).is_ok() {
+                        for i in (0..tail.len().saturating_sub(14)).rev() {
+                            if &tail[i..i + 4] == b"OggS" {
+                                let gran = u64::from_le_bytes([
+                                    tail[i + 6], tail[i + 7], tail[i + 8], tail[i + 9],
+                                    tail[i + 10], tail[i + 11], tail[i + 12], tail[i + 13],
+                                ]);
+                                if gran > 0 && gran != u64::MAX {
+                                    tags.duration_ms = gran.saturating_mul(1000) / sr;
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

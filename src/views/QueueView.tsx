@@ -1,13 +1,17 @@
-import { lazy, memo, RefObject, Suspense, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, ArrowUp, FileMusic, Guitar, ListPlus, Music, Play, Radio, RotateCcw, Trash2 } from "lucide-react";
+import { lazy, memo, RefObject, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ArrowDown, ArrowUp, FileMusic, Guitar, ListPlus, Minus, Music, Play, Plus, Radio, RotateCcw, Trash2 } from "lucide-react";
 import { ChordChartData, LyricsChordConfig, LyricsData, NotationMode, SheetMusicData, Track } from "../api/bridge";
 import { AudioEngine } from "../audio/AudioEngine";
 import { ArtworkImg } from "../components/ArtworkImg";
+import { CadenceSegmentedTabs } from "../components/CadenceControls";
 import { ChordLyricsPane } from "../components/ChordLyricsPane";
 import { useVirtualWindow } from "../components/TrackList";
 import { useConfirmAction } from "../hooks/useConfirmAction";
 import { prefersReducedMotion } from "../motion/spring";
-import { findActiveLyricIndex, formatClock, parseSyncedLyrics, providerLabel, readSavedLyricOffset } from "../utils/format";
+import {
+  findActiveLyricIndex, formatClock, LYRIC_OFFSET_MAX_SEC, parseSyncedLyrics,
+  providerLabel, readSavedLyricOffset, writeSavedLyricOffset,
+} from "../utils/format";
 
 const SheetMusicPane = lazy(() => import("../components/SheetMusicPane").then((m) => ({ default: m.SheetMusicPane })));
 
@@ -39,6 +43,7 @@ export const QueueView = memo(function QueueView({
   const { armedKey: armedClear, confirm: confirmClear, clear: resetClearConfirm } = useConfirmAction();
   const [activeLyricIdx, setActiveLyricIdx] = useState(-1);
   const [lyricOffsetSec, setLyricOffsetSec] = useState(() => readSavedLyricOffset(currentTrack?.id));
+  const [liveDurationSec, setLiveDurationSec] = useState(() => audio.getDuration());
   const activeLyricRef = useRef<HTMLElement | null>(null);
   const lyricsPanelRef = useRef<HTMLDivElement | null>(null);
   const userScrolledUntil = useRef(0);
@@ -72,6 +77,30 @@ export const QueueView = memo(function QueueView({
   useEffect(() => {
     userScrolledUntil.current = 0;
     setLyricOffsetSec(readSavedLyricOffset(currentTrack?.id));
+    setLiveDurationSec(audio.getDuration());
+  }, [audio, currentTrack?.id]);
+
+  useEffect(() => {
+    if (tab !== "lyrics") return;
+    const syncDur = () => {
+      const d = audio.getDuration();
+      if (d > 0) setLiveDurationSec((prev) => (Math.abs(prev - d) > 0.25 ? d : prev));
+    };
+    syncDur();
+    return audio.subscribeTime(syncDur);
+  }, [audio, tab, currentTrack?.id]);
+
+  const nudgeLyricOffset = useCallback((delta: number) => {
+    setLyricOffsetSec((prev) => {
+      const next = Math.max(-LYRIC_OFFSET_MAX_SEC, Math.min(LYRIC_OFFSET_MAX_SEC, Math.round((prev + delta) * 4) / 4));
+      writeSavedLyricOffset(currentTrack?.id, next);
+      return next;
+    });
+  }, [currentTrack?.id]);
+
+  const resetLyricOffset = useCallback(() => {
+    setLyricOffsetSec(0);
+    writeSavedLyricOffset(currentTrack?.id, 0);
   }, [currentTrack?.id]);
 
   useEffect(() => {
@@ -143,12 +172,16 @@ export const QueueView = memo(function QueueView({
       </div>
 
       <div className="toolbar-row">
-        <div className="pill-tabs" role="tablist" aria-label="Queue sections">
-          {([["upnext", `Up Next (${queue.length})`], ["lyrics", syncedLines.length > 0 ? "Lyrics & Sheet · Synced" : "Lyrics & Sheet"], ["history", `History (${history.length})`]] as const).map(([id, label]) => (
-            <button key={id} type="button" role="tab" aria-selected={tab === id}
-              className={`pill-tab ${tab === id ? "pill-tab--active" : ""}`} onClick={() => { resetClearConfirm(); setTab(id); }}>{label}</button>
-          ))}
-        </div>
+        <CadenceSegmentedTabs
+          value={tab}
+          options={[
+            { value: "upnext" as const, label: `Up Next (${queue.length})` },
+            { value: "lyrics" as const, label: syncedLines.length > 0 ? "Lyrics & Sheet · Synced" : "Lyrics & Sheet" },
+            { value: "history" as const, label: `History (${history.length})` },
+          ]}
+          onChange={(id) => { resetClearConfirm(); setTab(id); }}
+          ariaLabel="Queue sections"
+        />
       </div>
 
       {tab === "upnext" && (queue.length === 0 ? (
@@ -190,6 +223,15 @@ export const QueueView = memo(function QueueView({
         <div ref={lyricsPanelRef} className="glass-raised lyrics-panel">
           <div className="queue-lyrics-bar">
             <div className="queue-lyrics-bar__track">{currentTrack ? `${currentTrack.title} — ${currentTrack.artist}` : "Play any song to load lyrics, tabs, and sheet music"}</div>
+            {syncedLines.length > 0 && (
+              <div className="queue-offset-ctrl" aria-label="Lyric sync offset">
+                <button type="button" className="icon-circle icon-circle--xs" onClick={() => nudgeLyricOffset(-1)} title="Delay lyrics (-1s)" aria-label="Delay lyrics by 1 second"><Minus size={11} /></button>
+                <button type="button" className="queue-offset-pill mono-num" onClick={resetLyricOffset} title="Click to reset offset (or use +/- to sync)" aria-label={`Lyric offset ${lyricOffsetSec.toFixed(2)} seconds, click to reset`}>
+                  {lyricOffsetSec > 0 ? `+${lyricOffsetSec.toFixed(2)}s` : `${lyricOffsetSec.toFixed(2)}s`}
+                </button>
+                <button type="button" className="icon-circle icon-circle--xs" onClick={() => nudgeLyricOffset(1)} title="Advance lyrics (+1s)" aria-label="Advance lyrics by 1 second"><Plus size={11} /></button>
+              </div>
+            )}
             <div className="pill-tabs" role="tablist" aria-label="Notation mode">
               <button type="button" role="tab" aria-selected={!lyricsChords.enabled}
                 className={`pill-tab ${!lyricsChords.enabled ? "pill-tab--active" : ""}`}
@@ -224,7 +266,7 @@ export const QueueView = memo(function QueueView({
                 trackId={currentTrack.id}
                 trackTitle={currentTrack.title}
                 trackArtist={currentTrack.artist}
-                trackDurationSec={currentTrack.durationMs > 0 ? currentTrack.durationMs / 1000 : audio.getDuration()}
+                trackDurationSec={liveDurationSec > 0 ? liveDurationSec : (currentTrack.durationMs > 0 ? currentTrack.durationMs / 1000 : 0)}
                 config={lyricsChords}
                 sheetData={sheetData}
                 sheetLoading={sheetLoading}

@@ -4193,3 +4193,185 @@
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
+
+    fn make_test_track(id: &str, title: &str, artist: &str, duration_ms: u64, provider: ProviderKind, platform: Option<&str>) -> Track {
+        Track {
+            id: id.into(),
+            title: title.into(),
+            artist: artist.into(),
+            album: String::new(),
+            duration_ms,
+            artwork_url: String::new(),
+            provider,
+            source_id: id.into(),
+            external_url: String::new(),
+            played_at: None,
+            platform: platform.map(|s| s.to_string()),
+        }
+    }
+
+    #[test]
+    fn test_bts_swim_rejects_instrumentals_and_prefers_studio_vocals() {
+        // Regression for BTS "SWIM" playing instrumental/MR/karaoke/piano cover instead of official vocals
+        let target = make_test_track("target-swim", "SWIM", "BTS", 184_000, ProviderKind::Spotify, None);
+        let studio_atv = make_test_track("yt-studio", "SWIM", "BTS - Topic", 184_000, ProviderKind::Youtube, Some("MUSIC_VIDEO_TYPE_ATV"));
+        let official_mv = make_test_track("yt-mv", "BTS (방탄소년단) 'SWIM' Official MV", "HYBE LABELS", 205_000, ProviderKind::Youtube, Some("MUSIC_VIDEO_TYPE_OMV"));
+        let instrumental = make_test_track("yt-inst", "BTS - SWIM (Instrumental)", "Kpop Inst", 184_000, ProviderKind::Youtube, Some("MUSIC_VIDEO_TYPE_UGC"));
+        let off_vocal = make_test_track("yt-mr", "SWIM - BTS (MR / Off Vocal)", "Karaoke Studio", 184_000, ProviderKind::Youtube, Some("MUSIC_VIDEO_TYPE_UGC"));
+        let piano_cover = make_test_track("yt-piano", "BTS - SWIM (Piano Cover)", "DooPiano", 185_000, ProviderKind::Youtube, Some("MUSIC_VIDEO_TYPE_UGC"));
+        let slowed = make_test_track("yt-slow", "BTS - SWIM (Slowed + Reverb)", "Slowed Vibes", 215_000, ProviderKind::Youtube, Some("MUSIC_VIDEO_TYPE_UGC"));
+
+        let s_studio = providers::score_candidate(&target.title, &target.artist, target.duration_ms, &studio_atv);
+        let s_mv = providers::score_candidate(&target.title, &target.artist, target.duration_ms, &official_mv);
+        let s_inst = providers::score_candidate(&target.title, &target.artist, target.duration_ms, &instrumental);
+        let s_mr = providers::score_candidate(&target.title, &target.artist, target.duration_ms, &off_vocal);
+        let s_piano = providers::score_candidate(&target.title, &target.artist, target.duration_ms, &piano_cover);
+        let s_slow = providers::score_candidate(&target.title, &target.artist, target.duration_ms, &slowed);
+
+        assert!(s_studio > s_mv, "studio ATV ({s_studio}) must outrank MV ({s_mv})");
+        assert!(s_studio > s_inst + 150, "studio ({s_studio}) must crush instrumental ({s_inst})");
+        assert!(s_studio > s_mr + 150, "studio ({s_studio}) must crush MR/off-vocal ({s_mr})");
+        assert!(s_studio > s_piano + 100, "studio ({s_studio}) must crush piano cover ({s_piano})");
+        assert!(s_studio > s_slow + 100, "studio ({s_studio}) must crush slowed+reverb ({s_slow})");
+
+        // Search query relevance also ranks studio vocals well above instrumental & cover
+        let q_studio = providers::youtube::query_relevance_score("BTS SWIM", &studio_atv);
+        let q_inst = providers::youtube::query_relevance_score("BTS SWIM", &instrumental);
+        let q_piano = providers::youtube::query_relevance_score("BTS SWIM", &piano_cover);
+        assert!(q_studio > q_inst, "query relevance studio ({q_studio}) > instrumental ({q_inst})");
+        assert!(q_studio > q_piano, "query relevance studio ({q_studio}) > piano cover ({q_piano})");
+
+        // rank_matching_candidates puts studio ATV first and rejects instrumentals for vocal targets
+        let ranked = providers::rank_matching_candidates(
+            vec![instrumental.clone(), piano_cover.clone(), off_vocal.clone(), slowed.clone(), official_mv.clone(), studio_atv.clone()],
+            &target,
+            None,
+        );
+        assert!(!ranked.is_empty(), "studio candidate must survive ranking");
+        assert_eq!(ranked[0].id, "yt-studio", "studio ATV must be #1");
+        assert!(!ranked.iter().any(|t| t.id == "yt-inst" || t.id == "yt-mr"), "instrumental/MR tracks must be excluded for vocal targets");
+    }
+
+    #[test]
+    fn test_lrclib_skips_instrumental_and_duration_mismatched_synced_lyrics() {
+        let items = vec![
+            serde_json::json!({
+                "trackName": "SWIM",
+                "artistName": "BTS",
+                "albumName": "SWIM",
+                "duration": 184.0,
+                "instrumental": true,
+                "syncedLyrics": null,
+                "plainLyrics": null
+            }),
+            serde_json::json!({
+                "trackName": "SWIM",
+                "artistName": "BTS",
+                "albumName": "SWIM (Live Stadium)",
+                "duration": 260.0,
+                "instrumental": false,
+                "syncedLyrics": "[00:10.00] Live intro...",
+                "plainLyrics": "Live intro..."
+            }),
+            serde_json::json!({
+                "trackName": "SWIM",
+                "artistName": "BTS",
+                "albumName": "SWIM",
+                "duration": 185.0,
+                "instrumental": false,
+                "syncedLyrics": "[00:12.40] Dive into the deep blue\n[00:16.80] Keep swimming with you",
+                "plainLyrics": "Dive into the deep blue\nKeep swimming with you"
+            }),
+        ];
+        let picked = lyrics::select_best_lrclib_candidate(&items, "SWIM", "BTS", Some(184_000))
+            .expect("should pick vocal synced match");
+        assert_eq!(picked.0.get("instrumental").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(picked.0.get("duration").and_then(|v| v.as_f64()), Some(185.0));
+        assert!(picked.0.get("syncedLyrics").and_then(|v| v.as_str()).is_some());
+    }
+
+    #[test]
+    fn test_user_profile_sanitize_and_crdt_vault_sync() {
+        let mut bad = crate::models::UserProfile {
+            display_name: "  Alex\x00\nStudio  ".into(),
+            pronouns: "they/them".into(),
+            bio: "Music lover\x07\nLine two".into(),
+            status_emoji: "🎧".into(),
+            status_text: "Spinning vinyl".into(),
+            location: "Seoul".into(),
+            avatar_mode: "invalid-mode".into(),
+            avatar_image: "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=".into(),
+            avatar_emoji: "💿".into(),
+            avatar_gradient: "sunset".into(),
+            avatar_shape: "triangle".into(),
+            avatar_frame: "unknown".into(),
+            banner_mode: "image".into(),
+            banner_image: "javascript:alert(1)".into(),
+            banner_gradient: "aurora".into(),
+            banner_focal_y: 250,
+            profile_accent: "not-hex".into(),
+            card_style: "invalid".into(),
+            favorite_genres: vec!["K-Pop".into(), "Synthwave".into(), "Jazz".into(), "Rock".into(), "Lo-Fi".into(), "House".into(), "Extra".into()],
+            badges: vec!["Vinyl".into(), "Hi-Fi".into(), "Night Owl".into(), "Audiophile".into(), "Overflow".into()],
+            pinned_track: None,
+            pinned_playlist_ids: vec!["pl-1".into(), "".into(), "pl-2".into(), "pl-3".into(), "pl-4".into(), "pl-5".into()],
+            social_links: vec![
+                crate::models::ProfileSocialLink { label: "Site".into(), url: "https://cadence.app".into() },
+                crate::models::ProfileSocialLink { label: "Bad".into(), url: "javascript:alert(1)".into() },
+                crate::models::ProfileSocialLink { label: "Insecure".into(), url: "http://example.com".into() },
+            ],
+            show_now_playing: true,
+            show_stats_summary: true,
+        };
+        bad.sanitize();
+        assert_eq!(bad.display_name, "AlexStudio");
+        assert_eq!(bad.avatar_mode, "initials");
+        assert!(bad.avatar_image.is_empty(), "SVG data URI must be rejected");
+        assert!(bad.banner_image.is_empty(), "javascript: URI must be rejected");
+        assert_eq!(bad.banner_focal_y, 100);
+        assert!(bad.profile_accent.is_empty());
+        assert_eq!(bad.avatar_shape, "squircle");
+        assert_eq!(bad.avatar_frame, "none");
+        assert_eq!(bad.card_style, "glass");
+        assert_eq!(bad.favorite_genres.len(), 6);
+        assert_eq!(bad.badges.len(), 4);
+        assert_eq!(bad.pinned_playlist_ids.len(), 4);
+        assert_eq!(bad.social_links.len(), 1);
+        assert_eq!(bad.social_links[0].url, "https://cadence.app");
+
+        // CRDT LWW merge keeps newer user_profile and updates content_hash
+        let mut s_old = crate::models::PersistedState::default();
+        s_old.user_profile.display_name = "Old Name".into();
+        s_old.user_profile.profile_accent = "#ff5500".into();
+
+        let mut s_new = crate::models::PersistedState::default();
+        s_new.user_profile.display_name = "New Studio".into();
+        s_new.user_profile.profile_accent = "#38bdf8".into();
+
+        let p_old = crate::account_sync::PortableProfileV1::from_persisted(&s_old, 1_000);
+        let p_new = crate::account_sync::PortableProfileV1::from_persisted(&s_new, 2_500);
+        assert_ne!(p_old.content_hash(), p_new.content_hash());
+
+        let merged = crate::account_sync::merge_portable_profiles(&p_old, &p_new, 3_000);
+        assert_eq!(merged.user_profile.display_name, "New Studio");
+        assert_eq!(merged.user_profile.profile_accent, "#38bdf8");
+        let applied = merged.apply_to_device_state(&crate::models::PersistedState::default());
+        assert_eq!(applied.user_profile.display_name, "New Studio");
+    }
+
+    #[test]
+    fn test_plugin_zip_rejects_case_insensitive_duplicate_entries() {
+        let zip_bytes = plugins::build_zip_package(&[
+            ("cadence-plugin.json", b"{}"),
+            ("Skin.css", b"body{}"),
+            ("skin.css", b"body{color:red}"),
+        ])
+        .unwrap();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cadence_dup_zip_test_{}",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let res = plugins::extract_zip_package(&zip_bytes, &tmp_dir);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        assert!(res.is_err(), "duplicate case-insensitive ZIP entries must be rejected");
+    }

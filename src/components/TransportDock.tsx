@@ -44,6 +44,8 @@ export const TransportDock = memo(function TransportDock({
   const volRef = useRef<HTMLDivElement | null>(null);
   const volFillRef = useRef<HTMLDivElement | null>(null);
   const volDragRef = useRef(false);
+  const volPointerIdRef = useRef<number | null>(null);
+  const scrubPointerIdRef = useRef<number | null>(null);
   const liveVolRef = useRef(muted ? 0 : volume);
   const hoverScrubRef = useRef(false);
   const dragPctRef = useRef<number | null>(null);
@@ -117,7 +119,7 @@ export const TransportDock = memo(function TransportDock({
           </div>
         </div>
         {currentTrack && (
-          <button type="button" className={`icon-circle ${isFavorite ? "icon-circle--active" : ""}`} onClick={onToggleFavorite}
+          <button type="button" className={`icon-circle fav-heart-btn ${isFavorite ? "icon-circle--active fav-heart-btn--active" : ""}`} onClick={onToggleFavorite}
             aria-label={isFavorite ? "Remove from favorites" : "Add to favorites"} title={isFavorite ? "Remove favorite" : "Favorite"}>
             <Heart size={16} fill={isFavorite ? "currentColor" : "none"} />
           </button>
@@ -131,7 +133,18 @@ export const TransportDock = memo(function TransportDock({
           <button type="button" className="icon-circle" onClick={onPrev} aria-label="Previous track" title="Previous (P)"><SkipBack size={18} /></button>
           <button type="button" className="play-capsule" onClick={onTogglePlay}
             aria-label={playing ? "Pause playback" : "Play"} title={playing ? "Pause (Space)" : "Play (Space)"}>
-            {buffering ? <span className="dock-play-spinner" /> : playing ? <Pause size={18} fill="currentColor" /> : <Play size={18} fill="currentColor" className="dock-play-icon" />}
+            {buffering ? (
+              <span className="dock-play-spinner" />
+            ) : (
+              <span className="play-icon-swap" aria-hidden="true">
+                <span className={`play-icon-swap__layer ${playing ? "play-icon-swap__layer--active" : ""}`}>
+                  <Pause size={18} fill="currentColor" />
+                </span>
+                <span className={`play-icon-swap__layer ${!playing ? "play-icon-swap__layer--active" : ""}`}>
+                  <Play size={18} fill="currentColor" className="dock-play-icon" />
+                </span>
+              </span>
+            )}
           </button>
           <button type="button" className="icon-circle" onClick={onNext} aria-label="Next track" title="Next (N)"><SkipForward size={18} /></button>
           <button type="button" className={`icon-circle icon-circle--sm ${repeat !== "off" ? "icon-circle--active" : ""}`}
@@ -145,13 +158,15 @@ export const TransportDock = memo(function TransportDock({
           <div ref={scrubRef} className={`scrub-track ${scrubDragging ? "scrub-track--dragging" : ""}`}
             role="slider" tabIndex={0} aria-label="Seek track position" aria-valuemin={0} aria-valuemax={Math.round(totalSec)} aria-valuenow={0}
             onPointerDown={(e) => {
-              if (!scrubRef.current || totalSec <= 0) return;
+              if (!scrubRef.current || totalSec <= 0 || scrubPointerIdRef.current !== null) return;
+              scrubPointerIdRef.current = e.pointerId;
               scrubRef.current.setPointerCapture(e.pointerId);
               const pct = pctX(scrubRef.current, e.clientX);
               dragPctRef.current = pct; setScrubDragging(true); paintTip(pct); paintProgress(audio.getCurrentTime(), pct, true);
             }}
             onPointerMove={(e) => {
               if (!scrubRef.current) return;
+              if (scrubPointerIdRef.current !== null && scrubPointerIdRef.current !== e.pointerId) return;
               const pct = pctX(scrubRef.current, e.clientX);
               hoverScrubRef.current = true; paintTip(pct);
               if (dragPctRef.current !== null) { dragPctRef.current = pct; paintProgress(audio.getCurrentTime(), pct, true); }
@@ -161,7 +176,8 @@ export const TransportDock = memo(function TransportDock({
               }
             }}
             onPointerUp={(e) => {
-              if (!scrubRef.current || dragPctRef.current === null) return;
+              if (!scrubRef.current || dragPctRef.current === null || scrubPointerIdRef.current !== e.pointerId) return;
+              scrubPointerIdRef.current = null;
               const rect = scrubRef.current.getBoundingClientRect();
               const inside = e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom;
               const pct = pctX(scrubRef.current, e.clientX);
@@ -171,6 +187,8 @@ export const TransportDock = memo(function TransportDock({
               if (scrubRef.current.hasPointerCapture(e.pointerId)) scrubRef.current.releasePointerCapture(e.pointerId);
             }}
             onPointerCancel={(e) => {
+              if (scrubPointerIdRef.current !== null && scrubPointerIdRef.current !== e.pointerId) return;
+              scrubPointerIdRef.current = null;
               dragPctRef.current = null; hoverScrubRef.current = false; setScrubDragging(false); paintTip(null); paintProgress(audio.getCurrentTime(), null, true);
               if (scrubRef.current?.hasPointerCapture(e.pointerId)) scrubRef.current.releasePointerCapture(e.pointerId);
             }}
@@ -196,25 +214,40 @@ export const TransportDock = memo(function TransportDock({
       <div className="dock-right">
         {transportWidgetSlot}
         <div className="volume-capsule">
-          <button type="button" className="icon-circle icon-circle--xs" onClick={onToggleMute}
-            aria-label={muted ? "Unmute" : "Mute"} title="Mute (M)">
-            {muted || volume === 0 ? <VolumeX size={15} /> : <Volume2 size={15} />}
+          <button
+            type="button"
+            className="icon-circle icon-circle--xs"
+            onClick={() => {
+              if (volume <= 0.001) {
+                applyVol(0.5);
+                onVolumeChange(0.5);
+              } else {
+                onToggleMute();
+              }
+            }}
+            aria-label={muted || volume <= 0.001 ? "Unmute" : "Mute"}
+            title="Mute (M)"
+          >
+            {muted || volume <= 0.001 ? <VolumeX size={15} /> : <Volume2 size={15} />}
           </button>
           <div ref={volRef} className="volume-track" role="slider" tabIndex={0} aria-label="Volume"
             aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round((muted ? 0 : volume) * 100)}
             onPointerDown={(e) => {
-              if (!volRef.current) return;
+              if (!volRef.current || volPointerIdRef.current !== null) return;
+              volPointerIdRef.current = e.pointerId;
               volDragRef.current = true; volRef.current.setPointerCapture(e.pointerId);
               const next = pctX(volRef.current, e.clientX); applyVol(next); if (muted) onVolumeChange(next);
             }}
-            onPointerMove={(e) => { if (volRef.current && volDragRef.current) applyVol(pctX(volRef.current, e.clientX)); }}
+            onPointerMove={(e) => { if (volRef.current && volDragRef.current && volPointerIdRef.current === e.pointerId) applyVol(pctX(volRef.current, e.clientX)); }}
             onPointerUp={(e) => {
-              if (!volDragRef.current) return;
+              if (!volDragRef.current || volPointerIdRef.current !== e.pointerId) return;
+              volPointerIdRef.current = null;
               volDragRef.current = false; onVolumeChange(liveVolRef.current);
               if (volRef.current?.hasPointerCapture(e.pointerId)) volRef.current.releasePointerCapture(e.pointerId);
             }}
             onPointerCancel={(e) => {
-              if (!volDragRef.current) return;
+              if (!volDragRef.current || volPointerIdRef.current !== e.pointerId) return;
+              volPointerIdRef.current = null;
               volDragRef.current = false; onVolumeChange(liveVolRef.current);
               if (volRef.current?.hasPointerCapture(e.pointerId)) volRef.current.releasePointerCapture(e.pointerId);
             }}

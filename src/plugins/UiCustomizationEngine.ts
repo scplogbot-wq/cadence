@@ -4,6 +4,7 @@ import {
   sanitizeCssTokenMap,
   sanitizePluginCss,
 } from "./cssSanitizer";
+import { invalidateThemeVarCache } from "../themes/themes";
 import type {
   PluginUiSkinContribution,
   UiFontFileSpec,
@@ -39,8 +40,10 @@ function clearManagedRootState(): void {
   const root = document.documentElement;
   for (const k of appliedDataset.keys()) delete root.dataset[k];
   appliedDataset.clear();
-  for (const v of appliedRootVars.keys()) root.style.removeProperty(v);
+  const removedVars = Array.from(appliedRootVars.keys());
+  for (const v of removedVars) root.style.removeProperty(v);
   appliedRootVars.clear();
+  if (removedVars.length > 0) invalidateThemeVarCache(removedVars);
   removeStyleNode();
 }
 
@@ -214,12 +217,15 @@ export function applyUiCustomizations({
     }
   }
 
+  const removedVars: string[] = [];
   for (const k of Array.from(appliedRootVars.keys())) {
     if (!nextVars.has(k)) {
       root.style.removeProperty(k);
       appliedRootVars.delete(k);
+      removedVars.push(k);
     }
   }
+  if (removedVars.length > 0) invalidateThemeVarCache(removedVars);
   for (const [k, v] of nextVars) {
     if (appliedRootVars.get(k) !== v) {
       root.style.setProperty(k, v);

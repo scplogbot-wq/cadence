@@ -1,7 +1,7 @@
-import { memo, useMemo, useState } from "react";
+import { memo, useMemo, useRef, useState } from "react";
 import { Activity, Check, Droplets, Gauge, Layers, Moon, Pause, Play, Plus, RotateCcw, Sun, Trash2, Wand2, Waves } from "lucide-react";
 import { AppearanceConfig, BeatMotion, CornerScale, CustomThemePreset, MaterialStyle, PerformanceMode, ShaderConfig, UiDensity } from "../api/bridge";
-import { CadenceSelect, CadenceSlider } from "../components/CadenceControls";
+import { CadenceSegmentedTabs, CadenceSelect, CadenceSlider } from "../components/CadenceControls";
 import { useConfirmAction } from "../hooks/useConfirmAction";
 import { getAllShaderPresets } from "../shaders/presets";
 import { buildCustomTheme, CURATED_ACCENT_CHIPS, getAllThemes, measureHexContrast } from "../themes/themes";
@@ -33,12 +33,30 @@ const SHADER_CATS: Record<string, { label: string; icon: typeof Droplets }> = {
 function SegGroup<T extends string>({ value, options, ariaLabel, onChange }: {
   value: T; options: ReadonlyArray<{ id: T; label: string; detail?: string }>; ariaLabel: string; onChange: (v: T) => void;
 }) {
+  const refs = useRef<Array<HTMLButtonElement | null>>([]);
+  const onKey = (e: React.KeyboardEvent, idx: number) => {
+    let next = -1;
+    if (e.key === "ArrowRight" || e.key === "ArrowDown") next = (idx + 1) % options.length;
+    else if (e.key === "ArrowLeft" || e.key === "ArrowUp") next = (idx - 1 + options.length) % options.length;
+    else if (e.key === "Home") next = 0;
+    else if (e.key === "End") next = options.length - 1;
+    if (next >= 0) {
+      e.preventDefault();
+      onChange(options[next].id);
+      refs.current[next]?.focus();
+    }
+  };
   return (
     <div className="pill-tabs" role="radiogroup" aria-label={ariaLabel}>
-      {options.map((o) => (
-        <button key={o.id} type="button" role="radio" aria-checked={value === o.id} title={o.detail}
-          className={`pill-tab ${value === o.id ? "pill-tab--active" : ""}`} onClick={() => onChange(o.id)}>{o.label}</button>
-      ))}
+      {options.map((o, idx) => {
+        const checked = value === o.id;
+        return (
+          <button key={o.id} ref={(el) => { refs.current[idx] = el; }} type="button" role="radio"
+            aria-checked={checked} tabIndex={checked ? 0 : -1} title={o.detail}
+            className={`pill-tab ${checked ? "pill-tab--active" : ""}`}
+            onClick={() => onChange(o.id)} onKeyDown={(e) => onKey(e, idx)}>{o.label}</button>
+        );
+      })}
     </div>
   );
 }
@@ -114,7 +132,7 @@ export const ThemesShadersView = memo(function ThemesShadersView({
             {MATERIALS.map((mat) => {
               const active = appearance.material === mat.id;
               return (
-                <button key={mat.id} type="button" className={`theme-card theme-card--compact ${active ? "theme-card--active" : ""}`}
+                <button key={mat.id} type="button" aria-pressed={active} className={`theme-card theme-card--compact ${active ? "theme-card--active" : ""}`}
                   onClick={() => onChangeAppearance({ ...appearance, material: mat.id })}>
                   <div className="theme-card__head">
                     <span className="theme-card__name theme-card__name--sm">{mat.name}</span>
@@ -176,11 +194,15 @@ export const ThemesShadersView = memo(function ThemesShadersView({
 
             <div className="color-chip-row">
               <span className="optics-label">Accent Tint</span>
-              {CURATED_ACCENT_CHIPS.slice(0, 7).map((c) => (
-                <button key={c.hex} type="button" title={c.name} aria-label={`Set accent tint to ${c.name}`}
-                  className={`color-chip ${appearance.customAccent.toLowerCase() === c.hex.toLowerCase() ? "color-chip--active" : ""}`}
-                  style={{ background: c.hex }} onClick={() => onChangeAppearance({ ...appearance, customAccent: c.hex })} />
-              ))}
+              {CURATED_ACCENT_CHIPS.slice(0, 7).map((c) => {
+                const isSelected = appearance.customAccent.toLowerCase() === c.hex.toLowerCase();
+                return (
+                  <button key={c.hex} type="button" title={c.name} aria-label={`Set accent tint to ${c.name}`}
+                    aria-pressed={isSelected}
+                    className={`color-chip ${isSelected ? "color-chip--active" : ""}`}
+                    style={{ background: c.hex }} onClick={() => onChangeAppearance({ ...appearance, customAccent: c.hex })} />
+                );
+              })}
               <label className="color-well" title="Pick custom accent color">
                 <input type="color" aria-label="Custom accent color" value={safeColorInput(appearance.customAccent, "#38bdf8")}
                   onChange={(e) => onChangeAppearance({ ...appearance, customAccent: e.target.value })} />
@@ -220,7 +242,7 @@ export const ThemesShadersView = memo(function ThemesShadersView({
               </div>
               {(["base", "accent", "secondary"] as const).map((k) => (
                 <label key={k} className="color-well">
-                  <input type="color" value={draft[k]} onChange={(e) => setDraft((d) => ({ ...d, [k]: e.target.value }))} />
+                  <input type="color" value={safeColorInput(draft[k], k === "base" ? "#0c1420" : "#38bdf8")} onChange={(e) => setDraft((d) => ({ ...d, [k]: e.target.value }))} />
                   <span>{k === "base" ? "Ground" : k === "accent" ? "Accent" : "Glow"}</span>
                 </label>
               ))}
@@ -235,15 +257,18 @@ export const ThemesShadersView = memo(function ThemesShadersView({
       <section className="view-section">
         <div className="section-heading">
           <span>Theme Worlds ({filteredThemes.length})</span>
-          <div className="pill-tabs" role="tablist" aria-label="Filter themes">
-            {([
-              { id: "all", label: `All (${allThemes.length})` }, { id: "dark", label: "Dark" }, { id: "light", label: "Light" },
-              ...(appearance.customThemes.length ? [{ id: "custom" as const, label: `Custom (${appearance.customThemes.length})` }] : []),
-            ] as Array<{ id: "all" | "dark" | "light" | "custom"; label: string }>).map((t) => (
-              <button key={t.id} type="button" role="tab" aria-selected={effFilter === t.id}
-                className={`pill-tab ${effFilter === t.id ? "pill-tab--active" : ""}`} onClick={() => setThemeFilter(t.id)}>{t.label}</button>
-            ))}
-          </div>
+          <CadenceSegmentedTabs
+            size="sm"
+            value={effFilter}
+            options={[
+              { value: "all" as const, label: `All (${allThemes.length})` },
+              { value: "dark" as const, label: "Dark" },
+              { value: "light" as const, label: "Light" },
+              ...(appearance.customThemes.length ? [{ value: "custom" as const, label: `Custom (${appearance.customThemes.length})` }] : []),
+            ]}
+            onChange={setThemeFilter}
+            ariaLabel="Filter themes"
+          />
         </div>
         <div className="swatch-grid">
           {filteredThemes.map((theme) => {
@@ -287,14 +312,19 @@ export const ThemesShadersView = memo(function ThemesShadersView({
       <section className="view-section">
         <div className="section-heading">
           <span>Backdrops ({filteredShaders.length})</span>
-          <div className="pill-tabs" role="tablist" aria-label="Filter shaders">
-            {([
-              ["all", `All (${allShaders.length})`], ["glass", "Liquid Glass"], ["organic", "Organic"], ["optical", "Optical"], ["audio", "FFT Audio"],
-            ] as const).map(([id, label]) => (
-              <button key={id} type="button" role="tab" aria-selected={shaderFilter === id}
-                className={`pill-tab ${shaderFilter === id ? "pill-tab--active" : ""}`} onClick={() => setShaderFilter(id)}>{label}</button>
-            ))}
-          </div>
+          <CadenceSegmentedTabs
+            size="sm"
+            value={shaderFilter}
+            options={[
+              { value: "all" as const, label: `All (${allShaders.length})` },
+              { value: "glass" as const, label: "Liquid Glass" },
+              { value: "organic" as const, label: "Organic" },
+              { value: "optical" as const, label: "Optical" },
+              { value: "audio" as const, label: "FFT Audio" },
+            ]}
+            onChange={setShaderFilter}
+            ariaLabel="Filter shaders"
+          />
         </div>
         <div className="swatch-grid">
           {filteredShaders.map((preset) => {
@@ -302,7 +332,7 @@ export const ThemesShadersView = memo(function ThemesShadersView({
             const cat = SHADER_CATS[preset.category] ?? { label: "Shader", icon: Layers };
             const CatIcon = cat.icon;
             return (
-              <button key={preset.id} type="button" className={`theme-card ${active ? "theme-card--active" : ""}`}
+              <button key={preset.id} type="button" aria-pressed={active} className={`theme-card ${active ? "theme-card--active" : ""}`}
                 onClick={() => onChangeShader({ ...shader, id: preset.id, paused: false })}>
                 <div className="theme-card__head theme-card__head--shader">
                   <span className={`provider-pill ${active ? "provider-pill--solid" : ""}`}><CatIcon size={11} aria-hidden="true" /><span>{cat.label}</span></span>

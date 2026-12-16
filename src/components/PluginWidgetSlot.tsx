@@ -115,11 +115,14 @@ const SingleWidgetFrame = memo(function SingleWidgetFrame({
       if (!iframeOrigin || ev.origin !== "null" || !d || d.source !== "cadence-plugin-app" || d.token !== sessionToken) return;
       if (!iframeRef.current?.contentWindow || ev.source !== iframeRef.current.contentWindow) return;
       if (d.kind === "ready") {
+        const gatedAudio = allowReactive
+          ? { playing: latest.current.isPlaying, ...latest.current.trackMeta }
+          : { playing: false, title: "", artist: "", album: "" };
         post({
           kind: "ready-ack",
           theme: collectWidgetTheme(),
           visible: !document.hidden && !latest.current.occluded,
-          audio: { playing: latest.current.isPlaying, ...latest.current.trackMeta, bass: 0, mid: 0, treble: 0, beatPulse: 0 },
+          audio: { ...gatedAudio, bass: 0, mid: 0, treble: 0, beatPulse: 0 },
         });
       } else if (d.kind === "widget-resize") {
         const nw = Math.max(36, Math.min(bounds.maxW, Math.round(Number(d.width) || dimsRef.current.w)));
@@ -131,7 +134,7 @@ const SingleWidgetFrame = memo(function SingleWidgetFrame({
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [iframeOrigin, sessionToken, bounds.maxW, bounds.maxH, post]);
+  }, [iframeOrigin, sessionToken, bounds.maxW, bounds.maxH, allowReactive, post]);
 
   if (!iframeSrc) return null;
 

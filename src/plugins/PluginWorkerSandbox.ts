@@ -5,63 +5,89 @@ import type { PluginHttpRequest, PluginHttpResponse } from "./types";
 export interface PluginResolvedStream { url: string; mimeType?: string; bitrate?: number; qualityLabel?: string; }
 
 const WORKER_PREAMBLE = `"use strict";
-let _rpcSeq = 1, _provider = null, _initError = null;
-const _hostPending = new Map();
-const _hostCall = (method, params) => new Promise((resolve, reject) => {
-  const id = _rpcSeq++; _hostPending.set(id, { resolve, reject });
-  self.postMessage({ dir: "to-host", id, method, params });
-});
-const cadence = Object.freeze({
-  http: Object.freeze({ fetch: (req) => _hostCall("http.fetch", req) }),
-  registerProvider: (impl) => { _provider = impl; },
-  log: (...args) => self.postMessage({ dir: "log", message: args.map(String).join(" ") }),
-});
-self.onmessage = async (ev) => {
-  const m = ev.data;
-  if (!m || typeof m !== "object") return;
-  if (m.dir === "host-reply") {
-    const p = _hostPending.get(m.id);
-    if (!p) return;
-    _hostPending.delete(m.id);
-    m.error ? p.reject(new Error(m.error)) : p.resolve(m.result);
-    return;
+(() => {
+  let _rpcSeq = 1, _provider = null, _initError = null;
+  const _hostPending = new Map();
+  const _postMessage = self.postMessage.bind(self);
+  const _addEventListener = self.addEventListener.bind(self);
+  const _hostCall = (method, params) => new Promise((resolve, reject) => {
+    const id = _rpcSeq++; _hostPending.set(id, { resolve, reject });
+    _postMessage({ dir: "to-host", id, method, params });
+  });
+  const cadence = Object.freeze({
+    http: Object.freeze({ fetch: (req) => _hostCall("http.fetch", req) }),
+    registerProvider: (impl) => { _provider = impl; },
+    log: (...args) => _postMessage({ dir: "log", message: args.map(String).join(" ") }),
+  });
+  _addEventListener("message", async (ev) => {
+    const m = ev.data;
+    if (!m || typeof m !== "object") return;
+    if (m.dir === "host-reply") {
+      const p = _hostPending.get(m.id);
+      if (!p) return;
+      _hostPending.delete(m.id);
+      m.error ? p.reject(new Error(m.error)) : p.resolve(m.result);
+      return;
+    }
+    if (m.dir !== "to-plugin") return;
+    const reply = (result, error) => _postMessage({ dir: "plugin-reply", id: m.id, result, error });
+    try {
+      if (m.method === "init") { if (_initError) throw new Error(_initError); reply({ ok: true, hasProvider: Boolean(_provider) }); }
+      else if (m.method === "search") {
+        if (!_provider || typeof _provider.search !== "function") return reply([]);
+        const out = await _provider.search(m.params.query, m.params.settings || {});
+        reply(Array.isArray(out) ? out : []);
+      } else if (m.method === "resolveStream") {
+        if (!_provider || typeof _provider.resolveStream !== "function") throw new Error("Plugin does not implement resolveStream()");
+        reply(await _provider.resolveStream(m.params.track, m.params.settings || {}));
+      } else if (m.method === "testConnection") {
+        if (_provider && typeof _provider.testConnection === "function") {
+          reply(await _provider.testConnection(m.params.settings || {}));
+        } else if (_provider && typeof _provider.search === "function") {
+          await _provider.search("a", m.params.settings || {});
+          reply({ ok: true, detail: "Provider responded cleanly." });
+        } else {
+          throw new Error("Plugin does not implement testConnection()");
+        }
+      } else throw new Error("Unknown plugin RPC method: " + m.method);
+    } catch (err) { reply(null, err instanceof Error ? err.message : String(err)); }
+  });
+  const _blockedCtor = function BlockedConstructor() {
+    throw new TypeError("Dynamic code evaluation is disabled in plugin sandbox");
+  };
+  for (const proto of [
+    Function.prototype,
+    Object.getPrototypeOf(async function () {}),
+    Object.getPrototypeOf(function* () {}),
+    Object.getPrototypeOf(async function* () {}),
+  ]) {
+    try { Object.defineProperty(proto, "constructor", { value: _blockedCtor, writable: false, configurable: false }); } catch (_) {}
   }
-  if (m.dir !== "to-plugin") return;
-  const reply = (result, error) => self.postMessage({ dir: "plugin-reply", id: m.id, result, error });
+  try { Object.defineProperty(self, "cadence", { value: cadence, writable: false, configurable: false }); } catch (_) {}
+  for (const k of [
+    "fetch", "XMLHttpRequest", "WebSocket", "EventSource", "importScripts", "Worker", "SharedWorker",
+    "BroadcastChannel", "caches", "indexedDB", "WebTransport", "RTCPeerConnection", "RTCDataChannel",
+    "navigator", "eval", "Function", "postMessage", "onmessage",
+  ]) { try { Object.defineProperty(self, k, { value: undefined, writable: false, configurable: false }); } catch (_) {} }
   try {
-    if (m.method === "init") { if (_initError) throw new Error(_initError); reply({ ok: true, hasProvider: Boolean(_provider) }); }
-    else if (m.method === "search") {
-      if (!_provider || typeof _provider.search !== "function") return reply([]);
-      const out = await _provider.search(m.params.query, m.params.settings || {});
-      reply(Array.isArray(out) ? out : []);
-    } else if (m.method === "resolveStream") {
-      if (!_provider || typeof _provider.resolveStream !== "function") throw new Error("Plugin does not implement resolveStream()");
-      reply(await _provider.resolveStream(m.params.track, m.params.settings || {}));
-    } else if (m.method === "testConnection") {
-      if (_provider && typeof _provider.testConnection === "function") {
-        reply(await _provider.testConnection(m.params.settings || {}));
-      } else if (_provider && typeof _provider.search === "function") {
-        await _provider.search("a", m.params.settings || {});
-        reply({ ok: true, detail: "Provider responded cleanly." });
-      } else {
-        throw new Error("Plugin does not implement testConnection()");
-      }
-    } else throw new Error("Unknown plugin RPC method: " + m.method);
-  } catch (err) { reply(null, err instanceof Error ? err.message : String(err)); }
-};
-for (const k of [
-  "fetch", "XMLHttpRequest", "WebSocket", "EventSource", "importScripts", "Worker", "SharedWorker",
-  "BroadcastChannel", "caches", "indexedDB", "WebTransport", "RTCPeerConnection", "RTCDataChannel",
-  "navigator", "eval", "Function",
-]) { try { Object.defineProperty(self, k, { value: undefined, writable: false, configurable: false }); } catch (_) {} }
+    (function (cadence) {
+      "use strict";
 `;
 
-const buildScript = (src: string) =>
-  `${WORKER_PREAMBLE}\ntry {\n(function(cadence) {\n"use strict";\n${src}\n})(cadence);\n} catch (_e) {\n  _initError = _e instanceof Error ? _e.message : String(_e);\n}\n`;
+const WORKER_EPILOGUE = `
+    })(cadence);
+  } catch (_e) {
+    _initError = _e instanceof Error ? _e.message : String(_e);
+  }
+})();
+`;
+
+const buildScript = (src: string) => `${WORKER_PREAMBLE}\n${src}\n${WORKER_EPILOGUE}`;
 
 export class PluginWorkerSandbox {
   readonly pluginId: string;
   private worker: Worker | null = null;
+  private blobUrl: string | null = null;
   private rpcSeq = 1;
   private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: number }>();
   private httpHandler: (req: PluginHttpRequest) => Promise<PluginHttpResponse>;
@@ -71,8 +97,8 @@ export class PluginWorkerSandbox {
     this.pluginId = pluginId;
     this.httpHandler = httpHandler;
     const url = URL.createObjectURL(new Blob([buildScript(source)], { type: "application/javascript" }));
+    this.blobUrl = url;
     const worker = new Worker(url);
-    URL.revokeObjectURL(url);
     this.worker = worker;
 
     worker.onmessage = (ev: MessageEvent) => {
@@ -92,9 +118,21 @@ export class PluginWorkerSandbox {
         } else this.worker?.postMessage({ dir: "host-reply", id, error: `Disallowed host call: ${String(m.method)}` });
       }
     };
-    worker.onerror = (ev) => this.rejectAll(new Error(ev.message || "Plugin worker runtime error"));
-    this.readyPromise = this.call("init", {}, 6000).then(() => undefined);
+    worker.onerror = (ev) => {
+      this.revokeBlobUrl();
+      this.rejectAll(new Error(ev.message || "Plugin worker runtime error"));
+    };
+    this.readyPromise = this.call("init", {}, 6000)
+      .then(() => undefined)
+      .finally(() => this.revokeBlobUrl());
     this.readyPromise.catch(() => {});
+  }
+
+  private revokeBlobUrl(): void {
+    if (this.blobUrl) {
+      try { URL.revokeObjectURL(this.blobUrl); } catch { /* ignore */ }
+      this.blobUrl = null;
+    }
   }
 
   private call<T>(method: string, params: unknown, timeoutMs = 15_000): Promise<T> {
@@ -159,6 +197,7 @@ export class PluginWorkerSandbox {
   }
 
   terminate(): void {
+    this.revokeBlobUrl();
     this.rejectAll(new Error("Plugin sandbox terminated"));
     if (this.worker) { this.worker.terminate(); this.worker = null; }
   }

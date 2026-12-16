@@ -109,10 +109,18 @@ pub async fn warm_client_id(client: &Client, accounts: &LinkedAccounts) {
     let _ = get_client_id(client, accounts, false).await;
 }
 
+fn replace_trailing_sc_size(raw: &str, size: &str) -> String {
+    if let Some((prefix, ext)) = raw.rsplit_once("-large.") {
+        format!("{prefix}-{size}.{ext}")
+    } else {
+        raw.to_string()
+    }
+}
+
 fn normalize_sc_art(raw: &str, is_avatar: bool) -> String {
     if raw.is_empty() || raw.contains("default_avatar") { String::new() }
     else if is_avatar { raw.to_string() }
-    else { raw.replace("-large", "-t200x200") }
+    else { replace_trailing_sc_size(raw, "t200x200") }
 }
 
 fn parse_track_item(item: &Value) -> Option<Track> {
@@ -181,12 +189,24 @@ async fn sc_get_with_refresh<F: Fn(&str) -> String>(client: &Client, accounts: &
 }
 
 fn item_has_full_transcoding(item: &Value) -> bool {
-    let policy = item.get("policy").and_then(Value::as_str).unwrap_or("ALLOW");
-    if matches!(policy, "BLOCK" | "SNIP") { return false; }
+    let policy = item.get("policy").and_then(Value::as_str).unwrap_or("");
+    if matches!(policy, "BLOCK" | "SNIP" | "MONETIZE") { return false; }
+    let dur = item.get("duration").and_then(Value::as_u64).unwrap_or(0);
+    let full_dur = item.get("full_duration").and_then(Value::as_u64).unwrap_or(0);
+    if full_dur > 45_000 && dur > 0 && dur.saturating_mul(5) < full_dur.saturating_mul(4) {
+        return false;
+    }
     item.pointer("/media/transcodings").and_then(Value::as_array)
         .filter(|a| !a.is_empty())
-        .map(|a| a.iter().any(|tr| !tr.get("snipped").and_then(Value::as_bool).unwrap_or(false)))
-        .unwrap_or(true)
+        .map(|a| {
+            a.iter().any(|tr| {
+                let is_snipped = tr.get("snipped").and_then(Value::as_bool).unwrap_or(true);
+                let url = tr.get("url").and_then(Value::as_str).unwrap_or("");
+                let is_preview = url.contains("/preview/");
+                !is_snipped && !is_preview
+            })
+        })
+        .unwrap_or(false)
 }
 
 pub async fn search_with_policy(client: &Client, query: &str, limit: usize, accounts: &LinkedAccounts, full_only: bool) -> Result<Vec<Track>, String> {
@@ -227,9 +247,10 @@ pub async fn resolve_audio_stream_with_media(client: &Client, media_client: &Cli
 
     let mut ranked: Vec<(u8, bool, String, String)> = transcodings.iter().filter_map(|tr| {
         let url = tr.get("url").and_then(Value::as_str)?;
+        if url.contains("/preview/") { return None; }
         let proto = tr.pointer("/format/protocol").and_then(Value::as_str).unwrap_or("");
         let mime = tr.pointer("/format/mime_type").and_then(Value::as_str).unwrap_or("audio/mpeg");
-        let snipped = tr.get("snipped").and_then(Value::as_bool).unwrap_or(false);
+        let snipped = tr.get("snipped").and_then(Value::as_bool).unwrap_or(true);
         let prio = match (snipped, proto, mime.contains("mp4")) {
             (false, "progressive", _) => 0, (false, "hls", true) => 1, (false, "hls", false) => 2,
             (true, "progressive", _) => 3, _ => 4,
@@ -404,6 +425,11 @@ pub async fn fetch_user_library(client: &Client, handle_or_url: &str, accounts: 
     let s = handle_or_url.trim().trim_end_matches('/');
     let s_low = s.to_ascii_lowercase();
     let profile_url = if s_low.starts_with("http://") || s_low.starts_with("https://") {
+        let parsed = url::Url::parse(s).map_err(|_| "Invalid SoundCloud profile URL.".to_string())?;
+        let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+        if !matches!(host.as_str(), "soundcloud.com" | "www.soundcloud.com" | "m.soundcloud.com" | "on.soundcloud.com") {
+            return Err("Enter a SoundCloud handle or soundcloud.com profile URL.".into());
+        }
         s.to_string()
     } else {
         let mut slug = s.trim_start_matches('@');
@@ -451,7 +477,7 @@ pub async fn fetch_user_library(client: &Client, handle_or_url: &str, accounts: 
             for (idx, set) in raw_sets.iter().enumerate() {
                 let raw = set.get("tracks").and_then(Value::as_array).cloned().unwrap_or_default();
                 let name = set.get("title").and_then(Value::as_str).unwrap_or("SoundCloud Set").to_string();
-                let art = set.get("artwork_url").and_then(Value::as_str).map(|x| x.replace("-large", "-t500x500")).unwrap_or_default();
+                let art = set.get("artwork_url").and_then(Value::as_str).map(|x| replace_trailing_sc_size(x, "t500x500")).unwrap_or_default();
                 let (c, cid_c, acc, sem_c) = (client.clone(), cid.clone(), accounts.clone(), std::sync::Arc::clone(&sem));
                 set_tasks.spawn(async move {
                     let _permit = sem_c.acquire().await.ok();
@@ -497,7 +523,7 @@ pub async fn import_playlist_url(client: &Client, url: &str, accounts: &LinkedAc
             let raw = body.get("tracks").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
             let tracks = hydrate_track_stubs(client, &cid, raw, accounts).await;
             if tracks.is_empty() { return Err("That SoundCloud playlist has no visible tracks.".into()); }
-            let art = body.get("artwork_url").and_then(Value::as_str).map(|s| s.replace("-large", "-t500x500")).unwrap_or_default();
+            let art = body.get("artwork_url").and_then(Value::as_str).map(|s| replace_trailing_sc_size(s, "t500x500")).unwrap_or_default();
             Ok(ImportedPlaylist {
                 name: body.get("title").and_then(Value::as_str).unwrap_or("SoundCloud Playlist").into(),
                 source: "SoundCloud".into(),

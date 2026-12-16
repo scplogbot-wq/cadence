@@ -21,10 +21,16 @@ export function getEnabledProviders(accounts: LinkedAccounts, useOrder: boolean)
       ? accounts.providerOrder
       : CANONICAL_DEFAULT_PROVIDERS
     : CANONICAL_DEFAULT_PROVIDERS;
-  const out = source
-    .map((p) => p.toLowerCase())
-    .filter((p) => !disabled.has(p) && (p !== "jamendo" || hasJamendo));
-  if (!disabled.has("youtube") && !out.includes("youtube_embed")) out.push("youtube_embed");
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of source) {
+    const p = raw.toLowerCase();
+    if (!disabled.has(p) && (p !== "jamendo" || hasJamendo) && !seen.has(p)) {
+      seen.add(p);
+      out.push(p);
+    }
+  }
+  if (!disabled.has("youtube") && !seen.has("youtube_embed")) out.push("youtube_embed");
   return out;
 }
 
@@ -118,6 +124,7 @@ export class PlaybackQueueController {
   private snap: PlaybackQueueSnapshot = EMPTY_QUEUE_SNAPSHOT;
   private playRequestId = 0;
   private activeResolvedProvider = "";
+  private activeResolvedAtMs = 0;
   private midSongRecovery: { trackId: string; failedProviders: string[]; attempts: number } = {
     trackId: "",
     failedProviders: [],
@@ -200,7 +207,7 @@ export class PlaybackQueueController {
     forceRefresh = false,
     preferredProvider?: string,
     resumeAtSec = 0,
-    opts?: { isRecoveryAttempt?: boolean; preserveShuffle?: boolean },
+    opts?: { isRecoveryAttempt?: boolean; preserveShuffle?: boolean; skipHistory?: boolean },
   ): Promise<void> => {
     const list = listOverride ?? this.snap.queue;
     if (index < 0 || index >= list.length) return;
@@ -219,7 +226,7 @@ export class PlaybackQueueController {
 
     const prevTrack = this.snap.currentTrack;
     const nextHistory =
-      prevTrack && prevTrack.id !== target.id
+      !opts?.skipHistory && prevTrack && prevTrack.id !== target.id
         ? [prevTrack, ...this.snap.history.filter((t) => t.id !== prevTrack.id)].slice(0, 40)
         : this.snap.history;
 
@@ -275,6 +282,7 @@ export class PlaybackQueueController {
       if (reqId !== this.playRequestId) return { ok: true };
       const effectiveProv = stream.isEmbed ? "youtube_embed" : stream.resolvedProvider.toLowerCase();
       this.activeResolvedProvider = effectiveProv;
+      this.activeResolvedAtMs = Date.now();
       this.emit({ activeQualityLabel: stream.qualityLabel || this.formatProviderLabel(stream.resolvedProvider) });
       try {
         await this.audio.playStream(stream.proxyUrl, stream.isHls, resumeAtSec, Boolean(stream.isEmbed));
@@ -370,12 +378,24 @@ export class PlaybackQueueController {
     if (curQueue.length === 0) return;
 
     if (allowRepeatOne && policy.repeat === "one") {
+      const streamAgeMs = this.activeResolvedAtMs > 0 ? Date.now() - this.activeResolvedAtMs : 0;
+      if (curTrack && curTrack.provider !== "local" && streamAgeMs > 45 * 60_000) {
+        void this.playIndex(curIdx, undefined, true);
+        return;
+      }
       this.audio.seek(0);
-      void this.audio.resume().then((ok) => {
-        if (!ok && curIdx >= 0 && curIdx < this.snap.queue.length) {
-          void this.playIndex(curIdx, undefined, true);
-        }
-      });
+      void this.audio
+        .resume()
+        .then((ok) => {
+          if (!ok && curIdx >= 0 && curIdx < this.snap.queue.length) {
+            void this.playIndex(curIdx, undefined, true);
+          }
+        })
+        .catch(() => {
+          if (curIdx >= 0 && curIdx < this.snap.queue.length) {
+            void this.playIndex(curIdx, undefined, true);
+          }
+        });
       return;
     }
 
@@ -424,7 +444,10 @@ export class PlaybackQueueController {
   };
 
   prev = (): void => {
-    if (this.audio.getCurrentTime() > 4) {
+    const curTrack = this.snap.currentTrack;
+    const snap = this.audio.getSnapshot();
+    const isLive = curTrack?.provider === "radio" || !Number.isFinite(snap.duration);
+    if (!isLive && this.audio.getCurrentTime() > 4) {
       this.audio.seek(0);
       return;
     }
@@ -511,7 +534,9 @@ export class PlaybackQueueController {
     const removed = curQ[idx];
     const next = curQ.filter((_, i) => i !== idx);
     this.shuffleHistory = this.shuffleHistory.filter((i) => i !== idx).map((i) => (i > idx ? i - 1 : i));
-    if (removed) this.shufflePlayed.delete(removed.id);
+    if (removed && !next.some((t) => t.id === removed.id)) {
+      this.shufflePlayed.delete(removed.id);
+    }
 
     const curIdx = this.snap.queueIndex;
     if (idx < curIdx) {
@@ -556,7 +581,7 @@ export class PlaybackQueueController {
     const curQueue = this.snap.queue;
     if (curIdx < 0 || curIdx >= curQueue.length) return;
     const replaced = curQueue.map((t, idx) => (idx === curIdx ? candidate : t));
-    void this.playIndex(curIdx, replaced, true, undefined, resumeAtSec, { preserveShuffle: true });
+    void this.playIndex(curIdx, replaced, true, undefined, resumeAtSec, { preserveShuffle: true, skipHistory: true });
   };
 
   /**

@@ -11,13 +11,21 @@ use crate::providers::{enc_q, epoch_now, UA_WEB};
 const DES_KEY: &[u8; 8] = b"38346591";
 
 pub fn decrypt_media_url(encrypted_b64: &str) -> Result<String, String> {
+    decrypt_media_url_with_quality(encrypted_b64, true)
+}
+
+fn decrypt_media_url_with_quality(encrypted_b64: &str, allow_320: bool) -> Result<String, String> {
     let mut raw = STANDARD.decode(encrypted_b64.trim()).map_err(|e| format!("Base64 decode failed: {e}"))?;
     if raw.is_empty() || raw.len() % 8 != 0 { return Err("Malformed encrypted media URL length".into()); }
     let dec = ecb::Decryptor::<des::Des>::new_from_slice(DES_KEY).map_err(|e| format!("DES init error: {e}"))?;
     let plain = dec.decrypt_padded_mut::<Pkcs7>(&mut raw).map_err(|e| format!("DES decrypt failed: {e}"))?;
     let mut url = String::from_utf8(plain.to_vec()).map_err(|e| format!("UTF-8 decode failed: {e}"))?;
-    for suf in ["_48.mp4", "_96.mp4", "_160.mp4"] {
-        if url.contains(suf) { url = url.replace(suf, "_320.mp4"); break; }
+    if allow_320 {
+        for suf in ["_48.mp4", "_96.mp4", "_160.mp4"] {
+            if url.contains(suf) { url = url.replace(suf, "_320.mp4"); break; }
+        }
+    } else if url.contains("_48.mp4") || url.contains("_96.mp4") {
+        url = url.replace("_48.mp4", "_160.mp4").replace("_96.mp4", "_160.mp4");
     }
     Ok(url)
 }
@@ -41,7 +49,10 @@ pub async fn search(client: &Client, query: &str, limit: usize) -> Result<Vec<Tr
         let sid = item.get("id").and_then(Value::as_str).unwrap_or("");
         let enc = item.pointer("/more_info/encrypted_media_url").and_then(Value::as_str).unwrap_or("");
         if sid.is_empty() || enc.is_empty() { continue; }
-        let Ok(decrypted_url) = decrypt_media_url(enc) else { continue; };
+        let has_320 = item.pointer("/more_info/320kbps")
+            .map(|v| v.as_bool().unwrap_or_else(|| v.as_str().map(|s| s.eq_ignore_ascii_case("true")).unwrap_or(true)))
+            .unwrap_or(true);
+        let Ok(decrypted_url) = decrypt_media_url_with_quality(enc, has_320) else { continue; };
         let artist_raw = item.pointer("/more_info/artistMap/primary_artists").and_then(Value::as_array)
             .map(|a| a.iter().filter_map(|x| x.get("name").and_then(Value::as_str)).collect::<Vec<_>>().join(", "))
             .filter(|s| !s.is_empty())
@@ -98,11 +109,21 @@ async fn probe_jiosaavn_candidate(
 pub async fn resolve_audio_stream(client: &Client, source_url: &str) -> Result<ResolvedStream, String> {
     crate::stream_proxy::validate_public_http_url_dns(source_url).await?;
     let mut cands: Vec<(String, u32, &'static str)> = Vec::with_capacity(3);
-    for (u, br, lbl) in [
-        (source_url.to_string(), 320_000, "JioSaavn · AAC 320k"),
-        (source_url.replace("_320.mp4", "_160.mp4"), 160_000, "JioSaavn · AAC 160k"),
-        (source_url.replace("_320.mp4", "_96.mp4"), 96_000, "JioSaavn · AAC 96k"),
-    ] {
+    let pairs: Vec<(String, u32, &'static str)> = if source_url.contains("_320.mp4") {
+        vec![
+            (source_url.to_string(), 320_000, "JioSaavn · AAC 320k"),
+            (source_url.replace("_320.mp4", "_160.mp4"), 160_000, "JioSaavn · AAC 160k"),
+            (source_url.replace("_320.mp4", "_96.mp4"), 96_000, "JioSaavn · AAC 96k"),
+        ]
+    } else if source_url.contains("_160.mp4") {
+        vec![
+            (source_url.to_string(), 160_000, "JioSaavn · AAC 160k"),
+            (source_url.replace("_160.mp4", "_96.mp4"), 96_000, "JioSaavn · AAC 96k"),
+        ]
+    } else {
+        vec![(source_url.to_string(), 160_000, "JioSaavn · AAC Direct")]
+    };
+    for (u, br, lbl) in pairs {
         if !cands.iter().any(|(x, _, _)| x == &u) { cands.push((u, br, lbl)); }
     }
     if cands.len() == 1 {
@@ -137,7 +158,7 @@ pub async fn resolve_audio_stream(client: &Client, source_url: &str) -> Result<R
                 best = Some((idx, stream));
             }
             if grace.is_none() {
-                grace = Some(tokio::time::Instant::now() + Duration::from_millis(350));
+                grace = Some(tokio::time::Instant::now() + Duration::from_millis(800));
             }
         }
     }

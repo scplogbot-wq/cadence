@@ -485,6 +485,171 @@ pub struct PluginStateEntry {
     pub settings: BTreeMap<String, serde_json::Value>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ProfileSocialLink {
+    pub label: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct UserProfile {
+    pub display_name: String,
+    pub pronouns: String,
+    pub bio: String,
+    pub status_emoji: String,
+    pub status_text: String,
+    pub location: String,
+    pub favorite_genres: Vec<String>,
+    pub badges: Vec<String>,
+    pub avatar_mode: String,
+    pub avatar_image: String,
+    pub avatar_emoji: String,
+    pub avatar_gradient: String,
+    pub avatar_shape: String,
+    pub avatar_frame: String,
+    pub banner_mode: String,
+    pub banner_image: String,
+    pub banner_gradient: String,
+    pub banner_focal_y: u8,
+    pub profile_accent: String,
+    pub card_style: String,
+    pub pinned_track: Option<Track>,
+    pub pinned_playlist_ids: Vec<String>,
+    pub social_links: Vec<ProfileSocialLink>,
+    pub show_now_playing: bool,
+    pub show_stats_summary: bool,
+}
+
+impl Default for UserProfile {
+    fn default() -> Self {
+        Self {
+            display_name: String::new(),
+            pronouns: String::new(),
+            bio: String::new(),
+            status_emoji: String::new(),
+            status_text: String::new(),
+            location: String::new(),
+            favorite_genres: Vec::new(),
+            badges: Vec::new(),
+            avatar_mode: "initials".into(),
+            avatar_image: String::new(),
+            avatar_emoji: String::new(),
+            avatar_gradient: "sunset".into(),
+            avatar_shape: "squircle".into(),
+            avatar_frame: "none".into(),
+            banner_mode: "gradient".into(),
+            banner_image: String::new(),
+            banner_gradient: "aurora".into(),
+            banner_focal_y: 50,
+            profile_accent: String::new(),
+            card_style: "glass".into(),
+            pinned_track: None,
+            pinned_playlist_ids: Vec::new(),
+            social_links: Vec::new(),
+            show_now_playing: true,
+            show_stats_summary: true,
+        }
+    }
+}
+
+impl UserProfile {
+    pub fn sanitize(&mut self) {
+        let trim_cap = |s: &mut String, max_chars: usize, allow_nl: bool| {
+            let cleaned: String = s
+                .chars()
+                .filter(|c| !c.is_control() || (allow_nl && *c == '\n'))
+                .take(max_chars)
+                .collect();
+            *s = cleaned.trim().to_string();
+        };
+        trim_cap(&mut self.display_name, 48, false);
+        trim_cap(&mut self.pronouns, 24, false);
+        trim_cap(&mut self.bio, 280, true);
+        trim_cap(&mut self.status_emoji, 8, false);
+        trim_cap(&mut self.status_text, 60, false);
+        trim_cap(&mut self.location, 48, false);
+        trim_cap(&mut self.avatar_emoji, 8, false);
+        trim_cap(&mut self.avatar_gradient, 40, false);
+        trim_cap(&mut self.banner_gradient, 40, false);
+        self.banner_focal_y = self.banner_focal_y.min(100);
+
+        if !matches!(self.avatar_mode.as_str(), "initials" | "image" | "emoji" | "gradient") {
+            self.avatar_mode = "initials".into();
+        }
+        if !matches!(self.avatar_shape.as_str(), "squircle" | "circle" | "rounded" | "hex") {
+            self.avatar_shape = "squircle".into();
+        }
+        if !matches!(self.avatar_frame.as_str(), "none" | "accent-ring" | "aurora-ring" | "vinyl-groove" | "glass-halo") {
+            self.avatar_frame = "none".into();
+        }
+        if !matches!(self.banner_mode.as_str(), "shader" | "gradient" | "image" | "solid") {
+            self.banner_mode = "gradient".into();
+        }
+        if !matches!(self.card_style.as_str(), "glass" | "elevated" | "minimal" | "spotlight") {
+            self.card_style = "glass".into();
+        }
+        let valid_accent = self.profile_accent.len() == 7
+            && self.profile_accent.starts_with('#')
+            && self.profile_accent[1..].bytes().all(|b| b.is_ascii_hexdigit());
+        if !valid_accent {
+            self.profile_accent.clear();
+        }
+        let sanitize_img = |raw: &mut String, max_data_bytes: usize| {
+            let t = raw.trim();
+            if t.is_empty() {
+                raw.clear();
+                return;
+            }
+            if let Some(rest) = t.strip_prefix("data:image/") {
+                let ok_mime = rest.starts_with("webp;base64,")
+                    || rest.starts_with("jpeg;base64,")
+                    || rest.starts_with("png;base64,");
+                if ok_mime && t.len() <= max_data_bytes {
+                    *raw = t.to_string();
+                } else {
+                    raw.clear();
+                }
+                return;
+            }
+            if t.len() <= 512 && url::Url::parse(t).map(|u| u.scheme() == "https").unwrap_or(false) {
+                *raw = t.to_string();
+            } else {
+                raw.clear();
+            }
+        };
+        sanitize_img(&mut self.avatar_image, 96 * 1024);
+        sanitize_img(&mut self.banner_image, 170 * 1024);
+
+        self.favorite_genres.retain_mut(|g| {
+            trim_cap(g, 24, false);
+            !g.is_empty()
+        });
+        self.favorite_genres.truncate(6);
+        self.badges.retain_mut(|b| {
+            trim_cap(b, 24, false);
+            !b.is_empty()
+        });
+        self.badges.truncate(4);
+        self.pinned_playlist_ids.retain(|id| !id.trim().is_empty());
+        self.pinned_playlist_ids.truncate(4);
+        self.social_links.retain_mut(|link| {
+            trim_cap(&mut link.label, 24, false);
+            let u = link.url.trim();
+            let valid = u.len() <= 512
+                && url::Url::parse(u).map(|p| p.scheme() == "https").unwrap_or(false);
+            if valid && !link.label.is_empty() {
+                link.url = u.to_string();
+                true
+            } else {
+                false
+            }
+        });
+        self.social_links.truncate(4);
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PersistedState {
@@ -504,6 +669,7 @@ pub struct PersistedState {
     pub playlists: Vec<Playlist>,
     pub recent_searches: Vec<String>,
     pub plugins: Vec<PluginStateEntry>,
+    pub user_profile: UserProfile,
 }
 
 impl Default for PersistedState {
@@ -517,6 +683,7 @@ impl Default for PersistedState {
             statsfm_handle: String::new(), statsfm_token: String::new(),
             accounts: LinkedAccounts::default(), favorites: Vec::new(),
             playlists: Vec::new(), recent_searches: Vec::new(), plugins: Vec::new(),
+            user_profile: UserProfile::default(),
         }
     }
 }

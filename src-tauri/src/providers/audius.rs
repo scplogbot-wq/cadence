@@ -1,7 +1,8 @@
 use reqwest::Client;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::LazyLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
 use crate::models::{AudiusLibrary, ProviderKind, ResolvedStream, Track};
@@ -10,10 +11,19 @@ use crate::providers::{enc_q, epoch_now};
 static NODE_HOSTS: LazyLock<RwLock<Vec<String>>> = LazyLock::new(|| {
     RwLock::new(vec!["https://api.audius.co".into(), "https://discoveryprovider.audius.co".into()])
 });
+static NODE_COOLDOWN: LazyLock<RwLock<HashMap<String, Instant>>> = LazyLock::new(|| RwLock::new(HashMap::new()));
 const FALLBACK_NODE: &str = "https://api.audius.co";
+const NODE_COOLDOWN_DURATION: Duration = Duration::from_secs(120);
 
 async fn pick_node(client: &Client) -> String {
-    if let Some(first) = NODE_HOSTS.read().await.first().cloned() { return first; }
+    let now = Instant::now();
+    {
+        let hosts = NODE_HOSTS.read().await;
+        let cools = NODE_COOLDOWN.read().await;
+        if let Some(h) = hosts.iter().find(|h| cools.get(*h).map(|until| now >= *until).unwrap_or(true)) {
+            return h.clone();
+        }
+    }
     if let Ok(Ok(res)) = tokio::time::timeout(Duration::from_secs(8), client.get(FALLBACK_NODE).send()).await {
         if let Ok(val) = res.json::<Value>().await {
             if let Some(arr) = val.get("data").and_then(Value::as_array) {
@@ -23,6 +33,7 @@ async fn pick_node(client: &Client) -> String {
                     .take(6).collect();
                 if let Some(first) = hosts.first().cloned() {
                     *NODE_HOSTS.write().await = hosts;
+                    NODE_COOLDOWN.write().await.retain(|_, until| *until > now);
                     return first;
                 }
             }
@@ -31,7 +42,14 @@ async fn pick_node(client: &Client) -> String {
     FALLBACK_NODE.into()
 }
 
-async fn rotate_dead_node(bad: &str) { NODE_HOSTS.write().await.retain(|h| h != bad); }
+async fn rotate_dead_node(bad: &str) {
+    NODE_COOLDOWN.write().await.insert(bad.to_string(), Instant::now() + NODE_COOLDOWN_DURATION);
+    let mut hosts = NODE_HOSTS.write().await;
+    if let Some(pos) = hosts.iter().position(|h| h == bad) {
+        let h = hosts.remove(pos);
+        hosts.push(h);
+    }
+}
 
 async fn audius_get(client: &Client, path: &str) -> Result<reqwest::Response, String> {
     let mut last_err = "Audius request failed".to_string();
@@ -48,6 +66,9 @@ async fn audius_get(client: &Client, path: &str) -> Result<reqwest::Response, St
 }
 
 fn parse_audius_track(item: &Value) -> Option<Track> {
+    if item.get("is_streamable").and_then(Value::as_bool) == Some(false) { return None; }
+    if item.get("is_unlisted").and_then(Value::as_bool) == Some(true) { return None; }
+    if item.get("stream_conditions").map(|v| !v.is_null()).unwrap_or(false) { return None; }
     let tid = item.get("id").and_then(Value::as_str)?;
     Some(Track {
         id: format!("au-{tid}"),
@@ -143,7 +164,9 @@ pub async fn resolve_audio_stream(client: &Client, track_id: &str) -> Result<Res
                 let fu = probe.url().to_string();
                 let raw_ct = probe.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
                 let ct = raw_ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-                if crate::stream_proxy::validate_public_http_url(&fu).is_err() {
+                if crate::stream_proxy::validate_public_http_url(&fu).is_err()
+                    || !crate::stream_proxy::is_response_public_ip(&probe)
+                {
                     last_err = "Audius stream redirected to disallowed host".into(); rotate_dead_node(&node).await; continue;
                 }
                 if ct.starts_with("text/") || ct.starts_with("application/json") {

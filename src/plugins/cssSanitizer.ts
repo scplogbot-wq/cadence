@@ -42,11 +42,37 @@ export function resolvePluginAssetUrl(
   return `${cleanProxy}/${route}/${encodeURIComponent(pluginId)}/${encodedPath}`;
 }
 
+/**
+ * Decodes CSS backslash hex escapes (`\\[0-9a-fA-F]{1,6}\\s?`) and escaped ASCII letters/at-signs
+ * (`u\\r\\l`, `@\\import`) in a single CSS-spec-aligned pass before sanitization filters run.
+ */
+function decodeCssEscapes(input: string): string {
+  return input.replace(
+    /\\(?:([0-9a-fA-F]{1,6})(?:\r\n|[ \t\r\n\f])?|([^\r\n\f]))/g,
+    (match, hex?: string, ch?: string) => {
+      if (hex !== undefined) {
+        const cp = parseInt(hex, 16);
+        if (!Number.isFinite(cp) || cp === 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+          return "\uFFFD";
+        }
+        if (cp === 0x5c) return "\\\\";
+        if (cp === 0x0a || cp === 0x0d || cp === 0x0c) return " ";
+        return String.fromCodePoint(cp);
+      }
+      if (ch !== undefined && /[a-zA-Z@]/.test(ch)) {
+        return ch;
+      }
+      return match;
+    },
+  );
+}
+
 export function sanitizeCssCustomPropertyValue(val: string): string | null {
   const trimmed = String(val ?? "").trim();
   if (!trimmed || trimmed.length > 512) return null;
-  if (/[{};<>]|@import|expression\s*\(|javascript:|vbscript:|behavior\s*:|-moz-binding/i.test(trimmed)) return null;
-  if (/url\s*\(/i.test(trimmed)) return null;
+  const decoded = decodeCssEscapes(trimmed).replace(/\/\*[\s\S]*?\*\//g, "");
+  const dangerRe = /[{};<>]|@import|expression\s*\(|javascript:|vbscript:|behavior\s*:|-moz-binding|url\s*\(/i;
+  if (dangerRe.test(trimmed) || dangerRe.test(decoded)) return null;
   return trimmed;
 }
 
@@ -71,8 +97,14 @@ export function sanitizePluginCss(rawCss: string, opts: CssSanitizeOptions = {})
   // Strip CSS comments first so obfuscated `@imp/**/ort` or `expr/**/ession(` cannot sneak past
   css = css.replace(/\/\*[\s\S]*?\*\//g, "");
 
+  // Decode CSS hex/letter backslash escapes BEFORE security filters so `@\69mport` or `u\72l(...)` cannot slip past
+  css = decodeCssEscapes(css);
+
+  // Re-strip any null bytes, style tags, or comments revealed by escape decoding
+  css = css.replace(/\0/g, "").replace(/<\s*\/?\s*style[^>]*>/gi, "").replace(/\/\*[\s\S]*?\*\//g, "");
+
   // Strip dangerous at-rules (@import, @charset, @namespace)
-  css = css.replace(/@(?:import|charset|namespace)\b[^;{}]*(?:;|$)/gi, "");
+  css = css.replace(/@(?:import|charset|namespace)\b[^;{}]*(?:;|(?=[{}])|$)/gi, "");
 
   // Strip legacy script-execution CSS vectors
   css = css.replace(/expression\s*\([^)]*\)/gi, "none");
@@ -104,7 +136,13 @@ export function sanitizePluginCss(rawCss: string, opts: CssSanitizeOptions = {})
       const prefix = `${cleanProxy}/plugin-app/${encodeURIComponent(opts.pluginId)}/`;
       if (inner.startsWith(prefix)) {
         const rest = inner.slice(prefix.length);
-        const safeRel = sanitizeRelativePluginAssetPath(decodeURIComponent(rest));
+        let decodedRest = "";
+        try {
+          decodedRest = decodeURIComponent(rest);
+        } catch {
+          return "none";
+        }
+        const safeRel = sanitizeRelativePluginAssetPath(decodedRest);
         if (safeRel) {
           const rebuilt = resolvePluginAssetUrl(cleanProxy, opts.pluginId, safeRel, "plugin-app");
           if (rebuilt) return `url("${rebuilt}")`;

@@ -8,7 +8,7 @@ use crate::models::{ImportedPlaylist, LinkedAccounts, ProviderKind, Track};
 use crate::providers::UA_WEB;
 
 static SPOTIFY_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:(?:^|://|[\s=])open\.spotify\.com/(?:intl-[a-z-]+/)?(?:embed/|user/[^/\s]+/)?|(?:^|\s)spotify:)(playlist|album|track)[/:]([A-Za-z0-9]{22})").unwrap()
+    Regex::new(r"(?i)(?:(?:^|://|[\s=])open\.spotify\.com/(?:intl-[a-z-]+/)?(?:embed/|user/[^/\s]+/)?|(?:^|\s)spotify:)(playlist|album|track)[/:]([A-Za-z0-9]{22})").unwrap()
 });
 static NEXT_DATA_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"<script id="__NEXT_DATA__" type="application/json">([\s\S]*?)</script>"#).unwrap()
@@ -16,7 +16,7 @@ static NEXT_DATA_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 pub fn parse_spotify_url(input: &str) -> Option<(String, String)> {
     let cap = SPOTIFY_URL_RE.captures(input.trim())?;
-    Some((cap[1].to_string(), cap[2].to_string()))
+    Some((cap[1].to_ascii_lowercase(), cap[2].to_string()))
 }
 
 fn clean_artist_subtitle(raw: &str) -> String {
@@ -159,13 +159,29 @@ pub async fn import_spotify_url(client: &Client, raw_url: &str, accounts: &Linke
 pub async fn fetch_user_playlists(client: &Client, token: &str) -> Result<Vec<ImportedPlaylist>, String> {
     let clean = token.trim();
     if clean.is_empty() { return Err("Paste a Spotify access token to load your personal Spotify playlists.".into()); }
-    let body = spotify_api_get(client, "https://api.spotify.com/v1/me/playlists?limit=25", &bearer_hdr(clean)).await
-        .map_err(|e| if e.contains("HTTP") { format!("Spotify rejected the token ({e}). Refresh your Spotify token.") } else { e })?;
-    let pids: Vec<String> = body.get("items").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[])
-        .iter().take(12).filter_map(|pl| pl.get("id").and_then(Value::as_str).map(String::from)).collect();
+    let bearer = bearer_hdr(clean);
+    let mut pids: Vec<String> = Vec::new();
+    let mut next_url: Option<String> = Some("https://api.spotify.com/v1/me/playlists?limit=50".into());
+    while let Some(url) = next_url.take() {
+        let body = spotify_api_get(client, &url, &bearer).await
+            .map_err(|e| if e.contains("HTTP 401") || e.contains("HTTP 403") {
+                format!("Spotify rejected the token ({e}). Refresh your Spotify token.")
+            } else { e })?;
+        for pl in body.get("items").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]) {
+            if pids.len() >= 50 { break; }
+            if let Some(id) = pl.get("id").and_then(Value::as_str) {
+                pids.push(id.to_string());
+            }
+        }
+        if pids.len() < 50 {
+            next_url = body.get("next").and_then(Value::as_str)
+                .filter(|u| u.starts_with("https://api.spotify.com/"))
+                .map(String::from);
+        }
+    }
     let mut out = Vec::new();
-    let mut auth_err: Option<String> = None;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+    let mut first_err: Option<String> = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     for chunk in pids.chunks(4) {
         if tokio::time::Instant::now() >= deadline { break; }
         let mut set = tokio::task::JoinSet::new();
@@ -178,7 +194,9 @@ pub async fn fetch_user_playlists(client: &Client, token: &str) -> Result<Vec<Im
             if let Ok((pos, res)) = joined {
                 match res {
                     Ok(imp) => batch.push((pos, imp)),
-                    Err(e) if e.contains("HTTP 401") || e.contains("HTTP 403") => { if auth_err.is_none() { auth_err = Some(e); } }
+                    Err(e) if e.contains("HTTP 401") || e.contains("HTTP 403") || e.contains("HTTP 429") || e.contains("HTTP 5") => {
+                        if first_err.is_none() { first_err = Some(e); }
+                    }
                     Err(_) => {}
                 }
             }
@@ -187,7 +205,9 @@ pub async fn fetch_user_playlists(client: &Client, token: &str) -> Result<Vec<Im
         out.extend(batch.into_iter().map(|(_, imp)| imp));
     }
     if out.is_empty() {
-        if let Some(err) = auth_err { return Err(format!("Spotify rejected playlist access ({err}). Refresh your token.")); }
+        if let Some(err) = first_err {
+            return Err(format!("Spotify playlist fetch failed ({err})."));
+        }
     }
     Ok(out)
 }
