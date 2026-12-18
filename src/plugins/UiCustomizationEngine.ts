@@ -32,7 +32,7 @@ function removeStyleNode(): void {
   if (existing) existing.remove();
 }
 
-function clearManagedRootState(): void {
+function clearManagedRootState(onRestoreTheme?: () => void): void {
   if (appliedDataset.size === 0 && appliedRootVars.size === 0) {
     removeStyleNode();
     return;
@@ -43,7 +43,10 @@ function clearManagedRootState(): void {
   const removedVars = Array.from(appliedRootVars.keys());
   for (const v of removedVars) root.style.removeProperty(v);
   appliedRootVars.clear();
-  if (removedVars.length > 0) invalidateThemeVarCache(removedVars);
+  if (removedVars.length > 0) {
+    invalidateThemeVarCache(removedVars);
+    onRestoreTheme?.();
+  }
   removeStyleNode();
 }
 
@@ -74,6 +77,7 @@ export interface UiEngineApplyInput {
   activeSkins: ActiveSkinEntry[];
   userOverrides: UserUiCustomizationState;
   proxyBase: string;
+  onRestoreTheme?: () => void;
 }
 
 export function applyUiCustomizations({
@@ -81,6 +85,7 @@ export function applyUiCustomizations({
   activeSkins,
   userOverrides,
   proxyBase,
+  onRestoreTheme,
 }: UiEngineApplyInput): void {
   if (typeof document === "undefined") return;
 
@@ -92,7 +97,7 @@ export function applyUiCustomizations({
     Boolean((userOverrides.customCss || "").trim());
 
   if (safeMode || (activeSkins.length === 0 && !hasUserOverrides)) {
-    clearManagedRootState();
+    clearManagedRootState(onRestoreTheme);
     return;
   }
 
@@ -225,9 +230,12 @@ export function applyUiCustomizations({
       removedVars.push(k);
     }
   }
-  if (removedVars.length > 0) invalidateThemeVarCache(removedVars);
+  if (removedVars.length > 0) {
+    invalidateThemeVarCache(removedVars);
+    onRestoreTheme?.();
+  }
   for (const [k, v] of nextVars) {
-    if (appliedRootVars.get(k) !== v) {
+    if (appliedRootVars.get(k) !== v || root.style.getPropertyValue(k) !== v) {
       root.style.setProperty(k, v);
       appliedRootVars.set(k, v);
     }

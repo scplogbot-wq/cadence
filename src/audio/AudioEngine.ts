@@ -142,7 +142,7 @@ export class AudioEngine {
   private listeners = new Set<() => void>();
   private timeListeners = new Set<() => void>();
   private endedHandlers = new Set<() => void>();
-  private errorHandlers = new Set<(msg: string) => void>();
+  private errorHandlers = new Set<(msg: string, resumeTimeSec?: number) => void>();
   private mediaActionHandlers: { onPlay?: () => void; onPause?: () => void; onNext?: () => void; onPrev?: () => void } = {};
 
   private _buffering = false;
@@ -159,6 +159,10 @@ export class AudioEngine {
     this.fftData = new Uint8Array(new ArrayBuffer(64));
     this._lastFrame = { bass: 0, mid: 0, treble: 0, energy: 0, beatPulse: 0, fftActive: false, fft: this.fftData };
     this.createAudioElement();
+  }
+
+  private ensureAudioElement(): void {
+    if (!this.audioAbort) this.createAudioElement();
   }
 
   private createAudioElement(): void {
@@ -231,10 +235,11 @@ export class AudioEngine {
       const c = this.audio.error?.code;
       const msg = c === 4 ? "Audio format unsupported or stream expired"
         : c === 3 ? "Audio stream could not be decoded" : "Stream interrupted while buffering";
+      const resumeAt = this.getCurrentTime();
       this._error = msg;
       this.updatePlaybackState("paused");
       this.notify();
-      this.errorHandlers.forEach((fn) => fn(msg));
+      this.errorHandlers.forEach((fn) => fn(msg, resumeAt));
     }, { signal });
   }
 
@@ -563,16 +568,22 @@ export class AudioEngine {
 
   private effectiveVolume(): number { return (this.muted ? 0 : this.volume) * this.sleepFadeFactor; }
 
+  private restoreGainToEffective(): void {
+    if (!this.gainNode) return;
+    const target = this.effectiveVolume();
+    if (this.ctx) {
+      const now = this.ctx.currentTime;
+      try { this.gainNode.gain.cancelScheduledValues(now); } catch { /* ignore */ }
+      this.gainNode.gain.setValueAtTime(target, now);
+    } else {
+      this.gainNode.gain.value = target;
+    }
+  }
+
   private cancelPendingFadeIn(): void {
     if (!this._pendingFadeIn) return;
     this._pendingFadeIn = false;
-    if (this.gainNode && this.ctx) {
-      const now = this.ctx.currentTime;
-      try { this.gainNode.gain.cancelScheduledValues(now); } catch { /* ignore */ }
-      this.gainNode.gain.setValueAtTime(this.effectiveVolume(), now);
-    } else if (this.gainNode) {
-      this.gainNode.gain.value = this.effectiveVolume();
-    }
+    this.restoreGainToEffective();
   }
 
   private applyLimiterParams(node: DynamicsCompressorNode, enabled: boolean): void {
@@ -687,6 +698,7 @@ export class AudioEngine {
   getDuration(): number { const d = this.embedActive ? this.embedDuration : this.audio.duration; return Number.isFinite(d) && d > 0 ? d : 0; }
 
   async playStream(streamUrl: string, isHls = false, seekToSec = 0, isEmbed = false): Promise<void> {
+    this.ensureAudioElement();
     const seq = ++this._playSeq;
     this._switching = true;
     this._loadingStream = true;
@@ -695,8 +707,6 @@ export class AudioEngine {
     this.abortPendingPlay();
     this.clearDetachTimers();
     this.destroyEmbed();
-    this.destroyHls();
-    this.resetVisualFft();
     if (!isEmbed && this.crossfadeSec > 0 && !this.audio.paused && this.gainNode && this.ctx && this.ctx.state === "running") {
       const now = this.ctx.currentTime;
       const fadeOutSec = Math.min(0.16, this.crossfadeSec * 0.08);
@@ -704,8 +714,13 @@ export class AudioEngine {
       this.gainNode.gain.setValueAtTime(this.gainNode.gain.value, now);
       this.gainNode.gain.linearRampToValueAtTime(0.001, now + fadeOutSec);
       await new Promise((r) => window.setTimeout(r, Math.round(fadeOutSec * 1000)));
-      if (seq !== this._playSeq) return;
+      if (seq !== this._playSeq) {
+        this.restoreGainToEffective();
+        return;
+      }
     }
+    this.destroyHls();
+    this.resetVisualFft();
     this.audio.pause();
     this.cancelIdleSuspend();
     if (!isEmbed) {
@@ -786,6 +801,8 @@ export class AudioEngine {
       if (initialSeekInt > 0) {
         parsed.searchParams.set("start", String(initialSeekInt));
       }
+      parsed.searchParams.set("vol", String(Math.round(this.effectiveVolume() * 100)));
+      parsed.searchParams.set("muted", this.muted ? "1" : "0");
       embedSrc = parsed.toString();
     } catch {
       if (seq === this._playSeq) {
@@ -851,7 +868,13 @@ export class AudioEngine {
           if (seekToSec > 1 && Number.isFinite(seekToSec) && Math.abs(seekToSec - initialSeekInt) >= 0.5) {
             this.postEmbed({ action: "seek", seconds: seekToSec });
           }
-          if (!this._embedPauseIntent) {
+          if (this._embedPauseIntent) {
+            this.embedPlaying = false;
+            this._buffering = false;
+            this.postEmbed({ action: "pause" });
+            this.updatePlaybackState("paused");
+            finishOk();
+          } else {
             this.postEmbed({ action: "play" });
             if (readyNudge === null) {
               readyNudge = window.setTimeout(() => {
@@ -871,6 +894,7 @@ export class AudioEngine {
             this._buffering = false;
             this.postEmbed({ action: "pause" });
             this.updatePlaybackState("paused");
+            finishOk();
             this.notify();
             return;
           }
@@ -881,7 +905,7 @@ export class AudioEngine {
           else if (!this._buffering) this.updatePlaybackState("paused");
           this.syncPositionState(true); this.notify(); this.notifyTime();
         } else if (d.kind === "time") {
-          if (!settled && !this._embedPauseIntent) {
+          if (!settled && !this._embedPauseIntent && d.playing !== false) {
             if (firstTickTime === null) firstTickTime = this.embedCurrentTime;
             else if (this.embedCurrentTime > 0.15 && this.embedCurrentTime > firstTickTime + 0.15) {
               this.embedPlaying = true; this._buffering = false; this._error = null;
@@ -898,8 +922,9 @@ export class AudioEngine {
           const msg = c === 101 || c === 150 || c === 153 ? "YouTube embed blocked by video owner" : `YouTube embed error (${c})`;
           if (!settled) finishErr(msg);
           else {
+            const resumeAt = this.getCurrentTime();
             this.destroyEmbed(); this._hasActiveSrc = this._buffering = false; this._error = msg;
-            this.notify(); this.errorHandlers.forEach((fn) => fn(msg));
+            this.notify(); this.errorHandlers.forEach((fn) => fn(msg, resumeAt));
           }
         }
       };
@@ -998,9 +1023,10 @@ export class AudioEngine {
         }
         if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRec < 1) { mediaRec++; hls.recoverMediaError(); return; }
         if (data.type === Hls.ErrorTypes.NETWORK_ERROR && netRec < 1) { netRec++; hls.startLoad(); return; }
+        const resumeAt = this.getCurrentTime();
         const msg = `HLS stream interrupted: ${data.details || data.type}`;
         this.destroyHls(); this._hasActiveSrc = false; this._buffering = false; this._error = msg; this.notify();
-        this.errorHandlers.forEach((fn) => fn(msg));
+        this.errorHandlers.forEach((fn) => fn(msg, resumeAt));
       });
       hls.loadSource(streamUrl);
       hls.attachMedia(this.audio);
@@ -1051,6 +1077,7 @@ export class AudioEngine {
   }
 
   async resume(): Promise<boolean> {
+    this.ensureAudioElement();
     const seq = this._playSeq;
     if (this.embedActive) {
       if (!this._hasActiveSrc) return false;
@@ -1072,8 +1099,9 @@ export class AudioEngine {
       const isAbort = (err instanceof DOMException && err.name === "AbortError")
         || (err instanceof Error ? err.message : String(err)).toLowerCase().includes("abort");
       if (isAbort) return true;
+      const resumeAt = this.getCurrentTime();
       this._error = "Stream expired while paused"; this.notify();
-      this.errorHandlers.forEach((fn) => fn("Stream expired while paused"));
+      this.errorHandlers.forEach((fn) => fn("Stream expired while paused", resumeAt));
       return false;
     }
   }
@@ -1095,7 +1123,8 @@ export class AudioEngine {
   stop(keepMetadata = false): void {
     ++this._playSeq;
     this._switching = true;
-    this.cancelPendingFadeIn();
+    this._pendingFadeIn = false;
+    this.restoreGainToEffective();
     this._loadingStream = this._hasActiveSrc = false;
     this.abortPendingPlay(); this.clearDetachTimers(); this.destroyEmbed(); this.destroyHls(); this.resetVisualFft();
     this.audio.pause(); this.audio.removeAttribute("src"); this.audio.load();
@@ -1358,7 +1387,7 @@ export class AudioEngine {
   subscribe(fn: () => void): () => void { this.listeners.add(fn); return () => this.listeners.delete(fn); }
   subscribeTime(fn: () => void): () => void { this.timeListeners.add(fn); return () => this.timeListeners.delete(fn); }
   onEnded(fn: () => void): () => void { this.endedHandlers.add(fn); return () => this.endedHandlers.delete(fn); }
-  onError(fn: (msg: string) => void): () => void { this.errorHandlers.add(fn); return () => this.errorHandlers.delete(fn); }
+  onError(fn: (msg: string, resumeTimeSec?: number) => void): () => void { this.errorHandlers.add(fn); return () => this.errorHandlers.delete(fn); }
   private notify(): void { this.listeners.forEach((fn) => fn()); }
   private notifyTime(): void { this.timeListeners.forEach((fn) => fn()); }
 

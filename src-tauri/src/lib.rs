@@ -135,10 +135,20 @@ fn sanitize_short_text(raw: &str, max_chars: usize) -> String {
 
 fn validate_plugin_stream_mime(raw: Option<String>) -> Result<String, String> {
     let base = raw.unwrap_or_else(|| "audio/mpeg".into()).split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-    if matches!(base.as_str(),
-        "audio/mpeg" | "audio/mp4" | "audio/aac" | "audio/ogg" | "audio/flac" | "audio/wav"
-        | "audio/webm" | "audio/opus" | "application/vnd.apple.mpegurl" | "application/x-mpegurl"
-    ) { Ok(base) } else { Err(format!("Unsupported plugin stream MIME type: '{base}'")) }
+    let canonical = match base.as_str() {
+        "audio/mpeg" | "audio/mp3" | "audio/x-mpeg" => "audio/mpeg",
+        "audio/mp4" | "audio/x-m4a" | "audio/m4a" => "audio/mp4",
+        "audio/aac" | "audio/x-aac" | "audio/aacp" => "audio/aac",
+        "audio/ogg" | "audio/x-ogg" => "audio/ogg",
+        "audio/flac" | "audio/x-flac" => "audio/flac",
+        "audio/wav" | "audio/x-wav" | "audio/vnd.wave" => "audio/wav",
+        "audio/webm" => "audio/webm",
+        "audio/opus" => "audio/opus",
+        "application/vnd.apple.mpegurl" => "application/vnd.apple.mpegurl",
+        "application/x-mpegurl" => "application/x-mpegurl",
+        _ => return Err(format!("Unsupported plugin stream MIME type: '{base}'")),
+    };
+    Ok(canonical.to_string())
 }
 
 // ── State & Account Sync Commands (Delegated to SessionVault) ──
@@ -1190,7 +1200,7 @@ pub fn run() {
                             emit_tray_action(app, "quit");
                             let fb = app.clone();
                             tauri::async_runtime::spawn(async move {
-                                tokio::time::sleep(Duration::from_millis(800)).await;
+                                tokio::time::sleep(Duration::from_millis(3500)).await;
                                 if !ALLOW_EXIT.load(Ordering::SeqCst) { exit_app(&fb); }
                             });
                         }

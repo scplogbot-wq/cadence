@@ -153,8 +153,9 @@ fn key_sig_label(fifths: i8, minor: bool) -> String {
 }
 
 fn pitch_to_step_alter_octave(midi: u8, prefer_flats: bool) -> (&'static str, i8, i8) {
-    let octave = (midi as i8 / 12) - 1;
-    let pc = midi % 12;
+    let p = midi & 0x7f;
+    let octave = (p as i8 / 12) - 1;
+    let pc = p % 12;
     if prefer_flats {
         match pc {
             0 => ("C", 0, octave),
@@ -327,7 +328,8 @@ pub fn midi_bytes_to_musicxml(bytes: &[u8], title: &str, artist: &str) -> Result
             match status {
                 0x80..=0x8f => {
                     let ch = status & 0x0f;
-                    let (Some(pitch), Some(_vel)) = (tr.read_u8(), tr.read_u8()) else { break };
+                    let (Some(raw_pitch), Some(_vel)) = (tr.read_u8(), tr.read_u8()) else { break };
+                    let pitch = raw_pitch & 0x7f;
                     if let Some(starts) = active.get_mut(&(ch, pitch)) {
                         if !starts.is_empty() {
                             let (st, vel) = starts.remove(0);
@@ -343,7 +345,9 @@ pub fn midi_bytes_to_musicxml(bytes: &[u8], title: &str, artist: &str) -> Result
                 }
                 0x90..=0x9f => {
                     let ch = status & 0x0f;
-                    let (Some(pitch), Some(vel)) = (tr.read_u8(), tr.read_u8()) else { break };
+                    let (Some(raw_pitch), Some(raw_vel)) = (tr.read_u8(), tr.read_u8()) else { break };
+                    let pitch = raw_pitch & 0x7f;
+                    let vel = raw_vel & 0x7f;
                     if vel == 0 {
                         if let Some(starts) = active.get_mut(&(ch, pitch)) {
                             if !starts.is_empty() {
@@ -734,13 +738,14 @@ pub fn midi_bytes_to_musicxml(bytes: &[u8], title: &str, artist: &str) -> Result
                         }
                     }
 
+                    let hits_measure_end = start.saturating_add(emitted_dur) >= measure_units;
                     for (seg_idx, &(len, typ, dot)) in segs.iter().enumerate() {
                         let seg_tie_start = seg_idx + 1 < segs.len();
                         let seg_tie_stop = seg_idx > 0;
                         let mut used_strings = 0u8;
                         for (ci, qn) in unique_chord.iter().enumerate() {
                             let (step, alter, oct) = pitch_to_step_alter_octave(qn.pitch, prefer_flats);
-                            let t_start = (seg_idx + 1 == segs.len() && qn.tie_start) || seg_tie_start;
+                            let t_start = (seg_idx + 1 == segs.len() && qn.tie_start && hits_measure_end) || seg_tie_start;
                             let t_stop = (seg_idx == 0 && qn.tie_stop) || seg_tie_stop;
                             xml.push_str("      <note>");
                             if ci > 0 {

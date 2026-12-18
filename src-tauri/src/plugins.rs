@@ -461,7 +461,7 @@ pub fn extract_zip_package(zip_bytes: &[u8], dest_dir: &Path) -> Result<(), Stri
         if ((ext_attr >> 16) & 0o170000) == 0o120000 {
             return Err(format!("Symlinks are not permitted in plugin packages: {raw_name}"));
         }
-        if raw_name.ends_with('/') { continue; }
+        if raw_name.ends_with('/') || raw_name.ends_with('\\') { continue; }
         let rel = validate_relative_subpath(raw_name)?;
         let norm_key = rel.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
         if !seen_paths.insert(norm_key) {
@@ -570,6 +570,24 @@ struct LocalLibraryCache {
 }
 
 const LOCAL_LIBRARY_FAST_TTL_SECS: u64 = 3;
+static PLUGIN_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn write_atomic_unique(dst: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = dst.parent().ok_or_else(|| "Invalid destination path".to_string())?;
+    fs::create_dir_all(parent).map_err(|e| format!("Failed creating parent dir: {e}"))?;
+    let seq = PLUGIN_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = dst.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+    let tmp = parent.join(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
+    if let Err(e) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Failed writing temp file: {e}"));
+    }
+    if let Err(e) = atomic_replace_file(&tmp, dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
 
 pub struct PluginManager {
     data_dir: PathBuf,
@@ -577,11 +595,12 @@ pub struct PluginManager {
     bundled_dir: RwLock<Option<PathBuf>>,
     bundled_catalog_cache: RwLock<Option<(PathBuf, Value)>>,
     manifest_cache: RwLock<HashMap<PathBuf, CachedManifest>>,
-    remote_cache: RwLock<Option<(Instant, Option<String>, Value)>>,
+    remote_cache: RwLock<Option<(String, Instant, Option<String>, Value)>>,
     registry: RwLock<PluginRegistryFile>,
     local_track_index: RwLock<HashMap<String, (PathBuf, String)>>,
     local_library_cache: RwLock<Option<LocalLibraryCache>>,
     http_rate: Mutex<HashMap<String, VecDeque<Instant>>>,
+    storage_io_lock: Mutex<()>,
     no_redirect_client: Client,
     allow_loopback_catalog: AtomicBool,
 }
@@ -601,7 +620,9 @@ impl PluginManager {
             remote_cache: RwLock::new(None),
             registry: RwLock::new(reg), local_track_index: RwLock::new(HashMap::new()),
             local_library_cache: RwLock::new(None),
-            http_rate: Mutex::new(HashMap::new()), no_redirect_client, allow_loopback_catalog: AtomicBool::new(false),
+            http_rate: Mutex::new(HashMap::new()),
+            storage_io_lock: Mutex::new(()),
+            no_redirect_client, allow_loopback_catalog: AtomicBool::new(false),
         };
         pm.migrate_plaintext_secret_settings();
         pm.hydrate_persisted_local_index();
@@ -612,13 +633,27 @@ impl PluginManager {
         self.plugins_dir.join("local_index.json")
     }
 
+    fn configured_local_library_root(&self) -> Option<PathBuf> {
+        let g = self.registry.read().ok()?;
+        let meta = g.installed.get("cadence.local-library")?;
+        if !meta.enabled { return None; }
+        let folder_raw = meta.settings.get("folderPath").and_then(Value::as_str)?.trim();
+        if folder_raw.is_empty() { return None; }
+        let root = fs::canonicalize(folder_raw).ok()?;
+        if root.is_dir() { Some(root) } else { None }
+    }
+
     fn hydrate_persisted_local_index(&self) {
+        let Some(root) = self.configured_local_library_root() else { return; };
         let Ok(raw) = fs::read_to_string(self.local_index_path()) else { return; };
         let Ok(file) = serde_json::from_str::<PersistedLocalIndexFile>(&raw) else { return; };
-        if file.version != 1 { return; }
+        if file.version != 1 || Path::new(&file.root) != root { return; }
         let mut idx = HashMap::with_capacity(file.entries.len());
         for e in file.entries {
-            idx.insert(e.track.source_id, (PathBuf::from(e.canonical_path), e.mime));
+            let p = PathBuf::from(&e.canonical_path);
+            if p.starts_with(&root) {
+                idx.insert(e.track.source_id, (p, e.mime));
+            }
         }
         if let Ok(mut g) = self.local_track_index.write() {
             *g = idx;
@@ -633,13 +668,15 @@ impl PluginManager {
         }
         let mut out = HashMap::with_capacity(file.entries.len());
         for e in file.entries {
-            let hay = format!("{} {} {}", e.track.title, e.track.artist, e.track.album).to_ascii_lowercase();
+            let canon = PathBuf::from(e.canonical_path);
+            if !canon.starts_with(root) { continue; }
+            let hay = crate::text_util::fold_diacritics_lower(&format!("{} {} {}", e.track.title, e.track.artist, e.track.album));
             out.insert(
                 PathBuf::from(e.path),
                 CachedLocalTrack {
                     mtime: Some(pair_to_system_time(e.mtime_secs, e.mtime_nanos)),
                     file_len: e.file_len,
-                    canonical_path: PathBuf::from(e.canonical_path),
+                    canonical_path: canon,
                     mime: static_mime_for_str(&e.mime),
                     track: e.track,
                     search_haystack: hay,
@@ -671,11 +708,8 @@ impl PluginManager {
                 .collect(),
         };
         if let Ok(bytes) = serde_json::to_vec(&persisted) {
-            let _ = fs::create_dir_all(&self.plugins_dir);
-            let tmp = self.plugins_dir.join("local_index.json.tmp");
-            if fs::write(&tmp, &bytes).is_ok() {
-                let _ = atomic_replace_file(&tmp, &self.local_index_path());
-            }
+            let _io = self.storage_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = write_atomic_unique(&self.local_index_path(), &bytes);
         }
     }
 
@@ -776,6 +810,9 @@ impl PluginManager {
         let mut g = self.registry.write().map_err(|_| "Plugin lock poisoned".to_string())?;
         g.catalog_url = trimmed.clone();
         self.save_registry(&g)?;
+        drop(g);
+        if let Ok(mut cache) = self.remote_cache.write() { *cache = None; }
+        let _ = fs::remove_file(self.plugins_dir.join("catalog-cache.json"));
         Ok(trimmed)
     }
 
@@ -936,8 +973,12 @@ impl PluginManager {
         }).collect()
     }
 
-    fn load_catalog_cache(&self) -> Option<Value> {
-        serde_json::from_str(&fs::read_to_string(self.plugins_dir.join("catalog-cache.json")).ok()?).ok()
+    fn load_catalog_cache(&self, catalog_url: &str) -> Option<Value> {
+        let val: Value = serde_json::from_str(&fs::read_to_string(self.plugins_dir.join("catalog-cache.json")).ok()?).ok()?;
+        if let Some(cached_url) = val.get("catalogUrl").and_then(Value::as_str) {
+            return if cached_url == catalog_url { val.get("payload").cloned() } else { None };
+        }
+        if catalog_url == default_marketplace_url() { Some(val) } else { None }
     }
 
     fn load_bundled_catalog_value(&self) -> Option<Value> {
@@ -997,7 +1038,7 @@ impl PluginManager {
     pub fn get_cached_or_bundled_catalog(&self) -> OfficialCatalogResponse {
         let catalog_url = self.effective_catalog_url();
         let installed = self.installed_versions_map();
-        let cached = self.load_catalog_cache().map(|v| self.parse_catalog_value_with_installed(&v, false, &installed)).unwrap_or_default();
+        let cached = self.load_catalog_cache(&catalog_url).map(|v| self.parse_catalog_value_with_installed(&v, false, &installed)).unwrap_or_default();
         let bundled_val = self.load_bundled_catalog_value();
         let has_bundled = bundled_val.is_some();
         let entries = self.merge_bundled_and_remote(cached, bundled_val.as_ref(), &installed);
@@ -1008,24 +1049,26 @@ impl PluginManager {
     pub async fn sync_official_catalog(&self, client: &Client, force: bool) -> OfficialCatalogResponse {
         let catalog_url = self.effective_catalog_url();
         let cached_etag = if let Ok(g) = self.remote_cache.read() {
-            if let Some((at, ref etag, ref val)) = *g {
-                if !force && at.elapsed() < Duration::from_secs(CATALOG_CACHE_TTL_SECS) {
-                    let installed = self.installed_versions_map();
-                    let bundled_val = self.load_bundled_catalog_value();
-                    let entries = self.merge_bundled_and_remote(
-                        self.parse_catalog_value_with_installed(val, false, &installed),
-                        bundled_val.as_ref(),
-                        &installed,
-                    );
-                    return OfficialCatalogResponse { entries, source: "live".into(), catalog_url, error: None };
-                }
-                etag.clone()
+            if let Some((ref cached_url, at, ref etag, ref val)) = *g {
+                if cached_url == &catalog_url {
+                    if !force && at.elapsed() < Duration::from_secs(CATALOG_CACHE_TTL_SECS) {
+                        let installed = self.installed_versions_map();
+                        let bundled_val = self.load_bundled_catalog_value();
+                        let entries = self.merge_bundled_and_remote(
+                            self.parse_catalog_value_with_installed(val, false, &installed),
+                            bundled_val.as_ref(),
+                            &installed,
+                        );
+                        return OfficialCatalogResponse { entries, source: "live".into(), catalog_url, error: None };
+                    }
+                    etag.clone()
+                } else { None }
             } else { None }
         } else { None };
 
         let fallback = |err: String, url: String| {
             let installed = self.installed_versions_map();
-            let cached = self.load_catalog_cache().map(|v| self.parse_catalog_value_with_installed(&v, false, &installed)).unwrap_or_default();
+            let cached = self.load_catalog_cache(&url).map(|v| self.parse_catalog_value_with_installed(&v, false, &installed)).unwrap_or_default();
             let bundled_val = self.load_bundled_catalog_value();
             let has_bundled = bundled_val.is_some();
             let entries = self.merge_bundled_and_remote(cached, bundled_val.as_ref(), &installed);
@@ -1044,16 +1087,18 @@ impl PluginManager {
         let err_msg = match req.send().await {
             Ok(resp) if resp.status() == reqwest::StatusCode::NOT_MODIFIED => {
                 if let Ok(mut g) = self.remote_cache.write() {
-                    if let Some((ref mut at, _, ref val)) = *g {
-                        *at = Instant::now();
-                        let installed = self.installed_versions_map();
-                        let bundled_val = self.load_bundled_catalog_value();
-                        let entries = self.merge_bundled_and_remote(
-                            self.parse_catalog_value_with_installed(val, false, &installed),
-                            bundled_val.as_ref(),
-                            &installed,
-                        );
-                        return OfficialCatalogResponse { entries, source: "live".into(), catalog_url, error: None };
+                    if let Some((ref cached_url, ref mut at, _, ref val)) = *g {
+                        if cached_url == &catalog_url {
+                            *at = Instant::now();
+                            let installed = self.installed_versions_map();
+                            let bundled_val = self.load_bundled_catalog_value();
+                            let entries = self.merge_bundled_and_remote(
+                                self.parse_catalog_value_with_installed(val, false, &installed),
+                                bundled_val.as_ref(),
+                                &installed,
+                            );
+                            return OfficialCatalogResponse { entries, source: "live".into(), catalog_url, error: None };
+                        }
                     }
                 }
                 "Received 304 Not Modified without cached catalog.".into()
@@ -1074,10 +1119,10 @@ impl PluginManager {
                                 bundled_val.as_ref(),
                                 &installed,
                             );
-                            if let Ok(mut g) = self.remote_cache.write() { *g = Some((Instant::now(), etag, val)); }
-                            let _ = fs::create_dir_all(&self.plugins_dir);
-                            let tmp = self.plugins_dir.join("catalog-cache.json.tmp");
-                            if fs::write(&tmp, &bytes).is_ok() { let _ = atomic_replace_file(&tmp, &self.plugins_dir.join("catalog-cache.json")); }
+                            if let Ok(wrapped) = serde_json::to_vec(&serde_json::json!({ "catalogUrl": &catalog_url, "payload": &val })) {
+                                let _ = write_atomic_unique(&self.plugins_dir.join("catalog-cache.json"), &wrapped);
+                            }
+                            if let Ok(mut g) = self.remote_cache.write() { *g = Some((catalog_url.clone(), Instant::now(), etag, val)); }
                             return OfficialCatalogResponse { entries, source: "live".into(), catalog_url, error: None };
                         }
                         Err(e) => format!("Marketplace catalog returned invalid JSON: {e}"),
@@ -1098,10 +1143,11 @@ impl PluginManager {
         validate_plugin_id(plugin_id)?;
         // Check fresh in-memory remote catalog first so an already-synced newer remote release
         // beats a stale bundled/disk entry, then fall back to disk/bundled cache and live sync.
+        let catalog_url = self.effective_catalog_url();
         let mut entry_opt: Option<OfficialCatalogEntry> = None;
         if let Ok(g) = self.remote_cache.read() {
-            if let Some((at, _, ref val)) = *g {
-                if at.elapsed() < Duration::from_secs(CATALOG_CACHE_TTL_SECS) {
+            if let Some((ref cached_url, at, _, ref val)) = *g {
+                if cached_url == &catalog_url && at.elapsed() < Duration::from_secs(CATALOG_CACHE_TTL_SECS) {
                     let installed = self.installed_versions_map();
                     let bundled_val = self.load_bundled_catalog_value();
                     let merged = self.merge_bundled_and_remote(
@@ -1341,6 +1387,7 @@ impl PluginManager {
         g.installed.get_mut(plugin_id).ok_or_else(|| format!("Plugin '{plugin_id}' is not installed."))?.enabled = enabled;
         self.save_registry(&g)?;
         if plugin_id == "cadence.local-library" && !enabled {
+            if let Ok(mut idx) = self.local_track_index.write() { idx.clear(); }
             self.invalidate_local_library_cache();
         }
         Ok(())
@@ -1355,7 +1402,9 @@ impl PluginManager {
         meta.settings = self.encrypt_settings_for_disk(&manifest, &settings)?;
         self.save_registry(&g)?;
         if plugin_id == "cadence.local-library" {
+            if let Ok(mut idx) = self.local_track_index.write() { idx.clear(); }
             self.invalidate_local_library_cache();
+            let _ = fs::remove_file(self.local_index_path());
         }
         Ok(())
     }
@@ -1410,10 +1459,8 @@ impl PluginManager {
         let bytes = serde_json::to_vec(&data).map_err(|e| format!("Failed serializing plugin storage: {e}"))?;
         if bytes.len() > MAX_PLUGIN_STORAGE_BYTES { return Err("Plugin storage exceeds 512 KiB limit.".into()); }
         let dir = self.plugins_dir.join(".storage");
-        fs::create_dir_all(&dir).map_err(|e| format!("Failed creating plugin storage dir: {e}"))?;
-        let tmp = dir.join(format!("{plugin_id}.json.tmp"));
-        fs::write(&tmp, &bytes).map_err(|e| format!("Failed writing plugin storage: {e}"))?;
-        atomic_replace_file(&tmp, &dir.join(format!("{plugin_id}.json")))
+        let _io = self.storage_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        write_atomic_unique(&dir.join(format!("{plugin_id}.json")), &bytes)
     }
 
     pub fn resolve_plugin_app_file(&self, plugin_id: &str, rel_path: &str) -> Result<(PathBuf, bool), String> {
@@ -1604,7 +1651,7 @@ impl PluginManager {
         if folder_raw.is_empty() { return Ok(Vec::new()); }
         let root = fs::canonicalize(&folder_raw).map_err(|e| format!("Configured music folder not accessible: {e}"))?;
         if !root.is_dir() { return Err("Configured music folder path is not a directory.".into()); }
-        let q_low = query.unwrap_or("").trim().to_ascii_lowercase();
+        let q_low = crate::text_util::fold_diacritics_lower(query.unwrap_or("").trim());
         let tokens: Vec<&str> = if q_low.is_empty() { Vec::new() } else { q_low.split_whitespace().collect() };
 
         // Ultra-fast RAM hit when searching within short freshness window and all watched dir mtimes are unchanged.
@@ -1677,7 +1724,7 @@ impl PluginManager {
                     duration_ms = tags.duration_ms;
                 }
             }
-            let hay = format!("{title} {artist} {album}").to_ascii_lowercase();
+            let hay = crate::text_util::fold_diacritics_lower(&format!("{title} {artist} {album}"));
             let track = Track {
                 id: format!("local:{key}"), title, artist, album, duration_ms, artwork_url: String::new(),
                 provider: ProviderKind::Local, source_id: key.clone(), external_url: String::new(),
@@ -1714,19 +1761,32 @@ impl PluginManager {
         if !Self::has_effective_perm(&manifest, &meta, "local-folders") || !Self::has_effective_perm(&manifest, &meta, "provider:stream") {
             return Err("Local Music Library plugin lacks required folder/stream permissions.".into());
         }
-        let lookup = self.local_track_index.read().ok().and_then(|g| g.get(source_id).cloned());
+        let folder_raw = meta.settings.get("folderPath").and_then(Value::as_str).unwrap_or("").trim().to_string();
+        if folder_raw.is_empty() {
+            return Err("Local Music Library folder is not configured.".into());
+        }
+        let root = fs::canonicalize(&folder_raw).map_err(|e| format!("Configured music folder not accessible: {e}"))?;
+        if !root.is_dir() {
+            return Err("Configured music folder path is not a directory.".into());
+        }
+        let lookup = self.local_track_index.read().ok().and_then(|g| g.get(source_id).cloned())
+            .filter(|(p, _)| p.starts_with(&root));
         let (path, mime) = match lookup {
             Some(pair) => pair,
             None => {
                 let _ = self.scan_local_library(None)?;
                 self.local_track_index.read().ok().and_then(|g| g.get(source_id).cloned())
+                    .filter(|(p, _)| p.starts_with(&root))
                     .ok_or("Local file not found — verify your Local Music Library folder in Plugins.")?
             }
         };
-        if !path.is_file() { return Err("Local audio file was moved or deleted.".into()); }
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("AUDIO").to_ascii_uppercase();
+        let canon = fs::canonicalize(&path).map_err(|_| "Local audio file was moved or deleted.".to_string())?;
+        if !canon.starts_with(&root) || !canon.is_file() {
+            return Err("Local audio file is outside the configured Local Music Library folder.".into());
+        }
+        let ext = canon.extension().and_then(|e| e.to_str()).unwrap_or("AUDIO").to_ascii_uppercase();
         Ok(ResolvedStream {
-            url: format!("local-file:{}", path.to_string_lossy()), mime_type: mime, bitrate: 320_000, is_hls: false,
+            url: format!("local-file:{}", canon.to_string_lossy()), mime_type: mime, bitrate: 320_000, is_hls: false,
             quality_label: format!("Local · {ext} Direct"), user_agent: "Cadence/1.3".into(),
             referer: None, auth_header: None, provider: ProviderKind::Local, cached_at_epoch: epoch_now(), warmed_head: None,
         })

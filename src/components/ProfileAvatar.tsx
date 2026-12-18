@@ -1,4 +1,4 @@
-import { memo } from "react";
+import { memo, useState } from "react";
 import { UserProfile } from "../api/bridge";
 import { getAvatarGradientCss, getProfileInitials } from "../utils/profile";
 
@@ -15,9 +15,10 @@ export const ProfileAvatar = memo(function ProfileAvatar({
   size = "md",
   className = "",
 }: ProfileAvatarProps) {
+  const [failedImgSrc, setFailedImgSrc] = useState<string | null>(null);
   const initials = getProfileInitials(profile.displayName, username);
   const gradientCss = getAvatarGradientCss(profile.avatarGradient);
-  const showImage = profile.avatarMode === "image" && Boolean(profile.avatarImage);
+  const showImage = profile.avatarMode === "image" && Boolean(profile.avatarImage) && failedImgSrc !== profile.avatarImage;
   const showEmoji = profile.avatarMode === "emoji" && Boolean(profile.avatarEmoji);
   const showGradientOnly = profile.avatarMode === "gradient";
   const accentStyle = profile.profileAccent
@@ -38,6 +39,7 @@ export const ProfileAvatar = memo(function ProfileAvatar({
             className="profile-avatar__img"
             decoding="async"
             referrerPolicy="no-referrer"
+            onError={() => setFailedImgSrc(profile.avatarImage)}
           />
         ) : showEmoji ? (
           <span className="profile-avatar__emoji">{profile.avatarEmoji}</span>

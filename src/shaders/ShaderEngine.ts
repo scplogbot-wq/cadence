@@ -223,6 +223,7 @@ export class ShaderEngine {
       }
     }
     for (const [id, src] of sources) {
+      if (BUILTIN_IDS.has(id)) continue;
       if (this.sourceCache.get(id) !== src) {
         this.sourceCache.set(id, src); this.failedIds.delete(id); this.evictProgram(id);
         if (this.activeId === id) this.dirty = true;

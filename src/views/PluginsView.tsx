@@ -139,6 +139,15 @@ export const PluginsView = memo(function PluginsView({
     finally { setBusyId(null); }
   };
 
+  const runOrThrow = async (id: string, fn: () => Promise<void>, okMsg?: string): Promise<void> => {
+    setBusyId(id); setError(null); setNotice(null);
+    try { await fn(); if (okMsg) setNotice(okMsg); }
+    catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      throw err;
+    } finally { setBusyId(null); }
+  };
+
   const quickInstallOrReview = (entry: OfficialCatalogEntry) => {
     if (entry.manifest.permissions.some((p) => PERMISSION_DESCRIPTIONS[p]?.sensitive)) {
       setDetailPluginId(entry.manifest.id);
@@ -181,12 +190,14 @@ export const PluginsView = memo(function PluginsView({
     if (!pendingImport) return;
     const cur = pendingImport; setPendingImport(null);
     if (cur.kind === "package") {
-      await run("import-package", () => pluginHost.installPackageBytes(cur.bytes, importPerms), `Installed package ${cur.manifest.name}`);
-      setTab("installed");
+      const ok = await run("import-package", () => pluginHost.installPackageBytes(cur.bytes, importPerms), `Installed package ${cur.manifest.name}`);
+      if (ok) setTab("installed");
     } else {
-      await run("import-folder", () => pluginHost.installFromFolder(cur.folderPath, importPerms), `Loaded developer plugin ${cur.manifest.name}`);
-      setDevFolder("");
-      setTab("installed");
+      const ok = await run("import-folder", () => pluginHost.installFromFolder(cur.folderPath, importPerms), `Loaded developer plugin ${cur.manifest.name}`);
+      if (ok) {
+        setDevFolder("");
+        setTab("installed");
+      }
     }
   };
 
@@ -285,29 +296,35 @@ export const PluginsView = memo(function PluginsView({
               <span>UI Layers</span>
             </span>
             <div className="ui-layers-chips">
-              {snapshot.uiSkins.map((skin) => (
+              {snapshot.uiSkins.map((skin) => {
+                const effActive = skin.active && !snapshot.safeMode;
+                return (
                 <button
                   key={skin.key}
                   type="button"
-                  className={`ui-layer-chip ${skin.active && !snapshot.safeMode ? "ui-layer-chip--active" : ""}`}
-                  onClick={() => pluginHost.setSkinActive(skin.key, !skin.active)}
-                  title={skin.active ? `Disable ${skin.name}` : `Apply ${skin.name}`}
+                  className={`ui-layer-chip ${effActive ? "ui-layer-chip--active" : ""}`}
+                  onClick={() => pluginHost.setSkinActive(skin.key, !effActive)}
+                  title={effActive ? `Disable ${skin.name}` : `Apply ${skin.name}`}
                 >
                   <Paintbrush size={11} />
                   <span>{skin.name}</span>
                 </button>
-              ))}
-              {snapshot.widgets.map((w) => (
+                );
+              })}
+              {snapshot.widgets.map((w) => {
+                const effActive = w.active && !snapshot.safeMode;
+                return (
                 <button
                   key={w.key}
                   type="button"
-                  className={`ui-layer-chip ${w.active && !snapshot.safeMode ? "ui-layer-chip--active" : ""}`}
-                  onClick={() => pluginHost.setWidgetActive(w.key, !w.active)}
-                  title={`${w.active ? "Hide" : "Show"} ${w.title} in ${w.slot}`}
+                  className={`ui-layer-chip ${effActive ? "ui-layer-chip--active" : ""}`}
+                  onClick={() => pluginHost.setWidgetActive(w.key, !effActive)}
+                  title={`${effActive ? "Hide" : "Show"} ${w.title} in ${w.slot}`}
                 >
                   <span>{w.title}</span>
                 </button>
-              ))}
+                );
+              })}
               {hasUserUiCustom && (
                 <span className={`ui-layer-chip ${!snapshot.safeMode ? "ui-layer-chip--active" : ""}`}>
                   <span>Custom CSS / Layout</span>
@@ -531,7 +548,7 @@ export const PluginsView = memo(function PluginsView({
                                 <Play size={12} fill="currentColor" /><span>Open</span>
                               </button>
                             ) : skinRec ? (
-                              <button type="button" className={`pill-btn pill-btn--sm ${skinRec.active && !snapshot.safeMode ? "pill-btn--accent" : ""}`} onClick={() => pluginHost.setSkinActive(skinRec.key, !skinRec.active)}>
+                              <button type="button" className={`pill-btn pill-btn--sm ${skinRec.active && !snapshot.safeMode ? "pill-btn--accent" : ""}`} onClick={() => pluginHost.setSkinActive(skinRec.key, !(skinRec.active && !snapshot.safeMode))}>
                                 <Paintbrush size={12} /><span>{skinRec.active && !snapshot.safeMode ? "Active" : "Apply Skin"}</span>
                               </button>
                             ) : (
@@ -613,7 +630,7 @@ export const PluginsView = memo(function PluginsView({
                         </button>
                       )}
                       {rec.enabled && skin && (
-                        <button type="button" className={`pill-btn pill-btn--sm ${skin.active && !snapshot.safeMode ? "pill-btn--accent" : ""}`} onClick={() => pluginHost.setSkinActive(skin.key, !skin.active)}>
+                        <button type="button" className={`pill-btn pill-btn--sm ${skin.active && !snapshot.safeMode ? "pill-btn--accent" : ""}`} onClick={() => pluginHost.setSkinActive(skin.key, !(skin.active && !snapshot.safeMode))}>
                           <Paintbrush size={12} /><span>{skin.active && !snapshot.safeMode ? "Skin Active" : "Apply Skin"}</span>
                         </button>
                       )}
@@ -698,6 +715,8 @@ export const PluginsView = memo(function PluginsView({
               type="file"
               accept=".cadence-plugin,.zip,.json"
               className="visually-hidden"
+              tabIndex={-1}
+              aria-hidden="true"
               onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) void pickFile(f); }}
             />
             <div className="panel-card__footer">
@@ -779,11 +798,11 @@ export const PluginsView = memo(function PluginsView({
           snapshot={snapshot}
           busy={busyId === detailManifest.id}
           onClose={() => setDetailPluginId(null)}
-          onInstallOfficial={async (id, perms) => { await run(id, () => pluginHost.installOfficial(id, perms), `Installed ${detailManifest.name}`); }}
+          onInstallOfficial={(id, perms) => runOrThrow(id, () => pluginHost.installOfficial(id, perms), `Installed ${detailManifest.name}`)}
           onUninstall={(id) => run(id, () => pluginHost.uninstall(id), `Uninstalled ${detailManifest.name}`)}
           onSetEnabled={async (id, en) => { await run(id, () => pluginHost.setEnabled(id, en), `${detailManifest.name} ${en ? "enabled" : "disabled"}`); }}
-          onUpdateSettings={async (id, s) => { await run(id, () => pluginHost.updateSettings(id, s), `Saved settings for ${detailManifest.name}`); }}
-          onUpdatePermissions={async (id, perms) => { await run(id, () => pluginHost.updatePermissions(id, perms), `Updated permissions for ${detailManifest.name}`); }}
+          onUpdateSettings={(id, s) => runOrThrow(id, () => pluginHost.updateSettings(id, s), `Saved settings for ${detailManifest.name}`)}
+          onUpdatePermissions={(id, perms) => runOrThrow(id, () => pluginHost.updatePermissions(id, perms), `Updated permissions for ${detailManifest.name}`)}
           onLaunchApp={onLaunchApp}
           onToggleSkin={(key, active) => pluginHost.setSkinActive(key, active)}
           onToggleWidget={(key, active) => pluginHost.setWidgetActive(key, active)}

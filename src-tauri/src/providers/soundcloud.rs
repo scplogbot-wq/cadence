@@ -358,7 +358,14 @@ async fn hydrate_track_stubs(client: &Client, cid: &str, raw_tracks: &[Value], a
         for csv in chunks {
             for attempt in 0..2 {
                 let url = format!("https://api-v2.soundcloud.com/tracks?ids={csv}&client_id={active_cid}");
-                if let Ok(resp) = sc_request(client, &url, accounts).timeout(Duration::from_secs(18)).send().await {
+                if let Ok(mut resp) = sc_request(client, &url, accounts).timeout(Duration::from_secs(18)).send().await {
+                    if resp.status().as_u16() == 401 && auth_header(accounts).is_some() {
+                        if let Ok(anon) = sc_request_opts(client, &url, accounts, false).timeout(Duration::from_secs(18)).send().await {
+                            if anon.status().is_success() {
+                                resp = anon;
+                            }
+                        }
+                    }
                     if resp.status().as_u16() == 401 && attempt == 0 {
                         if let Ok(fresh) = get_client_id(client, accounts, true).await { active_cid = fresh; continue; }
                     }
@@ -386,7 +393,14 @@ async fn hydrate_track_stubs(client: &Client, cid: &str, raw_tracks: &[Value], a
                 let mut local = Vec::new();
                 for attempt in 0..2 {
                     let url = format!("https://api-v2.soundcloud.com/tracks?ids={csv}&client_id={active_cid}");
-                    if let Ok(resp) = sc_request(&c, &url, &acc).timeout(Duration::from_secs(18)).send().await {
+                    if let Ok(mut resp) = sc_request(&c, &url, &acc).timeout(Duration::from_secs(18)).send().await {
+                        if resp.status().as_u16() == 401 && auth_header(&acc).is_some() {
+                            if let Ok(anon) = sc_request_opts(&c, &url, &acc, false).timeout(Duration::from_secs(18)).send().await {
+                                if anon.status().is_success() {
+                                    resp = anon;
+                                }
+                            }
+                        }
                         if resp.status().as_u16() == 401 && attempt == 0 {
                             if let Ok(fresh) = get_client_id(&c, &acc, true).await { active_cid = fresh; continue; }
                         }

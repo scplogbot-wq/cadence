@@ -65,6 +65,7 @@ export class StateSyncController {
 
   private snap: StateSyncSnapshot;
   private dirtyLocalState = false;
+  private stateRevision = 0;
   private syncInFlight = false;
   private lastAutoSyncMs = 0;
   private saveDebounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -205,6 +206,7 @@ export class StateSyncController {
     const prev = this.snap.state;
     const next = typeof updater === "function" ? updater(prev) : updater;
     if (next === prev) return;
+    this.stateRevision += 1;
     this.emit({ state: next });
     if (this.snap.hydrated) {
       this.dirtyLocalState = true;
@@ -217,6 +219,7 @@ export class StateSyncController {
   ): Promise<void> => {
     const prev = this.snap.state;
     const next = typeof updater === "function" ? updater(prev) : updater;
+    this.stateRevision += 1;
     this.clearSaveTimer();
     this.dirtyLocalState = false;
     this.emit({ state: next });
@@ -235,9 +238,15 @@ export class StateSyncController {
     await this.transport.savePersistedState(cur, this.snap.accountStatus.signedIn).catch(() => {});
   };
 
-  applySyncResult = (res: SyncResult, silent = true): void => {
+  applySyncResult = (res: SyncResult, silent = true, expectedRevision?: number): void => {
     this.emit({ accountStatus: res.status });
-    if (res.state) this.applyLoadedState(res.state, true);
+    const editedMidSync = expectedRevision !== undefined && expectedRevision !== this.stateRevision;
+    if (res.state && !editedMidSync) {
+      this.applyLoadedState(res.state, true);
+    } else if (editedMidSync && canCloudSync(res.status)) {
+      this.dirtyLocalState = true;
+      this.scheduleDebouncedSave();
+    }
     if (!silent) {
       this.onToast?.(
         res.status.lastError
@@ -253,9 +262,10 @@ export class StateSyncController {
     this.emit({ accountSyncing: true });
     try {
       await this.flushPendingSave(false);
+      const revBeforeSync = this.stateRevision;
       const res = await this.transport.syncAccountNow();
       this.lastAutoSyncMs = this.now();
-      this.applySyncResult(res, silent);
+      this.applySyncResult(res, silent, revBeforeSync);
       return res;
     } catch (err) {
       if (!silent) this.onToast?.(err instanceof Error ? err.message : String(err));
@@ -287,6 +297,7 @@ export class StateSyncController {
 
   signOut = async (): Promise<void> => {
     try {
+      await this.flushPendingSave(false);
       const res = await this.transport.signOutAccount();
       this.applyAuthComplete(res, "Returned to Guest Mode");
     } catch (err) {

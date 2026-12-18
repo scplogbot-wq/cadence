@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::RwLock as AsyncRwLock;
 
 use crate::account_sync::{AccountManager, SyncMode, VaultSyncPort};
@@ -16,6 +17,8 @@ pub struct SessionVault {
     accounts: Arc<AccountManager>,
     sync_port: Arc<dyn VaultSyncPort>,
     auth_transition: AsyncRwLock<()>,
+    sync_version: Arc<AtomicU64>,
+    state_commit_lock: Arc<StdMutex<()>>,
 }
 
 impl SessionVault {
@@ -42,6 +45,8 @@ impl SessionVault {
             accounts: Arc::new(accounts),
             sync_port,
             auth_transition: AsyncRwLock::new(()),
+            sync_version: Arc::new(AtomicU64::new(0)),
+            state_commit_lock: Arc::new(StdMutex::new(())),
         }
     }
 
@@ -112,9 +117,18 @@ impl SessionVault {
         let store = Arc::clone(&self.store);
         let accounts = Arc::clone(&self.accounts);
         if is_signed_in {
+            let sync_ver_start = self.sync_version.load(Ordering::SeqCst);
+            let sync_version = Arc::clone(&self.sync_version);
+            let commit_lock = Arc::clone(&self.state_commit_lock);
             tokio::task::spawn_blocking(move || {
-                let _ = accounts.record_signed_in_save_with_seq_and_session(seq, acct_sess_id, &state)?;
-                store.save_device_local_fields_checked(seq, store_epoch, &state)?;
+                let _commit = commit_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let synced_mid_save = sync_version.load(Ordering::SeqCst) != sync_ver_start;
+                if !synced_mid_save {
+                    let _ = accounts.record_signed_in_save_with_seq_and_session(seq, acct_sess_id, &state)?;
+                }
+                // Apply portable state onto in-memory store ONLY when no remote sync committed
+                // while this save was queued; otherwise preserve remote portable fields and apply DevicePrefs only.
+                store.save_device_local_fields_checked_opts(seq, store_epoch, &state, !synced_mid_save)?;
                 Ok::<(), String>(())
             })
             .await
@@ -212,6 +226,8 @@ impl SessionVault {
             .sync_now_with_port(self.sync_port.as_ref(), &self.store.get())
             .await?;
         if let Some(ref mut st) = res.state {
+            let _commit = self.state_commit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.sync_version.fetch_add(1, Ordering::SeqCst);
             // Re-apply latest Device Preferences so local adjustments made mid-sync are never reverted.
             self.store.device_prefs().apply_onto(st);
             self.store.update_active_from_sync(st.clone());
@@ -645,5 +661,50 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[tokio::test]
+    async fn phase3_cloud_register_guard_guest_scalar_eq_and_delete_401_reauth() {
+        let port = Arc::new(MemoryVaultSync::new());
+        let dir = temp_vault_dir("p3-guards");
+        let server_url = "https://sync.cadence.test";
+
+        // 1. from_guest_merge uses scalar_eq so adding a custom theme does not stamp appearance scalars
+        let mut guest_with_ct = PersistedState::default();
+        guest_with_ct.appearance.custom_themes.push(crate::models::CustomThemePreset {
+            id: "ct-1".into(),
+            name: "Neon".into(),
+            polarity: "dark".into(),
+            accent: "#ff00aa".into(),
+            base: "#0a0a0f".into(),
+            secondary: "#00ffee".into(),
+            default_shader: "liquid-glass".into(),
+        });
+        let gp = PortableProfileV1::from_guest_merge(&guest_with_ct, 5_000);
+        assert_eq!(gp.section_timestamps.appearance, 0, "custom theme addition must not clobber cloud appearance scalars");
+
+        // 2. Local account creation writes local .cvlt; cloud register with same username must refuse instead of overwriting
+        let v = SessionVault::open_at(dir.clone(), port.clone());
+        let local_reg = v.register("bob_local", "StrongPass!2026", false, true, Some("local"), None).await.unwrap();
+        assert!(local_reg.status.signed_in);
+        v.sign_out().await.unwrap();
+        let overwrite_err = v
+            .register("bob_local", "StrongPass!2026", false, true, Some("custom"), Some(server_url))
+            .await
+            .unwrap_err();
+        assert!(overwrite_err.contains("already exists locally"), "got: {overwrite_err}");
+
+        // 3. Expired session token on delete_account retries once after re-auth and succeeds
+        let dir2 = temp_vault_dir("p3-del401");
+        let v2 = SessionVault::open_at(dir2.clone(), port.clone());
+        v2.register("del_user", "StrongPass!2026", false, true, Some("custom"), Some(server_url))
+            .await
+            .unwrap();
+        port.revoke_all_sessions();
+        let del = v2.delete_account("StrongPass!2026").await.unwrap();
+        assert!(!del.status.signed_in);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }

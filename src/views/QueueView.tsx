@@ -290,8 +290,6 @@ export const QueueView = memo(function QueueView({
             <div className="chord-skeleton" aria-label="Loading lyrics">
               {["--med", "", "--short", "--med", ""].map((m, i) => <div key={i} className={`chord-skeleton__row ${m ? `chord-skeleton__row${m}` : ""}`} />)}
             </div>
-          ) : lyrics?.instrumental ? (
-            <div className="lyrics-empty-state">Instrumental track</div>
           ) : syncedLines.length > 0 ? (
             <div className="queue-lyrics-lines">
               {syncedLines.map((line, i) => (
@@ -300,8 +298,10 @@ export const QueueView = memo(function QueueView({
                   onClick={() => onSeek(Math.max(0, line.timeSec - lyricOffsetSec))}>{line.text}</button>
               ))}
             </div>
-          ) : lyrics?.plainLyrics ? (
+          ) : lyrics?.plainLyrics?.trim() ? (
             <pre className="queue-plain-lyrics">{lyrics.plainLyrics}</pre>
+          ) : lyrics?.instrumental ? (
+            <div className="lyrics-empty-state">Instrumental track</div>
           ) : lyricsError ? (
             <div className="lyrics-empty-state">
               <div className="lyrics-empty-state__msg">Could not load lyrics: {lyricsError}</div>

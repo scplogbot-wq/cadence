@@ -11,7 +11,7 @@ const FOCUSABLE_SELECTOR = [
 
 function getFocusable(root: HTMLElement): HTMLElement[] {
   return Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-    (el) => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== "hidden",
+    (el) => !el.closest("[inert]") && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== "hidden",
   );
 }
 

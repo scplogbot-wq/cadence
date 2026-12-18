@@ -60,9 +60,27 @@ export const AccountsView = memo(function AccountsView({
 
   const lastAccountsRef = useRef(accounts);
   useEffect(() => {
-    if (lastAccountsRef.current !== accounts) {
+    const prevProp = lastAccountsRef.current;
+    if (prevProp !== accounts) {
       lastAccountsRef.current = accounts;
-      setDraft(accounts);
+      setDraft((cur) => {
+        const next: LinkedAccounts = { ...cur };
+        (Object.keys(accounts) as Array<keyof LinkedAccounts>).forEach((k) => {
+          const prevVal = prevProp[k];
+          const nextVal = accounts[k];
+          const curVal = cur[k];
+          const sameAsPrev = Array.isArray(curVal) && Array.isArray(prevVal)
+            ? curVal.length === prevVal.length && curVal.every((v, i) => v === prevVal[i])
+            : curVal === prevVal;
+          const propChanged = Array.isArray(nextVal) && Array.isArray(prevVal)
+            ? nextVal.length !== prevVal.length || nextVal.some((v, i) => v !== prevVal[i])
+            : nextVal !== prevVal;
+          if (sameAsPrev || propChanged) {
+            (next as Record<keyof LinkedAccounts, LinkedAccounts[keyof LinkedAccounts]>)[k] = nextVal;
+          }
+        });
+        return next;
+      });
     }
   }, [accounts]);
 

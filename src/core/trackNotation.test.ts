@@ -200,3 +200,55 @@ test("TrackNotationController clears stale sheetData immediately when switching 
   ctrl.syncTrack(trackA, { chordsEnabled: false, notationMode: "chords" });
   assert.equal(ctrl.getSnapshot().sheetData, null);
 });
+
+test("TrackNotationController: resyncLyricsForDuration does not cancel initial fetch or hang loading, preserves resync cache on purge, and openLocalScore cancel keeps in-flight sheet", async () => {
+  const initLyr = deferred<LyricsData>();
+  const resyncLyr = deferred<LyricsData>();
+  const inFlightSheet = deferred<SheetMusicData>();
+  const picker = deferred<SheetMusicData | null>();
+  const durSeen: number[] = [];
+
+  const transport: NotationTransport = {
+    fetchLyrics: (_title, _artist, _album, durMs) => {
+      durSeen.push(durMs ?? 0);
+      if (durMs && Math.abs(durMs - 159_000) <= 2_000) return resyncLyr.promise;
+      return initLyr.promise;
+    },
+    fetchChords: async () => { throw new Error("no chord"); },
+    fetchSheetMusic: () => inFlightSheet.promise,
+    pickLocalScoreFile: () => picker.promise,
+  };
+
+  const ctrl = new TrackNotationController(transport);
+  const track = { ...makeTrack("swim", "SWIM", "BTS"), durationMs: 244_000 };
+
+  ctrl.syncTrack(track, { chordsEnabled: true, notationMode: "sheet" });
+  assert.equal(ctrl.getSnapshot().lyricsLoading, true);
+  assert.equal(ctrl.getSnapshot().sheetLoading, true);
+
+  // Trigger duration resync while initial lyrics fetch is still pending, then fail resync
+  ctrl.resyncLyricsForDuration(track, 159_000);
+  resyncLyr.reject(new Error("LYRICS_NOT_FOUND: none for 159s"));
+  await new Promise((r) => setTimeout(r, 10));
+  // Initial fetch must NOT have been cancelled by resync; resolving it clears lyricsLoading
+  initLyr.resolve({ syncedLyrics: null, plainLyrics: "Initial lyrics", instrumental: false, source: "LRCLIB" });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(ctrl.getSnapshot().lyricsLoading, false);
+  assert.equal(ctrl.getSnapshot().lyrics?.plainLyrics, "Initial lyrics");
+
+  // Cancelling openLocalScore while sheet fetch is in-flight must not leave sheetLoading stuck or cancel in-flight fetch
+  const openPromise = ctrl.openLocalScore();
+  picker.resolve(null);
+  await openPromise;
+  inFlightSheet.resolve(makeSheet("SWIM", "BTS"));
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(ctrl.getSnapshot().sheetLoading, false);
+  assert.equal(ctrl.getSnapshot().sheetData?.title, "SWIM");
+
+  // Purge keeps both initial and resynced cache entries for active track
+  const sizeBeforePurge = ctrl.cacheSizes().lyrics;
+  assert.equal(sizeBeforePurge, 2);
+  ctrl.purge(track);
+  assert.equal(ctrl.cacheSizes().lyrics, 2);
+  assert.deepEqual(durSeen, [244_000, 159_000]);
+});

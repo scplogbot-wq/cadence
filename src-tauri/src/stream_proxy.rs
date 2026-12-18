@@ -226,6 +226,10 @@ pub struct EmbedQuery {
     pub host_origin: Option<String>,
     #[serde(default)]
     pub start: Option<u32>,
+    #[serde(default)]
+    pub vol: Option<u8>,
+    #[serde(default)]
+    pub muted: Option<u8>,
 }
 
 pub struct StreamProxyHandle { pub base_url: String, pub state: ProxyState }
@@ -629,52 +633,65 @@ async fn serve_stream(method: Method, State(state): State<ProxyState>, Path(toke
                     Ok(Ok(None)) | Ok(Err(_)) | Err(_) => { if cursor > end_incl { return; } break; }
                 }
             }
-            if retries_left == 0 {
-                let _ = tx.send(Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "Upstream stream interrupted"))).await;
-                return;
-            }
-            let idx = (3 - retries_left) as usize;
-            retries_left -= 1;
-            let delay = Duration::from_millis(backoffs.get(idx).copied().unwrap_or(1000));
-            tokio::select! {
-                biased;
-                _ = tx.closed() => return,
-                _ = tokio::time::sleep(delay) => {}
-            }
-            if tx.is_closed() { return; }
-            let resume_plugin = is_allowed_plugin_host(&state_c, &resume_url).await;
-            if !state_c.allow_loopback_upstream && !resume_plugin && validate_public_http_url_dns(&resume_url).await.is_err() {
-                break;
-            }
-            let resume_host = Url::parse(&resume_url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
-            let mut next_req = state_c.client.get(&resume_url)
-                .header(reqwest::header::USER_AGENT, &spec_c.user_agent)
-                .header(reqwest::header::RANGE, format!("bytes={cursor}-{end_incl}"));
-            if let Some(r) = &spec_c.referer { next_req = next_req.header(reqwest::header::REFERER, r); }
-            if let Some(a) = &spec_c.auth_header {
-                if should_forward_segment_auth(&spec_c.url, &resume_host) {
-                    next_req = next_req.header(reqwest::header::AUTHORIZATION, a);
+            let mut reconnected = false;
+            while !reconnected {
+                if retries_left == 0 {
+                    let _ = tx.send(Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "Upstream stream interrupted"))).await;
+                    return;
                 }
+                let idx = (3 - retries_left) as usize;
+                retries_left -= 1;
+                let delay = Duration::from_millis(backoffs.get(idx).copied().unwrap_or(1000));
+                tokio::select! {
+                    biased;
+                    _ = tx.closed() => return,
+                    _ = tokio::time::sleep(delay) => {}
+                }
+                if tx.is_closed() { return; }
+                let resume_plugin = is_allowed_plugin_host(&state_c, &resume_url).await;
+                if !state_c.allow_loopback_upstream && !resume_plugin && validate_public_http_url_dns(&resume_url).await.is_err() {
+                    let _ = tx.send(Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "Upstream stream reconnect failed"))).await;
+                    return;
+                }
+                let resume_host = Url::parse(&resume_url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
+                let mut next_req = state_c.client.get(&resume_url)
+                    .header(reqwest::header::USER_AGENT, &spec_c.user_agent)
+                    .header(reqwest::header::RANGE, format!("bytes={cursor}-{end_incl}"));
+                if let Some(r) = &spec_c.referer { next_req = next_req.header(reqwest::header::REFERER, r); }
+                if let Some(a) = &spec_c.auth_header {
+                    if should_forward_segment_auth(&spec_c.url, &resume_host) {
+                        next_req = next_req.header(reqwest::header::AUTHORIZATION, a);
+                    }
+                }
+                let Ok(Ok(nr)) = tokio::time::timeout(Duration::from_secs(15), next_req.send()).await else { continue; };
+                let reconn_plugin = is_allowed_plugin_host(&state_c, nr.url().as_str()).await;
+                if !check_redirect_safe(&nr, state_c.allow_loopback_upstream || reconn_plugin) {
+                    let _ = tx.send(Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "Upstream stream reconnect blocked"))).await;
+                    return;
+                }
+                let nr_code = nr.status().as_u16();
+                if matches!(nr_code, 429 | 500 | 502 | 503 | 504) { continue; }
+                if matches!(nr_code, 401 | 403 | 410) {
+                    let _ = tx.send(Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("Upstream stream expired (HTTP {nr_code})"),
+                    ))).await;
+                    return;
+                }
+                if nr_code != 206 {
+                    let _ = tx.send(Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "Upstream stream reconnect failed"))).await;
+                    return;
+                }
+                let aligned = nr.headers().get(reqwest::header::CONTENT_RANGE).and_then(|v| v.to_str().ok())
+                    .and_then(parse_content_range_bounds).map(|(s, e, _)| s == cursor && e >= cursor).unwrap_or(false);
+                if !aligned {
+                    let _ = tx.send(Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "Upstream stream reconnect misaligned"))).await;
+                    return;
+                }
+                resp = nr;
+                reconnected = true;
             }
-            let Ok(Ok(nr)) = tokio::time::timeout(Duration::from_secs(15), next_req.send()).await else { continue; };
-            let reconn_plugin = is_allowed_plugin_host(&state_c, nr.url().as_str()).await;
-            if !check_redirect_safe(&nr, state_c.allow_loopback_upstream || reconn_plugin) { break; }
-            let nr_code = nr.status().as_u16();
-            if matches!(nr_code, 429 | 500 | 502 | 503 | 504) { continue; }
-            if matches!(nr_code, 401 | 403 | 410) {
-                let _ = tx.send(Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!("Upstream stream expired (HTTP {nr_code})"),
-                ))).await;
-                return;
-            }
-            if nr_code != 206 { break; }
-            let aligned = nr.headers().get(reqwest::header::CONTENT_RANGE).and_then(|v| v.to_str().ok())
-                .and_then(parse_content_range_bounds).map(|(s, e, _)| s == cursor && e >= cursor).unwrap_or(false);
-            if !aligned { break; }
-            resp = nr;
         }
-        let _ = tx.send(Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "Upstream stream reconnect failed"))).await;
     });
     (status, out, Body::from_stream(ChannelStream(rx))).into_response()
 }
@@ -998,18 +1015,20 @@ async fn serve_yt_embed(State(state): State<ProxyState>, Path(video_id): Path<St
     let host_js = serde_json::to_string(host_origin).unwrap_or_else(|_| "\"\"".into());
     let allowed_js = allowed_origins_js();
     let start_sec = q.start.unwrap_or(0).min(86_400);
+    let init_vol: i32 = q.vol.map(|v| v.min(100) as i32).unwrap_or(-1);
+    let init_muted: i32 = q.muted.map(|m| if m != 0 { 1 } else { 0 }).unwrap_or(-1);
     let html = format!(r#"<!doctype html><html><head><meta charset="utf-8"><meta name="referrer" content="strict-origin-when-cross-origin"><style>html,body,#p{{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#000}}</style></head><body><div id="p"></div><script>(function(){{
-var VIDEO_ID="{video_id}",HOST_ORIGIN={host_js},START_SEC={start_sec},ALLOWED={allowed_js},player=null,ready=false,pending=[],tickId=0;
+var VIDEO_ID="{video_id}",HOST_ORIGIN={host_js},START_SEC={start_sec},INIT_VOL={init_vol},INIT_MUTED={init_muted},ALLOWED={allowed_js},player=null,ready=false,pausedByHost=false,pending=[],tickId=0;
 function okO(o){{return !!o&&ALLOWED.indexOf(String(o).replace(/\/+$/,"").toLowerCase())!==-1}}
 function emit(k,d){{if(!HOST_ORIGIN)return;try{{window.parent.postMessage(Object.assign({{source:"cadence-yt-embed",videoId:VIDEO_ID,kind:k}},d||{{}}),HOST_ORIGIN)}}catch(_){{}}}}
 function startTick(){{if(tickId)return;tickId=setInterval(function(){{if(!player||!ready)return;try{{var st=typeof player.getPlayerState==="function"?player.getPlayerState():1;emit("time",{{currentTime:Number(player.getCurrentTime())||0,duration:Number(player.getDuration())||0,playing:st===1,buffering:st===3}})}}catch(_){{}}}},100)}}
 function stopTick(){{if(tickId){{clearInterval(tickId);tickId=0}}}}
 function emitNowTime(){{if(!player||!ready)return;try{{var st=typeof player.getPlayerState==="function"?player.getPlayerState():2;emit("time",{{currentTime:Number(player.getCurrentTime())||0,duration:Number(player.getDuration())||0,playing:st===1,buffering:st===3}})}}catch(_){{}}}}
-function runCmd(c){{if(!player||!ready){{pending.push(c);return}}try{{if(c.action==="play")player.playVideo();else if(c.action==="pause")player.pauseVideo();else if(c.action==="stop"){{stopTick();player.stopVideo()}}else if(c.action==="seek"){{var s=Number(c.seconds);if(Number.isFinite(s)&&s>=0){{player.seekTo(s,true);emit("time",{{currentTime:s,duration:Number(player.getDuration())||0}});setTimeout(emitNowTime,80)}}}}else if(c.action==="volume")player.setVolume(Math.max(0,Math.min(100,Math.round(Number(c.volume)||0))));else if(c.action==="mute"){{if(c.muted)player.mute();else player.unMute()}}else if(c.action==="rate"){{var r=Number(c.rate);if(Number.isFinite(r)&&r>0)player.setPlaybackRate(r)}}}}catch(_){{}}}}
+function runCmd(c){{if(c.action==="pause"||c.action==="stop")pausedByHost=true;else if(c.action==="play")pausedByHost=false;if(!player||!ready){{pending.push(c);return}}try{{if(c.action==="play")player.playVideo();else if(c.action==="pause")player.pauseVideo();else if(c.action==="stop"){{stopTick();player.stopVideo()}}else if(c.action==="seek"){{var s=Number(c.seconds);if(Number.isFinite(s)&&s>=0){{var st=typeof player.getPlayerState==="function"?player.getPlayerState():-1;player.seekTo(s,true);emit("time",{{currentTime:s,duration:Number(player.getDuration())||0,playing:st===1,buffering:st===3}});setTimeout(emitNowTime,80)}}}}else if(c.action==="volume")player.setVolume(Math.max(0,Math.min(100,Math.round(Number(c.volume)||0))));else if(c.action==="mute"){{if(c.muted)player.mute();else player.unMute()}}else if(c.action==="rate"){{var r=Number(c.rate);if(Number.isFinite(r)&&r>0)player.setPlaybackRate(r)}}}}catch(_){{}}}}
 window.addEventListener("message",function(ev){{if(ev.source!==window.parent)return;if(HOST_ORIGIN&&ev.origin!==HOST_ORIGIN)return;if(!HOST_ORIGIN&&!okO(ev.origin))return;if(!HOST_ORIGIN&&ev.origin)HOST_ORIGIN=ev.origin;var d=ev&&ev.data;if(d&&d.target==="cadence-yt-embed")runCmd(d)}});
 window.onYouTubeIframeAPIReady=function(){{var pVars={{autoplay:1,controls:0,disablekb:1,fs:0,modestbranding:1,playsinline:1,rel:0,enablejsapi:1,origin:window.location.origin}};if(START_SEC>0)pVars.start=START_SEC;player=new YT.Player("p",{{width:"100%",height:"100%",videoId:VIDEO_ID,playerVars:pVars,events:{{
-onReady:function(ev){{ready=true;var dur=0;try{{dur=Number(ev.target.getDuration())||0}}catch(_){{}}emit("ready",{{duration:dur}});while(pending.length)runCmd(pending.shift());try{{ev.target.playVideo()}}catch(_){{}}startTick()}},
-onStateChange:function(ev){{var st=ev.data,cur=0,dur=0;try{{cur=Number(player.getCurrentTime())||0;dur=Number(player.getDuration())||0}}catch(_){{}}if(st===0){{stopTick();emit("ended",{{currentTime:cur,duration:dur}})}}else{{if(st===1)startTick();else if(st===2)stopTick();emit("state",{{state:st,playing:st===1,buffering:st===3,currentTime:cur,duration:dur}})}}}},
+onReady:function(ev){{ready=true;try{{if(INIT_VOL>=0)ev.target.setVolume(INIT_VOL);if(INIT_MUTED===1)ev.target.mute();else if(INIT_MUTED===0)ev.target.unMute()}}catch(_){{}}while(pending.length)runCmd(pending.shift());var dur=0;try{{dur=Number(ev.target.getDuration())||0}}catch(_){{}}emit("ready",{{duration:dur}});if(pausedByHost){{try{{ev.target.pauseVideo()}}catch(_){{}}stopTick()}}else{{try{{ev.target.playVideo()}}catch(_){{}}startTick()}}}},
+onStateChange:function(ev){{var st=ev.data,cur=0,dur=0;try{{cur=Number(player.getCurrentTime())||0;dur=Number(player.getDuration())||0}}catch(_){{}}if(st===1&&pausedByHost){{try{{player.pauseVideo()}}catch(_){{}}stopTick();emit("state",{{state:2,playing:false,buffering:false,currentTime:cur,duration:dur}});return}}if(st===0){{stopTick();emit("ended",{{currentTime:cur,duration:dur}})}}else{{if(st===1)startTick();else if(st===2)stopTick();emit("state",{{state:st,playing:st===1,buffering:st===3,currentTime:cur,duration:dur}})}}}},
 onError:function(ev){{stopTick();emit("error",{{code:ev.data}})}}}}}})}};
 var s=document.createElement("script");s.src="https://www.youtube.com/iframe_api";s.onerror=function(){{emit("error",{{code:-1}})}};document.head.appendChild(s);
 }})();</script></body></html>"#);

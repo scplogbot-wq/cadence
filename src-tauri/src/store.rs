@@ -138,18 +138,37 @@ pub fn atomic_replace_file(src: &Path, dst: &Path) -> Result<(), String> {
     use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
     let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
     let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
-    if unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } != 0 {
-        Ok(())
-    } else {
-        Err(format!("Failed replacing file: {}", std::io::Error::last_os_error()))
+    let backoffs = [15u64, 30, 50, 80];
+    let mut last_err = None;
+    for attempt in 0..=backoffs.len() {
+        if unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } != 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        let retryable = matches!(err.raw_os_error(), Some(5 | 32));
+        last_err = Some(err);
+        if !retryable || attempt == backoffs.len() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(backoffs[attempt]));
     }
+    Err(format!("Failed replacing file: {}", last_err.unwrap()))
 }
 
 #[cfg(not(all(target_os = "windows", feature = "win-dpapi")))]
 pub fn atomic_replace_file(src: &Path, dst: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        if fs::rename(src, dst).is_ok() { return Ok(()); }
+        let backoffs = [15u64, 30, 50, 80];
+        for attempt in 0..=backoffs.len() {
+            match fs::rename(src, dst) {
+                Ok(()) => return Ok(()),
+                Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) && attempt < backoffs.len() => {
+                    std::thread::sleep(std::time::Duration::from_millis(backoffs[attempt]));
+                }
+                Err(_) => break,
+            }
+        }
         if dst.exists() { let _ = fs::remove_file(dst); }
     }
     fs::rename(src, dst).map_err(|e| format!("Failed replacing file: {e}"))
@@ -369,10 +388,16 @@ impl Store {
     }
 
     pub fn save_device_local_fields(&self, active_next: &PersistedState) -> Result<(), String> {
-        self.save_device_local_fields_checked(self.next_save_seq(), self.current_session_epoch(), active_next)
+        self.save_device_local_fields_checked_opts(self.next_save_seq(), self.current_session_epoch(), active_next, true)
     }
 
     pub fn save_device_local_fields_checked(&self, seq: u64, expected_epoch: u64, active_next: &PersistedState) -> Result<(), String> {
+        self.save_device_local_fields_checked_opts(seq, expected_epoch, active_next, true)
+    }
+
+    pub fn save_device_local_fields_checked_opts(
+        &self, seq: u64, expected_epoch: u64, active_next: &PersistedState, apply_portable: bool,
+    ) -> Result<(), String> {
         let mut guard_io = self.io_lock.lock().map_err(|_| "State persistence lock poisoned".to_string())?;
         if self.session_epoch.load(Ordering::SeqCst) != expected_epoch || seq < guard_io.last_seq {
             return Ok(());
@@ -395,10 +420,14 @@ impl Store {
                 guard_io.last_guest_device_local = Some(guest_prefs);
             }
         }
-        let mut normalized = active_next.clone();
-        sanitize_state_secrets(&mut normalized);
-        normalized.user_profile.sanitize();
-        if let Ok(mut g) = self.state.write() { *g = normalized; }
+        if apply_portable {
+            let mut normalized = active_next.clone();
+            sanitize_state_secrets(&mut normalized);
+            normalized.user_profile.sanitize();
+            if let Ok(mut g) = self.state.write() { *g = normalized; }
+        } else if let Ok(mut g) = self.state.write() {
+            DevicePrefs::from_state(active_next).apply_onto(&mut g);
+        }
         Ok(())
     }
 

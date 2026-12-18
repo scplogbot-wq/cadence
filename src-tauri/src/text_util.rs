@@ -161,7 +161,7 @@ pub(crate) fn clean_title(raw: &str) -> String {
         for marker in CLEAN_MARKERS {
             if let Some(idx) = low[..end].find(marker) {
                 if matches!(*marker, " - 20" | " – 20" | " — 20" | " - 19" | " – 19" | " — 19") {
-                    let tail = &low[idx..end];
+                    let tail = &low[idx..];
                     if !tail.contains("remaster") && !tail.contains("version") && !tail.contains("mix") {
                         continue;
                     }
@@ -270,12 +270,14 @@ pub(crate) fn detect_variant_flags_with_norm(norm: &str, raw_low: &str) -> Varia
     // Instrumental / karaoke / off-vocal / backing / solo-instrument arrangements
     if [
         "instrumental", "inst", "karaoke", "kalimba", "lullaby", "ringtone", "8bit", "orchestral",
+        "acapella", "acappella", "минус", "инструментал", "반주", "인스트", "インスト", "カラオケ",
     ]
     .iter()
     .any(|w| has_word(w))
         || [
             "mr removed", "mr ver", "mr version", "off vocal", "off vocals", "no vocal",
             "no vocals", "without vocal", "without vocals", "backing track", "minus one",
+            "minus track", "minus version", "melody karaoke", "a cappella", "inst ver",
             "music box", "8 bit", "type beat", "piano version", "piano ver", "piano cover",
             "piano instrumental", "piano arrangement", "piano karaoke", "piano tutorial",
             "guitar cover", "guitar version", "violin cover", "violin version", "cello cover",
@@ -286,7 +288,7 @@ pub(crate) fn detect_variant_flags_with_norm(norm: &str, raw_low: &str) -> Varia
         .any(|p| has_phrase(p))
         || [
             "(mr)", "[mr]", " - mr", " – mr", "(inst)", "[inst]", "(inst.)", "[inst.]",
-            " - inst", " – inst",
+            " - inst", " – inst", "インスト", "カラオケ", "반주", "인스트", "минус", "инструментал",
         ]
         .iter()
         .any(|m| raw_low.contains(m))
@@ -296,12 +298,13 @@ pub(crate) fn detect_variant_flags_with_norm(norm: &str, raw_low: &str) -> Varia
     }
 
     // Cover / tribute / knockoff
-    if ["cover", "tribute", "performs", "reimagined", "parody"]
+    if ["cover", "tribute", "performs", "reimagined", "parody", "кавер", "커버", "カバー"]
         .iter()
         .any(|w| has_word(w))
         || ["originally performed by", "in the style of", "made famous by"]
             .iter()
             .any(|p| has_phrase(p))
+        || ["커버", "カバー", "кавер"].iter().any(|m| raw_low.contains(m))
     {
         bits |= VariantFlags::COVER;
     }
@@ -332,7 +335,9 @@ pub(crate) fn detect_variant_flags_with_norm(norm: &str, raw_low: &str) -> Varia
     }
 
     // Remix / mashup
-    if ["remix", "mashup", "bootleg", "megamix"].iter().any(|w| has_word(w))
+    if ["remix", "mashup", "bootleg", "megamix", "vip", "flip", "rework", "refix"]
+        .iter()
+        .any(|w| has_word(w))
         || ["dj remix", "club mix", "extended mix", "dub mix"]
             .iter()
             .any(|p| has_phrase(p))
@@ -383,6 +388,38 @@ pub(crate) fn detect_variant_flags_with_norm(norm: &str, raw_low: &str) -> Varia
     }
 
     VariantFlags(bits)
+}
+
+/// Detects title-only mashup separators (e.g. "misery. x It's me, It's Verity" or "Song A vs Song B")
+/// without penalizing artist collaborations in the artist field.
+pub(crate) fn detect_title_mashup_flag(raw_title: &str) -> bool {
+    let low = fold_diacritics_lower(raw_title);
+    [" x ", " vs ", " vs. ", " х ", " × "]
+        .iter()
+        .any(|sep| low.contains(sep))
+}
+
+pub(crate) fn is_placeholder_artist(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "unknown artist"
+            | "unknown"
+            | "various artists"
+            | "various"
+            | "youtube"
+            | "youtube music"
+            | "soundcloud"
+            | "audius"
+            | "jiosaavn"
+            | "internet archive"
+            | "n/a"
+            | "none"
+            | "untitled"
+    )
 }
 
 /// Strips trailing remix / live / acoustic / edit qualifiers to recover core song title.
@@ -468,7 +505,12 @@ pub(crate) fn primary_artist_name(artist: &str) -> String {
         }
         end
     });
-    strip_artist_channel_suffix(&base[..end])
+    let res = strip_artist_channel_suffix(&base[..end]);
+    if is_placeholder_artist(&res) {
+        String::new()
+    } else {
+        res
+    }
 }
 
 pub(crate) fn unix_secs_to_iso8601(secs: i64) -> String {

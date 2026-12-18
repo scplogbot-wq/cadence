@@ -132,7 +132,10 @@ pub fn abc_to_musicxml(abc: &str, fallback_title: &str, fallback_artist: &str) -
         if line.is_empty() {
             continue;
         }
-        if !in_body && line.len() >= 2 && line.as_bytes()[1] == b':' {
+        let is_info_field = line.len() >= 2
+            && line.as_bytes()[1] == b':'
+            && line.as_bytes()[0].is_ascii_alphabetic();
+        if !in_body && is_info_field {
             let tag = line.as_bytes()[0] as char;
             let val = line[2..].trim();
             match tag {
@@ -168,6 +171,13 @@ pub fn abc_to_musicxml(abc: &str, fallback_title: &str, fallback_artist: &str) -
                 }
                 _ => {}
             }
+        } else if in_body && is_info_field {
+            let tag = line.as_bytes()[0] as char;
+            let val = line[2..].trim();
+            // Convert body-level K:/M:/L: into inline directives; ignore W:/w:/P:/V:/etc. lyrics & metadata lines.
+            if matches!(tag, 'K' | 'M' | 'L') {
+                body_lines.push(format!("[{tag}:{val}]"));
+            }
         } else {
             in_body = true;
             body_lines.push(line.to_string());
@@ -200,9 +210,21 @@ pub fn abc_to_musicxml(abc: &str, fallback_title: &str, fallback_artist: &str) -
             }
             '!' | '+' => {
                 let delim = bytes[i];
-                i += 1;
-                while i < bytes.len() && bytes[i] != delim { i += 1; }
-                if i < bytes.len() { i += 1; }
+                let mut scan = i + 1;
+                let max_scan = (i + 25).min(bytes.len());
+                let mut closed = None;
+                while scan < max_scan {
+                    let b = bytes[scan];
+                    if b == delim {
+                        closed = Some(scan + 1);
+                        break;
+                    }
+                    if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'|') {
+                        break;
+                    }
+                    scan += 1;
+                }
+                i = closed.unwrap_or(i + 1);
             }
             '|' | ':' => {
                 while i < bytes.len() && matches!(bytes[i], b'|' | b':' | b']' | b'[' | b'1' | b'2') {
@@ -273,8 +295,8 @@ pub fn abc_to_musicxml(abc: &str, fallback_title: &str, fallback_artist: &str) -
                 let mut explicit_acc: Option<i8> = None;
                 while i < bytes.len() && matches!(bytes[i], b'^' | b'_' | b'=') {
                     explicit_acc = Some(match bytes[i] {
-                        b'^' => explicit_acc.unwrap_or(0) + 1,
-                        b'_' => explicit_acc.unwrap_or(0) - 1,
+                        b'^' => explicit_acc.unwrap_or(0).saturating_add(1).clamp(-2, 2),
+                        b'_' => explicit_acc.unwrap_or(0).saturating_sub(1).clamp(-2, 2),
                         _ => 0,
                     });
                     i += 1;
@@ -457,5 +479,18 @@ mod tests {
         assert!(res.musicxml.contains("<fifths>2</fifths>")); // E dorian = 2 sharps
         assert!(res.musicxml.contains("<step>E</step>"));
         assert!(res.musicxml.contains("<measure number=\"2\">"));
+    }
+
+    #[test]
+    fn phase5_body_headers_unclosed_bang_and_accidental_saturation() {
+        let abc = "X:1\nT:Lyric Test\nM:4/4\nL:1/4\nK:C\nC D E F!|\nw: Come all ye faithful\nW: Extra lyric line with A B C D\nK:G\nG A B c|\n";
+        let res = abc_to_musicxml(abc, "Lyric Test", "Anon").expect("abc body headers & bang");
+        // Must NOT turn "w: Come all ye faithful" or "W: ..." into extra measures/notes, and must NOT truncate after single '!'
+        assert!(res.musicxml.contains("<fifths>1</fifths>"), "body-level K:G must emit key change");
+        assert!(res.musicxml.contains("<step>G</step>"), "notes after single '!' line break must survive");
+        // 150 carets must saturate instead of panicking on i8 overflow
+        let extreme = format!("X:1\nT:Acc\nK:C\n{}C|", "^".repeat(150));
+        let acc_res = abc_to_musicxml(&extreme, "Acc", "Anon").expect("saturated accidental");
+        assert!(acc_res.musicxml.contains("<alter>2</alter>"));
     }
 }

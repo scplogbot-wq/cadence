@@ -273,7 +273,7 @@ const SinglePluginStage = memo(function SinglePluginStage({
               videoId,
               title: sanitizeSingleLine(String(p.title || "YouTube Audio"), 240) || "YouTube Audio",
               artist: sanitizeSingleLine(String(p.artist || "YouTube"), 240) || "YouTube",
-              durationMs: Math.max(0, Number(p.durationMs) || 0),
+              durationMs: Number.isFinite(Number(p.durationMs)) && Number(p.durationMs) >= 0 ? Math.round(Number(p.durationMs)) : 0,
               artworkUrl: sanitizeSafeImageUrl(String(p.artworkUrl || "")) || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
             });
             reply({ ok: true });

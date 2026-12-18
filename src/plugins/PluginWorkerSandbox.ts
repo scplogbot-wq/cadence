@@ -64,11 +64,23 @@ const WORKER_PREAMBLE = `"use strict";
     try { Object.defineProperty(proto, "constructor", { value: _blockedCtor, writable: false, configurable: false }); } catch (_) {}
   }
   try { Object.defineProperty(self, "cadence", { value: cadence, writable: false, configurable: false }); } catch (_) {}
-  for (const k of [
+  const _blockedGlobals = [
     "fetch", "XMLHttpRequest", "WebSocket", "EventSource", "importScripts", "Worker", "SharedWorker",
     "BroadcastChannel", "caches", "indexedDB", "WebTransport", "RTCPeerConnection", "RTCDataChannel",
-    "navigator", "eval", "Function", "postMessage", "onmessage",
-  ]) { try { Object.defineProperty(self, k, { value: undefined, writable: false, configurable: false }); } catch (_) {} }
+    "navigator", "eval", "Function", "postMessage", "onmessage", "onmessageerror",
+    "addEventListener", "removeEventListener", "dispatchEvent", "close",
+  ];
+  const _protoChain = [];
+  for (let _cur = self; _cur && _cur !== Object.prototype; _cur = Object.getPrototypeOf(_cur)) {
+    _protoChain.push(_cur);
+  }
+  for (const _target of _protoChain) {
+    for (const k of _blockedGlobals) {
+      if (_target === self || Object.prototype.hasOwnProperty.call(_target, k)) {
+        try { Object.defineProperty(_target, k, { value: undefined, writable: false, configurable: false }); } catch (_) {}
+      }
+    }
+  }
   try {
     (function (cadence) {
       "use strict";
@@ -172,7 +184,7 @@ export class PluginWorkerSandbox {
         title: sanitizeSingleLine(String(t.title || "Untitled"), 240) || "Untitled",
         artist: sanitizeSingleLine(String(t.artist || "Unknown Artist"), 240) || "Unknown Artist",
         album: sanitizeSingleLine(String(t.album || ""), 240),
-        durationMs: Math.max(0, Number(t.durationMs) || 0),
+        durationMs: Number.isFinite(Number(t.durationMs)) && Number(t.durationMs) >= 0 ? Math.round(Number(t.durationMs)) : 0,
         artworkUrl,
         provider: "plugin",
         sourceId,

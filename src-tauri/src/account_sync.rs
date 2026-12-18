@@ -446,7 +446,7 @@ impl PortableProfileV1 {
         prof.section_timestamps = SectionTimestamps {
             theme: ts(state.theme_id != def.theme_id),
             shader: ts(!shader_eq_safe(&state.shader, &def.shader)),
-            appearance: ts(!def_app.eq_appearance(&state.appearance)),
+            appearance: ts(!def_app.scalar_eq(&state.appearance)),
             eq: ts(!eq_eq_safe(&state.eq, &def.eq)),
             lyrics_chords: ts(state.lyrics_chords != def.lyrics_chords),
             playback_prefs: ts(state.shuffle != def.shuffle || state.repeat != def.repeat),
@@ -1263,6 +1263,13 @@ impl AccountManager {
         let keys = derive_keys_async(&username, password, salt, kdf_params.clone()).await?;
         let (nonce_b64, ciphertext_b64) = seal_profile(&keys.vault_key, &username, 1, &initial_profile)?;
 
+        if self.vault_path(&username).exists() {
+            return Err(if !server_url.is_empty() {
+                "An account with this username already exists locally on this device. Sign in to connect it to cloud sync instead of overwriting it.".into()
+            } else {
+                "An account with this username already exists on this device.".into()
+            });
+        }
         let (account_id, session_token, expires_at, revision, pending_sync, synced_at) = if !server_url.is_empty() {
             match self.register_remote_vault(port, &server_url, &username, &salt, &kdf_params, &keys.auth_secret, &nonce_b64, &ciphertext_b64, &content_hash).await {
                 Ok(r) => (r.account_id, r.session_token.to_string(), r.expires_at, r.revision, false, Some(r.updated_at)),
@@ -1270,9 +1277,6 @@ impl AccountManager {
                 Err(RemoteRegisterError::Unavailable(m)) | Err(RemoteRegisterError::Rejected(m)) => return Err(m),
             }
         } else {
-            if self.vault_path(&username).exists() {
-                return Err("An account with this username already exists on this device.".into());
-            }
             (format!("local-{}", &sha256_hex(username.as_bytes())[..16]), String::new(), String::new(), 1, true, None)
         };
 
@@ -1323,9 +1327,31 @@ impl AccountManager {
                 let mut profile = remote.profile;
                 let mut needs_push = false;
                 if let Some(ref env) = local_env.as_ref().filter(|e| e.pending_sync) {
-                    if let Ok(local_prof) = open_profile(&remote.vault_key, &username, env.revision, &env.vault) {
+                    let opened_local = match open_profile(&remote.vault_key, &username, env.revision, &env.vault) {
+                        Ok(p) => Some(p),
+                        Err(_) => {
+                            let local_salt_opt: Option<[u8; 16]> = b64url_decode(&env.kdf_salt_b64)
+                                .ok()
+                                .and_then(|v| v.try_into().ok());
+                            if let Some(local_salt) = local_salt_opt {
+                                if let Ok(local_keys) = derive_keys_async(&username, password, local_salt, env.kdf_params.clone()).await {
+                                    open_profile(&local_keys.vault_key, &username, env.revision, &env.vault).ok()
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    if let Some(local_prof) = opened_local {
                         profile = merge_portable_profiles(&local_prof, &profile, now_ms);
                         needs_push = true;
+                    } else {
+                        // Preserve unpushed local vault backup before overwriting with remote envelope.
+                        let orig = self.vault_path(&username);
+                        let bak = orig.with_extension("cvlt.bak");
+                        let _ = fs::copy(&orig, &bak);
                     }
                 }
                 if merge_guest_data {
@@ -1821,7 +1847,9 @@ impl AccountManager {
         if *keys.vault_key != *active_vk { return Err("Incorrect password.".into()); }
         let is_cloud_account = !server_url.is_empty() && !account_id.starts_with("local-");
         if is_cloud_account {
-            let (delete_token, delete_auth_secret) = if !token.is_empty() && token_srv == server_url {
+            let mut used_cached = false;
+            let (mut delete_token, mut delete_auth_secret) = if !token.is_empty() && token_srv == server_url {
+                used_cached = true;
                 (token, keys.auth_secret)
             } else {
                 // Re-authenticate with the verified password if session token is missing/expired so remote deletion uses the current server salt/auth_secret.
@@ -1833,10 +1861,26 @@ impl AccountManager {
                     }
                 }
             };
-            let resp = port.request(
+            let mut resp = port.request(
                 "DELETE", format!("{server_url}/v1/account"), Some(delete_token.to_string()), None,
                 Some(json!({ "authSecretB64": b64url_encode(&*delete_auth_secret) })), SYNC_HTTP_TIMEOUT,
             ).await.map_err(|e| format!("Could not reach sync server: {e}"))?;
+            if resp.status == 401 && used_cached {
+                match self.sign_in_remote(port, &server_url, &username, password).await {
+                    Ok(r) if !r.session_token.is_empty() => {
+                        delete_token = r.session_token;
+                        delete_auth_secret = r.auth_secret;
+                        resp = port.request(
+                            "DELETE", format!("{server_url}/v1/account"), Some(delete_token.to_string()), None,
+                            Some(json!({ "authSecretB64": b64url_encode(&*delete_auth_secret) })), SYNC_HTTP_TIMEOUT,
+                        ).await.map_err(|e| format!("Could not reach sync server: {e}"))?;
+                    }
+                    Ok(_) => return Err("Could not obtain fresh session token to delete cloud account.".into()),
+                    Err(RemoteSignInError::Auth(m)) | Err(RemoteSignInError::Network(m)) => {
+                        return Err(format!("Could not re-authenticate to delete remote account: {m}"));
+                    }
+                }
+            }
             if resp.status < 200 || resp.status >= 300 {
                 return Err(format_sync_http_error(resp.status, &resp.body, is_cloud_sync_url(&server_url), "Failed deleting remote account"));
             }

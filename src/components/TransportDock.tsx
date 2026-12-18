@@ -137,10 +137,10 @@ export const TransportDock = memo(function TransportDock({
               <span className="dock-play-spinner" />
             ) : (
               <span className="play-icon-swap" aria-hidden="true">
-                <span className={`play-icon-swap__layer ${playing ? "play-icon-swap__layer--active" : ""}`}>
+                <span className={`play-icon-swap__layer ${playing ? "play-icon-swap__layer--visible" : ""}`}>
                   <Pause size={18} fill="currentColor" />
                 </span>
-                <span className={`play-icon-swap__layer ${!playing ? "play-icon-swap__layer--active" : ""}`}>
+                <span className={`play-icon-swap__layer ${!playing ? "play-icon-swap__layer--visible" : ""}`}>
                   <Play size={18} fill="currentColor" className="dock-play-icon" />
                 </span>
               </span>
@@ -156,7 +156,7 @@ export const TransportDock = memo(function TransportDock({
         <div className="scrub-row">
           <span ref={elapsedRef} className="scrub-time">0:00</span>
           <div ref={scrubRef} className={`scrub-track ${scrubDragging ? "scrub-track--dragging" : ""}`}
-            role="slider" tabIndex={0} aria-label="Seek track position" aria-valuemin={0} aria-valuemax={Math.round(totalSec)} aria-valuenow={0}
+            role="slider" tabIndex={0} aria-label="Seek track position" aria-valuemin={0} aria-valuemax={Math.round(totalSec)}
             onPointerDown={(e) => {
               if (!scrubRef.current || totalSec <= 0 || scrubPointerIdRef.current !== null) return;
               scrubPointerIdRef.current = e.pointerId;

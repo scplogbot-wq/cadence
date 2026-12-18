@@ -179,13 +179,14 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
   useEffect(() => { if (!open) manualModeRef.current = false; }, [open]);
 
   useEffect(() => {
-    if (!open || lyricsLoading || manualModeRef.current) return;
+    if (!open || manualModeRef.current) return;
     if (lyricsChords.enabled && (lyricsChords.notationMode || "chords") !== "chords") {
       setStageMode("sheet");
       return;
     }
+    if (lyricsLoading) return;
     const hasPlain = Boolean(lyrics?.plainLyrics?.trim());
-    if (syncedLines.length > 0 || (hasPlain && !lyrics?.instrumental) || lyricsChords.enabled) {
+    if (syncedLines.length > 0 || hasPlain || lyricsChords.enabled) {
       setStageMode((m) => (m === "cinema" ? "lyrics" : m));
     } else if (lyricsSettled && !lyricsError && (!hasPlain || lyrics?.instrumental)) {
       setStageMode((m) => (m === "lyrics" || m === "sing" ? "cinema" : m));
@@ -587,7 +588,9 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
         if (dragStartY.current === null || sheetPointerIdRef.current !== e.pointerId) return;
         trackerRef.current.push(e.clientY);
         const raw = e.clientY - dragStartY.current, h = window.innerHeight || 820;
-        sheetDriverRef.current?.snap(raw < 0 ? rubberband(raw, h * 0.4, 0.55) : raw);
+        const clamped = raw < 0 ? rubberband(raw, h * 0.4, 0.55) : raw;
+        if (sheetDriverRef.current) sheetDriverRef.current.snap(clamped);
+        else paintSheet(clamped);
       }}
       onPointerUp={(e) => {
         if (dragStartY.current === null || sheetPointerIdRef.current !== e.pointerId) return;
@@ -788,7 +791,7 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
             <div className="stage-controls-seamless stage-interactive">
               <div className="stage-scrub-block">
                 <div ref={scrubRef} className={`scrub-track stage-scrub-track ${scrubDragging ? "scrub-track--dragging" : ""}`}
-                  role="slider" tabIndex={0} aria-label="Seek stage position" aria-valuemin={0} aria-valuemax={Math.round(totalSec)} aria-valuenow={0}
+                  role="slider" tabIndex={0} aria-label="Seek stage position" aria-valuemin={0} aria-valuemax={Math.round(totalSec)}
                   onPointerDown={(e) => {
                     if (!scrubRef.current || totalSec <= 0 || scrubPointerIdRef.current !== null) return;
                     scrubPointerIdRef.current = e.pointerId;
@@ -895,15 +898,19 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
                       lyricOffsetSec={lyricOffsetSec} introWaiting={introWaiting} copiedLineIdx={copiedLineIdx}
                       activeLyricRef={activeLyricRef} lyricDepthClass={lyricDepthClass}
                       onSeek={(sec) => { setUserScrolledLyrics(false); lyricScrollDriverRef.current?.cancel(); onSeek(sec); }}
-                      onCopyLyric={handleCopyLyric} onChangeConfig={onChangeLyricsChords}
+                      onCopyLyric={handleCopyLyric} onChangeConfig={(next) => {
+                        onChangeLyricsChords(next);
+                        if (next.enabled && (next.notationMode || "chords") !== "chords") {
+                          manualModeRef.current = true;
+                          setStageMode("sheet");
+                        }
+                      }}
                       onSelectVersion={onSelectChordVersion} onSearchCustomChart={onSearchCustomChordChart} />
                   ) : lyricsLoading ? (
                     <div className="stage-pane-empty">
                       <div className="stage-lyric-dots" aria-label="Loading lyrics"><span /><span /><span /></div>
                       <div style={{ marginTop: 10 }}>Loading synced lyrics…</div>
                     </div>
-                  ) : lyrics?.instrumental ? (
-                    <div className="stage-pane-empty"><div className="stage-pane-empty__title">Instrumental</div><div>Enjoy the live stage backdrop.</div></div>
                   ) : syncedLines.length > 0 ? (
                     <div className="stage-lyrics-list">
                       {introWaiting && <div className="stage-lyric-dots" aria-label="Instrumental intro"><span /><span /><span /></div>}
@@ -935,8 +942,10 @@ export const FullscreenStage = memo(function FullscreenStage(p: FullscreenStageP
                         );
                       })}
                     </div>
-                  ) : lyrics?.plainLyrics ? (
+                  ) : lyrics?.plainLyrics?.trim() ? (
                     <pre className="stage-plain-lyrics">{lyrics.plainLyrics}</pre>
+                  ) : lyrics?.instrumental ? (
+                    <div className="stage-pane-empty"><div className="stage-pane-empty__title">Instrumental</div><div>Enjoy the live stage backdrop.</div></div>
                   ) : lyricsError ? (
                     <div className="stage-pane-empty">
                       <div className="stage-pane-empty__title">Couldn&rsquo;t load lyrics</div>

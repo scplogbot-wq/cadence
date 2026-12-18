@@ -167,3 +167,32 @@ test("Bug #81: Major shorthand chords (M, M7, M9) stay major and never become mi
   const { svgChars } = renderHeadlessSvg(decodeScoreBytes(sheet), 0, "scoreTab");
   assert.ok(svgChars > 1000);
 });
+
+test("Phase 5: leadSheet assigns distinct guitar TAB strings, emits rest for N.C., and voices sus/dim/7th chords accurately", () => {
+  const richChart: ChordChartData = {
+    ...SAMPLE_CHART,
+    key: "G",
+    content: "[Intro]\n[ch]N.C.[/ch] Quiet [ch]D[/ch] day [ch]G[/ch] light [ch]Dsus4[/ch] hold [ch]Bdim[/ch] drop [ch]Bm7(b5)[/ch] resolve",
+  };
+  const sheet = buildLeadSheetFromChords(richChart, "Rich Test", "Tester")!;
+  assert.ok(sheet);
+  const measures = sheet.data.split("<measure ");
+  // Measure 1 (N.C.): must contain <rest/> and no C-major triad pitches
+  assert.ok(measures[1].includes("<rest/>"), "N.C. measure must emit a rest");
+  assert.ok(!measures[1].includes("<pitch>"), "N.C. measure must not emit pitched notes");
+  // Measure 2 (D) & Measure 3 (G): all 3 triad notes must get unique <technical><string> tags
+  for (const [mIdx, label] of [[2, "D"], [3, "G"]] as const) {
+    const strings = [...measures[mIdx].matchAll(/<string>(\d+)<\/string>/g)].map((m) => m[1]);
+    assert.equal(strings.length, 3, `${label} chord must have 3 TAB string assignments, got ${strings.length}`);
+    assert.equal(new Set(strings).size, 3, `${label} chord must use 3 distinct strings, got ${strings.join(",")}`);
+  }
+  // Measure 4 (Dsus4): must voice G (suspended 4th), not F# (major 3rd)
+  assert.ok(measures[4].includes("<step>G</step>"), "Dsus4 must voice suspended 4th G");
+  assert.ok(!measures[4].includes("<step>F</step><alter>1</alter>"), "Dsus4 must not voice F#");
+  // Measure 5 (Bdim): must voice F natural (diminished 5th), not F#
+  assert.ok(measures[5].includes("<step>F</step><octave>"), "Bdim must voice F natural");
+  // Measure 6 (Bm7(b5)): 4-note half-diminished chord (B, D, F, A)
+  assert.equal((measures[6].match(/<note>/g) || []).length, 4, "Bm7(b5) must voice 4 notes");
+  const { svgChars } = renderHeadlessSvg(decodeScoreBytes(sheet), 0, "scoreTab");
+  assert.ok(svgChars > 1000);
+});

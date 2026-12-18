@@ -155,7 +155,10 @@ export class TrackNotationController {
 
   private snap: TrackNotationSnapshot = EMPTY_SNAPSHOT;
   private activeTrack: Track | null = null;
+  private activeTrackDurMs = 0;
   private lyricsReqId = 0;
+  private lyricsResyncId = 0;
+  private resyncSettledForReqId = 0;
   private chordReqId = 0;
   private sheetReqId = 0;
 
@@ -273,6 +276,9 @@ export class TrackNotationController {
     const lyricsSig = `${trackId}|${title}|${artist}|${album}|${durationMs}|${provider}`;
     if (lyricsSig !== this.lastLyricsSyncSig) {
       this.lastLyricsSyncSig = lyricsSig;
+      this.lastResyncedDurKey = "";
+      this.activeTrackDurMs = durationMs;
+      this.lyricsResyncId += 1;
       const reqId = ++this.lyricsReqId;
       if (!track || !trackId || provider === "radio") {
         this.update({ lyrics: null, lyricsTrackId: trackId || null, lyricsError: null, lyricsLoading: false });
@@ -284,12 +290,14 @@ export class TrackNotationController {
           this.update({ lyrics: null, lyricsTrackId: null, lyricsError: null, lyricsLoading: true });
           void this.fetchLyricsCached(track)
             .then((res) => {
-              if (reqId === this.lyricsReqId) {
+              if (reqId === this.lyricsReqId && this.resyncSettledForReqId !== reqId) {
                 this.update({ lyrics: res.data, lyricsTrackId: trackId, lyricsError: res.error, lyricsLoading: false });
               }
             })
             .catch(() => {
-              if (reqId === this.lyricsReqId) this.update({ lyricsLoading: false });
+              if (reqId === this.lyricsReqId && this.resyncSettledForReqId !== reqId) {
+                this.update({ lyricsLoading: false });
+              }
             });
         }
       }
@@ -397,12 +405,16 @@ export class TrackNotationController {
     const durKey = `${track.id}|${bucket}`;
     if (durKey === this.lastResyncedDurKey) return;
     this.lastResyncedDurKey = durKey;
-    const adjusted: Track = { ...track, durationMs: Math.round(actualDurationMs) };
-    const reqId = ++this.lyricsReqId;
+    const roundedDur = Math.round(actualDurationMs);
+    this.activeTrackDurMs = roundedDur;
+    const adjusted: Track = { ...track, durationMs: roundedDur };
+    const baseReqId = this.lyricsReqId;
+    const resyncId = ++this.lyricsResyncId;
     void this.fetchLyricsCached(adjusted)
       .then((res) => {
-        if (reqId !== this.lyricsReqId || this.activeTrack?.id !== track.id) return;
+        if (baseReqId !== this.lyricsReqId || resyncId !== this.lyricsResyncId || this.activeTrack?.id !== track.id) return;
         if (res.data?.syncedLyrics || (!this.snap.lyrics?.syncedLyrics && res.data)) {
+          this.resyncSettledForReqId = baseReqId;
           this.update({ lyrics: res.data, lyricsTrackId: track.id, lyricsError: res.error, lyricsLoading: false });
         }
       })
@@ -412,16 +424,23 @@ export class TrackNotationController {
   retryLyrics = (): void => {
     const track = this.activeTrack;
     if (!track || track.provider === "radio") return;
+    this.lastResyncedDurKey = "";
+    this.lyricsResyncId += 1;
     const reqId = ++this.lyricsReqId;
+    const effectiveTrack = this.activeTrackDurMs > 0 && this.activeTrackDurMs !== track.durationMs
+      ? { ...track, durationMs: this.activeTrackDurMs }
+      : track;
     this.update({ lyricsTrackId: null, lyricsError: null, lyricsLoading: true });
-    void this.fetchLyricsCached(track, true)
+    void this.fetchLyricsCached(effectiveTrack, true)
       .then((res) => {
-        if (reqId === this.lyricsReqId) {
+        if (reqId === this.lyricsReqId && this.resyncSettledForReqId !== reqId) {
           this.update({ lyrics: res.data, lyricsTrackId: track.id, lyricsError: res.error, lyricsLoading: false });
         }
       })
       .catch(() => {
-        if (reqId === this.lyricsReqId) this.update({ lyricsLoading: false });
+        if (reqId === this.lyricsReqId && this.resyncSettledForReqId !== reqId) {
+          this.update({ lyricsLoading: false });
+        }
       });
   };
 
@@ -512,14 +531,15 @@ export class TrackNotationController {
   };
 
   openLocalScore = async (): Promise<void> => {
-    const reqId = ++this.sheetReqId;
+    const reqBefore = this.sheetReqId;
     try {
       const loaded = await this.transport.pickLocalScoreFile();
-      if (!loaded || reqId !== this.sheetReqId) return;
+      if (!loaded) return;
+      this.sheetReqId += 1;
       this.update({ sheetData: loaded, sheetError: null, sheetLoading: false });
     } catch (err) {
-      if (reqId === this.sheetReqId) {
-        this.update({ sheetError: err instanceof Error ? err.message : String(err) });
+      if (reqBefore === this.sheetReqId) {
+        this.update({ sheetError: err instanceof Error ? err.message : String(err), sheetLoading: false });
       }
     }
   };
@@ -529,10 +549,8 @@ export class TrackNotationController {
    * while optionally preserving entries belonging to the active track.
    */
   purge(keepTrack: Track | null): void {
-    const keepLyrKey = keepTrack ? lyricsCacheKey(keepTrack) : null;
-    this.lyricsStore.purgeExcept((k) => keepLyrKey !== null && k === keepLyrKey);
-
     const keepPrefix = keepTrack ? notationTrackPrefix(keepTrack.title, keepTrack.artist) : null;
+    this.lyricsStore.purgeExcept((k) => keepPrefix !== null && k.startsWith(keepPrefix));
     this.chordsStore.purgeExcept((k) => keepPrefix !== null && k.startsWith(keepPrefix));
     this.sheetStore.purgeExcept((k) => keepPrefix !== null && k.startsWith(keepPrefix));
   }

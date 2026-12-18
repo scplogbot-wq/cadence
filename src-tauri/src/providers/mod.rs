@@ -19,8 +19,8 @@ pub(crate) use crate::http_util::enc_query as enc_q;
 use crate::listenbrainz;
 use crate::models::{ImportedPlaylist, LinkedAccounts, ProviderHealth, ProviderKind, ResolvedStream, Track};
 use crate::text_util::{
-    ascii_lower_with, base_title_without_version, contains_whole_phrase, detect_variant_flags,
-    fold_diacritics_lower, VariantFlags,
+    ascii_lower_with, base_title_without_version, contains_whole_phrase, detect_title_mashup_flag,
+    detect_variant_flags, fold_diacritics_lower, is_placeholder_artist, VariantFlags,
 };
 
 #[cfg(target_os = "macos")]
@@ -202,6 +202,11 @@ fn score_norm_with_target_raw(
     }
 
     let mut score: i32 = 0;
+    let target_mashup = detect_title_mashup_flag(target_raw);
+    let cand_mashup = detect_title_mashup_flag(&cand.title);
+    if cand_mashup && !target_mashup {
+        score -= 95;
+    }
 
     if !t_fold.is_empty() && !c_title.is_empty() {
         if c_title == t_fold {
@@ -220,10 +225,14 @@ fn score_norm_with_target_raw(
             score += overlap * 12;
         }
     }
-    if !pa_fold.is_empty()
-        && (contains_whole_phrase(c_artist, pa_fold) || contains_whole_phrase(c_title, pa_fold))
-    {
-        score += 34;
+    if !pa_fold.is_empty() && !is_placeholder_artist(pa_fold) {
+        let artist_field_match = contains_whole_phrase(c_artist, pa_fold)
+            || (c_artist.chars().count() >= 3 && contains_whole_phrase(pa_fold, c_artist));
+        if artist_field_match {
+            score += 38;
+        } else if contains_whole_phrase(c_title, pa_fold) {
+            score += 18;
+        }
     }
     if target_duration_ms > 0 && cand.duration_ms > 0 {
         let diff = target_duration_ms.abs_diff(cand.duration_ms);
@@ -272,21 +281,87 @@ pub(crate) fn passes_candidate_match(clean_t: &str, pa_fold: &str, primary_raw_l
     let ct_n = normalize_alnum_fast(&cand.title, &mut cb1);
     let ca_n = normalize_alnum_fast(strip_channel_suffix_slice(&cand.artist), &mut cb2);
     let (c_title, c_artist) = (ct_n.as_str(), ca_n.as_str());
+    let sig_total = clean_t.split(' ').filter(|w| w.chars().count() >= 3).count();
+    let sig_hits = clean_t
+        .split(' ')
+        .filter(|w| w.chars().count() >= 3 && c_title.split(' ').any(|cw| cw == *w))
+        .count();
+    let token_ratio_ok = sig_total > 0 && sig_hits * 5 >= sig_total * 3;
     let title_ok = !clean_t.is_empty() && !c_title.is_empty() && (
         contains_whole_phrase(c_title, clean_t)
-            || contains_whole_phrase(clean_t, c_title)
-            || clean_t.split(' ').filter(|w| w.chars().count() >= 3).any(|tw| c_title.split(' ').any(|cw| cw == tw))
+            || (c_title.chars().count() >= 2 && contains_whole_phrase(clean_t, c_title) && (sig_total == 0 || token_ratio_ok))
+            || token_ratio_ok
     );
     if !title_ok { return false; }
     if primary_raw_len >= 2
-        && score < 55
         && !pa_fold.is_empty()
-        && !contains_whole_phrase(c_artist, pa_fold)
-        && !contains_whole_phrase(c_title, pa_fold)
+        && !is_placeholder_artist(pa_fold)
     {
-        return false;
+        let artist_ok = contains_whole_phrase(c_artist, pa_fold)
+            || (c_artist.chars().count() >= 3 && contains_whole_phrase(pa_fold, c_artist))
+            || contains_whole_phrase(c_title, pa_fold);
+        if !artist_ok {
+            return false;
+        }
     }
     true
+}
+
+/// Strict pre-embed cross-provider verification: allows a third-party direct stream
+/// (SoundCloud / JioSaavn / Audius) to preempt official YouTube Embed only when the
+/// candidate uploader/artist field matches the target artist, no extra variant/mashup
+/// flags exist, and the duration matches within 4 seconds.
+pub(crate) fn is_verified_studio_cross_match(track: &Track, cand: &Track) -> bool {
+    let target_flags = detect_variant_flags(&track.title);
+    let cand_flags = detect_variant_flags(&cand.title)
+        .union(detect_variant_flags(&cand.artist))
+        .union(detect_variant_flags(&cand.album));
+    if cand_flags.extra_over(target_flags).0 != 0 {
+        return false;
+    }
+    if detect_title_mashup_flag(&cand.title) && !detect_title_mashup_flag(&track.title) {
+        return false;
+    }
+    if track.duration_ms > 0 {
+        if cand.duration_ms == 0 || track.duration_ms.abs_diff(cand.duration_ms) > 4_000 {
+            return false;
+        }
+    }
+    let (mut tb1, mut tb2, mut cb1, mut cb2) = ([0u8; 256], [0u8; 256], [0u8; 256], [0u8; 256]);
+    let base_t = base_title_without_version(&track.title);
+    let clean_t_n = normalize_alnum_fast(&base_t, &mut tb1);
+    let pa_raw = primary_artist_slice(&track.artist);
+    let pa_fold_n = normalize_alnum_fast(pa_raw, &mut tb2);
+    let c_title_n = normalize_alnum_fast(&cand.title, &mut cb1);
+    let c_artist_n = normalize_alnum_fast(strip_channel_suffix_slice(&cand.artist), &mut cb2);
+    let (clean_t, pa_fold, c_title, c_artist) = (
+        clean_t_n.as_str(),
+        pa_fold_n.as_str(),
+        c_title_n.as_str(),
+        c_artist_n.as_str(),
+    );
+
+    if clean_t.is_empty() || c_title.is_empty() {
+        return false;
+    }
+    if !pa_fold.is_empty() && !is_placeholder_artist(pa_fold) {
+        if c_artist.is_empty() || is_placeholder_artist(c_artist) {
+            return false;
+        }
+        let artist_field_ok = contains_whole_phrase(c_artist, pa_fold)
+            || (c_artist.chars().count() >= 3 && contains_whole_phrase(pa_fold, c_artist));
+        if !artist_field_ok {
+            return false;
+        }
+    }
+    let exact_or_phrase = c_title == clean_t || contains_whole_phrase(c_title, clean_t);
+    if !exact_or_phrase {
+        return false;
+    }
+    let target_words = clean_t.split_whitespace().count();
+    let artist_words = pa_fold.split_whitespace().count();
+    let cand_words = c_title.split_whitespace().count();
+    cand_words <= target_words + artist_words + 4
 }
 
 fn merge_search_buckets(pq: &youtube::PreparedQuery, buckets: &[(&[Track], i32)]) -> Vec<Track> {
@@ -506,7 +581,7 @@ async fn resolve_direct(client: &Client, media_client: &Client, track: &Track, a
 }
 
 fn is_real_artist(a: &str) -> bool {
-    !a.is_empty() && !["unknown artist", "unknown", "youtube", "youtube music"].iter().any(|x| a.eq_ignore_ascii_case(x))
+    !a.is_empty() && !is_placeholder_artist(a)
 }
 
 fn build_search_query(track: &Track) -> String {
@@ -551,11 +626,18 @@ fn rank_matching_candidates_with_bonus(candidates: Vec<(Track, i32)>, track: &Tr
 
 async fn resolve_via_provider_inner(
     client: &Client, media_client: &Client, provider_id: &str, track: &Track,
-    accounts: &LinkedAccounts, generation: Option<u64>,
+    accounts: &LinkedAccounts, generation: Option<u64>, verified_only: bool,
 ) -> Result<ResolvedStream, String> {
     if is_superseded(generation) { return Err("Playback superseded by newer track".into()); }
     let query = build_search_query(track);
     let clean_q = build_clean_fallback_query(track);
+    let filter_verified = |v: Vec<Track>| -> Vec<Track> {
+        if verified_only {
+            v.into_iter().filter(|c| is_verified_studio_cross_match(track, c)).collect()
+        } else {
+            v
+        }
+    };
     match provider_id.trim().to_ascii_lowercase().as_str() {
         "youtube_embed" => {
             if track.provider == ProviderKind::Youtube { return youtube::resolve_embed_fallback(client, &track.source_id).await; }
@@ -572,7 +654,7 @@ async fn resolve_via_provider_inner(
             let audio_q = format!("{query} audio");
             let (s_res, w_res) = tokio::join!(
                 tokio::time::timeout(Duration::from_secs(20), youtube::search_songs_with_tiers(client, &query, 8)),
-                tokio::time::timeout(Duration::from_secs(20), youtube::search_web_videos(client, &audio_q, 6)),
+                tokio::time::timeout(Duration::from_secs(20), youtube::search_web_videos_with_topic(client, &audio_q, 6)),
             );
             let mut combined: Vec<(Track, i32)> = Vec::new();
             let mut err: Option<String> = None;
@@ -593,8 +675,8 @@ async fn resolve_via_provider_inner(
             }
             match w_res {
                 Ok(Ok(items)) => {
-                    for t in items {
-                        let bonus = if t.artist.to_ascii_lowercase().ends_with(" - topic") { 16 } else { -18 };
+                    for (t, is_topic) in items {
+                        let bonus = if is_topic { 16 } else { -18 };
                         combined.push((t, bonus));
                     }
                 }
@@ -628,10 +710,10 @@ async fn resolve_via_provider_inner(
             let mut tried = HashSet::new();
             if track.provider == ProviderKind::Soundcloud { tried.insert(track.source_id.clone()); }
             let skip_opt = (!tried.is_empty()).then_some(&tried);
-            let mut ranked = rank_matching_candidates(soundcloud::search_with_policy(client, &query, 10, accounts, true).await?, track, skip_opt);
+            let mut ranked = filter_verified(rank_matching_candidates(soundcloud::search_with_policy(client, &query, 10, accounts, true).await?, track, skip_opt));
             if ranked.is_empty() {
                 if let Some(ref cq) = clean_q {
-                    if let Ok(c) = soundcloud::search_with_policy(client, cq, 8, accounts, true).await { ranked = rank_matching_candidates(c, track, skip_opt); }
+                    if let Ok(c) = soundcloud::search_with_policy(client, cq, 8, accounts, true).await { ranked = filter_verified(rank_matching_candidates(c, track, skip_opt)); }
                 }
             }
             for cand in ranked.into_iter().take(3) {
@@ -644,10 +726,10 @@ async fn resolve_via_provider_inner(
             let mut tried = HashSet::new();
             if track.provider == ProviderKind::Jiosaavn { tried.insert(track.source_id.clone()); }
             let skip_opt = (!tried.is_empty()).then_some(&tried);
-            let mut ranked = rank_matching_candidates(jiosaavn::search(client, &query, 6).await?, track, skip_opt);
+            let mut ranked = filter_verified(rank_matching_candidates(jiosaavn::search(client, &query, 6).await?, track, skip_opt));
             if ranked.is_empty() {
                 if let Some(ref cq) = clean_q {
-                    if let Ok(c) = jiosaavn::search(client, cq, 6).await { ranked = rank_matching_candidates(c, track, skip_opt); }
+                    if let Ok(c) = jiosaavn::search(client, cq, 6).await { ranked = filter_verified(rank_matching_candidates(c, track, skip_opt)); }
                 }
             }
             for cand in ranked.into_iter().take(2) {
@@ -660,10 +742,10 @@ async fn resolve_via_provider_inner(
             let mut tried = HashSet::new();
             if track.provider == ProviderKind::Audius { tried.insert(track.source_id.clone()); }
             let skip_opt = (!tried.is_empty()).then_some(&tried);
-            let mut ranked = rank_matching_candidates(audius::search(client, &query, 6).await?, track, skip_opt);
+            let mut ranked = filter_verified(rank_matching_candidates(audius::search(client, &query, 6).await?, track, skip_opt));
             if ranked.is_empty() {
                 if let Some(ref cq) = clean_q {
-                    if let Ok(c) = audius::search(client, cq, 6).await { ranked = rank_matching_candidates(c, track, skip_opt); }
+                    if let Ok(c) = audius::search(client, cq, 6).await { ranked = filter_verified(rank_matching_candidates(c, track, skip_opt)); }
                 }
             }
             for cand in ranked.into_iter().take(2) {
@@ -676,11 +758,11 @@ async fn resolve_via_provider_inner(
             let mut tried = HashSet::new();
             if track.provider == ProviderKind::Jamendo { tried.insert(track.source_id.clone()); }
             let skip_opt = (!tried.is_empty()).then_some(&tried);
-            let mut ranked = rank_matching_candidates(jamendo::search(client, &query, 5, accounts).await?, track, skip_opt);
+            let mut ranked = filter_verified(rank_matching_candidates(jamendo::search(client, &query, 5, accounts).await?, track, skip_opt));
             if ranked.is_empty() {
                 if let Some(ref cq) = clean_q {
                     if let Ok(c) = jamendo::search(client, cq, 5, accounts).await {
-                        ranked = rank_matching_candidates(c, track, skip_opt);
+                        ranked = filter_verified(rank_matching_candidates(c, track, skip_opt));
                     }
                 }
             }
@@ -691,11 +773,11 @@ async fn resolve_via_provider_inner(
             let mut tried = HashSet::new();
             if track.provider == ProviderKind::Archive { tried.insert(track.source_id.clone()); }
             let skip_opt = (!tried.is_empty()).then_some(&tried);
-            let mut ranked = rank_matching_candidates(archive::search(client, &query, 4).await?, track, skip_opt);
+            let mut ranked = filter_verified(rank_matching_candidates(archive::search(client, &query, 4).await?, track, skip_opt));
             if ranked.is_empty() {
                 if let Some(ref cq) = clean_q {
                     if let Ok(c) = archive::search(client, cq, 4).await {
-                        ranked = rank_matching_candidates(c, track, skip_opt);
+                        ranked = filter_verified(rank_matching_candidates(c, track, skip_opt));
                     }
                 }
             }
@@ -710,7 +792,7 @@ async fn resolve_via_provider_inner(
 
 async fn resolve_via_provider(
     client: &Client, media_client: &Client, provider_id: &str, track: &Track,
-    accounts: &LinkedAccounts, generation: Option<u64>, max_budget: Duration,
+    accounts: &LinkedAccounts, generation: Option<u64>, max_budget: Duration, verified_only: bool,
 ) -> Result<ResolvedStream, String> {
     let budget = match provider_id.trim().to_ascii_lowercase().as_str() {
         "youtube" => YT_PROVIDER_BUDGET,
@@ -718,8 +800,12 @@ async fn resolve_via_provider(
         _ => OTHER_PROVIDER_BUDGET,
     }.min(max_budget);
     if budget.is_zero() { return Err(format!("{provider_id} skipped: cascade deadline reached")); }
-    tokio::time::timeout(budget, resolve_via_provider_inner(client, media_client, provider_id, track, accounts, generation))
-        .await.unwrap_or_else(|_| Err(format!("{provider_id} timed out")))
+    tokio::time::timeout(
+        budget,
+        resolve_via_provider_inner(client, media_client, provider_id, track, accounts, generation, verified_only),
+    )
+    .await
+    .unwrap_or_else(|_| Err(format!("{provider_id} timed out")))
 }
 
 pub async fn resolve_track_stream(
@@ -810,7 +896,7 @@ async fn resolve_track_stream_internal(
     let rem = || deadline.saturating_duration_since(Instant::now());
 
     if let Some(pref) = preferred_provider.filter(|p| !p.is_empty() && *p != "auto") {
-        let resolved = resolve_via_provider(client, media_client, pref, track, accounts, generation, rem()).await?;
+        let resolved = resolve_via_provider(client, media_client, pref, track, accounts, generation, rem(), false).await?;
         insert_stream_cache(cache, cache_key, resolved.clone(), now).await;
         return Ok(resolved);
     }
@@ -852,28 +938,137 @@ async fn resolve_track_stream_internal(
     let order: Vec<String> = raw_order.into_iter()
         .filter(|p| is_provider_enabled(accounts, p) && !(p.eq_ignore_ascii_case("jamendo") && accounts.jamendo_client_id.trim().is_empty()))
         .collect();
-    let (mut errors, mut skip) = (Vec::new(), HashSet::new());
+    let mut errors = Vec::new();
+    let yt_enabled = is_provider_enabled(accounts, "youtube");
+
+    // Pass 1: When YouTube is enabled, restrict cross-provider direct fallbacks (SoundCloud, JioSaavn,
+    // Audius, etc.) to verified studio matches (real artist field + <=4s duration diff + no extra variant
+    // flags) so unverified fan uploads never preempt official YouTube studio audio via youtube_embed.
+    // When `track.provider == ProviderKind::Youtube`, `resolve_direct` already probed the exact video ID,
+    // so skip re-probing alternate YouTube videos via Innertube before falling back to `youtube_embed`
+    // on the exact studio video ID (prevents a 30-40s playback delay when YouTube requires PO tokens).
+    let pass1_order: Vec<String> = if yt_enabled && track.provider == ProviderKind::Youtube {
+        order.iter().filter(|p| !p.eq_ignore_ascii_case("youtube")).cloned().collect()
+    } else {
+        order.clone()
+    };
+    if let Some(stream) = run_provider_cascade(
+        client, media_client, track, accounts, &pass1_order, generation, deadline, yt_enabled, &mut errors,
+    ).await? {
+        insert_stream_cache(cache, cache_key, stream.clone(), now).await;
+        return Ok(stream);
+    }
+
+    // Pass 2: Official YouTube Embed for YouTube tracks or verified official ATV studio matches.
+    if yt_enabled && !is_superseded(generation) {
+        let embed_fut = async {
+            let embed_vid = if track.provider == ProviderKind::Youtube {
+                Some(track.source_id.clone())
+            } else if let Ok(Ok(cands)) = tokio::time::timeout(
+                Duration::from_secs(8),
+                youtube::search_songs_with_tiers(client, &build_search_query(track), 6),
+            ).await {
+                let official_atvs: Vec<Track> = cands
+                    .iter()
+                    .filter(|(_, tier)| *tier == 2)
+                    .map(|(t, _)| t.clone())
+                    .collect();
+                let pool = if !official_atvs.is_empty() {
+                    official_atvs
+                } else {
+                    cands.into_iter().map(|(t, _)| t).collect()
+                };
+                rank_matching_candidates(pool, track, None).into_iter().next().map(|c| c.source_id)
+            } else {
+                None
+            };
+            if let Some(vid) = embed_vid {
+                youtube::resolve_embed_fallback(client, &vid).await.ok()
+            } else {
+                None
+            }
+        };
+        let embed_res = if let Some(gen) = generation {
+            tokio::select! {
+                biased;
+                _ = wait_until_gen_changes(gen) => return Err("Playback superseded by newer track".into()),
+                res = embed_fut => res,
+            }
+        } else {
+            embed_fut.await
+        };
+        if let Some(s) = embed_res {
+            insert_stream_cache(cache, cache_key, s.clone(), now).await;
+            return Ok(s);
+        }
+    }
+
+    // Pass 3: If YouTube Embed also failed (e.g. embedding disabled on video), allow relaxed non-YouTube fallbacks.
+    if yt_enabled && !is_superseded(generation) {
+        let non_yt: Vec<String> = order.into_iter().filter(|p| !p.eq_ignore_ascii_case("youtube")).collect();
+        if let Some(stream) = run_provider_cascade(
+            client, media_client, track, accounts, &non_yt, generation, deadline, false, &mut errors,
+        ).await? {
+            insert_stream_cache(cache, cache_key, stream.clone(), now).await;
+            return Ok(stream);
+        }
+    }
+
+    Err(format!(
+        "No playable stream found for \"{}\" ({}). Open Sources & Accounts to link SoundCloud or try an alternate source.",
+        track.title, errors.into_iter().take(6).collect::<Vec<_>>().join(" | ")
+    ))
+}
+
+async fn run_provider_cascade(
+    client: &Client,
+    media_client: &Client,
+    track: &Track,
+    accounts: &LinkedAccounts,
+    order: &[String],
+    generation: Option<u64>,
+    deadline: Instant,
+    verified_only: bool,
+    errors: &mut Vec<String>,
+) -> Result<Option<ResolvedStream>, String> {
+    let rem = || deadline.saturating_duration_since(Instant::now());
+    let mut skip = HashSet::new();
 
     if order.len() >= 2 && order[0].eq_ignore_ascii_case("youtube") && order[1].eq_ignore_ascii_case("soundcloud") && !is_superseded(generation) {
         let r = rem();
         if !r.is_zero() {
-            skip.insert("youtube".to_string()); skip.insert("soundcloud".to_string());
-            let yt_f = resolve_via_provider(client, media_client, "youtube", track, accounts, generation, r);
-            let sc_f = resolve_via_provider(client, media_client, "soundcloud", track, accounts, generation, r);
-            tokio::pin!(yt_f, sc_f);
-            let hedged = tokio::select! {
-                y = &mut yt_f => match y { Ok(s) => Ok(s), Err(ye) => sc_f.await.map_err(|se| (ye, se)) },
-                s = &mut sc_f => match s {
-                    Ok(sc_s) => match tokio::time::timeout(Duration::from_millis(1_400), &mut yt_f).await {
-                        Ok(Ok(yt_s)) => Ok(yt_s),
-                        _ => Ok(sc_s),
+            skip.insert("youtube".to_string());
+            skip.insert("soundcloud".to_string());
+            let hedged_fut = async {
+                let yt_f = resolve_via_provider(client, media_client, "youtube", track, accounts, generation, r, verified_only);
+                let sc_f = resolve_via_provider(client, media_client, "soundcloud", track, accounts, generation, r, verified_only);
+                tokio::pin!(yt_f, sc_f);
+                tokio::select! {
+                    y = &mut yt_f => match y { Ok(s) => Ok(s), Err(ye) => sc_f.await.map_err(|se| (ye, se)) },
+                    s = &mut sc_f => match s {
+                        Ok(sc_s) => match tokio::time::timeout(Duration::from_millis(1_400), &mut yt_f).await {
+                            Ok(Ok(yt_s)) => Ok(yt_s),
+                            _ => Ok(sc_s),
+                        },
+                        Err(se) => yt_f.await.map_err(|ye| (ye, se)),
                     },
-                    Err(se) => yt_f.await.map_err(|ye| (ye, se)),
-                },
+                }
+            };
+            let hedged = if let Some(gen) = generation {
+                tokio::select! {
+                    biased;
+                    _ = wait_until_gen_changes(gen) => return Err("Playback superseded by newer track".into()),
+                    res = hedged_fut => res,
+                }
+            } else {
+                hedged_fut.await
             };
             match hedged {
-                Ok(s) => { insert_stream_cache(cache, cache_key, s.clone(), now).await; return Ok(s); }
-                Err((ye, se)) => { errors.push(format!("youtube: {ye}")); errors.push(format!("soundcloud: {se}")); }
+                Ok(s) => return Ok(Some(s)),
+                Err((ye, se)) => {
+                    errors.push(format!("youtube: {ye}"));
+                    errors.push(format!("soundcloud: {se}"));
+                }
             }
         }
     }
@@ -890,8 +1085,18 @@ async fn resolve_track_stream_internal(
         if r.is_zero() {
             errors.push("cascade deadline reached".into());
         } else {
-            match resolve_via_provider(client, media_client, prov, track, accounts, generation, r).await {
-                Ok(s) => { insert_stream_cache(cache, cache_key, s.clone(), now).await; return Ok(s); }
+            let fut = resolve_via_provider(client, media_client, prov, track, accounts, generation, r, verified_only);
+            let res = if let Some(gen) = generation {
+                tokio::select! {
+                    biased;
+                    _ = wait_until_gen_changes(gen) => return Err("Playback superseded by newer track".into()),
+                    out = fut => out,
+                }
+            } else {
+                fut.await
+            };
+            match res {
+                Ok(s) => return Ok(Some(s)),
                 Err(e) => errors.push(format!("{prov}: {e}")),
             }
         }
@@ -907,7 +1112,7 @@ async fn resolve_track_stream_internal(
                 if idx < 32 { pending_mask |= 1u32 << idx; }
                 let (c, mc, tr, acc) = (client.clone(), media_client.clone(), track.clone(), accounts.clone());
                 set.spawn(async move {
-                    let res = resolve_via_provider(&c, &mc, &prov, &tr, &acc, generation, r).await;
+                    let res = resolve_via_provider(&c, &mc, &prov, &tr, &acc, generation, r, verified_only).await;
                     (idx, prov, res)
                 });
             }
@@ -969,30 +1174,11 @@ async fn resolve_track_stream_internal(
                 }
             }
             if let Some((_, s)) = best {
-                insert_stream_cache(cache, cache_key, s.clone(), now).await;
-                return Ok(s);
+                return Ok(Some(s));
             }
         }
     }
-
-    if is_provider_enabled(accounts, "youtube") && !is_superseded(generation) {
-        let embed_vid = if track.provider == ProviderKind::Youtube {
-            Some(track.source_id.clone())
-        } else if let Ok(Ok(cands)) = tokio::time::timeout(Duration::from_secs(8), youtube::search_songs(client, &build_search_query(track), 5)).await {
-            rank_matching_candidates(cands, track, None).into_iter().next().map(|c| c.source_id)
-        } else { None };
-        if let Some(vid) = embed_vid {
-            if let Ok(s) = youtube::resolve_embed_fallback(client, &vid).await {
-                insert_stream_cache(cache, cache_key, s.clone(), now).await;
-                return Ok(s);
-            }
-        }
-    }
-
-    Err(format!(
-        "No playable stream found for \"{}\" ({}). Open Sources & Accounts to link SoundCloud or try an alternate source.",
-        track.title, errors.into_iter().take(6).collect::<Vec<_>>().join(" | ")
-    ))
+    Ok(None)
 }
 
 pub async fn find_alternate_sources(client: &Client, track: &Track, accounts: &LinkedAccounts) -> Result<Vec<Track>, String> {

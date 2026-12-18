@@ -3,7 +3,7 @@ import { isTauriRuntime, PlaybackStream, Track } from "../api/bridge";
 import type { PluginDspFilterSpec } from "../audio/AudioEngine";
 import type { PluginEqPreset } from "../views/EqualizerView";
 export type { PluginEqPreset };
-import { setPluginShaderPresets, type ShaderPreset } from "../shaders/presets";
+import { SHADER_PRESETS, setPluginShaderPresets, type ShaderPreset } from "../shaders/presets";
 import { setPluginThemes } from "../themes/themes";
 import { resolvePluginAssetUrl } from "./cssSanitizer";
 import {
@@ -300,13 +300,14 @@ export class PluginHost {
     const activeSkinSet = new Set(this.uiPrefs.activeSkins);
     const enabledWidgetSet = new Set(this.uiPrefs.enabledWidgets);
     const disabledWidgetSet = new Set(this.uiPrefs.disabledWidgets);
+    const builtinShaderIds = new Set(SHADER_PRESETS.map((p) => p.id));
 
     for (const p of enabled) {
       const c = p.manifest.contributions, pid = p.manifest.id, pname = p.manifest.name;
       const perms = new Set(p.approvedPermissions);
       if (perms.has("shaders")) {
         for (const sh of c.shaders || []) {
-          if (!sh.id || !sh.fragmentSource) continue;
+          if (!sh.id || !sh.fragmentSource || builtinShaderIds.has(sh.id)) continue;
           shaderSources.set(sh.id, sh.fragmentSource);
           const cat = (["glass", "organic", "optical", "audio"].includes(sh.category) ? sh.category : "optical") as ShaderPreset["category"];
           const src = sh.fragmentSource;
@@ -458,6 +459,7 @@ export class PluginHost {
       ...this.uiPrefs,
       enabledWidgets: Array.from(nextEnabled),
       disabledWidgets: Array.from(nextDisabled),
+      safeMode: active ? false : this.uiPrefs.safeMode,
     };
     saveUiPrefs(this.uiPrefs);
     this.rebuildSnapshot();
@@ -611,8 +613,12 @@ export class PluginHost {
     }
     const resolved = await box.resolveStream(track, rec.settings);
     if (!resolved?.url) throw new Error(`Plugin '${rec.manifest.name}' returned no stream URL.`);
+    const rawBitrate = Number(resolved.bitrate);
+    const bitrate = resolved.bitrate != null && Number.isFinite(rawBitrate) && rawBitrate >= 0
+      ? Math.round(rawBitrate)
+      : null;
     return invoke<PlaybackStream>("register_plugin_stream", {
-      pluginId, url: resolved.url, mimeType: resolved.mimeType ?? null, bitrate: resolved.bitrate ?? null,
+      pluginId, url: resolved.url, mimeType: resolved.mimeType ?? null, bitrate,
       qualityLabel: resolved.qualityLabel ?? null, title: track.title, artist: track.artist,
     });
   }

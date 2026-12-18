@@ -49,6 +49,9 @@ async fn query_single_mirror(client: &Client, host: &'static str, path: &str) ->
         return Err(format!("Radio HTTP {}", resp.status().as_u16()));
     }
     let items = resp.json::<Vec<Value>>().await.map_err(|e| format!("Radio JSON error: {e}"))?;
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
     let tracks: Vec<Track> = items
         .iter()
         .filter(|s| s.get("hls").and_then(Value::as_i64).unwrap_or(0) == 0)

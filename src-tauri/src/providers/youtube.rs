@@ -511,7 +511,7 @@ pub async fn search_songs(client: &Client, query: &str, limit: usize) -> Result<
     Ok(search_songs_with_tiers(client, query, limit).await?.into_iter().map(|(t, _)| t).collect())
 }
 
-pub async fn search_web_videos(client: &Client, query: &str, limit: usize) -> Result<Vec<Track>, String> {
+pub async fn search_web_videos_with_topic(client: &Client, query: &str, limit: usize) -> Result<Vec<(Track, bool)>, String> {
     let payload = json!({ "context": yt_client_ctx("WEB", "2.20250101.00.00"), "query": query });
     let body = post_yt_json(client, "https://www.youtube.com/youtubei/v1/search?prettyPrint=false", None, UA_WEB, 20, &payload, "YouTube web search").await?;
     let mut renderers = Vec::new();
@@ -524,16 +524,23 @@ pub async fn search_web_videos(client: &Client, query: &str, limit: usize) -> Re
         if !seen.insert(vid.to_string()) { continue; }
         let title = runs_text(vr.get("title"));
         if title.is_empty() { continue; }
-        let artist = crate::text_util::strip_artist_channel_suffix(&runs_text(vr.get("ownerText")));
+        let raw_owner = runs_text(vr.get("ownerText"));
+        let owner_low = raw_owner.trim().to_ascii_lowercase();
+        let is_topic = owner_low.ends_with(" - topic") || owner_low.ends_with(" – topic") || owner_low.ends_with(" — topic");
+        let artist = crate::text_util::strip_artist_channel_suffix(&raw_owner);
         let dur = parse_duration_text(vr.pointer("/lengthText/simpleText").and_then(Value::as_str).unwrap_or(""));
         if dur == 0 && !allow_live_zero { continue; }
         if !is_allowed_search_track(&title, &artist, "", dur, None, Some(query)) { continue; }
         let art = vr.pointer("/thumbnail/thumbnails").and_then(Value::as_array).and_then(|a| a.last())
             .and_then(|t| t.get("url")).and_then(Value::as_str).unwrap_or("").to_string();
-        out.push(yt_track(vid.into(), title, artist, String::new(), dur, art, false));
+        out.push((yt_track(vid.into(), title, artist, String::new(), dur, art, false), is_topic));
         if out.len() >= limit { break; }
     }
     Ok(out)
+}
+
+pub async fn search_web_videos(client: &Client, query: &str, limit: usize) -> Result<Vec<Track>, String> {
+    Ok(search_web_videos_with_topic(client, query, limit).await?.into_iter().map(|(t, _)| t).collect())
 }
 
 pub async fn fetch_home_feed(client: &Client) -> Result<YouTubeHomeFeed, String> {
@@ -696,6 +703,8 @@ pub(crate) async fn probe_and_warm_open_range(
     ).await.ok()?.ok()?;
     let final_url = resp.url().to_string();
     validate_public_http_url(&final_url).ok()?;
+    #[cfg(not(test))]
+    if !crate::stream_proxy::is_response_public_ip(&resp) { return None; }
     let code = resp.status().as_u16();
     if code != 200 && code != 206 { return None; }
     let raw_ct = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();

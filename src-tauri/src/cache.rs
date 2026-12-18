@@ -16,9 +16,8 @@ pub struct FlightGuard {
 
 impl Drop for FlightGuard {
     fn drop(&mut self) {
-        if let Ok(mut g) = self.inflight.lock() {
-            g.remove(&self.key);
-        }
+        let mut g = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+        g.remove(&self.key);
         let _ = self.tx.send(true);
     }
 }

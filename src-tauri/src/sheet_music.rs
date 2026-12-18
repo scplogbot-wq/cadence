@@ -117,6 +117,18 @@ struct Candidate {
     kind: &'static str, // "bitmidi" | "mutopia" | "thesession" | "ug-tab" | "ug-bass"
 }
 
+fn strip_midi_ext(name: &str) -> &str {
+    let trimmed = name.trim();
+    let low = trimmed.to_ascii_lowercase();
+    if low.ends_with(".midi") && trimmed.len() > 5 {
+        &trimmed[..trimmed.len() - 5]
+    } else if low.ends_with(".mid") && trimmed.len() > 4 {
+        &trimmed[..trimmed.len() - 4]
+    } else {
+        trimmed
+    }
+}
+
 fn score_candidate(
     target_title: &str,
     target_artist: &str,
@@ -125,9 +137,7 @@ fn score_candidate(
     manual: bool,
 ) -> Option<(f64, &'static str)> {
     let clean_cand = clean_chord_title(
-        &cand_name
-            .replace(".mid", "")
-            .replace(".midi", "")
+        &strip_midi_ext(cand_name)
             .replace('_', " ")
             .replace('-', " "),
     );
@@ -170,6 +180,13 @@ fn score_candidate(
     if t_sim < 0.45 && full_sim < 0.45 {
         return None;
     }
+    if !target_artist.is_empty() && a_sim < 0.25 {
+        let title_tokens = crate::chords::normalize_tokens(target_title);
+        let distinct_title = title_tokens.len() >= 2 && target_title.chars().filter(|c| c.is_alphanumeric()).count() >= 8;
+        if !(distinct_title && t_sim >= 0.85) {
+            return None;
+        }
+    }
     let confidence = if t_sim >= 0.72 && (target_artist.is_empty() || a_sim >= 0.45) {
         "exact"
     } else if full_sim >= 0.55 {
@@ -203,8 +220,8 @@ async fn probe_bitmidi(
         out.push(Candidate {
             version: SheetMusicVersion {
                 id: format!("bitmidi:{id}"),
-                title: name.trim_end_matches(".mid").replace('_', " "),
-                artist: target_artist.to_string(),
+                title: strip_midi_ext(name).replace('_', " "),
+                artist: if conf == "exact" { target_artist.to_string() } else { String::new() },
                 source: "BitMidi · Multi-Track".into(),
                 url: dl_url,
                 format: "midi".into(),
@@ -639,7 +656,8 @@ async fn fetch_sheet_music_uncached(
     let (bm_a, bm_t, mutopia, session, ug_tabs) = tokio::join!(
         probe_bitmidi(client, &primary_q, clean_t, clean_a, is_manual),
         async {
-            if !is_manual && !clean_a.is_empty() {
+            let distinct_t = crate::chords::normalize_tokens(clean_t).len() >= 2;
+            if !is_manual && !clean_a.is_empty() && distinct_t {
                 probe_bitmidi(client, clean_t, clean_t, clean_a, false).await
             } else {
                 Vec::new()
@@ -850,5 +868,15 @@ mod tests {
         assert_eq!(loaded.data, sample.data);
         assert!(load_sharded_disk_cache_in(&dir, "sheet|missing|||").is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase5_strip_midi_ext_and_artist_gate() {
+        assert_eq!(strip_midi_ext("Moonlight_Sonata.MIDI"), "Moonlight_Sonata");
+        assert_eq!(strip_midi_ext("Canon.mid"), "Canon");
+        // Single-word generic title with unrelated artist must not pass auto score_candidate
+        assert!(score_candidate("SWIM", "BTS", "Mario_Swim.midi", "", false).is_none());
+        // Distinct multi-word title without artist can still match when t_sim is very high
+        assert!(score_candidate("Moonlight Sonata", "Beethoven", "Beethoven_Moonlight_Sonata.midi", "", false).is_some());
     }
 }

@@ -47,8 +47,19 @@ export const PluginDetailSheet = memo(function PluginDetailSheet({
   onInstallOfficial, onUninstall, onSetEnabled, onUpdateSettings, onUpdatePermissions,
   onLaunchApp, onToggleSkin, onToggleWidget, onScanLocalLibrary, scanningLocal = false,
 }: PluginDetailSheetProps) {
+  const targetManifest = catalogEntry?.updateAvailable ? catalogEntry.manifest : manifest;
+  const displayPermissions = useMemo(
+    () => Array.from(new Set([...manifest.permissions, ...targetManifest.permissions])),
+    [manifest.permissions, targetManifest.permissions],
+  );
+  const newUpdatePerms = useMemo(() => {
+    if (!catalogEntry?.updateAvailable) return new Set<string>();
+    const existing = new Set(manifest.permissions);
+    return new Set(targetManifest.permissions.filter((p) => !existing.has(p)));
+  }, [catalogEntry?.updateAvailable, manifest.permissions, targetManifest.permissions]);
+
   const [selectedPerms, setSelectedPerms] = useState<string[]>(() =>
-    installed ? [...installed.approvedPermissions] : [...manifest.permissions],
+    installed ? [...installed.approvedPermissions] : [...targetManifest.permissions],
   );
   const [settingsDraft, setSettingsDraft] = useState<Record<string, unknown>>(() => {
     const base: Record<string, unknown> = {};
@@ -61,12 +72,19 @@ export const PluginDetailSheet = memo(function PluginDetailSheet({
   const [connResult, setConnResult] = useState<{ ok: boolean; detail: string } | null>(null);
   const [localMsg, setLocalMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const sheetRef = useRef<HTMLElement | null>(null);
+  const permDirtyRef = useRef(false);
+  const settingsDirtyRef = useRef(false);
+  permDirtyRef.current = permDirty;
+  settingsDirtyRef.current = settingsDirty;
   const { armedKey, confirm, clear: clearConfirm } = useConfirmAction();
   useDialogFocus(true, sheetRef);
 
+  const installedSettingsKey = JSON.stringify(installed?.settings ?? null);
+  const approvedPermsKey = installed ? installed.approvedPermissions.join(",") : "";
+
   useEffect(() => {
     clearConfirm();
-    setSelectedPerms(installed ? [...installed.approvedPermissions] : [...manifest.permissions]);
+    setSelectedPerms(installed ? [...installed.approvedPermissions] : [...targetManifest.permissions]);
     setPermDirty(false);
     const base: Record<string, unknown> = {};
     for (const f of manifest.settingsSchema) base[f.key] = f.default;
@@ -74,7 +92,19 @@ export const PluginDetailSheet = memo(function PluginDetailSheet({
     setSettingsDirty(false);
     setConnResult(null);
     setLocalMsg(null);
-  }, [manifest.id, installed?.enabled, installed?.approvedPermissions.join(","), installed?.manifest.version]);
+  }, [manifest.id]);
+
+  useEffect(() => {
+    if (permDirtyRef.current) return;
+    setSelectedPerms(installed ? [...installed.approvedPermissions] : [...targetManifest.permissions]);
+  }, [approvedPermsKey, Boolean(installed), targetManifest.version]);
+
+  useEffect(() => {
+    if (settingsDirtyRef.current) return;
+    const base: Record<string, unknown> = {};
+    for (const f of manifest.settingsSchema) base[f.key] = f.default;
+    setSettingsDraft({ ...base, ...(installed?.settings ?? {}) });
+  }, [installedSettingsKey, installed?.manifest.version]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -132,6 +162,10 @@ export const PluginDetailSheet = memo(function PluginDetailSheet({
     setConnTesting(true);
     setConnResult(null);
     try {
+      if (settingsDirty) {
+        await onUpdateSettings(manifest.id, settingsDraft);
+        setSettingsDirty(false);
+      }
       const res = await pluginHost.testWorkerConnection(manifest.id, settingsDraft);
       setConnResult(res);
     } catch (e) {
@@ -199,9 +233,12 @@ export const PluginDetailSheet = memo(function PluginDetailSheet({
                     type="button"
                     className="pill-btn pill-btn--accent"
                     disabled={busy}
-                    onClick={() => void onInstallOfficial(manifest.id, selectedPerms)}
+                    onClick={() => void onInstallOfficial(manifest.id, selectedPerms).then(() => {
+                      setPermDirty(false);
+                      setLocalMsg({ ok: true, text: `Updated to v${targetManifest.version}.` });
+                    }).catch((e) => setLocalMsg({ ok: false, text: e instanceof Error ? e.message : String(e) }))}
                   >
-                    <Download size={14} /><span>Update to v{manifest.version}</span>
+                    <Download size={14} /><span>Update to v{targetManifest.version}</span>
                   </button>
                 )}
                 <button
@@ -369,13 +406,13 @@ export const PluginDetailSheet = memo(function PluginDetailSheet({
 
           <section className="plugin-sheet__section">
             <div className="plugin-sheet__section-head">
-              <h3 className="plugin-sheet__section-title"><ShieldCheck size={14} /><span>Permissions ({selectedPerms.length}/{manifest.permissions.length})</span></h3>
+              <h3 className="plugin-sheet__section-title"><ShieldCheck size={14} /><span>Permissions ({selectedPerms.filter((p) => displayPermissions.includes(p)).length}/{displayPermissions.length})</span></h3>
               {installed && permDirty && (
                 <button
                   type="button"
                   className="pill-btn pill-btn--accent pill-btn--sm"
                   disabled={busy}
-                  onClick={() => void onUpdatePermissions(manifest.id, selectedPerms).then(() => {
+                  onClick={() => void onUpdatePermissions(manifest.id, selectedPerms.filter((p) => manifest.permissions.includes(p))).then(() => {
                     setPermDirty(false);
                     setLocalMsg({ ok: true, text: "Permissions updated." });
                   }).catch((e) => setLocalMsg({ ok: false, text: e instanceof Error ? e.message : String(e) }))}
@@ -385,12 +422,12 @@ export const PluginDetailSheet = memo(function PluginDetailSheet({
               )}
             </div>
             <div className="plugin-perm-list">
-              {!manifest.permissions.length ? (
+              {!displayPermissions.length ? (
                 <div className="plugin-perm-card">
                   <div className="plugin-perm-card__label">Zero elevated permissions</div>
                   <div className="plugin-perm-card__detail">Pure declarative pack with zero executable code.</div>
                 </div>
-              ) : manifest.permissions.map((perm) => {
+              ) : displayPermissions.map((perm) => {
                 const info = PERMISSION_DESCRIPTIONS[perm];
                 const granted = selectedPerms.includes(perm);
                 return (
@@ -398,6 +435,7 @@ export const PluginDetailSheet = memo(function PluginDetailSheet({
                     <div className="plugin-perm-card__copy">
                       <div className="plugin-perm-card__label">
                         <span>{info?.label ?? perm}</span>
+                        {newUpdatePerms.has(perm) && <span className="plugin-perm-flag">New in v{targetManifest.version}</span>}
                         {info?.sensitive && <span className="plugin-perm-flag">Sensitive</span>}
                       </div>
                       <div className="plugin-perm-card__detail">{info?.detail ?? "Capability requested by plugin manifest."}</div>

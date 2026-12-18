@@ -332,15 +332,15 @@ export function resolveArtworkFallbackUrl(failedUrl: string, originalRaw: string
     const normalized = normalizeHttp(trimmedOrig);
     if (failedUrl.includes("150x150") && normalized.includes("480x480") && isSafeArtworkScheme(normalized)) return normalized;
     if (normalized && normalized !== failedUrl && isSafeArtworkScheme(normalized)) return normalized;
-    // Allow fallback to original HTTP favicon/radio art if opportunistic HTTPS upgrade failed
-    if (failedUrl.startsWith("https://") && trimmedOrig.startsWith("http://") && trimmedOrig !== failedUrl) {
-      return trimmedOrig;
-    }
   }
   return "";
 }
 
 export function resolveCorsArtworkUrl(rawUrl: string, proxyBase: string): string {
+  const trimmed = rawUrl.trim();
+  if (proxyBase && /^http:\/\//i.test(trimmed) && !trimmed.startsWith(proxyBase)) {
+    return `${proxyBase}/artwork?url=${encodeURIComponent(trimmed)}`;
+  }
   const direct = resolveArtworkUrl(rawUrl, "", "thumb");
   if (!direct) return "";
   return !proxyBase || direct.startsWith(proxyBase) || direct.startsWith("data:")
@@ -376,7 +376,7 @@ function mergePersisted(src: Partial<PersistedState>): PersistedState {
     id: typeof rawShader.id === "string" && rawShader.id.trim() ? rawShader.id : DEFAULT_PERSISTED_STATE.shader.id,
     reactivity: finiteOr(rawShader.reactivity, DEFAULT_PERSISTED_STATE.shader.reactivity, 0, 1.5),
     speed: finiteOr(rawShader.speed, DEFAULT_PERSISTED_STATE.shader.speed, 0.1, 3.0),
-    frost: finiteOr(rawShader.frost, DEFAULT_PERSISTED_STATE.shader.frost, 0, 48),
+    frost: Math.round(finiteOr(rawShader.frost, DEFAULT_PERSISTED_STATE.shader.frost, 0, 48)),
     calm: finiteOr(rawShader.calm, DEFAULT_PERSISTED_STATE.shader.calm, 0, 1),
     paused: Boolean(rawShader.paused),
   };
@@ -393,7 +393,7 @@ function mergePersisted(src: Partial<PersistedState>): PersistedState {
     spatialWidth: finiteOr(rawEq.spatialWidth, 0, 0, 1),
     playbackRate: finiteOr(rawEq.playbackRate, 1.0, DSP_LIMITS.playbackRateMin, DSP_LIMITS.playbackRateMax),
     preservesPitch: typeof rawEq.preservesPitch === "boolean" ? rawEq.preservesPitch : true,
-    crossfadeSec: finiteOr(rawEq.crossfadeSec, 0, DSP_LIMITS.crossfadeMin, DSP_LIMITS.crossfadeMax),
+    crossfadeSec: Math.round(finiteOr(rawEq.crossfadeSec, 0, DSP_LIMITS.crossfadeMin, DSP_LIMITS.crossfadeMax)),
     preampDb: finiteOr(rawEq.preampDb, 0, DSP_LIMITS.preampMin, DSP_LIMITS.preampMax),
     autoHeadroom: typeof rawEq.autoHeadroom === "boolean" ? rawEq.autoHeadroom : true,
   };
@@ -569,10 +569,14 @@ export const fetchSoundCloudLibrary = (handle: string) =>
   isTauriRuntime() ? invoke<SoundCloudLibrary>("soundcloud_user_library", { handle }) : Promise.resolve({ username: handle, permalink: `https://soundcloud.com/${handle}`, avatarUrl: "", followers: 12000, likes: PREVIEW_CHARTS.slice(0, 3), tracks: PREVIEW_CHARTS.slice(3, 6), playlists: [] });
 export const fetchSpotifyUserPlaylists = (token?: string) =>
   isTauriRuntime() ? invoke<ImportedPlaylist[]>("spotify_user_playlists", { token: trimOrNull(token) }) : Promise.resolve([]);
-export const fetchLyrics = (title: string, artist: string, album?: string, durationMs?: number) =>
-  isTauriRuntime()
-    ? invoke<LyricsData>("fetch_lyrics", { title, artist, album: album ?? null, durationMs: durationMs ?? null })
+export const fetchLyrics = (title: string, artist: string, album?: string, durationMs?: number) => {
+  const safeDurMs = typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs >= 0
+    ? Math.round(durationMs)
+    : null;
+  return isTauriRuntime()
+    ? invoke<LyricsData>("fetch_lyrics", { title, artist, album: album ?? null, durationMs: safeDurMs })
     : Promise.resolve({ syncedLyrics: null, plainLyrics: "Lyrics are fetched live from LRCLIB inside the Cadence desktop app.", instrumental: false, source: "LRCLIB" });
+};
 
 export async function fetchChords(title: string, artist: string, preferredUrl?: string, queryOverride?: string): Promise<ChordChartData> {
   if (!isTauriRuntime()) {

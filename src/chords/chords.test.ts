@@ -235,4 +235,9 @@ test("Bug #80: getGuitarFrets produces accurate movable voicings for dim/dim7/m7
       assert.ok(sounded.has(pc), `Ukulele ${sym} (${JSON.stringify(frets)}) missed required pc ${pc}`);
     }
   }
+
+  // Parenthesized half-diminished quality m7(b5) must return [0, 3, 6, 10]
+  assert.deepEqual(getChordIntervals("m7(b5)"), [0, 3, 6, 10]);
+  checkGuitarChord("Bm7(b5)", [11, 2, 5, 9]);
+  checkGuitarChord("Gm7(b5)", [7, 10, 1, 5]);
 });

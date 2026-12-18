@@ -78,6 +78,13 @@ pub async fn resolve_audio_stream_for_title(
         Some((title_hits, prio, name, mime, lbl))
     }).collect();
     cands.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let unique_stems: std::collections::HashSet<&str> = cands
+        .iter()
+        .map(|(_, _, n, _, _)| n.rsplit_once('.').map_or(*n, |(stem, _)| stem))
+        .collect();
+    if !target_tokens.is_empty() && unique_stems.len() > 1 {
+        cands.retain(|(hits, _, _, _, _)| *hits > 0);
+    }
 
     for (_, _, name, mime, label) in cands.into_iter().take(5) {
         let enc_name: String = name.split('/').map(crate::text_util::percent_encode_path_segment).collect::<Vec<_>>().join("/");

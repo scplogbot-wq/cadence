@@ -47,7 +47,9 @@ export function resolvePluginAssetUrl(
  * (`u\\r\\l`, `@\\import`) in a single CSS-spec-aligned pass before sanitization filters run.
  */
 function decodeCssEscapes(input: string): string {
-  return input.replace(
+  // Strip CSS backslash line continuations (e.g. `u\\\nr\\\nl(...)`) before decoding escapes.
+  const joined = input.replace(/\\(?:\r\n|[\r\n\f])/g, "");
+  return joined.replace(
     /\\(?:([0-9a-fA-F]{1,6})(?:\r\n|[ \t\r\n\f])?|([^\r\n\f]))/g,
     (match, hex?: string, ch?: string) => {
       if (hex !== undefined) {
@@ -59,7 +61,7 @@ function decodeCssEscapes(input: string): string {
         if (cp === 0x0a || cp === 0x0d || cp === 0x0c) return " ";
         return String.fromCodePoint(cp);
       }
-      if (ch !== undefined && /[a-zA-Z@]/.test(ch)) {
+      if (ch !== undefined && ch !== "\\") {
         return ch;
       }
       return match;
@@ -71,7 +73,7 @@ export function sanitizeCssCustomPropertyValue(val: string): string | null {
   const trimmed = String(val ?? "").trim();
   if (!trimmed || trimmed.length > 512) return null;
   const decoded = decodeCssEscapes(trimmed).replace(/\/\*[\s\S]*?\*\//g, "");
-  const dangerRe = /[{};<>]|@import|expression\s*\(|javascript:|vbscript:|behavior\s*:|-moz-binding|url\s*\(/i;
+  const dangerRe = /[{};<>]|@import|expression\s*\(|javascript:|vbscript:|behavior\s*:|-moz-binding|url\s*\(|(?:-webkit-)?image-set\s*\(|\bimage\s*\(|cross-fade\s*\(/i;
   if (dangerRe.test(trimmed) || dangerRe.test(decoded)) return null;
   return trimmed;
 }
@@ -154,13 +156,33 @@ export function sanitizePluginCss(rawCss: string, opts: CssSanitizeOptions = {})
     return "none";
   });
 
-  // Also neutralize image-set() with external URLs by dropping any unrewritten http(s):// strings
-  // while preserving loopback plugin-app URLs scoped strictly to this plugin's verified proxyBase.
+  // Strip image-set(), -webkit-image-set(), image(), and cross-fade() calls that reference
+  // external, relative, or stripped URLs (iterated to handle nested functional notation).
   const safeLocalPrefix = opts.pluginId && opts.proxyBase
     ? `${opts.proxyBase.trim().replace(/\/+$/, "")}/plugin-app/${encodeURIComponent(opts.pluginId)}/`
     : "";
-  css = css.replace(/(['"])\s*((?:https?:|\/\/)[^'"]*)\1/gi, (full, _q, inner: string) => {
-    if (safeLocalPrefix && inner.startsWith(safeLocalPrefix)) return full;
+  const isAllowedMediaRef = (raw: string): boolean => {
+    const t = raw.trim();
+    if (!t) return false;
+    if (safeLocalPrefix && t.startsWith(safeLocalPrefix)) return true;
+    if (t.length <= MAX_DATA_URI_CHARS && SAFE_DATA_IMAGE_RE.test(t)) return true;
+    return false;
+  };
+  for (let pass = 0; pass < 4; pass++) {
+    const next = css.replace(/((?:-webkit-)?image-set|\bimage|cross-fade)\s*\(([^()]*)\)/gi, (full, _fn: string, args: string) => {
+      const strMatches = [...args.matchAll(/(['"])([\s\S]*?)\1/g)];
+      const hasDisallowedString = strMatches.some((m) => !isAllowedMediaRef(m[2]));
+      const hasStrippedOrExternal = /\bnone\b|(?:https?:|\/\/|file:|ftp:)/i.test(args);
+      if (hasDisallowedString || hasStrippedOrExternal || strMatches.length === 0) {
+        return "none";
+      }
+      return full;
+    });
+    if (next === css) break;
+    css = next;
+  }
+  css = css.replace(/(['"])\s*((?:https?:|\/\/|file:|ftp:|data:)[^'"]*)\1/gi, (full, _q, inner: string) => {
+    if (isAllowedMediaRef(inner)) return full;
     return '""';
   });
 

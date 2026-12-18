@@ -4,6 +4,34 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use tauri::{AppHandle, Emitter};
 
+#[cfg(target_os = "windows")]
+#[repr(C, packed(1))]
+pub(crate) struct WaveFormatEx {
+    pub(crate) w_format_tag: u16,
+    pub(crate) n_channels: u16,
+    pub(crate) n_samples_per_sec: u32,
+    pub(crate) n_avg_bytes_per_sec: u32,
+    pub(crate) n_block_align: u16,
+    pub(crate) w_bits_per_sample: u16,
+    pub(crate) cb_size: u16,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C, packed(1))]
+pub(crate) struct WaveFormatExtensible {
+    pub(crate) format: WaveFormatEx,
+    pub(crate) valid_bits_per_sample: u16,
+    pub(crate) channel_mask: u32,
+    pub(crate) sub_format: windows_core::GUID,
+}
+
+#[cfg(target_os = "windows")]
+const _: () = {
+    assert!(std::mem::size_of::<WaveFormatEx>() == 18);
+    assert!(std::mem::size_of::<WaveFormatExtensible>() == 40);
+    assert!(std::mem::offset_of!(WaveFormatExtensible, sub_format) == 24);
+};
+
 #[cfg(any(target_os = "windows", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SampleFmt { F32, I16, I24, I32 }
@@ -188,15 +216,6 @@ fn run_wasapi_loopback(
     const SUBFORMAT_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
 
     #[repr(C)]
-    struct WaveFormatEx {
-        w_format_tag: u16, n_channels: u16, n_samples_per_sec: u32,
-        n_avg_bytes_per_sec: u32, n_block_align: u16, w_bits_per_sample: u16, cb_size: u16,
-    }
-    #[repr(C)]
-    struct WaveFormatExtensible {
-        format: WaveFormatEx, valid_bits_per_sample: u16, channel_mask: u32, sub_format: GUID,
-    }
-    #[repr(C)]
     struct IUnknownVtbl {
         qi: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32,
         add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
@@ -284,11 +303,11 @@ fn run_wasapi_loopback(
                 continue;
             }
             let (fmt_tag, channels, bits, block_align, cb_size) = (
-                (*mix_fmt).w_format_tag,
-                ((*mix_fmt).n_channels as usize).max(1),
-                (*mix_fmt).w_bits_per_sample,
-                (*mix_fmt).n_block_align as usize,
-                (*mix_fmt).cb_size,
+                ptr::read_unaligned(ptr::addr_of!((*mix_fmt).w_format_tag)),
+                ptr::read_unaligned(ptr::addr_of!((*mix_fmt).n_channels)) as usize,
+                ptr::read_unaligned(ptr::addr_of!((*mix_fmt).w_bits_per_sample)),
+                ptr::read_unaligned(ptr::addr_of!((*mix_fmt).n_block_align)) as usize,
+                ptr::read_unaligned(ptr::addr_of!((*mix_fmt).cb_size)),
             );
             // Inspect WAVEFORMATEXTENSIBLE SubFormat GUID via unaligned read BEFORE initializing IAudioClient.
             let sample_fmt = match (fmt_tag, bits) {
@@ -312,7 +331,8 @@ fn run_wasapi_loopback(
                 }
                 _ => None,
             };
-            let Some(sample_fmt) = sample_fmt else {
+            let min_align = sample_fmt.and_then(|sf| channels.checked_mul(sf.bytes_per_sample()));
+            let Some(sample_fmt) = sample_fmt.filter(|_| channels > 0 && min_align.map_or(false, |m| m > 0 && block_align >= m)) else {
                 CoTaskMemFree(mix_fmt as *const c_void);
                 init_failures += 1;
                 if init_failures >= 5 { break; }
@@ -367,10 +387,9 @@ fn run_wasapi_loopback(
                     if (flags & 0x2) != 0 || data_ptr.is_null() || nf == 0 {
                         for _ in 0..(nf / 2).max(usize::from(nf > 0)).min(128) { ring[ring_pos] = 0.0; ring_pos = (ring_pos + 1) & 127; }
                     } else {
-                        let eff_align = block_align.max(channels.saturating_mul(sample_fmt.bytes_per_sample()));
-                        if let Some(byte_len) = nf.checked_mul(eff_align) {
+                        if let Some(byte_len) = nf.checked_mul(block_align) {
                             let raw_bytes = std::slice::from_raw_parts(data_ptr, byte_len);
-                            decode_pcm_frames_to_mono_ring(raw_bytes, nf, channels, eff_align, sample_fmt, &mut ring, &mut ring_pos);
+                            decode_pcm_frames_to_mono_ring(raw_bytes, nf, channels, block_align, sample_fmt, &mut ring, &mut ring_pos);
                         }
                     }
                     let _ = ((*cap_vtbl).rel_buf)(capture.0, frames);

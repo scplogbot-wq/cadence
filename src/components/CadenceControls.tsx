@@ -289,6 +289,7 @@ export function CadenceSegmentedTabs<T extends string = string>({
     else if (e.key === "End") nextIdx = options.length - 1;
     if (nextIdx >= 0) {
       e.preventDefault();
+      e.stopPropagation();
       onChange(options[nextIdx].value);
       tabRefs.current[nextIdx]?.focus();
     }

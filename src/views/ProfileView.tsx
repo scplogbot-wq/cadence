@@ -165,30 +165,44 @@ export const ProfileView = memo(function ProfileView({
   const addGenre = useCallback((raw: string) => {
     const clean = raw.trim().slice(0, 24);
     if (!clean) return;
+    if (draft.favoriteGenres.some((g) => g.toLowerCase() === clean.toLowerCase())) {
+      setGenreInput("");
+      return;
+    }
+    if (draft.favoriteGenres.length >= 6) {
+      onNotify("You can showcase up to 6 favorite genres.", "info");
+      setGenreInput("");
+      return;
+    }
     setDraft((prev) => {
-      if (prev.favoriteGenres.some((g) => g.toLowerCase() === clean.toLowerCase())) return prev;
-      if (prev.favoriteGenres.length >= 6) {
-        onNotify("You can showcase up to 6 favorite genres.", "info");
+      if (prev.favoriteGenres.some((g) => g.toLowerCase() === clean.toLowerCase()) || prev.favoriteGenres.length >= 6) {
         return prev;
       }
       return { ...prev, favoriteGenres: [...prev.favoriteGenres, clean] };
     });
     setGenreInput("");
-  }, [onNotify]);
+  }, [draft.favoriteGenres, onNotify]);
 
   const addBadge = useCallback((raw: string) => {
     const clean = raw.trim().slice(0, 24);
     if (!clean) return;
+    if (draft.badges.some((b) => b.toLowerCase() === clean.toLowerCase())) {
+      setBadgeInput("");
+      return;
+    }
+    if (draft.badges.length >= 4) {
+      onNotify("You can pin up to 4 profile badges.", "info");
+      setBadgeInput("");
+      return;
+    }
     setDraft((prev) => {
-      if (prev.badges.some((b) => b.toLowerCase() === clean.toLowerCase())) return prev;
-      if (prev.badges.length >= 4) {
-        onNotify("You can pin up to 4 profile badges.", "info");
+      if (prev.badges.some((b) => b.toLowerCase() === clean.toLowerCase()) || prev.badges.length >= 4) {
         return prev;
       }
       return { ...prev, badges: [...prev.badges, clean] };
     });
     setBadgeInput("");
-  }, [onNotify]);
+  }, [draft.badges, onNotify]);
 
   const addSocialLink = useCallback(() => {
     const label = linkLabel.trim().slice(0, 24);
@@ -198,30 +212,29 @@ export const ProfileView = memo(function ProfileView({
       onNotify("Social links must use a valid https:// URL.", "error");
       return;
     }
-    setDraft((prev) => {
-      if (prev.socialLinks.length >= 4) {
-        onNotify("You can add up to 4 social links.", "info");
-        return prev;
-      }
-      return { ...prev, socialLinks: [...prev.socialLinks, { label, url }] };
-    });
+    if (draft.socialLinks.length >= 4) {
+      onNotify("You can add up to 4 social links.", "info");
+      return;
+    }
+    setDraft((prev) => (prev.socialLinks.length >= 4 ? prev : { ...prev, socialLinks: [...prev.socialLinks, { label, url }] }));
     setLinkLabel("");
     setLinkUrl("");
-  }, [linkLabel, linkUrl, onNotify]);
+  }, [draft.socialLinks.length, linkLabel, linkUrl, onNotify]);
 
   const togglePinnedPlaylist = useCallback((playlistId: string) => {
+    const exists = draft.pinnedPlaylistIds.includes(playlistId);
+    if (!exists && draft.pinnedPlaylistIds.length >= 4) {
+      onNotify("You can pin up to 4 playlists on your profile.", "info");
+      return;
+    }
     setDraft((prev) => {
-      const exists = prev.pinnedPlaylistIds.includes(playlistId);
-      if (exists) {
+      if (prev.pinnedPlaylistIds.includes(playlistId)) {
         return { ...prev, pinnedPlaylistIds: prev.pinnedPlaylistIds.filter((id) => id !== playlistId) };
       }
-      if (prev.pinnedPlaylistIds.length >= 4) {
-        onNotify("You can pin up to 4 playlists on your profile.", "info");
-        return prev;
-      }
+      if (prev.pinnedPlaylistIds.length >= 4) return prev;
       return { ...prev, pinnedPlaylistIds: [...prev.pinnedPlaylistIds, playlistId] };
     });
-  }, [onNotify]);
+  }, [draft.pinnedPlaylistIds, onNotify]);
 
   const syncMeta = describeAccountSyncState(accountStatus);
   const pinnedPlaylists = useMemo(
@@ -624,6 +637,7 @@ export const ProfileView = memo(function ProfileView({
                 <input
                   className="cadence-input"
                   maxLength={24}
+                  aria-label="Custom profile badge"
                   placeholder="Custom badge…"
                   value={badgeInput}
                   onChange={(e) => setBadgeInput(e.target.value)}
@@ -663,6 +677,7 @@ export const ProfileView = memo(function ProfileView({
                 <input
                   className="cadence-input"
                   maxLength={24}
+                  aria-label="Favorite genre"
                   placeholder="Add a genre…"
                   value={genreInput}
                   onChange={(e) => setGenreInput(e.target.value)}
@@ -724,6 +739,8 @@ export const ProfileView = memo(function ProfileView({
                     type="file"
                     accept="image/png,image/jpeg,image/webp,image/gif,image/avif"
                     className="sr-only"
+                    tabIndex={-1}
+                    aria-hidden="true"
                     onChange={(e) => {
                       const f = e.target.files?.[0];
                       e.target.value = "";
@@ -848,6 +865,8 @@ export const ProfileView = memo(function ProfileView({
                       type="file"
                       accept="image/png,image/jpeg,image/webp,image/gif,image/avif"
                       className="sr-only"
+                      tabIndex={-1}
+                      aria-hidden="true"
                       onChange={(e) => {
                         const f = e.target.files?.[0];
                         e.target.value = "";
@@ -1074,6 +1093,7 @@ export const ProfileView = memo(function ProfileView({
                 <input
                   className="cadence-input"
                   maxLength={24}
+                  aria-label="Social link label"
                   placeholder="Label (e.g. stats.fm)"
                   value={linkLabel}
                   onChange={(e) => setLinkLabel(e.target.value)}
@@ -1081,6 +1101,7 @@ export const ProfileView = memo(function ProfileView({
                 <input
                   className="cadence-input"
                   maxLength={512}
+                  aria-label="Social link URL"
                   placeholder="https://stats.fm/yourname"
                   value={linkUrl}
                   onChange={(e) => setLinkUrl(e.target.value)}

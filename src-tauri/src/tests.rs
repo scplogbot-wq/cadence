@@ -4375,3 +4375,361 @@
         let _ = std::fs::remove_dir_all(&tmp_dir);
         assert!(res.is_err(), "duplicate case-insensitive ZIP entries must be rejected");
     }
+
+    #[test]
+    fn test_phase1_swim_and_verity_matching_lyrics_and_wasapi_layout() {
+        // 1. clean_title remaster year tail fix
+        assert_eq!(
+            text_util::clean_title("Bohemian Rhapsody - 2011 (Remastered)"),
+            "Bohemian Rhapsody"
+        );
+        assert_eq!(text_util::primary_artist_name("Unknown Artist"), "");
+        assert_eq!(text_util::primary_artist_name("SoundCloud"), "");
+        assert_eq!(text_util::primary_artist_name("Various Artists"), "");
+
+        // 2. Non-English instrumental/cover/mashup/VIP variant flags
+        assert!(text_util::detect_variant_flags("SWIM (반주)").has(text_util::VariantFlags::INSTRUMENTAL));
+        assert!(text_util::detect_variant_flags("SWIM インスト").has(text_util::VariantFlags::INSTRUMENTAL));
+        assert!(text_util::detect_variant_flags("SWIM минус").has(text_util::VariantFlags::INSTRUMENTAL));
+        assert!(text_util::detect_variant_flags("SWIM 커버").has(text_util::VariantFlags::COVER));
+        assert!(text_util::detect_variant_flags("BTS - SWIM (HENRY R$ VIP)").has(text_util::VariantFlags::REMIX));
+        assert!(text_util::detect_title_mashup_flag("misery. x It's me, It's Verity"));
+        assert!(!text_util::detect_title_mashup_flag("It's me, It's Verity"));
+
+        // 3. Verified studio cross-match rejects fan reuploads, VIP remixes, and mashups
+        let bts_swim = Track {
+            id: "yt-qZTVU04UOO4".into(),
+            title: "SWIM".into(),
+            artist: "BTS".into(),
+            album: "ARIRANG".into(),
+            duration_ms: 159_000,
+            artwork_url: String::new(),
+            provider: ProviderKind::Youtube,
+            source_id: "qZTVU04UOO4".into(),
+            external_url: String::new(),
+            played_at: None,
+            platform: None,
+        };
+        let sc_anna = Track {
+            id: "sc-2287299974".into(),
+            title: "SWIM - BTS (New album)".into(),
+            artist: "ANNA".into(),
+            album: String::new(),
+            duration_ms: 146_000,
+            artwork_url: String::new(),
+            provider: ProviderKind::Soundcloud,
+            source_id: "2287299974".into(),
+            external_url: String::new(),
+            played_at: None,
+            platform: None,
+        };
+        let audius_vip = Track {
+            id: "au-vip".into(),
+            title: "BTS - SWIM (HENRY R$ VIP)".into(),
+            artist: "HENRY R$".into(),
+            album: String::new(),
+            duration_ms: 159_000,
+            artwork_url: String::new(),
+            provider: ProviderKind::Audius,
+            source_id: "vip".into(),
+            external_url: String::new(),
+            played_at: None,
+            platform: None,
+        };
+        assert!(!providers::is_verified_studio_cross_match(&bts_swim, &sc_anna));
+        assert!(!providers::is_verified_studio_cross_match(&bts_swim, &audius_vip));
+
+        let verity = Track {
+            id: "yt-9jNqEN2wLB8".into(),
+            title: "It's me, It's Verity".into(),
+            artist: "Horror Skunx".into(),
+            album: String::new(),
+            duration_ms: 122_000,
+            artwork_url: String::new(),
+            provider: ProviderKind::Youtube,
+            source_id: "9jNqEN2wLB8".into(),
+            external_url: String::new(),
+            played_at: None,
+            platform: None,
+        };
+        let sc_mashup = Track {
+            id: "sc-mash".into(),
+            title: "misery. x It's me, It's Verity".into(),
+            artist: "Trashinated".into(),
+            album: String::new(),
+            duration_ms: 122_000,
+            artwork_url: String::new(),
+            provider: ProviderKind::Soundcloud,
+            source_id: "2369153693".into(),
+            external_url: String::new(),
+            played_at: None,
+            platform: None,
+        };
+        let sc_meme = Track {
+            id: "sc-meme".into(),
+            title: "ITS ME ITS VERITY (BOI TUFF ALERT)".into(),
+            artist: "KAS.".into(),
+            album: String::new(),
+            duration_ms: 122_000,
+            artwork_url: String::new(),
+            provider: ProviderKind::Soundcloud,
+            source_id: "2363233844".into(),
+            external_url: String::new(),
+            played_at: None,
+            platform: None,
+        };
+        assert!(!providers::is_verified_studio_cross_match(&verity, &sc_mashup));
+        assert!(!providers::is_verified_studio_cross_match(&verity, &sc_meme));
+
+        // 4. LRCLIB superstring rejection, bogus LRC timestamp rejection, instrumental rejection, and Verity filler matching
+        let bogus_swim_superstring = serde_json::json!({
+            "trackName": "SWIM - Trust",
+            "artistName": "BTS",
+            "duration": 159.0,
+            "instrumental": false,
+            "syncedLyrics": "[00:05.00] Wrong song"
+        });
+        assert!(lyrics::validate_and_parse_lrclib_item(&bogus_swim_superstring, "SWIM", "BTS", Some(159_000), false).is_none());
+
+        let inst_with_text = serde_json::json!({
+            "trackName": "SWIM",
+            "artistName": "BTS",
+            "duration": 159.0,
+            "instrumental": true,
+            "plainLyrics": "Instrumental"
+        });
+        assert!(lyrics::validate_and_parse_lrclib_item(&inst_with_text, "SWIM", "BTS", Some(159_000), false).is_none());
+
+        // Self-contradictory LRCLIB 39803812 (duration 147s, LRC timestamps to 158.42s) must downgrade synced -> plain
+        let bogus_ts_lrc = "[00:03.49] Line 1\n[00:15.00] Line 2\n[00:35.00] Line 3\n[01:00.00] Line 4\n[01:30.00] Line 5\n[02:10.00] Line 6\n[02:38.42] Final line";
+        assert!(!lyrics::validate_synced_lrc(bogus_ts_lrc, Some(159), Some(147)));
+        // MV 244s with 158.42s studio LRC (7 lines) must reject synced timestamps
+        assert!(!lyrics::validate_synced_lrc(bogus_ts_lrc, Some(244), Some(244)));
+        // Authentic 159s studio track with 158.42s LRC passes cleanly
+        assert!(lyrics::validate_synced_lrc(bogus_ts_lrc, Some(159), Some(159)));
+
+        // "Hey it's me, it's Verity" matches "It's me, It's Verity" cleanly
+        let verity_item = serde_json::json!({
+            "trackName": "It's me, It's Verity",
+            "artistName": "Horror Skunx",
+            "duration": 122.0,
+            "instrumental": false,
+            "syncedLyrics": "[00:05.00] Hey it's me\n[00:10.00] It's Verity",
+            "plainLyrics": "Hey it's me\nIt's Verity"
+        });
+        let matched_v = lyrics::validate_and_parse_lrclib_item(
+            &verity_item,
+            "Hey it's me, it's Verity",
+            "Horror Skunx",
+            Some(122_000),
+            false,
+        );
+        assert!(matched_v.is_some(), "Filler-prefixed Verity title must match canonical Verity lyrics");
+
+        // 5. Windows WASAPI WaveFormatExtensible packed layout verification (offset 24, size 40)
+        #[cfg(target_os = "windows")]
+        {
+            use crate::win_loopback_fft::{WaveFormatEx, WaveFormatExtensible};
+            assert_eq!(std::mem::size_of::<WaveFormatEx>(), 18);
+            assert_eq!(std::mem::size_of::<WaveFormatExtensible>(), 40);
+            assert_eq!(std::mem::offset_of!(WaveFormatExtensible, sub_format), 24);
+            let mut raw = [0u8; 40];
+            raw[0..2].copy_from_slice(&0xfffeu16.to_le_bytes()); // WAVE_FORMAT_EXTENSIBLE
+            raw[16..18].copy_from_slice(&22u16.to_le_bytes()); // cbSize = 22
+            let expected_guid = windows_core::GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+            unsafe {
+                let p = raw.as_mut_ptr() as *mut WaveFormatExtensible;
+                std::ptr::write_unaligned(std::ptr::addr_of_mut!((*p).sub_format), expected_guid);
+                let read_back = std::ptr::read_unaligned(std::ptr::addr_of!((*p).sub_format));
+                assert_eq!(read_back, expected_guid);
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_verify_swim_and_verity_stream_and_lyrics() {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(25))
+            .build()
+            .unwrap();
+        let stream_cache: providers::StreamCache = std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new()));
+        let flight = crate::cache::SingleFlight::new();
+        let accounts = LinkedAccounts::default();
+        let lyr_cache: crate::cache::SingleFlightCache<crate::models::LyricsData> =
+            crate::cache::SingleFlightCache::new(std::time::Duration::from_secs(60), 16);
+
+        // 1. BTS - SWIM (official ATV qZTVU04UOO4, 159s)
+        let swim_track = Track {
+            id: "yt-qZTVU04UOO4".into(),
+            title: "SWIM".into(),
+            artist: "BTS".into(),
+            album: "ARIRANG".into(),
+            duration_ms: 159_000,
+            artwork_url: String::new(),
+            provider: ProviderKind::Youtube,
+            source_id: "qZTVU04UOO4".into(),
+            external_url: String::new(),
+            played_at: None,
+            platform: None,
+        };
+        let swim_stream = providers::resolve_track_stream(&client, &swim_track, &stream_cache, &flight, &accounts, true, None)
+            .await
+            .expect("SWIM stream must resolve");
+        println!("LIVE_SWIM_STREAM: provider={:?} mime={} url={}", swim_stream.provider, swim_stream.mime_type, swim_stream.url);
+        assert_eq!(
+            swim_stream.provider,
+            ProviderKind::Youtube,
+            "SWIM must resolve to authentic YouTube studio stream/embed, not unverified fan upload: got {:?}",
+            swim_stream.provider
+        );
+
+        let swim_lyrics = lyrics::fetch_lyrics(&client, &lyr_cache, "SWIM", "BTS", Some("ARIRANG"), Some(159_000))
+            .await
+            .expect("SWIM lyrics must resolve");
+        println!("LIVE_SWIM_LYRICS: source={} inst={} has_sync={} has_plain={}",
+            swim_lyrics.source, swim_lyrics.instrumental, swim_lyrics.synced_lyrics.is_some(), swim_lyrics.plain_lyrics.is_some());
+        assert!(!swim_lyrics.instrumental, "SWIM must not be marked instrumental");
+        if let Some(ref sync) = swim_lyrics.synced_lyrics {
+            let (cnt, max_s) = lyrics::lrc_timestamp_stats(sync);
+            println!("LIVE_SWIM_LRC: lines={cnt} max_sec={max_s:.2}");
+            assert!(lyrics::validate_synced_lrc(sync, Some(159), Some(159)));
+        } else {
+            assert!(swim_lyrics.plain_lyrics.is_some());
+        }
+
+        // 2. Horror Skunx - It's me, It's Verity (official ATV 9jNqEN2wLB8, 122s)
+        let verity_track = Track {
+            id: "yt-9jNqEN2wLB8".into(),
+            title: "It's me, It's Verity".into(),
+            artist: "Horror Skunx".into(),
+            album: String::new(),
+            duration_ms: 122_000,
+            artwork_url: String::new(),
+            provider: ProviderKind::Youtube,
+            source_id: "9jNqEN2wLB8".into(),
+            external_url: String::new(),
+            played_at: None,
+            platform: None,
+        };
+        let verity_stream = providers::resolve_track_stream(&client, &verity_track, &stream_cache, &flight, &accounts, true, None)
+            .await
+            .expect("Verity stream must resolve");
+        println!("LIVE_VERITY_STREAM: provider={:?} mime={} url={}", verity_stream.provider, verity_stream.mime_type, verity_stream.url);
+        assert_eq!(
+            verity_stream.provider,
+            ProviderKind::Youtube,
+            "Verity must resolve to authentic YouTube studio stream/embed, got {:?}",
+            verity_stream.provider
+        );
+
+        let verity_lyrics = lyrics::fetch_lyrics(&client, &lyr_cache, "It's me, It's Verity", "Horror Skunx", None, Some(122_000))
+            .await;
+        println!("LIVE_VERITY_LYRICS: {:?}", verity_lyrics.as_ref().map(|l| (&l.source, l.instrumental, l.synced_lyrics.is_some(), l.plain_lyrics.is_some())));
+        if let Ok(ref vl) = verity_lyrics {
+            assert!(!vl.instrumental);
+            if let Some(ref sync) = vl.synced_lyrics {
+                let (cnt, max_s) = lyrics::lrc_timestamp_stats(sync);
+                println!("LIVE_VERITY_LRC: lines={cnt} max_sec={max_s:.2}");
+                assert!(lyrics::validate_synced_lrc(sync, Some(122), Some(122)));
+            }
+        }
+    }
+
+    #[test]
+    fn test_phase6_mime_aliases_zip_backslash_catalog_cache_and_local_library() {
+        // 1. MIME alias normalization
+        assert_eq!(crate::validate_plugin_stream_mime(Some("audio/x-flac".into())).unwrap(), "audio/flac");
+        assert_eq!(crate::validate_plugin_stream_mime(Some("audio/x-m4a; codecs=mp4a".into())).unwrap(), "audio/mp4");
+        assert_eq!(crate::validate_plugin_stream_mime(Some("audio/x-wav".into())).unwrap(), "audio/wav");
+        assert_eq!(crate::validate_plugin_stream_mime(Some("audio/mp3".into())).unwrap(), "audio/mpeg");
+        assert_eq!(crate::validate_plugin_stream_mime(Some("audio/aacp".into())).unwrap(), "audio/aac");
+        assert!(crate::validate_plugin_stream_mime(Some("text/html".into())).is_err());
+
+        // 2. Windows ZIP backslash directory entries skipped cleanly
+        let zip_bytes = plugins::build_zip_package(&[
+            ("assets\\", b""),
+            ("cadence-plugin.json", b"{}"),
+            ("assets/icon.txt", b"ok"),
+        ])
+        .unwrap();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cadence_phase6_test_{}",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let extract_dir = tmp_dir.join("extracted");
+        plugins::extract_zip_package(&zip_bytes, &extract_dir)
+            .expect("Windows backslash directory entry must be skipped cleanly");
+        assert!(extract_dir.join("assets").join("icon.txt").is_file());
+
+        // 3. Catalog cache invalidated when switching catalog URL
+        let data_dir = tmp_dir.join("data");
+        let pm = plugins::PluginManager::open(data_dir.clone());
+        let cache_file = data_dir.join("plugins").join("catalog-cache.json");
+        std::fs::write(&cache_file, r#"{"plugins":[{"id":"stale.plugin"}]}"#).unwrap();
+        assert!(cache_file.is_file());
+        pm.set_catalog_url("https://example.com/custom-catalog.json").unwrap();
+        assert!(!cache_file.is_file(), "set_catalog_url must clear stale catalog-cache.json");
+
+        // 4. Local library: diacritic search + root invalidation when folderPath changes
+        let folder_a = tmp_dir.join("music_a");
+        let folder_b = tmp_dir.join("music_b");
+        std::fs::create_dir_all(&folder_a).unwrap();
+        std::fs::create_dir_all(&folder_b).unwrap();
+        std::fs::write(folder_a.join("Beyoncé - Halo.mp3"), b"ID3fake").unwrap();
+        std::fs::write(folder_b.join("Other - Track.mp3"), b"ID3fake").unwrap();
+
+        let local_manifest = serde_json::json!({
+            "schemaVersion": 1,
+            "id": "cadence.local-library",
+            "name": "Local Music Library",
+            "version": "1.0.0",
+            "author": "Cadence",
+            "description": "Local files",
+            "minAppVersion": "1.3.0",
+            "official": true,
+            "category": "providers",
+            "license": "MIT",
+            "permissions": ["local-folders", "provider:stream"],
+            "allowedHosts": [],
+            "contributions": {},
+            "settingsSchema": [
+                { "key": "folderPath", "label": "Music Folder", "type": "folder", "default": "" },
+                { "key": "recursive", "label": "Recursive", "type": "boolean", "default": true },
+                { "key": "readEmbeddedTags", "label": "Read Tags", "type": "boolean", "default": false }
+            ]
+        });
+        let local_zip = plugins::build_zip_package(&[(
+            "cadence-plugin.json",
+            &serde_json::to_vec(&local_manifest).unwrap(),
+        )])
+        .unwrap();
+        pm.install_package_bytes(
+            &local_zip,
+            "official",
+            vec!["local-folders".into(), "provider:stream".into()],
+        )
+        .unwrap();
+        let mut settings_a = std::collections::HashMap::new();
+        settings_a.insert("folderPath".into(), serde_json::json!(folder_a.to_string_lossy()));
+        settings_a.insert("readEmbeddedTags".into(), serde_json::json!(false));
+        pm.update_settings("cadence.local-library", settings_a).unwrap();
+
+        let found = pm.scan_local_library(Some("beyonce")).unwrap();
+        assert_eq!(found.len(), 1, "Diacritic-insensitive local search must find Beyoncé via 'beyonce'");
+        let old_id = found[0].source_id.clone();
+        assert!(pm.resolve_local_track(&old_id).is_ok());
+
+        // Switch configured folder to folder_b -> old source_id from folder_a must be rejected
+        let mut settings_b = std::collections::HashMap::new();
+        settings_b.insert("folderPath".into(), serde_json::json!(folder_b.to_string_lossy()));
+        settings_b.insert("readEmbeddedTags".into(), serde_json::json!(false));
+        pm.update_settings("cadence.local-library", settings_b).unwrap();
+        assert!(
+            pm.resolve_local_track(&old_id).is_err(),
+            "Old folder_a track must be rejected after folderPath switches to folder_b"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }

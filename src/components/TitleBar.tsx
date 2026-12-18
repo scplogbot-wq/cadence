@@ -111,9 +111,7 @@ export const TitleBar = memo(function TitleBar({
   };
 
   return (
-    <header className="titlebar" data-tauri-drag-region onDoubleClick={(e) => {
-      if (!(e.target as HTMLElement).closest("button, input, select, form")) handleMaximize();
-    }}>
+    <header className="titlebar" data-tauri-drag-region>
       <div className="brand-mark" data-tauri-drag-region>
         <span className="brand-mark__badge" aria-hidden="true" data-tauri-drag-region>
           <AudioLines size={15} strokeWidth={2.25} className="brand-mark__icon" />

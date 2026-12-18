@@ -247,3 +247,82 @@ test("PlaybackQueueController: initial play failover and mid-song recovery skip 
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(ctrl.getSnapshot().activeQualityLabel, "audius");
 });
+
+test("PlaybackQueueController: repeat-one resume race does not hijack newer track, explicit resumeTimeSec preserved, prev() skips live duration<=0", async () => {
+  let resumeResolve!: (ok: boolean) => void;
+  const playCalls: Array<{ url: string; resumeAt: number }> = [];
+  let currentTime = 0;
+  let duration = 0;
+  let playing = false;
+  let hasSrc = false;
+
+  const port: AudioPlaybackPort = {
+    abortActiveLoad: () => {},
+    setMetadata: () => {},
+    playStream: async (proxyUrl, _isHls, resumeAt) => {
+      playCalls.push({ url: proxyUrl, resumeAt });
+      hasSrc = true;
+      playing = true;
+    },
+    stop: () => { playing = false; hasSrc = false; },
+    pause: () => { playing = false; },
+    resume: () => new Promise<boolean>((res) => { resumeResolve = res; }),
+    seek: (sec) => { currentTime = sec; },
+    isPlaying: () => playing,
+    hasSource: () => hasSrc,
+    getCurrentTime: () => currentTime,
+    getSnapshot: () => ({ playing, currentTime, duration, error: null }),
+  };
+
+  let repeatMode: PlaybackPolicy["repeat"] = "one";
+  const policy = (): PlaybackPolicy => ({
+    shuffle: false,
+    repeat: repeatMode,
+    accounts: makeAccounts({ providerOrder: ["youtube", "soundcloud"] }),
+    pluginsEnabled: false,
+    chordsEnabled: false,
+  });
+
+  const transport: PlaybackTransport = {
+    resolveTrackStream: async (track, _refresh, prov): Promise<PlaybackStream> => ({
+      proxyUrl: `http://127.0.0.1/stream/${track.id}/${prov ?? "youtube"}`,
+      mimeType: "audio/mp4",
+      bitrate: 160,
+      isHls: false,
+      qualityLabel: prov ?? "youtube",
+      resolvedProvider: (prov ?? "youtube") as Track["provider"],
+      title: track.title,
+      artist: track.artist,
+    }),
+    prefetchTrackStream: async () => false,
+    fetchYouTubeUpNext: async () => [],
+  };
+
+  const ctrl = new PlaybackQueueController(transport, port, { getPolicy: policy });
+  const t1 = makeTrack("t1");
+  const t2 = makeTrack("t2");
+  await ctrl.playIndex(0, [t1, t2]);
+
+  // Trigger repeat-one advance -> calls audio.resume() which is pending
+  ctrl.handleTrackEnded();
+  // User immediately clicks next to play t2 before stale resume rejects/returns false
+  await ctrl.playIndex(1);
+  resumeResolve(false);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(ctrl.getCurrentTrack()?.id, "t2", "stale repeat-one resume failure must NOT replay t1");
+
+  // Explicit resumeTimeSec passed to handlePlaybackError survives audio clock reset to 0
+  currentTime = 0;
+  playCalls.length = 0;
+  ctrl.handlePlaybackError("embed died", 73.5);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(playCalls[0]?.resumeAt, 73.5);
+
+  // prev() on stream with duration === 0 skips to previous track even if currentTime > 4
+  repeatMode = "off";
+  currentTime = 30;
+  duration = 0;
+  ctrl.prev();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(ctrl.getCurrentTrack()?.id, "t1");
+});

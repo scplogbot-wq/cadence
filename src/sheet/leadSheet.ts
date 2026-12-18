@@ -1,6 +1,6 @@
 import type { ChordChartData, NotationMode, SheetMusicData } from "../api/bridge.ts";
 import { parseChordSheet } from "../chords/parser.ts";
-import { isMinorQuality, parseChordSymbol } from "../chords/theory.ts";
+import { getChordIntervals, isMinorQuality, parseChordSymbol } from "../chords/theory.ts";
 
 function xmlEscape(raw: string): string {
   return raw
@@ -31,13 +31,15 @@ const PC_TO_PITCH: Array<{ step: string; alter: number }> = [
 
 const GUITAR_OPEN_MIDI = [64, 59, 55, 50, 45, 40];
 
-function chooseGuitarFret(midi: number): { string: number; fret: number } | null {
+function chooseGuitarFret(midi: number, usedStrings: ReadonlySet<number>): { string: number; fret: number } | null {
   let best: { string: number; fret: number; score: number } | null = null;
   for (let i = 0; i < GUITAR_OPEN_MIDI.length; i++) {
+    const strNum = i + 1;
+    if (usedStrings.has(strNum)) continue;
     const f = midi - GUITAR_OPEN_MIDI[i];
     if (f < 0 || f > 15) continue;
     const score = f === 0 ? 0 : f;
-    if (!best || score < best.score) best = { string: i + 1, fret: f, score };
+    if (!best || score < best.score) best = { string: strNum, fret: f, score };
   }
   return best ? { string: best.string, fret: best.fret } : null;
 }
@@ -144,10 +146,19 @@ export function buildLeadSheetFromChords(
     if (entry.section) {
       parts.push(`      <direction placement="above"><direction-type><rehearsal>${xmlEscape(entry.section)}</rehearsal></direction-type></direction>\n`);
     }
+    if (/^N\.?C\.?$/i.test(entry.symbol.trim())) {
+      parts.push(
+        `      <direction placement="above"><direction-type><words>N.C.</words></direction-type></direction>\n` +
+          `      <note><rest/><duration>4</duration><voice>1</voice><type>whole</type>` +
+          (entry.lyric ? `<lyric number="1"><text>${xmlEscape(entry.lyric)}</text></lyric>` : "") +
+          `</note>\n`,
+      );
+      parts.push(`    </measure>\n`);
+      return;
+    }
     const sym = parseChordSymbol(entry.symbol);
     const rootPc = sym?.rootPc ?? 0;
-    const isMinor = Boolean(sym && isMinorQuality(sym.quality));
-    const intervals = isMinor ? [0, 3, 7] : [0, 4, 7];
+    const intervals = sym ? getChordIntervals(sym.quality).slice(0, 4) : [0, 4, 7];
     const rootPitch = PC_TO_PITCH[rootPc] ?? PC_TO_PITCH[0];
 
     parts.push(
@@ -158,11 +169,10 @@ export function buildLeadSheetFromChords(
 
     const usedStrings = new Set<number>();
     intervals.forEach((semi, ci) => {
-      const midi = 48 + ((rootPc + semi) % 12) + (rootPc + semi >= 12 ? 12 : 0);
+      const midi = 48 + rootPc + semi;
       const p = PC_TO_PITCH[midi % 12];
       const oct = Math.floor(midi / 12) - 1;
-      const tech = chooseGuitarFret(midi);
-      const useTech = tech && !usedStrings.has(tech.string) ? tech : null;
+      const useTech = chooseGuitarFret(midi, usedStrings);
       if (useTech) usedStrings.add(useTech.string);
       parts.push(
         `      <note>${ci > 0 ? "<chord/>" : ""}<pitch><step>${p.step}</step>${p.alter !== 0 ? `<alter>${p.alter}</alter>` : ""}<octave>${oct}</octave></pitch>` +

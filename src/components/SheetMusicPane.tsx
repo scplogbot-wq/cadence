@@ -123,8 +123,8 @@ export const SheetMusicPane = memo(function SheetMusicPane({
 
   const notationMode: NotationMode = config.notationMode || "sheet";
   const zoom = Math.max(75, Math.min(150, config.sheetZoom || 100));
-  const renderSettingsRef = useRef({ notationMode, zoom, surface, transpose });
-  renderSettingsRef.current = { notationMode, zoom, surface, transpose };
+  const renderSettingsRef = useRef({ notationMode, zoom, surface, transpose, themeRevision });
+  renderSettingsRef.current = { notationMode, zoom, surface, transpose, themeRevision };
 
   const effectiveSheet = useMemo<SheetMusicData | null>(() => {
     if (sheetData) return sheetData;
@@ -327,7 +327,7 @@ export const SheetMusicPane = memo(function SheetMusicPane({
           latest.surface,
           latest.transpose,
         );
-        lastRenderedSigRef.current = `${resolved.safeTrackIndex}|${latest.notationMode}|${latest.zoom}|${latest.surface}|${latest.transpose}`;
+        lastRenderedSigRef.current = `${resolved.safeTrackIndex}|${latest.notationMode}|${latest.zoom}|${latest.surface}|${latest.transpose}|${latest.themeRevision}`;
         api.renderScore(score, [resolved.safeTrackIndex]);
       } catch (err) {
         if (!cancelled && mountedRef.current) {

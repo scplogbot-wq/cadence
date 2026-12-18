@@ -187,3 +187,64 @@ test("StateSyncController: hydration, debounced save coalescing, pre-sync flush,
     ctrl.dispose();
   }
 });
+
+test("StateSyncController: preserves mid-sync local edits and flushes pending save before signOut", async () => {
+  const signedInStatus = makeAccountStatus({
+    mode: "account",
+    signedIn: true,
+    username: "julio",
+    syncServerUrl: "https://sync.example",
+    syncState: "synced",
+    revision: 5,
+  });
+  let releaseSync!: (res: SyncResult) => void;
+  const order: string[] = [];
+
+  const transport: StateSyncTransport = {
+    loadPersistedState: async () => makeState({ themeId: "base-theme" }),
+    savePersistedState: async (st) => {
+      order.push(`save:${st.themeId}`);
+    },
+    getAccountStatus: async () => signedInStatus,
+    syncAccountNow: () =>
+      new Promise<SyncResult>((res) => {
+        releaseSync = res;
+      }),
+    signOutAccount: async () => {
+      order.push("signOut");
+      return { status: makeAccountStatus(), state: makeState({ themeId: "guest" }) };
+    },
+  };
+
+  const ctrl = new StateSyncController(transport, {
+    initialState: makeState(),
+    initialAccountStatus: makeAccountStatus(),
+    saveDebounceMs: 60,
+    syncDebounceMs: 120,
+    bootSyncDelayMs: 500,
+  });
+
+  try {
+    await ctrl.hydrate();
+    const syncPromise = ctrl.syncNow(true);
+    await new Promise((r) => setTimeout(r, 10));
+
+    // User edits state while syncAccountNow is in flight
+    ctrl.setState((prev) => ({ ...prev, themeId: "mid-sync-user-edit" }));
+    releaseSync({
+      status: { ...signedInStatus, revision: 6 },
+      state: makeState({ themeId: "stale-remote-theme" }),
+      changed: true,
+    });
+    await syncPromise;
+
+    // Newer mid-sync local edit must NOT be overwritten by stale remote snapshot
+    assert.equal(ctrl.getState().themeId, "mid-sync-user-edit");
+
+    // Calling signOut immediately MUST flush the pending debounced edit before signOutAccount runs
+    await ctrl.signOut();
+    assert.deepEqual(order.slice(-2), ["save:mid-sync-user-edit", "signOut"]);
+  } finally {
+    ctrl.dispose();
+  }
+});

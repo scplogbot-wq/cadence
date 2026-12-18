@@ -99,7 +99,7 @@ pub async fn fetch_global_charts(client: &Client, limit: usize) -> Result<Vec<Tr
     let clamped = limit.clamp(1, 100);
     let val = api_get(client, &format!("/charts/top/tracks?limit={clamped}"), None).await.map_err(|(_, m)| m)?;
     Ok(val.get("items").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[])
-        .iter().filter_map(|r| r.get("track").map(|t| parse_track_node(t, "sfm-chart", None, None)))
+        .iter().filter_map(|r| r.get("track").filter(|v| v.is_object()).map(|t| parse_track_node(t, "sfm-chart", None, None)))
         .take(clamped).collect())
 }
 
@@ -152,7 +152,7 @@ pub async fn fetch_dashboard(client: &Client, raw_handle: &str, range: &str, tok
     let mut warnings: Vec<String> = Vec::new();
     let cur_had_401 = matches!(cur_res, Err((401, _)));
     let currently_playing = cur_res.ok().and_then(|v| {
-        v.pointer("/item/track").map(|t| {
+        v.pointer("/item/track").filter(|node| node.is_object()).map(|t| {
             parse_track_node(t, "sfm-live", None, v.pointer("/item/platform").and_then(Value::as_str).map(String::from))
         })
     });
@@ -173,12 +173,8 @@ pub async fn fetch_dashboard(client: &Client, raw_handle: &str, range: &str, tok
         }
         Err(_) => StatsFmSummary { count: 0, duration_ms: 0, avg_track_ms: 0, range: vr.into(), privacy_restricted: false },
     };
-    let had_401 = cur_had_401
-        || matches!(stats_res, Err((401, _)))
-        || matches!(recent_res, Err((401, _)))
-        || matches!(tt_res, Err((401, _)))
-        || matches!(ta_res, Err((401, _)))
-        || matches!(tal_res, Err((401, _)));
+    let core_results: [&Result<Value, (u16, String)>; 5] = [&stats_res, &recent_res, &tt_res, &ta_res, &tal_res];
+    let had_401 = cur_had_401 || core_results.iter().any(|r| matches!(r, Err((401, _))));
     if had_401 && !warnings.iter().any(|w| w.contains("401")) {
         warnings.push("Your stats.fm private token was rejected or expired (HTTP 401)".into());
     }
@@ -187,8 +183,29 @@ pub async fn fetch_dashboard(client: &Client, raw_handle: &str, range: &str, tok
     if matches!(ta_res, Err((403, _))) { warnings.push("Top artists are set to private".into()); }
     if matches!(tal_res, Err((403, _))) { warnings.push("Top albums are set to private".into()); }
 
+    let mut non_auth_err_count = 0usize;
+    let mut had_429 = false;
+    let mut first_transient_msg: Option<String> = None;
+    for r in core_results {
+        if let Err((code, msg)) = r {
+            if *code != 401 && *code != 403 {
+                non_auth_err_count += 1;
+                if *code == 429 { had_429 = true; }
+                if first_transient_msg.is_none() { first_transient_msg = Some(msg.clone()); }
+            }
+        }
+    }
+    if non_auth_err_count == core_results.len() {
+        return Err(first_transient_msg.unwrap_or_else(|| "stats.fm API is currently unavailable".into()));
+    }
+    if had_429 {
+        warnings.push("stats.fm rate-limited some requests (HTTP 429) — try refreshing shortly".into());
+    } else if let Some(msg) = first_transient_msg {
+        warnings.push(format!("Some stats.fm sections could not be loaded: {msg}"));
+    }
+
     let recent = items_arr(&recent_res).iter().filter_map(|it| {
-        let t = it.get("track")?;
+        let t = it.get("track").filter(|v| v.is_object())?;
         let end_time = it.get("endTime").and_then(Value::as_str).unwrap_or("").to_string();
         let platform = it.get("platform").and_then(Value::as_str).unwrap_or("").to_string();
         let track = parse_track_node(t, "sfm-recent", Some(end_time.clone()), (!platform.is_empty()).then(|| platform.clone()));
@@ -198,11 +215,11 @@ pub async fn fetch_dashboard(client: &Client, raw_handle: &str, range: &str, tok
     let u = |v: &Value, k| v.get(k).and_then(Value::as_u64).unwrap_or(0);
     let top_tracks = items_arr(&tt_res).iter().filter_map(|it| Some(StatsFmTopTrack {
         position: u(it, "position") as u32, streams: u(it, "streams"), played_ms: u(it, "playedMs"),
-        track: parse_track_node(it.get("track")?, "sfm-top", None, None),
+        track: parse_track_node(it.get("track").filter(|v| v.is_object())?, "sfm-top", None, None),
     })).take(30).collect();
 
     let top_artists = items_arr(&ta_res).iter().filter_map(|it| {
-        let a = it.get("artist")?;
+        let a = it.get("artist").filter(|v| v.is_object())?;
         Some(StatsFmTopArtist {
             position: u(it, "position") as u32, streams: u(it, "streams"), played_ms: u(it, "playedMs"),
             name: a.get("name").and_then(Value::as_str).unwrap_or("Artist").into(),
@@ -213,7 +230,7 @@ pub async fn fetch_dashboard(client: &Client, raw_handle: &str, range: &str, tok
     }).take(20).collect();
 
     let top_albums = items_arr(&tal_res).iter().filter_map(|it| {
-        let al = it.get("album")?;
+        let al = it.get("album").filter(|v| v.is_object())?;
         Some(StatsFmTopAlbum {
             position: u(it, "position") as u32, streams: u(it, "streams"), played_ms: u(it, "playedMs"),
             name: al.get("name").and_then(Value::as_str).unwrap_or("Album").into(),

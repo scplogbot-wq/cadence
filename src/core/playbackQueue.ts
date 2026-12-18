@@ -383,15 +383,18 @@ export class PlaybackQueueController {
         void this.playIndex(curIdx, undefined, true);
         return;
       }
+      const reqId = this.playRequestId;
       this.audio.seek(0);
       void this.audio
         .resume()
         .then((ok) => {
+          if (reqId !== this.playRequestId) return;
           if (!ok && curIdx >= 0 && curIdx < this.snap.queue.length) {
             void this.playIndex(curIdx, undefined, true);
           }
         })
         .catch(() => {
+          if (reqId !== this.playRequestId) return;
           if (curIdx >= 0 && curIdx < this.snap.queue.length) {
             void this.playIndex(curIdx, undefined, true);
           }
@@ -419,7 +422,9 @@ export class PlaybackQueueController {
       if (policy.repeat === "all") {
         this.shufflePlayed.clear();
         if (curTrack) this.shufflePlayed.add(curTrack.id);
-        let pick = Math.floor(this.random() * curQueue.length);
+        let pick = nextIdx >= 0 && nextIdx < curQueue.length && nextIdx !== curIdx
+          ? nextIdx
+          : Math.floor(this.random() * curQueue.length);
         if (pick === curIdx) pick = (curIdx + 1) % curQueue.length;
         if (curIdx >= 0) this.shuffleHistory = [...this.shuffleHistory.slice(-39), curIdx];
         void this.playIndex(pick);
@@ -446,7 +451,7 @@ export class PlaybackQueueController {
   prev = (): void => {
     const curTrack = this.snap.currentTrack;
     const snap = this.audio.getSnapshot();
-    const isLive = curTrack?.provider === "radio" || !Number.isFinite(snap.duration);
+    const isLive = curTrack?.provider === "radio" || !Number.isFinite(snap.duration) || snap.duration <= 0;
     if (!isLive && this.audio.getCurrentTime() > 4) {
       this.audio.seek(0);
       return;
@@ -487,7 +492,7 @@ export class PlaybackQueueController {
     }
   };
 
-  handlePlaybackError = (msg: string): void => {
+  handlePlaybackError = (msg: string, resumeTimeSec?: number): void => {
     const idx = this.snap.queueIndex;
     const curTrack = this.snap.currentTrack;
     if (curTrack && this.snap.resolvingId === null) {
@@ -508,7 +513,10 @@ export class PlaybackQueueController {
         const nextProv = getEnabledProviders(this.getPolicy().accounts, true).find((p) => !failed.includes(p));
         if (nextProv) {
           this.midSongRecovery = { trackId: curTrack.id, failedProviders: [...failed, nextProv], attempts: attempts + 1 };
-          void this.playIndex(idx, undefined, true, nextProv, this.audio.getCurrentTime(), { isRecoveryAttempt: true });
+          const resumeAt = typeof resumeTimeSec === "number" && Number.isFinite(resumeTimeSec) && resumeTimeSec > 0
+            ? resumeTimeSec
+            : this.audio.getCurrentTime();
+          void this.playIndex(idx, undefined, true, nextProv, resumeAt, { isRecoveryAttempt: true });
           return;
         }
       }

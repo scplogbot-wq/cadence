@@ -327,6 +327,7 @@ export default function App() {
   const [toastItem, setToastItem] = useState<ToastItem | null>(null);
   const toastSeqRef = useRef(0);
   const searchReqIdRef = useRef(0);
+  const activeSearchIdRef = useRef<number | null>(null);
   const searchDebounceRef = useRef<number | null>(null);
   const searchCacheRef = useRef<Map<string, { ts: number; rows: Track[] }>>(new Map());
   const statsReqIdRef = useRef(0);
@@ -408,7 +409,9 @@ export default function App() {
 
   useEffect(() => {
     sleepTimerStore.configure(audio, () => {
+      const wasResolving = playbackQueue.getSnapshot().resolvingId !== null;
       playbackQueue.cancelActiveResolve();
+      if (wasResolving) audio.abortActiveLoad(true);
       showToast("Sleep timer finished — playback paused");
     });
   }, [audio, playbackQueue, showToast]);
@@ -619,8 +622,7 @@ export default function App() {
     };
   }, [audio, stateSync]);
 
-  // 3. Apply Theme CSS vars + Shader palette + Stage unmount timer
-  useEffect(() => { applyThemeCssVars(activeTheme, state.appearance, state.shader.frost); }, [activeTheme, state.appearance, state.shader.frost]);
+  // 3. Apply Theme CSS vars + Shader palette + Stage unmount timer (ordered with UI skins below)
   useEffect(() => { shaderEngineRef.current?.setColors(activeTheme.shaderColors, activeTheme.polarity); }, [activeTheme]);
   useEffect(() => {
     if (stageOpen) { setStageMounted(true); return; }
@@ -775,8 +777,10 @@ export default function App() {
     return () => { cancelled = true; };
   }, [effectiveProxyBase]);
 
-  // Apply active UI skins, layout overrides, wallpapers, and sanitized user CSS live
+  // Apply active theme CSS variables first, then overlay active UI skins, layout overrides, wallpapers, and sanitized user CSS live
   useEffect(() => {
+    const applyBaseTheme = () => applyThemeCssVars(activeTheme, state.appearance, state.shader.frost);
+    applyBaseTheme();
     if (!PLUGINS_ENABLED) return;
     applyUiCustomizations({
       safeMode: pluginSnap.safeMode,
@@ -785,8 +789,9 @@ export default function App() {
       })),
       userOverrides: pluginSnap.userUiOverrides,
       proxyBase: effectiveProxyBase,
+      onRestoreTheme: applyBaseTheme,
     });
-  }, [pluginSnap.safeMode, pluginSnap.uiSkins, pluginSnap.userUiOverrides, effectiveProxyBase]);
+  }, [activeTheme, state.appearance, state.shader.frost, pluginSnap.safeMode, pluginSnap.uiSkins, pluginSnap.userUiOverrides, effectiveProxyBase]);
 
   const hasAnyUiCustomizations = useMemo(() => {
     const u = pluginSnap.userUiOverrides;
@@ -876,16 +881,29 @@ export default function App() {
     }
   }, [paletteOpen, accountModalOpen, sourcePickerOpen]);
 
+  const [docHidden, setDocHidden] = useState(() => (typeof document !== "undefined" ? document.hidden : false));
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const onVis = () => setDocHidden(document.hidden);
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
+  }, []);
+
+  const wantEmbedFft =
+    audioSnap.dspMode === "embed-unavailable" &&
+    audioSnap.playing &&
+    !docHidden &&
+    (!state.shader.paused || stageOpen || pluginNeedsAudio);
+
   useEffect(() => {
     if (!isTauriRuntime()) return;
-    const wantEmbedFft = audioSnap.dspMode === "embed-unavailable" && audioSnap.playing && (!state.shader.paused || stageOpen || pluginNeedsAudio);
     void invoke("set_embed_fft_active", { active: wantEmbedFft }).catch(() => {});
     if (!wantEmbedFft) return;
     const unbind = bindTauriEvent<number[]>("cadence://embed-fft", (payload) => {
       if (Array.isArray(payload)) audio.feedExternalFft(payload);
     });
     return () => { unbind(); void invoke("set_embed_fft_active", { active: false }).catch(() => {}); };
-  }, [audio, audioSnap.dspMode, audioSnap.playing, state.shader.paused, stageOpen, pluginNeedsAudio]);
+  }, [audio, wantEmbedFft]);
 
   // 6. Hardware WebGL2 Shader Scheduler + Unified Stage 60fps Ticker
   useEffect(() => {
@@ -1134,8 +1152,10 @@ export default function App() {
       mediaReduce.addEventListener("change", handleReduceMotionChange);
 
       const unsubAudioWake = audio.subscribe(() => {
-        if (audio.isPlaying()) markInteraction();
-        else if (!windowFocused || document.hidden) resetBeatVars();
+        if (audio.isPlaying()) {
+          if (!document.hidden) wakeLoop();
+          markInteraction();
+        } else if (!windowFocused || document.hidden) resetBeatVars();
       });
 
       audio.setVisualsActive(!document.hidden && (!curShader.paused || stageOpenRef.current || pluginNeedsAudioRef.current));
@@ -1263,7 +1283,7 @@ export default function App() {
       else if (action === "quit") trayHandlersRef.current.quit();
     });
     const unbindSearch = bindTauriEvent<{ searchId: number; tracks: Track[] }>("cadence://search-partial", ({ searchId, tracks }) => {
-      if (searchId === searchReqIdRef.current && Array.isArray(tracks) && tracks.length > 0) setSearchResults(tracks);
+      if (searchId === activeSearchIdRef.current && Array.isArray(tracks) && tracks.length > 0) setSearchResults(tracks);
     });
     return () => { unbindTray(); unbindSearch(); };
   }, []);
@@ -1309,6 +1329,7 @@ export default function App() {
   const handleClearSearch = useCallback(() => {
     if (searchDebounceRef.current !== null) { window.clearTimeout(searchDebounceRef.current); searchDebounceRef.current = null; }
     searchReqIdRef.current += 1;
+    activeSearchIdRef.current = null;
     setSearchQuery(""); setSubmittedQuery(""); setSearchResults([]); setSearchError(null); setSearchLoading(false);
   }, []);
 
@@ -1319,6 +1340,7 @@ export default function App() {
     const rawFilter = filterOverride ?? providerFilterRef.current;
     const effFilter: ProviderKind | "all" = !PLUGINS_ENABLED && (rawFilter === "local" || rawFilter === "plugin") ? "all" : rawFilter;
     const reqId = ++searchReqIdRef.current;
+    activeSearchIdRef.current = null;
     if (filterOverride) { providerFilterRef.current = effFilter; setProviderFilter(effFilter); }
     if (!keepInput) {
       setSearchQuery(q);
@@ -1335,12 +1357,14 @@ export default function App() {
       setSearchResults(cached.rows); setSearchLoading(false); return;
     }
 
+    activeSearchIdRef.current = reqId;
     setSearchLoading(true);
     try {
       const [baseOutcome, workerOutcome] = await Promise.allSettled([
         effFilter === "plugin" ? Promise.resolve([] as Track[]) : searchTracks(q, effFilter, reqId),
         PLUGINS_ENABLED && (effFilter === "all" || effFilter === "plugin") ? pluginHost.searchWorkerProviders(q) : Promise.resolve([] as Track[]),
       ]);
+      if (activeSearchIdRef.current === reqId) activeSearchIdRef.current = null;
       const baseRows = baseOutcome.status === "fulfilled" ? baseOutcome.value : [];
       const workerRows = workerOutcome.status === "fulfilled" ? workerOutcome.value : [];
       const rows = workerRows.length > 0 ? [...workerRows, ...baseRows] : baseRows;
@@ -1357,6 +1381,7 @@ export default function App() {
     } catch (err) {
       if (reqId === searchReqIdRef.current) { setSearchError(err instanceof Error ? err.message : String(err)); setSearchResults([]); }
     } finally {
+      if (activeSearchIdRef.current === reqId) activeSearchIdRef.current = null;
       if (reqId === searchReqIdRef.current) setSearchLoading(false);
     }
   }, [handleClearSearch]);
@@ -1641,7 +1666,7 @@ export default function App() {
       if ((e.ctrlKey || e.metaKey) && !e.altKey) {
         const lk = e.key.toLowerCase();
         if (lk === "p") {
-          if (accountModalOpen || sourcePickerOpen || Boolean(playlistPickerTrack) || stageOpen || hasOpenModalDialog()) return;
+          if (accountModalOpen || sourcePickerOpen || Boolean(playlistPickerTrack) || stageOpen || (!paletteOpen && hasOpenModalDialog())) return;
           e.preventDefault(); setPaletteOpen((v) => !v); return;
         }
         if (lk === "k") {
@@ -1669,6 +1694,7 @@ export default function App() {
         else if (stageOpen) setStageOpen(false);
         return;
       }
+      if (e.defaultPrevented) return;
       if (accountModalOpen || paletteOpen || sourcePickerOpen || Boolean(playlistPickerTrack) || hasOpenModalDialog() || activeNav === "plugin-app" || e.ctrlKey || e.metaKey || e.altKey) return;
 
       const lower = e.key.toLowerCase();
@@ -1680,7 +1706,7 @@ export default function App() {
       } else if (lower === "n") playbackQueue.next();
       else if (lower === "p") playbackQueue.prev();
       else if (e.key === "ArrowRight" || e.key === "ArrowLeft" || e.key === "ArrowUp" || e.key === "ArrowDown") {
-        if (targetEl?.closest("[role='slider'], [role='listbox'], [role='menu'], [role='radiogroup']")) return;
+        if (targetEl?.closest("[role='slider'], [role='listbox'], [role='menu'], [role='radiogroup'], [role='tablist'], [role='combobox']")) return;
         e.preventDefault();
         if (e.key === "ArrowRight") audio.seek(audio.getCurrentTime() + 5);
         else if (e.key === "ArrowLeft") audio.seek(Math.max(0, audio.getCurrentTime() - 5));
@@ -2189,7 +2215,7 @@ export default function App() {
                   <button
                     key={pl.id}
                     type="button"
-                    className="track-row source-picker-row"
+                    className="track-row source-picker-row playlist-picker-row"
                     disabled={alreadyIn}
                     onClick={() => handleCommitAddToPlaylist(pl.id, targetTrack)}
                   >
