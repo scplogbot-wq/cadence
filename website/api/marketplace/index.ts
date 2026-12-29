@@ -38,6 +38,7 @@ const getMarketplaceHandler = createMemoizedEdgeHandler(
       adminToken,
       publicOrigin,
       allowedOrigins,
+      trustedProxy: "vercel",
     }),
 );
 

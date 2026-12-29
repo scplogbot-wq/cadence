@@ -12,6 +12,7 @@ import {
   safeJsonParse,
   sha256Bytes,
   sha256HexBytes,
+  type TrustedProxyMode,
 } from "../_shared/edge";
 import { UpstashClient, type UpstashClientOptions } from "../_shared/upstash";
 
@@ -71,6 +72,7 @@ export interface MarketplaceHandlerOptions {
   publicOrigin?: string;
   allowedOrigins?: string[];
   rateLimitDisabled?: boolean;
+  trustedProxy?: TrustedProxyMode;
 }
 
 const MAX_PACKAGE_BYTES = 8 * 1024 * 1024; // 8 MiB per .cadence-plugin zip
@@ -121,7 +123,7 @@ export function buildMarketplaceSecurityHeaders(
     allowCors,
     methods: "GET, HEAD, OPTIONS",
     allowHeaders: "Content-Type, If-None-Match",
-    exposeHeaders: "ETag, X-Plugin-Sha256, Content-Disposition",
+    exposeHeaders: "ETag, X-Plugin-Sha256, X-Plugin-Downloads, Content-Disposition",
     extra,
   });
 }
@@ -518,7 +520,7 @@ function validatePublishManifest(
 }
 
 export function createMarketplaceHandler(opts: MarketplaceHandlerOptions) {
-  const { storage = null, adminToken, rateLimitDisabled = false } = opts;
+  const { storage = null, adminToken, rateLimitDisabled = false, trustedProxy = "generic" } = opts;
   const isStorageConfigured = (opts.storageConfigured ?? true) && Boolean(storage);
   const trimmedAdmin = adminToken.trim();
   const allowedOriginsSet = buildAllowedOriginSet(opts.allowedOrigins, DEFAULT_MARKETPLACE_ALLOWED_ORIGINS);
@@ -546,7 +548,7 @@ export function createMarketplaceHandler(opts: MarketplaceHandlerOptions) {
     const isAdminRoute = cleanPath === "/v1/admin" || cleanPath.startsWith("/v1/admin/");
     const allowCors = !isAdminRoute;
     const reqOrigin = req.headers.get("origin");
-    const ip = extractClientIp(req);
+    const ip = extractClientIp(req, trustedProxy);
 
     const headersFor = (extra?: Record<string, string>) =>
       buildMarketplaceSecurityHeaders(reqOrigin, allowedOriginsSet, allowCors, extra);
@@ -640,6 +642,11 @@ export function createMarketplaceHandler(opts: MarketplaceHandlerOptions) {
           return jsonRes({ error: "Catalog rate limit exceeded." }, 429, "no-store", { "Retry-After": "60" });
         }
         const ids = await storage.listIds();
+        const noCacheHeaders = {
+          "CDN-Cache-Control": "no-store",
+          "Vercel-CDN-Cache-Control": "no-store",
+          Pragma: "no-cache",
+        };
         if (ids.length === 0) {
           return jsonRes(
             {
@@ -648,7 +655,8 @@ export function createMarketplaceHandler(opts: MarketplaceHandlerOptions) {
               plugins: [],
             },
             200,
-            "public, max-age=30, stale-while-revalidate=120",
+            "no-store, max-age=0",
+            noCacheHeaders,
           );
         }
         const [metas, downloads] = await Promise.all([storage.getMetas(ids), storage.getDownloads(ids)]);
@@ -681,7 +689,8 @@ export function createMarketplaceHandler(opts: MarketplaceHandlerOptions) {
             plugins,
           },
           200,
-          "public, max-age=60, stale-while-revalidate=300",
+          "no-store, max-age=0",
+          noCacheHeaders,
         );
       }
 
@@ -735,8 +744,9 @@ export function createMarketplaceHandler(opts: MarketplaceHandlerOptions) {
         if (!bytes) {
           return jsonRes({ error: "Corrupted package payload in storage." }, 500);
         }
+        let nextDownloads = 0;
         try {
-          await storage.incrementDownloads(pluginId);
+          nextDownloads = await storage.incrementDownloads(pluginId);
         } catch {
           return jsonRes({ error: "Package download counter unavailable." }, 503, "no-store");
         }
@@ -748,7 +758,10 @@ export function createMarketplaceHandler(opts: MarketplaceHandlerOptions) {
             "Content-Disposition": `attachment; filename="${pluginId}.cadence-plugin"`,
             ETag: etag,
             "X-Plugin-Sha256": meta.sha256,
-            "Cache-Control": "no-store",
+            "X-Plugin-Downloads": String(nextDownloads),
+            "Cache-Control": "no-store, max-age=0",
+            "CDN-Cache-Control": "no-store",
+            "Vercel-CDN-Cache-Control": "no-store",
           }),
         });
       }
@@ -759,7 +772,7 @@ export function createMarketplaceHandler(opts: MarketplaceHandlerOptions) {
         if (authErr) return authErr;
 
         const bodyRead = await readTextWithLimit(req, MAX_PUBLISH_BODY_BYTES);
-        if (!bodyRead.ok) {
+        if ("error" in bodyRead) {
           return jsonRes({ error: bodyRead.error }, bodyRead.status);
         }
         let body: {
@@ -779,7 +792,7 @@ export function createMarketplaceHandler(opts: MarketplaceHandlerOptions) {
         }
 
         const checked = validatePublishManifest(body.manifest);
-        if (!checked.ok) {
+        if ("error" in checked) {
           return jsonRes({ error: checked.error }, 400);
         }
         if (typeof body.packageBase64 !== "string" || !body.packageBase64.trim()) {
@@ -838,7 +851,7 @@ export function createMarketplaceHandler(opts: MarketplaceHandlerOptions) {
         if (authErr) return authErr;
 
         const bodyRead = await readTextWithLimit(req, MAX_REORDER_BODY_BYTES);
-        if (!bodyRead.ok) {
+        if ("error" in bodyRead) {
           return jsonRes({ error: bodyRead.error }, bodyRead.status);
         }
         let body: { ids?: unknown };

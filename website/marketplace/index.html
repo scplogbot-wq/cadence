@@ -4,7 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#0c0b0a">
-  <meta name="description" content="Browse and download verified plugins for Cadence. The same live catalog powers the Cadence Windows app.">
+  <meta name="description" content="Browse, inspect, and download verified official plugins for Cadence on Windows. Live catalog synced directly with the Cadence app.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Plugin Marketplace · Cadence">
+  <meta property="og:description" content="Official UI skins, interactive apps, calibrated EQ packs, WebGL2 shaders, and self-hosted audio providers for Cadence.">
+  <meta property="og:image" content="/share.jpg">
   <title>Plugin Marketplace · Cadence</title>
   <link rel="icon" href="/mark.svg" type="image/svg+xml">
   <link rel="preload" href="/fonts/figtree-latin.woff2" as="font" type="font/woff2" crossorigin>
@@ -16,50 +20,126 @@
   <script type="module" src="/marketplace.js"></script>
 </head>
 <body class="marketplace-page">
-  <header class="nav">
+  <a class="skip-link" href="#marketplace-catalog">Skip to catalog</a>
+  <header class="nav mkt-nav">
     <div class="wrap nav__bar">
       <a class="nav__logo" href="/"><img class="cad-logo-mark" src="/mark.svg" alt="" width="24" height="24">Cadence</a>
-      <nav class="marketplace-nav" aria-label="Marketplace links">
+      <nav class="marketplace-nav" aria-label="Marketplace navigation">
         <a class="nav__link" href="/">Home</a>
+        <a class="nav__link" href="/#releases">Releases</a>
         <a class="nav__link" href="https://discord.gg/txJDMPeE4P" target="_blank" rel="noopener noreferrer">Discord</a>
-        <a class="btn btn--primary" href="/">Get Cadence</a>
+        <a class="btn btn--primary btn--sm" href="/#install">Get Cadence</a>
       </nav>
     </div>
   </header>
+
   <main class="marketplace-main">
     <section class="marketplace-hero" aria-labelledby="marketplace-title">
       <div class="marketplace-hero__copy">
-        <h1 id="marketplace-title">Make it yours.</h1>
-        <p>Explore skins, audio tools, widgets, and apps. One live catalog powers this site and the Plugins view in Cadence for Windows.</p>
-        <div class="marketplace-stats" aria-live="polite">
-          <div><strong id="plugin-total">—</strong><span>plugins</span></div>
-          <div><strong id="download-total">—</strong><span>downloads</span></div>
-          <a class="btn btn--secondary" href="https://discord.gg/txJDMPeE4P" target="_blank" rel="noopener noreferrer">Join the Discord</a>
+        <h1 id="marketplace-title">Make Cadence yours.</h1>
+        <p class="marketplace-hero__lead">Official skins, studio widgets, interactive apps, WebGL2 shaders, calibrated EQ packs, and self-hosted music providers — SHA-256 verified and synced live with Cadence for Windows.</p>
+        <div class="marketplace-hero__bar">
+          <div class="marketplace-stats" aria-live="polite">
+            <div class="marketplace-stat">
+              <strong id="plugin-total">—</strong>
+              <span>verified plugins</span>
+            </div>
+            <div class="marketplace-stat">
+              <strong id="download-total">—</strong>
+              <span>live downloads</span>
+            </div>
+          </div>
+          <div class="marketplace-hero__actions">
+            <a class="btn btn--primary" href="#marketplace-catalog">Browse catalog</a>
+            <a class="btn btn--secondary" href="https://discord.gg/txJDMPeE4P" target="_blank" rel="noopener noreferrer">Join Discord</a>
+          </div>
         </div>
       </div>
-      <div class="marketplace-orbit" aria-hidden="true"><span>CADENCE</span><i></i><i></i><i></i></div>
+
+      <aside class="marketplace-hero__deck" aria-label="How plugin installation works">
+        <div class="mkt-deck__head">
+          <span class="mkt-live-pill" id="live-pill"><i class="mkt-live-dot" aria-hidden="true"></i><span id="live-pill-text">Syncing catalog</span></span>
+          <span class="mono mkt-deck__tag">.cadence-plugin</span>
+        </div>
+        <ol class="mkt-deck__steps">
+          <li>
+            <strong>Download any package</strong>
+            <span>Every archive is served with a verified SHA-256 digest and live download count.</span>
+          </li>
+          <li>
+            <strong>Drop into Cadence</strong>
+            <span>Open <b>Plugins → Install package</b> inside Cadence v1.5.3, or install directly in-app.</span>
+          </li>
+          <li>
+            <strong>Sandboxed by default</strong>
+            <span>Explicit permissions, DPAPI secret storage, and Safe Mode recovery (<kbd class="mono">Ctrl+Shift+0</kbd>).</span>
+          </li>
+        </ol>
+      </aside>
     </section>
 
-    <section class="marketplace-content" aria-label="Plugin catalog">
-      <div class="marketplace-toolbar">
-        <div class="marketplace-toolbar__copy">
-          <h2>Find your next favorite</h2>
+    <section class="marketplace-content" id="marketplace-catalog" aria-labelledby="catalog-heading">
+      <div class="marketplace-controls">
+        <div class="marketplace-toolbar">
+          <div class="marketplace-toolbar__title">
+            <h2 id="catalog-heading">Plugin catalog</h2>
+            <p id="marketplace-status" class="marketplace-status" role="status" aria-live="polite">Loading live catalog…</p>
+          </div>
+          <div class="marketplace-toolbar__inputs">
+            <label class="marketplace-search">
+              <span class="sr-only">Search plugins</span>
+              <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.5"></circle><path d="m13 13 4 4"></path></svg>
+              <input id="marketplace-search" type="search" placeholder="Search plugins, tags, authors…" autocomplete="off" spellcheck="false">
+              <button type="button" id="marketplace-search-clear" class="marketplace-search__clear" aria-label="Clear search" hidden>
+                <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 4.5 11.5 11.5M11.5 4.5 4.5 11.5"></path></svg>
+              </button>
+              <kbd class="marketplace-search__kbd" aria-hidden="true">/</kbd>
+            </label>
+            <label class="marketplace-sort">
+              <span class="sr-only">Sort plugins</span>
+              <select id="marketplace-sort" aria-label="Sort plugins">
+                <option value="featured">Sort: Featured</option>
+                <option value="downloads">Sort: Most downloaded</option>
+                <option value="name">Sort: Name A–Z</option>
+                <option value="size">Sort: Smallest first</option>
+              </select>
+            </label>
+            <button type="button" id="marketplace-refresh" class="mkt-icon-btn" aria-label="Refresh live catalog" title="Refresh live counts">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M16.5 10a6.5 6.5 0 1 1-1.7-4.4M16.5 4.5v3.2h-3.2"></path></svg>
+            </button>
+          </div>
         </div>
-        <label class="marketplace-search">
-          <span class="sr-only">Search plugins</span>
-          <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.5"></circle><path d="m13 13 4 4"></path></svg>
-          <input id="marketplace-search" type="search" placeholder="Search plugins…" autocomplete="off">
-        </label>
+
+        <div id="marketplace-categories" class="marketplace-categories" role="group" aria-label="Filter by category"></div>
       </div>
-      <div id="marketplace-categories" class="marketplace-categories" role="group" aria-label="Filter by category"></div>
-      <p id="marketplace-status" class="marketplace-status" role="status" aria-live="polite">Loading the live catalog…</p>
-      <div id="marketplace-grid" class="marketplace-grid"></div>
+
+      <div id="marketplace-grid" class="marketplace-grid" aria-busy="true"></div>
     </section>
   </main>
+
+  <div id="mkt-drawer-backdrop" class="mkt-drawer-backdrop" hidden>
+    <aside id="mkt-drawer" class="mkt-drawer" role="dialog" aria-modal="true" aria-labelledby="mkt-drawer-title" tabindex="-1">
+      <div class="mkt-drawer__head">
+        <div class="mkt-drawer__meta" id="mkt-drawer-badges"></div>
+        <button type="button" id="mkt-drawer-close" class="mkt-icon-btn" aria-label="Close plugin inspector">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"></path></svg>
+        </button>
+      </div>
+      <div class="mkt-drawer__body" id="mkt-drawer-body"></div>
+      <div class="mkt-drawer__foot" id="mkt-drawer-foot"></div>
+    </aside>
+  </div>
+
+  <div id="mkt-toast" class="mkt-toast" role="status" aria-live="polite" hidden></div>
+
   <footer class="marketplace-footer">
     <a class="nav__logo" href="/"><img class="cad-logo-mark" src="/mark.svg" alt="" width="24" height="24">Cadence</a>
-    <span>Verified package downloads are counted individually.</span>
-    <a href="https://github.com/scplogbot-wq/cadence" target="_blank" rel="noopener noreferrer">Open source on GitHub</a>
+    <span>Every verified package download updates live from the Cadence Marketplace API.</span>
+    <div class="marketplace-footer__links">
+      <a href="/#releases">Releases</a>
+      <a href="https://github.com/scplogbot-wq/cadence" target="_blank" rel="noopener noreferrer">GitHub</a>
+      <a href="https://discord.gg/txJDMPeE4P" target="_blank" rel="noopener noreferrer">Discord</a>
+    </div>
   </footer>
 </body>
 </html>

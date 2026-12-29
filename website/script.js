@@ -178,6 +178,10 @@ function initShaCopy() {
   });
 }
 
+if (window.location.hash === "#plugins") {
+  window.location.replace("/marketplace");
+}
+
 initDemoConsole();
 initShaCopy();
 

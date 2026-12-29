@@ -6,6 +6,11 @@
       "source": "/releases",
       "destination": "/#releases",
       "permanent": false
+    },
+    {
+      "source": "/plugins",
+      "destination": "/marketplace",
+      "permanent": false
     }
   ],
   "rewrites": [

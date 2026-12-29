@@ -87,6 +87,9 @@ test("marketplace API full publish -> catalog -> download -> reorder -> delete l
 
   const catRes = await handler(new Request("https://cadence.test/api/marketplace/v1/catalog"));
   assert.equal(catRes.status, 200);
+  assert.equal(catRes.headers.get("cache-control"), "no-store, max-age=0");
+  assert.equal(catRes.headers.get("cdn-cache-control"), "no-store");
+  assert.equal(catRes.headers.get("vercel-cdn-cache-control"), "no-store");
   const catJson = await catRes.json();
   assert.equal(catJson.plugins.length, 1);
   assert.equal(catJson.plugins[0].manifest.id, "cadence.chess");
@@ -96,12 +99,16 @@ test("marketplace API full publish -> catalog -> download -> reorder -> delete l
   const dlRes = await handler(new Request("https://cadence.test/api/marketplace/v1/packages/cadence.chess"));
   assert.equal(dlRes.status, 200);
   assert.equal(dlRes.headers.get("x-plugin-sha256"), expectedSha);
+  assert.equal(dlRes.headers.get("x-plugin-downloads"), "1");
+  assert.equal(dlRes.headers.get("cache-control"), "no-store, max-age=0");
+  assert.equal(dlRes.headers.get("cdn-cache-control"), "no-store");
   const gotBytes = new Uint8Array(await dlRes.arrayBuffer());
   assert.deepEqual(gotBytes, zipBytes);
 
   // Every successful package GET counts, including repeat downloads from the same IP.
   const dlRes2 = await handler(new Request("https://cadence.test/api/marketplace/v1/packages/cadence.chess"));
   assert.equal(dlRes2.status, 200);
+  assert.equal(dlRes2.headers.get("x-plugin-downloads"), "2");
   const headRes = await handler(new Request("https://cadence.test/api/marketplace/v1/packages/cadence.chess", { method: "HEAD" }));
   assert.equal(headRes.status, 200);
 
