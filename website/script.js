@@ -183,13 +183,78 @@ initShaCopy();
 
 /* ------------------------------------------------------------------ Releases Hub */
 const RELEASES_API = "https://api.github.com/repos/scplogbot-wq/cadence/releases?per_page=30";
-const RELEASES_CACHE_KEY = "cadence_releases_cache_v12";
+const RELEASES_CACHE_KEY = "cadence_releases_cache_v13";
 const RELEASES_CACHE_TTL_MS = 5 * 60 * 1000;
 const LOCAL_ASSET_OVERRIDES = {
   "v1.5.1::Cadence-1.5.1-Setup.exe": "downloads/Cadence-1.5.1-Setup.exe",
 };
 
 const FALLBACK_RELEASES = [
+  {
+    tag_name: "v1.5.3",
+    name: "Cadence v1.5.3",
+    published_at: "2026-12-29T10:00:00Z",
+    prerelease: false,
+    html_url: "https://github.com/scplogbot-wq/cadence/releases/tag/v1.5.3",
+    assets: [
+      {
+        name: "Cadence-1.5.3-Setup.exe",
+        size: 9942940,
+        browser_download_url: "https://github.com/scplogbot-wq/cadence/releases/download/v1.5.3/Cadence-1.5.3-Setup.exe",
+      },
+      {
+        name: "cadence.exe",
+        size: 13127168,
+        browser_download_url: "https://github.com/scplogbot-wq/cadence/releases/download/v1.5.3/cadence.exe",
+      },
+    ],
+    body: [
+      "## Cadence v1.5.3 — 26 Full-Stack Bug Fixes, Instant Audio/Lyrics Sync, AV Remediation & -50.14% Codebase Overhaul",
+      "",
+      "### Streaming, Audio & Lyrics Sync Overhaul",
+      "- **YouTube 3-Client InnerTube & Archive.org Cascade Fix:** Cycles `ANDROID` → `ANDROID_VR` → `IOS` InnerTube clients, prioritizes audio-only `adaptiveFormats` (Opus/M4A) ahead of progressive/HLS, and excludes slow Archive.org lookups from automatic non-Archive fallback cascades — eliminating false `No Archive.org stream match` errors.",
+      "- **Instant Low-Latency Audio Startup:** Switches Web Audio to `latencyHint: \"interactive\"`, preloads audio (`preload=\"auto\"`), adds a 12s idle suspend grace window, enables `hls.js` `startFragPrefetch`, runs `ensureContextRunning()` concurrently, and pre-warms 96 KB stream heads on JioSaavn.",
+      "- **Acoustic-Locked 60fps Lyrics & Notation Sync:** Compensates Web Audio output latency (`getOutputLatencySec()` / `getSyncedTime()`) across Fullscreen Stage, Queue View, and AlphaTab Sheet Music, upgrades Queue View lyrics to a 60fps `requestAnimationFrame` loop, caps embed interpolation drift to `0.25s`, and tightens LRCLIB duration matching to `2s` buckets.",
+      "",
+      "### Antivirus False-Positive Remediation & Security",
+      "- **Trapmine `malicious.moderate.ml.score` Remediation:** Replaced `rundll32.exe` (`CREATE_NO_WINDOW`) URL opening with native `ShellExecuteW`, removed cross-process Win32 process enumeration/memory-trimmer hooks (`Process32FirstW`, `Process32NextW`, `SetProcessInformation`, cross-process `OpenProcess`), switched NSIS installer compression from `lzma` to `zlib`, and kept strict self-only working-set trimming + official `ICoreWebView2_19::SetMemoryUsageTargetLevel`.",
+      "- **Zero-Plaintext Session Vault & SVG Sandbox:** Removed static RAM caching of plaintext session vaults, locked plugin SVG previews behind `Content-Security-Policy: default-src 'none'; sandbox`, and fixed pre-hydrate state overwrite & crossfade gain race bugs.",
+      "",
+      "### Performance & Architecture (-50.14% LOC, Zero Removed Features)",
+      "- **11 Full-Stack Speedups:** Shared-read `RwLock<StreamRegistry>` + `Arc<ResolvedStream>` local proxy, zero-allocation Rust candidate scoring, isolated React root shell (`TitleBar`, `ToastHost`, `CommandPalette`), O(1) Profile Studio equality, dirty-checked WebGL2 uniforms, and zero AlphaTab SVG re-engrave storms.",
+      "- **Half the Code, Same Full Feature Set:** Reduced `player/` from `51,065` to `25,463` LOC (`-50.14%`) while preserving all 19 themes, 16 WebGL2 shaders, 10 official plugins, 9 audio providers, 8/8 formal proofs, and 30/30 security checks.",
+      "",
+      "### Windows Checksums (SHA-256)",
+      "- `Cadence-1.5.3-Setup.exe` (`9,942,940` bytes · `9.48 MiB`): `D7C077334442AE8880E8C72E8A68EF9788D432543307BA4828B823EBAA40E374`",
+      "- `cadence.exe` (`13,127,168` bytes · `12.52 MiB`): `02A85A6AD6EEFFB6F6126C588982C900CD1DBB548121EEC18F73028C0A50E170`",
+    ].join("\n"),
+  },
+  {
+    tag_name: "v1.5.2",
+    name: "Cadence v1.5.2",
+    published_at: "",
+    prerelease: false,
+    html_url: "https://github.com/scplogbot-wq/cadence/releases/tag/v1.5.2",
+    assets: [
+      {
+        name: "Cadence-1.5.2-Setup.exe",
+        size: 7801979,
+        browser_download_url: "https://github.com/scplogbot-wq/cadence/releases/download/v1.5.2/Cadence-1.5.2-Setup.exe",
+      },
+      {
+        name: "cadence.exe",
+        size: 13004800,
+        browser_download_url: "https://github.com/scplogbot-wq/cadence/releases/download/v1.5.2/cadence.exe",
+      },
+    ],
+    body: [
+      "Cadence v1.5.2 Windows release.",
+      "",
+      "### Windows Checksums (SHA-256)",
+      "- `Cadence-1.5.2-Setup.exe` (`7,801,979` bytes): `C0D618AC7D164171FC10AC2AB1A522857CE0D35DA86A55880767F875552093A0`",
+      "- `cadence.exe` (`13,004,800` bytes): `C6AA2E20540989AF0B4BEC41C3306757A38C0E8A4CC12FEFE45D052E9CB0DAA1`",
+    ].join("\n"),
+  },
   {
     tag_name: "v1.5.1",
     name: "Cadence v1.5.1",
@@ -1138,10 +1203,23 @@ function normalizeReleases(rawList) {
     }));
 }
 
+function compareReleaseVersions(a, b) {
+  const av = parseVersionNumber(a)?.split(".").map(Number) || [];
+  const bv = parseVersionNumber(b)?.split(".").map(Number) || [];
+  const length = Math.max(av.length, bv.length);
+  for (let i = 0; i < length; i++) {
+    const diff = (av[i] || 0) - (bv[i] || 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
 function mergeReleases(remote, fallback) {
   const seen = new Set(remote.map((r) => r.tag_name.toLowerCase()));
   const missingFromRemote = fallback.filter((r) => !seen.has(r.tag_name.toLowerCase()));
   return [...missingFromRemote, ...remote].sort((a, b) => {
+    const versionOrder = compareReleaseVersions(b, a);
+    if (versionOrder !== 0) return versionOrder;
     const ta = Date.parse(a.published_at || "") || 0;
     const tb = Date.parse(b.published_at || "") || 0;
     return tb - ta;

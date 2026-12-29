@@ -45,6 +45,15 @@ pub(crate) async fn read_text_capped(
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+pub(crate) async fn read_json_capped<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<T, String> {
+    let bytes = read_body_capped(resp, max_bytes, timeout).await.map_err(String::from)?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("Invalid JSON response: {e}"))
+}
+
 pub(crate) fn enc_query(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.trim().as_bytes()).collect()
 }

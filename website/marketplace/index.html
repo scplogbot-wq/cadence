@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en" data-type="software" data-radius="round" data-ground="sage" data-buttons="solid" data-motion>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0c0b0a">
+  <meta name="description" content="Browse and download verified plugins for Cadence. The same live catalog powers the Cadence Windows app.">
+  <title>Plugin Marketplace · Cadence</title>
+  <link rel="icon" href="/mark.svg" type="image/svg+xml">
+  <link rel="preload" href="/fonts/figtree-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/fonts/jetbrains-mono-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/assets/system.css">
+  <link rel="stylesheet" href="/assets/ui/base.css">
+  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/marketplace.css">
+  <script type="module" src="/marketplace.js"></script>
+</head>
+<body class="marketplace-page">
+  <header class="nav">
+    <div class="wrap nav__bar">
+      <a class="nav__logo" href="/"><img class="cad-logo-mark" src="/mark.svg" alt="" width="24" height="24">Cadence</a>
+      <nav class="marketplace-nav" aria-label="Marketplace links">
+        <a class="nav__link" href="/">Home</a>
+        <a class="nav__link" href="https://discord.gg/txJDMPeE4P" target="_blank" rel="noopener noreferrer">Discord</a>
+        <a class="btn btn--primary" href="/">Get Cadence</a>
+      </nav>
+    </div>
+  </header>
+  <main class="marketplace-main">
+    <section class="marketplace-hero" aria-labelledby="marketplace-title">
+      <div class="marketplace-hero__copy">
+        <h1 id="marketplace-title">Make it yours.</h1>
+        <p>Explore skins, audio tools, widgets, and apps. One live catalog powers this site and the Plugins view in Cadence for Windows.</p>
+        <div class="marketplace-stats" aria-live="polite">
+          <div><strong id="plugin-total">—</strong><span>plugins</span></div>
+          <div><strong id="download-total">—</strong><span>downloads</span></div>
+          <a class="btn btn--secondary" href="https://discord.gg/txJDMPeE4P" target="_blank" rel="noopener noreferrer">Join the Discord</a>
+        </div>
+      </div>
+      <div class="marketplace-orbit" aria-hidden="true"><span>CADENCE</span><i></i><i></i><i></i></div>
+    </section>
+
+    <section class="marketplace-content" aria-label="Plugin catalog">
+      <div class="marketplace-toolbar">
+        <div class="marketplace-toolbar__copy">
+          <h2>Find your next favorite</h2>
+        </div>
+        <label class="marketplace-search">
+          <span class="sr-only">Search plugins</span>
+          <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.5"></circle><path d="m13 13 4 4"></path></svg>
+          <input id="marketplace-search" type="search" placeholder="Search plugins…" autocomplete="off">
+        </label>
+      </div>
+      <div id="marketplace-categories" class="marketplace-categories" role="group" aria-label="Filter by category"></div>
+      <p id="marketplace-status" class="marketplace-status" role="status" aria-live="polite">Loading the live catalog…</p>
+      <div id="marketplace-grid" class="marketplace-grid"></div>
+    </section>
+  </main>
+  <footer class="marketplace-footer">
+    <a class="nav__logo" href="/"><img class="cad-logo-mark" src="/mark.svg" alt="" width="24" height="24">Cadence</a>
+    <span>Verified package downloads are counted individually.</span>
+    <a href="https://github.com/scplogbot-wq/cadence" target="_blank" rel="noopener noreferrer">Open source on GitHub</a>
+  </footer>
+</body>
+</html>

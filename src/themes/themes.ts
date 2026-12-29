@@ -1,89 +1,49 @@
-import {
-  AppearanceConfig, CustomThemePreset, DEFAULT_APPEARANCE, DEFAULT_PERSISTED_STATE,
-  normalizePerformanceMode, ShaderConfig,
-} from "../api/bridge";
+import { AppearanceConfig, CustomThemePreset, DEFAULT_APPEARANCE, DEFAULT_PERSISTED_STATE, normalizePerformanceMode, ShaderConfig } from "../api/bridge";
 
 export type RgbTriple = [number, number, number];
-
 export interface ThemeWorld {
-  id: string; name: string; tagline: string; polarity: "dark" | "light"; defaultShader: string;
-  custom?: boolean; swatches: [string, string, string];
-  shaderColors: [RgbTriple, RgbTriple, RgbTriple, RgbTriple];
-  tokens: {
-    bg: string; bgElevated: string; surface: string; surfaceRaised: string;
-    surfaceInteractive: string; surfaceActive: string; ink: string; inkMuted: string;
-    accent: string; accentSoft: string; accentInk: string; specular: string;
-    borderSoft: string; shadowSm: string; shadowLg: string; selectionBg: string; selectionInk: string;
-  };
+  id: string; name: string; tagline: string; polarity: "dark" | "light"; defaultShader: string; custom?: boolean;
+  swatches: [string, string, string]; shaderColors: [RgbTriple, RgbTriple, RgbTriple, RgbTriple];
+  tokens: { bg: string; bgElevated: string; surface: string; surfaceRaised: string; surfaceInteractive: string; surfaceActive: string; ink: string; inkMuted: string; accent: string; accentSoft: string; accentInk: string; specular: string; borderSoft: string; shadowSm: string; shadowLg: string; selectionBg: string; selectionInk: string; };
 }
 
 const STRICT_HEX_RE = /^#?([0-9a-f]{3}|[0-9a-f]{6})$/i;
-
 export function hexToRgb255(hex: string): [number, number, number] {
-  const m = STRICT_HEX_RE.exec(hex.trim());
-  if (!m) return [20, 20, 22];
-  const c = m[1];
-  const full = c.length === 3 ? c[0] + c[0] + c[1] + c[1] + c[2] + c[2] : c;
-  const n = parseInt(full, 16);
+  const m = STRICT_HEX_RE.exec(hex.trim()); if (!m) return [20, 20, 22];
+  const c = m[1], f = c.length === 3 ? c[0] + c[0] + c[1] + c[1] + c[2] + c[2] : c, n = parseInt(f, 16);
   return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
 }
 const hexToRgb01 = (hex: string): RgbTriple => { const [r, g, b] = hexToRgb255(hex); return [r / 255, g / 255, b / 255]; };
-const rgbToHex = (r: number, g: number, b: number) =>
-  `#${[r, g, b].map((v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, "0")).join("")}`;
-const relativeLuminance = (r: number, g: number, b: number) => {
+const rgbToHex = (r: number, g: number, b: number) => `#${[r, g, b].map((v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, "0")).join("")}`;
+const relLum = (r: number, g: number, b: number) => {
   const lin = (c: number) => { const s = c / 255; return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); };
   return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
 };
-const contrastRatio = (a: RgbTriple, b: RgbTriple) => {
-  const l1 = relativeLuminance(...a), l2 = relativeLuminance(...b);
-  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
-};
-export const measureHexContrast = (hexA: string, hexB: string) => contrastRatio(hexToRgb255(hexA), hexToRgb255(hexB));
+const contrastRatio = (a: RgbTriple, b: RgbTriple) => { const l1 = relLum(...a), l2 = relLum(...b); return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05); };
+export const measureHexContrast = (a: string, b: string) => contrastRatio(hexToRgb255(a), hexToRgb255(b));
+const mixRgb = (a: RgbTriple, b: RgbTriple, t: number): RgbTriple => [Math.round(a[0] + (b[0] - a[0]) * t), Math.round(a[1] + (b[1] - a[1]) * t), Math.round(a[2] + (b[2] - a[2]) * t)];
+const pickAccentInk = (rgb: RgbTriple) => contrastRatio(rgb, [16, 18, 22]) >= contrastRatio(rgb, [255, 255, 255]) ? "#101216" : "#ffffff";
 
-function clampAccentForPolarity(accentRgb: RgbTriple, bgRgb: RgbTriple, polarity: "dark" | "light"): RgbTriple {
-  let [r, g, b] = accentRgb;
-  for (let i = 0; i < 24 && contrastRatio([r, g, b], bgRgb) < 4.5; i++) {
-    if (polarity === "dark") {
-      r = Math.min(255, Math.round(r + (255 - r) * 0.2));
-      g = Math.min(255, Math.round(g + (255 - g) * 0.2));
-      b = Math.min(255, Math.round(b + (255 - b) * 0.2));
-    } else {
-      r = Math.max(0, Math.round(r * 0.82));
-      g = Math.max(0, Math.round(g * 0.82));
-      b = Math.max(0, Math.round(b * 0.82));
-    }
+function clampAccentForPolarity(acc: RgbTriple, bg: RgbTriple, pol: "dark" | "light"): RgbTriple {
+  let [r, g, b] = acc;
+  for (let i = 0; i < 24 && contrastRatio([r, g, b], bg) < 4.5; i++) {
+    [r, g, b] = pol === "dark" ? [Math.min(255, Math.round(r + (255 - r) * 0.2)), Math.min(255, Math.round(g + (255 - g) * 0.2)), Math.min(255, Math.round(b + (255 - b) * 0.2))] : [Math.max(0, Math.round(r * 0.82)), Math.max(0, Math.round(g * 0.82)), Math.max(0, Math.round(b * 0.82))];
   }
   return [r, g, b];
 }
-
-function parseRgbaChannels(color: string): [number, number, number, number] | null {
-  const m = color.match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/i);
-  return m ? [parseFloat(m[1]), parseFloat(m[2]), parseFloat(m[3]), m[4] !== undefined ? parseFloat(m[4]) : 1] : null;
-}
-
-function compositeOver(fg: string, bg: RgbTriple): RgbTriple {
-  const ch = parseRgbaChannels(fg);
-  if (!ch) return bg;
-  const a = ch[3];
-  return [
-    Math.round(ch[0] * a + bg[0] * (1 - a)),
-    Math.round(ch[1] * a + bg[1] * (1 - a)),
-    Math.round(ch[2] * a + bg[2] * (1 - a)),
-  ];
-}
-
-const mixRgb = (a: RgbTriple, b: RgbTriple, t: number): RgbTriple =>
-  [Math.round(a[0] + (b[0] - a[0]) * t), Math.round(a[1] + (b[1] - a[1]) * t), Math.round(a[2] + (b[2] - a[2]) * t)];
-
-const pickAccentInk = (rgb: RgbTriple) =>
-  contrastRatio(rgb, [16, 18, 22]) >= contrastRatio(rgb, [255, 255, 255]) ? "#101216" : "#ffffff";
+const parseRgba = (c: string): [number, number, number, number] | null => {
+  const m = c.match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/i);
+  return m ? [+m[1], +m[2], +m[3], m[4] !== undefined ? +m[4] : 1] : null;
+};
+const compositeOver = (fg: string, bg: RgbTriple): RgbTriple => {
+  const ch = parseRgba(fg); if (!ch) return bg;
+  const a = ch[3]; return [Math.round(ch[0] * a + bg[0] * (1 - a)), Math.round(ch[1] * a + bg[1] * (1 - a)), Math.round(ch[2] * a + bg[2] * (1 - a))];
+};
 
 export const CURATED_ACCENT_CHIPS = [
-  { name: "Copper Ember", hex: "#e87a3e" }, { name: "Glacier Cyan", hex: "#2bb3c0" },
-  { name: "Sky Glass", hex: "#38bdf8" }, { name: "Cobalt Blue", hex: "#2563eb" },
-  { name: "Emerald Jade", hex: "#2dd4a8" }, { name: "Honey Brass", hex: "#e5a93b" },
-  { name: "Coral Flame", hex: "#f26b4e" }, { name: "Rose Copper", hex: "#e6736c" },
-  { name: "Crimson Ink", hex: "#c93b4b" }, { name: "Mercury Silver", hex: "#e4e4e7" },
+  { name: "Copper Ember", hex: "#e87a3e" }, { name: "Glacier Cyan", hex: "#2bb3c0" }, { name: "Sky Glass", hex: "#38bdf8" },
+  { name: "Cobalt Blue", hex: "#2563eb" }, { name: "Emerald Jade", hex: "#2dd4a8" }, { name: "Honey Brass", hex: "#e5a93b" },
+  { name: "Coral Flame", hex: "#f26b4e" }, { name: "Rose Copper", hex: "#e6736c" }, { name: "Crimson Ink", hex: "#c93b4b" }, { name: "Mercury Silver", hex: "#e4e4e7" },
 ] as const;
 
 type ThemeRow = [string, string, string, "d" | "l", string, [string, string, string], [string, string, string, string], string[]];
@@ -112,77 +72,35 @@ const RAW_THEMES: ThemeRow[] = [
 export const THEME_WORLDS: ThemeWorld[] = RAW_THEMES.map(([id, name, tagline, pol, defaultShader, swatches, sc, t]) => ({
   id, name, tagline, polarity: pol === "l" ? "light" : "dark", defaultShader, swatches,
   shaderColors: [hexToRgb01(sc[0]), hexToRgb01(sc[1]), hexToRgb01(sc[2]), hexToRgb01(sc[3])],
-  tokens: {
-    bg: t[0], bgElevated: t[1], surface: t[2], surfaceRaised: t[3], surfaceInteractive: t[4],
-    surfaceActive: t[5], ink: t[6], inkMuted: t[7], accent: t[8], accentSoft: t[9], accentInk: t[10],
-    specular: t[11], borderSoft: t[12], shadowSm: t[13], shadowLg: t[14], selectionBg: t[15], selectionInk: t[16],
-  },
+  tokens: { bg: t[0], bgElevated: t[1], surface: t[2], surfaceRaised: t[3], surfaceInteractive: t[4], surfaceActive: t[5], ink: t[6], inkMuted: t[7], accent: t[8], accentSoft: t[9], accentInk: t[10], specular: t[11], borderSoft: t[12], shadowSm: t[13], shadowLg: t[14], selectionBg: t[15], selectionInk: t[16] },
 }));
-const THEME_BY_ID = new Map<string, ThemeWorld>(THEME_WORLDS.map((t) => [t.id, t]));
+const THEME_BY_ID = new Map(THEME_WORLDS.map((t) => [t.id, t]));
 
 export function buildCustomTheme(preset: CustomThemePreset): ThemeWorld {
-  const polarity: "dark" | "light" = preset.polarity === "light" ? "light" : "dark";
-  const rawBase = hexToRgb255(preset.base || (polarity === "light" ? "#eef3f7" : "#0e1014"));
-  const bgRgb: RgbTriple = polarity === "dark"
-    ? [Math.min(34, Math.round(rawBase[0] * 0.45 + 6)), Math.min(34, Math.round(rawBase[1] * 0.45 + 6)), Math.min(38, Math.round(rawBase[2] * 0.45 + 7))]
-    : [Math.max(226, Math.round(234 + (rawBase[0] - 128) * 0.16)), Math.max(226, Math.round(234 + (rawBase[1] - 128) * 0.16)), Math.max(228, Math.round(236 + (rawBase[2] - 128) * 0.16))];
+  const polarity: "dark" | "light" = preset.polarity === "light" ? "light" : "dark", isLight = polarity === "light";
+  const rb = hexToRgb255(preset.base || (isLight ? "#eef3f7" : "#0e1014"));
+  const bgRgb: RgbTriple = isLight ? [Math.max(226, Math.round(234 + (rb[0] - 128) * 0.16)), Math.max(226, Math.round(234 + (rb[1] - 128) * 0.16)), Math.max(228, Math.round(236 + (rb[2] - 128) * 0.16))] : [Math.min(34, Math.round(rb[0] * 0.45 + 6)), Math.min(34, Math.round(rb[1] * 0.45 + 6)), Math.min(38, Math.round(rb[2] * 0.45 + 7))];
   const [ar, ag, ab] = clampAccentForPolarity(hexToRgb255(preset.accent || "#38bdf8"), bgRgb, polarity);
-  const accentHex = rgbToHex(ar, ag, ab);
-  const accentInk = pickAccentInk([ar, ag, ab]);
-  const secRgb = hexToRgb255(preset.secondary || accentHex);
-  const bgHex = rgbToHex(...bgRgb);
-  const isLight = polarity === "light";
+  const accentHex = rgbToHex(ar, ag, ab), accentInk = pickAccentInk([ar, ag, ab]), secRgb = hexToRgb255(preset.secondary || accentHex), bgHex = rgbToHex(...bgRgb);
   const surf = isLight ? mixRgb(bgRgb, [255, 255, 255], 0.72) : mixRgb(bgRgb, [ar, ag, ab], 0.08);
-  const shaderMid = isLight ? mixRgb(bgRgb, secRgb, 0.22) : mixRgb(bgRgb, [ar, ag, ab], 0.25);
+  const mid = isLight ? mixRgb(bgRgb, secRgb, 0.22) : mixRgb(bgRgb, [ar, ag, ab], 0.25);
   const inter = isLight ? mixRgb(bgRgb, [ar, ag, ab], 0.08) : [Math.min(255, surf[0] + 22), Math.min(255, surf[1] + 22), Math.min(255, surf[2] + 26)];
-
   return {
-    id: preset.id, name: preset.name || (isLight ? "Custom Light" : "Custom Dark"),
-    tagline: `Custom ${polarity} · ${accentHex.toUpperCase()}`, polarity,
-    defaultShader: preset.defaultShader || "liquid-glass", custom: true,
-    swatches: [bgHex, accentHex, rgbToHex(...secRgb)],
-    shaderColors: [
-      [bgRgb[0] / 255, bgRgb[1] / 255, bgRgb[2] / 255], [shaderMid[0] / 255, shaderMid[1] / 255, shaderMid[2] / 255],
-      [ar / 255, ag / 255, ab / 255], [secRgb[0] / 255, secRgb[1] / 255, secRgb[2] / 255],
-    ],
-    tokens: isLight ? {
-      bg: bgHex, bgElevated: "#ffffff", surface: `rgba(${surf[0]}, ${surf[1]}, ${surf[2]}, 0.72)`,
-      surfaceRaised: "rgba(255, 255, 255, 0.88)", surfaceInteractive: `rgba(${inter[0]}, ${inter[1]}, ${inter[2]}, 0.92)`,
-      surfaceActive: `rgba(${ar}, ${ag}, ${ab}, 0.14)`, ink: "#131b24", inkMuted: "#4e5e6e",
-      accent: accentHex, accentSoft: `rgba(${ar}, ${ag}, ${ab}, 0.13)`, accentInk,
-      specular: "rgba(255, 255, 255, 0.92)", borderSoft: "rgba(19, 27, 36, 0.09)",
-      shadowSm: "0 8px 22px rgba(15, 28, 42, 0.09)", shadowLg: "0 22px 52px rgba(15, 28, 42, 0.15)",
-      selectionBg: `rgba(${ar}, ${ag}, ${ab}, 0.22)`, selectionInk: "#131b24",
-    } : {
-      bg: bgHex, bgElevated: rgbToHex(Math.min(255, bgRgb[0] + 10), Math.min(255, bgRgb[1] + 10), Math.min(255, bgRgb[2] + 12)),
-      surface: `rgba(${surf[0]}, ${surf[1]}, ${surf[2]}, 0.68)`,
-      surfaceRaised: `rgba(${Math.min(255, surf[0] + 10)}, ${Math.min(255, surf[1] + 10)}, ${Math.min(255, surf[2] + 12)}, 0.80)`,
-      surfaceInteractive: `rgba(${inter[0]}, ${inter[1]}, ${inter[2]}, 0.88)`,
-      surfaceActive: `rgba(${ar}, ${ag}, ${ab}, 0.18)`, ink: "#f3f6fa", inkMuted: "#a8b4c4",
-      accent: accentHex, accentSoft: `rgba(${ar}, ${ag}, ${ab}, 0.17)`, accentInk,
-      specular: "rgba(255, 255, 255, 0.16)", borderSoft: "rgba(255, 255, 255, 0.11)",
-      shadowSm: "0 8px 24px rgba(0, 0, 0, 0.38)", shadowLg: "0 22px 56px rgba(0, 0, 0, 0.60)",
-      selectionBg: `rgba(${ar}, ${ag}, ${ab}, 0.30)`, selectionInk: "#ffffff",
-    },
+    id: preset.id, name: preset.name || (isLight ? "Custom Light" : "Custom Dark"), tagline: `Custom ${polarity} · ${accentHex.toUpperCase()}`, polarity,
+    defaultShader: preset.defaultShader || "liquid-glass", custom: true, swatches: [bgHex, accentHex, rgbToHex(...secRgb)],
+    shaderColors: [[bgRgb[0] / 255, bgRgb[1] / 255, bgRgb[2] / 255], [mid[0] / 255, mid[1] / 255, mid[2] / 255], [ar / 255, ag / 255, ab / 255], [secRgb[0] / 255, secRgb[1] / 255, secRgb[2] / 255]],
+    tokens: isLight
+      ? { bg: bgHex, bgElevated: "#ffffff", surface: `rgba(${surf[0]}, ${surf[1]}, ${surf[2]}, 0.72)`, surfaceRaised: "rgba(255, 255, 255, 0.88)", surfaceInteractive: `rgba(${inter[0]}, ${inter[1]}, ${inter[2]}, 0.92)`, surfaceActive: `rgba(${ar}, ${ag}, ${ab}, 0.14)`, ink: "#131b24", inkMuted: "#4e5e6e", accent: accentHex, accentSoft: `rgba(${ar}, ${ag}, ${ab}, 0.13)`, accentInk, specular: "rgba(255, 255, 255, 0.92)", borderSoft: "rgba(19, 27, 36, 0.09)", shadowSm: "0 8px 22px rgba(15, 28, 42, 0.09)", shadowLg: "0 22px 52px rgba(15, 28, 42, 0.15)", selectionBg: `rgba(${ar}, ${ag}, ${ab}, 0.22)`, selectionInk: "#131b24" }
+      : { bg: bgHex, bgElevated: rgbToHex(bgRgb[0] + 10, bgRgb[1] + 10, bgRgb[2] + 12), surface: `rgba(${surf[0]}, ${surf[1]}, ${surf[2]}, 0.68)`, surfaceRaised: `rgba(${Math.min(255, surf[0] + 10)}, ${Math.min(255, surf[1] + 10)}, ${Math.min(255, surf[2] + 12)}, 0.80)`, surfaceInteractive: `rgba(${inter[0]}, ${inter[1]}, ${inter[2]}, 0.88)`, surfaceActive: `rgba(${ar}, ${ag}, ${ab}, 0.18)`, ink: "#f3f6fa", inkMuted: "#a8b4c4", accent: accentHex, accentSoft: `rgba(${ar}, ${ag}, ${ab}, 0.17)`, accentInk, specular: "rgba(255, 255, 255, 0.16)", borderSoft: "rgba(255, 255, 255, 0.11)", shadowSm: "0 8px 24px rgba(0, 0, 0, 0.38)", shadowLg: "0 22px 56px rgba(0, 0, 0, 0.60)", selectionBg: `rgba(${ar}, ${ag}, ${ab}, 0.30)`, selectionInk: "#ffffff" },
   };
 }
 
-export function applyAccentOverride(theme: ThemeWorld, customAccentHex: string): ThemeWorld {
-  const clean = customAccentHex.trim();
-  if (!/^#[0-9a-fA-F]{6}$/.test(clean)) return theme;
-  const [ar, ag, ab] = clampAccentForPolarity(hexToRgb255(clean), hexToRgb255(theme.tokens.bg), theme.polarity);
-  const accent = rgbToHex(ar, ag, ab);
-  const light = theme.polarity === "light";
+export function applyAccentOverride(theme: ThemeWorld, hex: string): ThemeWorld {
+  const clean = hex.trim(); if (!/^#[0-9a-fA-F]{6}$/.test(clean)) return theme;
+  const [ar, ag, ab] = clampAccentForPolarity(hexToRgb255(clean), hexToRgb255(theme.tokens.bg), theme.polarity), light = theme.polarity === "light";
   return {
-    ...theme,
-    shaderColors: [theme.shaderColors[0], theme.shaderColors[1], [ar / 255, ag / 255, ab / 255], theme.shaderColors[3]],
-    tokens: {
-      ...theme.tokens, accent,
-      accentSoft: `rgba(${ar}, ${ag}, ${ab}, ${light ? 0.13 : 0.17})`,
-      surfaceActive: `rgba(${ar}, ${ag}, ${ab}, ${light ? 0.14 : 0.19})`,
-      accentInk: pickAccentInk([ar, ag, ab]),
-      selectionBg: `rgba(${ar}, ${ag}, ${ab}, ${light ? 0.22 : 0.30})`,
-    },
+    ...theme, shaderColors: [theme.shaderColors[0], theme.shaderColors[1], [ar / 255, ag / 255, ab / 255], theme.shaderColors[3]],
+    tokens: { ...theme.tokens, accent: rgbToHex(ar, ag, ab), accentSoft: `rgba(${ar}, ${ag}, ${ab}, ${light ? 0.13 : 0.17})`, surfaceActive: `rgba(${ar}, ${ag}, ${ab}, ${light ? 0.14 : 0.19})`, accentInk: pickAccentInk([ar, ag, ab]), selectionBg: `rgba(${ar}, ${ag}, ${ab}, ${light ? 0.22 : 0.30})` },
   };
 }
 
@@ -190,257 +108,129 @@ let pluginThemesBuilt: ThemeWorld[] = [];
 const pluginThemeMap = new Map<string, ThemeWorld>();
 export function setPluginThemes(presets: CustomThemePreset[]): void {
   pluginThemeMap.clear();
-  pluginThemesBuilt = presets.map((p) => {
-    const built: ThemeWorld = { ...buildCustomTheme(p), custom: false, tagline: "Official Plugin Theme" };
-    pluginThemeMap.set(built.id, built);
-    return built;
-  });
+  pluginThemesBuilt = presets.map((p) => { const b: ThemeWorld = { ...buildCustomTheme(p), custom: false, tagline: "Official Plugin Theme" }; pluginThemeMap.set(b.id, b); return b; });
+}
+export const getAllThemes = (custom: CustomThemePreset[] = []) => [...THEME_WORLDS, ...pluginThemesBuilt, ...custom.map(buildCustomTheme)];
+export function getThemeById(id: string, custom?: CustomThemePreset[]): ThemeWorld {
+  const c = custom?.find((x) => x.id === id);
+  return c ? buildCustomTheme(c) : (pluginThemeMap.get(id) ?? THEME_BY_ID.get(id) ?? THEME_WORLDS[0]);
 }
 
-export function getAllThemes(customThemes: CustomThemePreset[] = []): ThemeWorld[] {
-  return [...THEME_WORLDS, ...pluginThemesBuilt, ...customThemes.map(buildCustomTheme)];
-}
-
-export function getThemeById(id: string, customThemes?: CustomThemePreset[]): ThemeWorld {
-  if (customThemes?.length) {
-    for (let i = 0; i < customThemes.length; i++) if (customThemes[i].id === id) return buildCustomTheme(customThemes[i]);
-  }
-  return pluginThemeMap.get(id) ?? THEME_BY_ID.get(id) ?? THEME_WORLDS[0];
-}
-
-const lastCssVars = new Map<string, string>();
-const lastDataset = new Map<string, string>();
+const lastCssVars = new Map<string, string>(), lastDataset = new Map<string, string>();
 export function invalidateThemeVarCache(props?: Iterable<string>): void {
-  if (!props) {
-    lastCssVars.clear();
-    lastDataset.clear();
-    return;
-  }
-  for (const prop of props) {
-    lastCssVars.delete(prop);
-  }
+  if (!props) { lastCssVars.clear(); lastDataset.clear(); return; }
+  for (const p of props) lastCssVars.delete(p);
 }
-const setRootDataset = (root: HTMLElement, key: string, val: string) => {
-  if (lastDataset.get(key) !== val) { lastDataset.set(key, val); root.dataset[key] = val; }
-};
-const setRootVar = (root: HTMLElement, prop: string, val: string) => {
-  if (lastCssVars.get(prop) !== val) { lastCssVars.set(prop, val); root.style.setProperty(prop, val); }
-};
+const setDs = (r: HTMLElement, k: string, v: string) => { if (lastDataset.get(k) !== v) { lastDataset.set(k, v); r.dataset[k] = v; } };
+const setVar = (r: HTMLElement, p: string, v: string) => { if (lastCssVars.get(p) !== v) { lastCssVars.set(p, v); r.style.setProperty(p, v); } };
 
-export function applyThemeCssVars(theme: ThemeWorld, appearance: AppearanceConfig = DEFAULT_APPEARANCE, frostPx = 22): void {
-  const root = document.documentElement;
-  setRootDataset(root, "theme", theme.id);
-  setRootDataset(root, "polarity", theme.polarity);
-  setRootDataset(root, "material", appearance.material);
-  setRootDataset(root, "density", appearance.density);
-  setRootDataset(root, "perf", normalizePerformanceMode(appearance.performanceMode));
-  setRootDataset(root, "beatMotion", appearance.beatMotion || "off");
+export function applyThemeCssVars(theme: ThemeWorld, app: AppearanceConfig = DEFAULT_APPEARANCE, frostPx = 22): void {
+  const root = document.documentElement, t = theme.tokens, isLight = theme.polarity === "light", mat = app.material;
+  setDs(root, "theme", theme.id); setDs(root, "polarity", theme.polarity); setDs(root, "material", mat);
+  setDs(root, "density", app.density); setDs(root, "perf", normalizePerformanceMode(app.performanceMode)); setDs(root, "beatMotion", app.beatMotion || "off");
+  const cs = isLight ? "light" : "dark";
+  if (lastDataset.get("__colorScheme") !== cs) { lastDataset.set("__colorScheme", cs); root.style.colorScheme = cs; }
 
-  const t = theme.tokens, isLight = theme.polarity === "light", mat = appearance.material;
-  const colorScheme = isLight ? "light" : "dark";
-  if (lastDataset.get("__colorScheme") !== colorScheme) {
-    lastDataset.set("__colorScheme", colorScheme);
-    root.style.colorScheme = colorScheme;
-  }
-  const clarity = Math.max(0.25, Math.min(1, appearance.glassClarity));
-  const sheen = Math.max(0, Math.min(1, appearance.specularSheen));
-  const matDelta = mat === "solid" ? 0.34 : mat === "smoked" ? 0.16 : mat === "frosted" ? 0.10 : mat === "crystal" ? -0.20 : -0.06;
-  const clarityOffset = (clarity - 0.54) * 0.44;
-  const adjustAlpha = (raw: string, floor: number, ceil: number) => {
-    const ch = parseRgbaChannels(raw);
-    if (!ch) return raw;
-    const a = mat === "solid" ? 0.98 : Math.max(floor, Math.min(ceil, ch[3] + clarityOffset + matDelta));
-    return `rgba(${Math.round(ch[0])}, ${Math.round(ch[1])}, ${Math.round(ch[2])}, ${a.toFixed(3)})`;
-  };
+  const clarity = Math.max(0.25, Math.min(1, app.glassClarity)), sheen = Math.max(0, Math.min(1, app.specularSheen));
+  const delta = mat === "solid" ? 0.34 : mat === "smoked" ? 0.16 : mat === "frosted" ? 0.10 : mat === "crystal" ? -0.20 : -0.06;
+  const off = (clarity - 0.54) * 0.44;
+  const adj = (raw: string, lo: number, hi: number) => { const ch = parseRgba(raw); if (!ch) return raw; const a = mat === "solid" ? 0.98 : Math.max(lo, Math.min(hi, ch[3] + off + delta)); return `rgba(${Math.round(ch[0])}, ${Math.round(ch[1])}, ${Math.round(ch[2])}, ${a.toFixed(3)})`; };
   const safeFrost = mat === "solid" ? 0 : Math.max(6, Math.min(24, Math.round(frostPx)));
   const sat = mat === "crystal" ? "210%" : mat === "liquid-glass" ? (isLight ? "185%" : "198%") : mat === "smoked" ? "150%" : "175%";
   const bright = mat === "liquid-glass" ? (isLight ? "1.03" : "1.05") : mat === "crystal" ? (isLight ? "1.04" : "1.08") : "1.0";
-  const rimScale = 0.35 + sheen * 0.65;
-  const radii = appearance.cornerScale === "soft" ? ["20px", "16px", "12px", "10px"]
-    : appearance.cornerScale === "pill" ? ["34px", "30px", "22px", "18px"] : ["28px", "24px", "18px", "14px"];
-  const density = appearance.density === "compact" ? ["5px", "16px", "36px"] : ["8px", "22px", "44px"];
+  const rim = 0.35 + sheen * 0.65;
+  const rad = app.cornerScale === "soft" ? ["20px", "16px", "12px", "10px"] : app.cornerScale === "pill" ? ["34px", "30px", "22px", "18px"] : ["28px", "24px", "18px", "14px"];
+  const den = app.density === "compact" ? ["5px", "16px", "36px"] : ["8px", "22px", "44px"];
 
-  const surfaceVal = adjustAlpha(t.surface, isLight ? 0.52 : 0.44, 0.94);
-  const raisedVal = adjustAlpha(t.surfaceRaised, isLight ? 0.64 : 0.56, 0.96);
-  const interVal = adjustAlpha(t.surfaceInteractive, isLight ? 0.72 : 0.64, 0.97);
-  const bgRgb = hexToRgb255(t.bg);
-  const surfRgb = compositeOver(surfaceVal, bgRgb);
-  const raisedRgb = compositeOver(raisedVal, surfRgb);
-  const softOnSurf = compositeOver(t.accentSoft, surfRgb);
-  const softOnRaised = compositeOver(t.accentSoft, raisedRgb);
-  const accentRgb = hexToRgb255(t.accent);
-  let fgRgb = clampAccentForPolarity(accentRgb, softOnSurf, theme.polarity);
-  fgRgb = clampAccentForPolarity(fgRgb, softOnRaised, theme.polarity);
-  fgRgb = clampAccentForPolarity(fgRgb, surfRgb, theme.polarity);
-  fgRgb = clampAccentForPolarity(fgRgb, raisedRgb, theme.polarity);
-  const accentFg = rgbToHex(...fgRgb);
+  const surfV = adj(t.surface, isLight ? 0.52 : 0.44, 0.94), raisedV = adj(t.surfaceRaised, isLight ? 0.64 : 0.56, 0.96), interV = adj(t.surfaceInteractive, isLight ? 0.72 : 0.64, 0.97);
+  const bgRgb = hexToRgb255(t.bg), surfRgb = compositeOver(surfV, bgRgb), raisedRgb = compositeOver(raisedV, surfRgb);
+  let fgRgb = hexToRgb255(t.accent);
+  for (const bg of [compositeOver(t.accentSoft, surfRgb), compositeOver(t.accentSoft, raisedRgb), surfRgb, raisedRgb]) fgRgb = clampAccentForPolarity(fgRgb, bg, theme.polarity);
 
   const vars: [string, string][] = [
     ["--bg", t.bg], ["--bg-0", t.bg], ["--bg-elevated", t.bgElevated], ["--bg-1", t.bgElevated],
-    ["--surface", surfaceVal],
-    ["--surface-raised", raisedVal],
-    ["--surface-interactive", interVal],
-    ["--surface-active", t.surfaceActive], ["--ink", t.ink], ["--ink-muted", t.inkMuted],
-    ["--accent", t.accent], ["--accent-soft", t.accentSoft], ["--accent-ink", t.accentInk], ["--accent-fg", accentFg],
-    ["--specular", t.specular], ["--border-soft", t.borderSoft], ["--shadow-sm", t.shadowSm],
-    ["--shadow-lg", t.shadowLg], ["--selection-bg", t.selectionBg], ["--selection-ink", t.selectionInk],
-    ["--ok", isLight ? "#1b8048" : "#4ec982"], ["--ok-soft", isLight ? "rgba(27, 128, 72, 0.13)" : "rgba(78, 201, 130, 0.15)"],
-    ["--ok-ink", isLight ? "#146337" : "#72e0a0"], ["--warn", isLight ? "#a6620a" : "#e8a43e"],
-    ["--warn-soft", isLight ? "rgba(166, 98, 10, 0.14)" : "rgba(232, 164, 62, 0.16)"], ["--warn-ink", isLight ? "#844c06" : "#f6c46d"],
-    ["--danger", isLight ? "#b82c2c" : "#e25555"], ["--danger-hover", isLight ? "#9e2222" : "#c83737"], ["--danger-soft", isLight ? "rgba(184, 44, 44, 0.13)" : "rgba(226, 85, 85, 0.16)"],
-    ["--danger-ink", isLight ? "#991f1f" : "#ff7b74"],
+    ["--surface", surfV], ["--surface-raised", raisedV], ["--surface-interactive", interV], ["--surface-active", t.surfaceActive],
+    ["--ink", t.ink], ["--ink-muted", t.inkMuted], ["--accent", t.accent], ["--accent-soft", t.accentSoft], ["--accent-ink", t.accentInk], ["--accent-fg", rgbToHex(...fgRgb)],
+    ["--specular", t.specular], ["--border-soft", t.borderSoft], ["--shadow-sm", t.shadowSm], ["--shadow-lg", t.shadowLg], ["--selection-bg", t.selectionBg], ["--selection-ink", t.selectionInk],
+    ["--ok", isLight ? "#1b8048" : "#4ec982"], ["--ok-soft", isLight ? "rgba(27, 128, 72, 0.13)" : "rgba(78, 201, 130, 0.15)"], ["--ok-ink", isLight ? "#146337" : "#72e0a0"],
+    ["--warn", isLight ? "#a6620a" : "#e8a43e"], ["--warn-soft", isLight ? "rgba(166, 98, 10, 0.14)" : "rgba(232, 164, 62, 0.16)"], ["--warn-ink", isLight ? "#844c06" : "#f6c46d"],
+    ["--danger", isLight ? "#b82c2c" : "#e25555"], ["--danger-hover", isLight ? "#9e2222" : "#c83737"], ["--danger-soft", isLight ? "rgba(184, 44, 44, 0.13)" : "rgba(226, 85, 85, 0.16)"], ["--danger-ink", isLight ? "#991f1f" : "#ff7b74"],
     ["--frost", `${safeFrost}px`], ["--glass-sat", sat], ["--glass-bright", bright],
-    ["--glass-rim-top", `rgba(255, 255, 255, ${Math.min(0.88, (isLight ? 0.78 : 0.15) * rimScale).toFixed(3)})`],
-    ["--glass-rim-bottom", isLight ? `rgba(18, 28, 42, ${Math.min(0.14, 0.18 * rimScale * 0.4).toFixed(3)})` : `rgba(255, 255, 255, ${Math.min(0.10, 0.045 * rimScale).toFixed(3)})`],
-    ["--glass-rim-side", `rgba(255, 255, 255, ${Math.min(0.35, (isLight ? 0.24 : 0.05) * rimScale).toFixed(3)})`],
+    ["--glass-rim-top", `rgba(255, 255, 255, ${Math.min(0.88, (isLight ? 0.78 : 0.15) * rim).toFixed(3)})`],
+    ["--glass-rim-bottom", isLight ? `rgba(18, 28, 42, ${Math.min(0.14, 0.18 * rim * 0.4).toFixed(3)})` : `rgba(255, 255, 255, ${Math.min(0.10, 0.045 * rim).toFixed(3)})`],
+    ["--glass-rim-side", `rgba(255, 255, 255, ${Math.min(0.35, (isLight ? 0.24 : 0.05) * rim).toFixed(3)})`],
     ["--glass-edge", `rgba(${isLight ? "20, 32, 48" : "255, 255, 255"}, ${Math.min(0.12, (isLight ? 0.095 : 0.085) * (0.4 + sheen * 0.6)).toFixed(3)})`],
     ["--glass-sheen-a", `rgba(255, 255, 255, ${((isLight ? 0.26 : 0.048) * sheen).toFixed(3)})`],
     ["--glass-sheen-b", `rgba(255, 255, 255, ${((isLight ? 0.10 : 0.018) * sheen).toFixed(3)})`],
     ["--glass-catchlight", `rgba(255, 255, 255, ${((isLight ? 0.24 : 0.065) * sheen).toFixed(3)})`],
-    ["--r-shell", radii[0]], ["--r-panel", radii[1]], ["--r-card", radii[2]], ["--r-row", radii[3]],
-    ["--row-py", density[0]], ["--panel-pad", density[1]], ["--art-size", density[2]],
+    ["--r-shell", rad[0]], ["--r-panel", rad[1]], ["--r-card", rad[2]], ["--r-row", rad[3]],
+    ["--row-py", den[0]], ["--panel-pad", den[1]], ["--art-size", den[2]],
   ];
-  for (let i = 0; i < vars.length; i++) setRootVar(root, vars[i][0], vars[i][1]);
+  for (const [k, v] of vars) setVar(root, k, v);
 }
 
 const BOOT_CACHE_KEY = "cadence.cache.boot.v1";
 export interface BootThemeSnapshot { themeId: string; shader: ShaderConfig; appearance: AppearanceConfig; }
-
 export function readBootSnapshot(): BootThemeSnapshot | null {
   try {
-    const raw = window.localStorage.getItem(BOOT_CACHE_KEY);
-    if (!raw) return null;
-    const p = JSON.parse(raw) as Partial<BootThemeSnapshot>;
+    const p = JSON.parse(window.localStorage.getItem(BOOT_CACHE_KEY) || "null") as Partial<BootThemeSnapshot> | null;
     if (!p || typeof p.themeId !== "string") return null;
     const appearance = { ...DEFAULT_APPEARANCE, ...(p.appearance ?? {}) };
     appearance.performanceMode = normalizePerformanceMode(appearance.performanceMode);
     return { themeId: p.themeId, shader: { ...DEFAULT_PERSISTED_STATE.shader, ...(p.shader ?? {}) }, appearance };
   } catch { return null; }
 }
-
-export function saveBootSnapshot(themeId: string, shader: ShaderConfig, appearance: AppearanceConfig): void {
-  try { window.localStorage.setItem(BOOT_CACHE_KEY, JSON.stringify({ themeId, shader, appearance })); } catch { /* ignore */ }
-}
-
+export const saveBootSnapshot = (themeId: string, shader: ShaderConfig, appearance: AppearanceConfig) => { try { window.localStorage.setItem(BOOT_CACHE_KEY, JSON.stringify({ themeId, shader, appearance })); } catch { /* ignore */ } };
 export function applyCachedBootTheme(): void {
-  const snap = readBootSnapshot();
-  if (!snap) return;
-  const base = getThemeById(snap.themeId, snap.appearance.customThemes);
-  applyThemeCssVars(snap.appearance.customAccent ? applyAccentOverride(base, snap.appearance.customAccent) : base, snap.appearance, snap.shader.frost);
+  const s = readBootSnapshot(); if (!s) return;
+  const base = getThemeById(s.themeId, s.appearance.customThemes);
+  applyThemeCssVars(s.appearance.customAccent ? applyAccentOverride(base, s.appearance.customAccent) : base, s.appearance, s.shader.frost);
 }
 
-const MAX_CHAMELEON_CACHE = 4;
 const chameleonCache = new Map<string, ThemeWorld>();
 let scratchCanvas: HTMLCanvasElement | null = null;
-export function clearChameleonCache(): void { chameleonCache.clear(); scratchCanvas = null; }
+export const clearChameleonCache = () => { chameleonCache.clear(); scratchCanvas = null; };
 
-export function loadCorsImageWithTimeout(url: string, timeoutMs = 10000): Promise<HTMLImageElement> {
-  return new Promise<HTMLImageElement>((resolve, reject) => {
-    const el = new Image();
-    let settled = false;
-    const timer = window.setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      el.onload = null;
-      el.onerror = null;
-      el.src = "";
-      reject(new Error("artwork load timed out"));
-    }, timeoutMs);
-    el.crossOrigin = "anonymous";
-    el.onload = () => {
-      if (settled) return;
-      settled = true;
-      window.clearTimeout(timer);
-      resolve(el);
-    };
-    el.onerror = () => {
-      if (settled) return;
-      settled = true;
-      window.clearTimeout(timer);
-      reject(new Error("artwork load failed"));
-    };
-    el.src = url;
-  });
-}
+export const loadCorsImageWithTimeout = (url: string, timeoutMs = 10000) => new Promise<HTMLImageElement>((resolve, reject) => {
+  const el = new Image(); let done = false;
+  const finish = (ok: boolean) => { if (done) return; done = true; window.clearTimeout(t); el.onload = el.onerror = null; if (ok) resolve(el); else { el.src = ""; reject(new Error("artwork load failed")); } };
+  const t = window.setTimeout(() => finish(false), timeoutMs);
+  el.crossOrigin = "anonymous"; el.onload = () => finish(true); el.onerror = () => finish(false); el.src = url;
+});
 
-export async function extractAlbumTheme(
-  artworkUrl: string,
-  fallback: ThemeWorld,
-  preloadedImg?: HTMLImageElement | null,
-): Promise<ThemeWorld> {
+export async function extractAlbumTheme(artworkUrl: string, fallback: ThemeWorld, preloadedImg?: HTMLImageElement | null): Promise<ThemeWorld> {
   if (!artworkUrl) return fallback;
   const cached = chameleonCache.get(artworkUrl);
   if (cached) { chameleonCache.delete(artworkUrl); chameleonCache.set(artworkUrl, cached); return cached; }
-  let ownedImg: HTMLImageElement | null = null;
+  let owned: HTMLImageElement | null = null;
   const canvas = scratchCanvas ?? (scratchCanvas = document.createElement("canvas"));
   try {
-    const img = preloadedImg ?? (ownedImg = await loadCorsImageWithTimeout(artworkUrl, 10000));
-    const size = 48;
-    canvas.width = canvas.height = size;
-    const ctx = canvas.getContext("2d", { willReadFrequently: true });
-    if (!ctx) return fallback;
-    ctx.drawImage(img, 0, 0, size, size);
-    const data = ctx.getImageData(0, 0, size, size).data;
-
+    const img = preloadedImg ?? (owned = await loadCorsImageWithTimeout(artworkUrl, 10000));
+    canvas.width = canvas.height = 48;
+    const ctx = canvas.getContext("2d", { willReadFrequently: true }); if (!ctx) return fallback;
+    ctx.drawImage(img, 0, 0, 48, 48);
+    const data = ctx.getImageData(0, 0, 48, 48).data;
     const buckets = new Map<number, { r: number; g: number; b: number; n: number; s: number }>();
     for (let i = 0; i < data.length; i += 4) {
       if (data[i + 3] < 180) continue;
-      const r = data[i], g = data[i + 1], b = data[i + 2];
-      const max = Math.max(r, g, b), min = Math.min(r, g, b);
-      const key = ((r >> 5) << 6) | ((g >> 5) << 3) | (b >> 5);
-      const w = 1 + (max === 0 ? 0 : (max - min) / max) * 2.5;
-      const bk = buckets.get(key);
-      if (bk) { bk.r += r; bk.g += g; bk.b += b; bk.n++; bk.s += w; }
-      else buckets.set(key, { r, g, b, n: 1, s: w });
+      const r = data[i], g = data[i + 1], b = data[i + 2], mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+      const k = ((r >> 5) << 6) | ((g >> 5) << 3) | (b >> 5), w = 1 + (mx ? (mx - mn) / mx : 0) * 2.5, bk = buckets.get(k);
+      if (bk) { bk.r += r; bk.g += g; bk.b += b; bk.n++; bk.s += w; } else buckets.set(k, { r, g, b, n: 1, s: w });
     }
-    const palette = Array.from(buckets.values())
-      .map((bk) => ({ rgb: [Math.round(bk.r / bk.n), Math.round(bk.g / bk.n), Math.round(bk.b / bk.n)] as RgbTriple, s: bk.s }))
-      .sort((a, b) => b.s - a.s);
-    if (!palette.length) return fallback;
-
-    const accentEntry = palette.find(({ rgb: [r, g, b] }) => {
-      const lum = relativeLuminance(r, g, b);
-      return Math.max(r, g, b) - Math.min(r, g, b) > 35 && lum > 0.14 && lum < 0.78;
-    }) ?? palette[0];
-    const secondaryEntry = palette.find((p) => Math.hypot(p.rgb[0] - accentEntry.rgb[0], p.rgb[1] - accentEntry.rgb[1], p.rgb[2] - accentEntry.rgb[2]) > 70) ?? accentEntry;
-    // Pick the highest-weight dark bucket (or darkened dominant color) instead of lowest-weight noise pixel.
-    const darkBucket = palette.find(({ rgb: [r, g, b] }) => relativeLuminance(r, g, b) < 0.22);
-    const base = darkBucket ? darkBucket.rgb : palette[0].rgb;
+    const pal = Array.from(buckets.values()).map((b) => ({ rgb: [Math.round(b.r / b.n), Math.round(b.g / b.n), Math.round(b.b / b.n)] as RgbTriple, s: b.s })).sort((a, b) => b.s - a.s);
+    if (!pal.length) return fallback;
+    const acc = pal.find(({ rgb: [r, g, b] }) => { const l = relLum(r, g, b); return Math.max(r, g, b) - Math.min(r, g, b) > 35 && l > 0.14 && l < 0.78; }) ?? pal[0];
+    const sec = pal.find((p) => Math.hypot(p.rgb[0] - acc.rgb[0], p.rgb[1] - acc.rgb[1], p.rgb[2] - acc.rgb[2]) > 70) ?? acc;
+    const base = (pal.find(({ rgb: [r, g, b] }) => relLum(r, g, b) < 0.22) ?? pal[0]).rgb;
     const bgRgb: RgbTriple = [Math.min(28, Math.round(base[0] * 0.22 + 8)), Math.min(28, Math.round(base[1] * 0.22 + 8)), Math.min(32, Math.round(base[2] * 0.22 + 10))];
-    const [ar, ag, ab] = clampAccentForPolarity(accentEntry.rgb, bgRgb, "dark");
-    const accentHex = rgbToHex(ar, ag, ab), bgHex = rgbToHex(...bgRgb);
+    const [ar, ag, ab] = clampAccentForPolarity(acc.rgb, bgRgb, "dark"), accentHex = rgbToHex(ar, ag, ab), bgHex = rgbToHex(...bgRgb);
     const derived: ThemeWorld = {
-      id: "chameleon", name: "Chameleon (Album-Art)", tagline: "Live perceptual palette from active cover art",
-      polarity: "dark", defaultShader: fallback.defaultShader,
-      swatches: [bgHex, accentHex, rgbToHex(...secondaryEntry.rgb)],
-      shaderColors: [
-        [bgRgb[0] / 255, bgRgb[1] / 255, bgRgb[2] / 255],
-        [Math.min(1, (bgRgb[0] + ar * 0.28) / 255), Math.min(1, (bgRgb[1] + ag * 0.28) / 255), Math.min(1, (bgRgb[2] + ab * 0.28) / 255)],
-        [ar / 255, ag / 255, ab / 255],
-        [secondaryEntry.rgb[0] / 255, secondaryEntry.rgb[1] / 255, secondaryEntry.rgb[2] / 255],
-      ],
-      tokens: {
-        bg: bgHex, bgElevated: rgbToHex(bgRgb[0] + 10, bgRgb[1] + 10, bgRgb[2] + 12),
-        surface: `rgba(${bgRgb[0] + 12}, ${bgRgb[1] + 12}, ${bgRgb[2] + 16}, 0.70)`,
-        surfaceRaised: `rgba(${bgRgb[0] + 22}, ${bgRgb[1] + 22}, ${bgRgb[2] + 28}, 0.82)`,
-        surfaceInteractive: `rgba(${bgRgb[0] + 34}, ${bgRgb[1] + 34}, ${bgRgb[2] + 42}, 0.88)`,
-        surfaceActive: `rgba(${ar}, ${ag}, ${ab}, 0.19)`, ink: "#f4f6f9", inkMuted: "#b6becb",
-        accent: accentHex, accentSoft: `rgba(${ar}, ${ag}, ${ab}, 0.18)`,
-        accentInk: pickAccentInk([ar, ag, ab]),
-        specular: "rgba(255, 255, 255, 0.15)", borderSoft: "rgba(255, 255, 255, 0.10)",
-        shadowSm: "0 6px 20px rgba(0, 0, 0, 0.42)", shadowLg: "0 22px 56px rgba(0, 0, 0, 0.62)",
-        selectionBg: `rgba(${ar}, ${ag}, ${ab}, 0.30)`, selectionInk: "#ffffff",
-      },
+      id: "chameleon", name: "Chameleon (Album-Art)", tagline: "Live perceptual palette from active cover art", polarity: "dark", defaultShader: fallback.defaultShader,
+      swatches: [bgHex, accentHex, rgbToHex(...sec.rgb)],
+      shaderColors: [[bgRgb[0] / 255, bgRgb[1] / 255, bgRgb[2] / 255], [Math.min(1, (bgRgb[0] + ar * 0.28) / 255), Math.min(1, (bgRgb[1] + ag * 0.28) / 255), Math.min(1, (bgRgb[2] + ab * 0.28) / 255)], [ar / 255, ag / 255, ab / 255], [sec.rgb[0] / 255, sec.rgb[1] / 255, sec.rgb[2] / 255]],
+      tokens: { bg: bgHex, bgElevated: rgbToHex(bgRgb[0] + 10, bgRgb[1] + 10, bgRgb[2] + 12), surface: `rgba(${bgRgb[0] + 12}, ${bgRgb[1] + 12}, ${bgRgb[2] + 16}, 0.70)`, surfaceRaised: `rgba(${bgRgb[0] + 22}, ${bgRgb[1] + 22}, ${bgRgb[2] + 28}, 0.82)`, surfaceInteractive: `rgba(${bgRgb[0] + 34}, ${bgRgb[1] + 34}, ${bgRgb[2] + 42}, 0.88)`, surfaceActive: `rgba(${ar}, ${ag}, ${ab}, 0.19)`, ink: "#f4f6f9", inkMuted: "#b6becb", accent: accentHex, accentSoft: `rgba(${ar}, ${ag}, ${ab}, 0.18)`, accentInk: pickAccentInk([ar, ag, ab]), specular: "rgba(255, 255, 255, 0.15)", borderSoft: "rgba(255, 255, 255, 0.10)", shadowSm: "0 6px 20px rgba(0, 0, 0, 0.42)", shadowLg: "0 22px 56px rgba(0, 0, 0, 0.62)", selectionBg: `rgba(${ar}, ${ag}, ${ab}, 0.30)`, selectionInk: "#ffffff" },
     };
-    if (chameleonCache.size >= MAX_CHAMELEON_CACHE) {
-      const oldest = chameleonCache.keys().next().value;
-      if (oldest) chameleonCache.delete(oldest);
-    }
-    chameleonCache.set(artworkUrl, derived);
-    return derived;
-  } catch { return fallback; }
-  finally {
-    canvas.width = canvas.height = 0;
-    if (ownedImg) ownedImg.src = "";
-  }
+    if (chameleonCache.size >= 4) { const o = chameleonCache.keys().next().value; if (o) chameleonCache.delete(o); }
+    chameleonCache.set(artworkUrl, derived); return derived;
+  } catch { return fallback; } finally { canvas.width = canvas.height = 0; if (owned) owned.src = ""; }
 }

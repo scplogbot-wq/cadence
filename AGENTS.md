@@ -1,56 +1,40 @@
-# AGENTS.md — Cadence (v1.2.2)
+# Cadence Desktop (`player/`) — Agent Instructions
 
-Standalone Windows desktop music player (**Tauri v2 + Rust + Edge WebView2 + React 19 + Vite 6 + WebGL2 + Web Audio**). Zero Python runtime.
+> **MANDATORY FIRST STEP:** Always read the Obsidian Knowledge Vault at [`../vault/00-Home.md`](../vault/00-Home.md) and [`../vault/01-Architecture/Invariants-And-Guardrails.md`](../vault/01-Architecture/Invariants-And-Guardrails.md) before modifying code in `player/`. Keep the vault updated after every meaningful change.
 
-## Repo Layout (`player/`)
-- `src/main.tsx` — Entrypoint with top-level `AppErrorBoundary`.
-- `src/App.tsx` — Root shell, queue/playback orchestration, Auto-Radio, sleep timer, adaptive WebGL2 `frameLoop`, keyboard shortcuts, modals.
-- `src/audio/AudioEngine.ts` — Web Audio 10-band EQ, limiter, stereo width, mono→stereo upmix, 64-bin FFT, `hls.js`, crossfade & playbackRate persistence.
-- `src/shaders/ShaderEngine.ts` + `src/shaders/glsl/*.frag` — Single WebGL2 context, 16 GLSL ES 3.00 shaders, 2-program GPU LRU cache, WebGL context-loss recovery.
-- `src/components/` — `TitleBar`, `SidebarRail`, `TransportDock`, `FullscreenStage`, `CommandPalette`, `TrackList`, `ArtworkImg`.
-- `src/views/` — `DiscoverView`, `StatsFmView`, `AccountsView`, `PlaylistsView`, `QueueView`, `EqualizerView`, `ThemesShadersView`.
-- `src/themes/themes.ts`, `src/styles/tokens.css`, `src/styles/app.css` — Theme worlds, Liquid Glass tokens, responsive layout (`minWidth: 820px`).
-- `src-tauri/src/lib.rs` — Tauri commands, DWM rounded corners, lazy Tokio/Axum loopback stream proxy, `WEBVIEW_BROWSER_ARGS`.
-- `src-tauri/src/store.rs` — Serialized atomic state persistence (`MoveFileExW` + `.tmp` recovery).
-- `src-tauri/src/stream_proxy.rs` — Loopback audio/HLS/artwork proxy with `IpAddr` private-network/loopback blocking and nested `.m3u8` rewriting.
-- `src-tauri/src/providers/` — YouTube Music, SoundCloud, JioSaavn, Audius, Deezer, Jamendo, Archive.org, Radio-Browser, Spotify URL import.
-- `src-tauri/tauri.conf.json` — Window config, NSIS installer config (`bundle.windows.nsis`), and `additionalBrowserArgs` (**must stay byte-for-byte identical** to `WEBVIEW_BROWSER_ARGS` in `src-tauri/src/lib.rs`).
-- `src-tauri/nsis/` — NSIS installer hooks (`hooks.nsh`) and branded 24-bit wizard bitmaps (`sidebar.bmp`, `header.bmp`).
-- `release/cadence.exe` — Standalone built executable (paired with `release/WebView2Loader.dll`).
-- `release/Cadence-1.2-Setup.exe` (mirrored at `../Cadence-1.2-Setup.exe`) — Single-file per-user Windows NSIS setup installer (bundles `cadence.exe`, `WebView2Loader.dll`, and embedded WebView2 bootstrapper).
+## Identity & Scope
 
-## Build, Test & Deploy (Windows / MinGW)
-`src-tauri/.cargo/config.toml` sets `target = "x86_64-pc-windows-gnu"`, `jobs = 2`, and `target-dir = "C:/Users/Julio/AppData/Local/cadence-target"` (outside OneDrive so `windres` paths stay clean).
+- **Product:** Cadence Desktop for Windows (`v1.5.3`) — Tauri v2 + Rust + React 19 + TypeScript + WebGL2 + AlphaTab + Local HTTP Stream Proxy + Zero-Knowledge E2EE Cloud Sync + Sandboxed Plugin Ecosystem.
+- **Platform Scope (ADR-0001):** Windows-only (`x86_64-pc-windows-gnu` / `x86_64-pc-windows-msvc`). Never re-add Android/macOS ports or legacy conditional branches.
+- **Repo / Live Site / Discord:** `https://github.com/scplogbot-wq/cadence` · Vercel project `cadence` (`player/website/`) · `https://discord.gg/txJDMPeE4P`.
 
-> **Low-RAM tip:** Use `-j 1` for `cargo test --lib` and `cargo build --release` on this host to avoid parallel `rustc` OOM.
+## Non-Negotiable Product & Performance Invariants
 
-```powershell
-# 1. Frontend typecheck + bundle (required before Rust build; embedded into binary)
-cd player
+1. **WebView2 GPU Safety (`src-tauri/src/lib.rs` & `tauri.conf.json`):**
+   - Windows MUST be created programmatically in `lib.rs` (`tauri.conf.json` `app.windows: []`) so hardened `WEBVIEW_ARGS_LEAN_GPU`, `SetAreDevToolsEnabled`, and `on_navigation(is_allowed_main_navigation)` apply.
+   - NEVER add tile-starving or security-weakening Chromium flags (`--num-raster-threads=1`, `--gpu-program-cache-size-kb`, `--disable-gpu-vsync`, `msSmartScreenProtection`, `--disable-site-isolation-trials`, `--disable-client-side-phishing-detection`).
+   - Strict CSP in `tauri.conf.json`: `script-src 'self'`, `object-src 'none'`, `frame-ancestors 'none'`, zero `'unsafe-eval'`.
+2. **Compositor & Liquid Glass Rules (`src/styles/app.css`):**
+   - NEVER reintroduce per-frame CSS paint mutations (`--mx`, `--my`, radial-gradient repaints) on `.app-shell`. Keep pointer glow purely on the compositor layer (`transform: translate3d(...)`).
+   - Keep `blur(min(var(--frost), 24px))` GPU blur ceiling on translucent surfaces and `.glass-panel.glass-panel--solid` on opaque modals.
+   - Keep single WebGL2 context (`ShaderEngine.ts`), `0fps` idle rest, 30fps Eco cap, and full `prefers-reduced-motion` / `prefers-reduced-transparency` respect.
+3. **Zero Regressed Removals:**
+   - Never re-add the removed Tesseract debug menu or Interstellar titlebar badge.
+   - Preserve all 19 built-in themes (exact ID order), all 16 GLSL shaders, all 10 bundled marketplace plugins, and all 9 audio/radio providers.
+4. **Low-RAM Build Rule:**
+   - Always pass `-j 1` to Cargo commands: `cargo test --manifest-path src-tauri/Cargo.toml --lib -j 1` and `cargo build --manifest-path src-tauri/Cargo.toml --release -j 1`.
+
+## Required Verification Suite (`cd player`)
+
+```bash
+npx tsc --noEmit
 npm run build
-
-# 2. Rust unit + live provider tests
-cd src-tauri
-cargo test --lib -j 1
-
-# 3. Rust release binary (opt-level="z", thin LTO; ~3-4 min incremental link)
-cargo build --release -j 1
-
-# 4. Deploy (stop running cadence.exe first or copy fails)
-Stop-Process -Name cadence -Force -ErrorAction SilentlyContinue
-Copy-Item -Force "C:\Users\Julio\AppData\Local\cadence-target\x86_64-pc-windows-gnu\release\cadence.exe" "..\release\cadence.exe"
-
-# 5. Build single-file Windows NSIS Setup installer (no extra tools required; Tauri caches NSIS in %LOCALAPPDATA%\tauri)
-cd ..
-npm run bundle:setup
-Copy-Item -Force "C:\Users\Julio\AppData\Local\cadence-target\x86_64-pc-windows-gnu\release\bundle\nsis\Cadence_1.2.2_x64-setup.exe" "release\Cadence-1.2-Setup.exe"
-Copy-Item -Force "release\Cadence-1.2-Setup.exe" "..\Cadence-1.2-Setup.exe"
+npm run test:chords
+npm run test:sheet
+npm run test:dsp
+npm run test:core
+npm run test:props
+node scripts/formal-verify.mjs
+node scripts/security-audit.mjs
+cargo test --manifest-path src-tauri/Cargo.toml --lib -j 1
 ```
-
-## Non-Negotiable Rules
-1. **Never starve Chromium's GPU tile manager:** Never add `--max-tiles-for-interest-area`, `--force-gpu-mem-available-mb`, `--skia-resource-cache-limit-mb`, `--skia-font-cache-limit-mb`, `--num-raster-threads=1`, or `--gpu-program-cache-size-kb` to `additionalBrowserArgs` / `WEBVIEW_BROWSER_ARGS`. On 1080p integrated GPUs (Intel UHD 620) with `backdrop-filter`, they blank/clip compositor tiles.
-2. **No per-frame CSS paint mutations on `.app-shell`:** Pointer effects must stay on a dedicated compositor layer (`transform: translate3d(...)`, e.g. `.glass-pointer-glow`). Never mutate CSS variables used inside `background-image` across glass panels per frame.
-3. **No hidden `backdrop-filter` on opaque modals:** Keep `.glass-panel.glass-panel--solid` on opaque dialogs (`CommandPalette`, Source Picker). Keep blur on translucent panels `<= 24px`.
-4. **Single WebGL2 context & adaptive idle:** All 15 shaders share one canvas/context in `ShaderEngine`. Preserve `0fps` idle rest, 30fps Eco cap, and `prefers-reduced-motion` / `prefers-reduced-transparency`.
-5. **Shippable product hygiene:** Do not re-add the removed Tesseract debug console/telemetry hooks or the `"Interstellar"` titlebar/window tag. Keep `"Interstellar Horizon"` only as a theme preset in `themes.ts`.
-6. **Visual system:** Follow `DESIGN.md` — concentric radii (`28/24/18/14/9999px`), zero 1px hard list dividers, `>= 4.5:1` contrast across dark, light, and Chameleon themes.

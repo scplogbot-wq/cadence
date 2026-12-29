@@ -1,48 +1,12 @@
-import type {
-  ProfileAvatarFrame,
-  ProfileAvatarMode,
-  ProfileAvatarShape,
-  ProfileBannerMode,
-  ProfileCardStyle,
-  ProfileSocialLink,
-  UserProfile,
-} from "../api/bridge.ts";
+import type { ProfileAvatarFrame, ProfileAvatarMode, ProfileAvatarShape, ProfileBannerMode, ProfileCardStyle, ProfileSocialLink, UserProfile } from "../api/bridge.ts";
 
 export const DEFAULT_USER_PROFILE_CLEAN: UserProfile = {
-  displayName: "",
-  pronouns: "",
-  bio: "",
-  statusEmoji: "",
-  statusText: "",
-  location: "",
-  favoriteGenres: [],
-  badges: [],
-  avatarMode: "initials",
-  avatarImage: "",
-  avatarEmoji: "",
-  avatarGradient: "sunset",
-  avatarShape: "squircle",
-  avatarFrame: "none",
-  bannerMode: "gradient",
-  bannerImage: "",
-  bannerGradient: "aurora",
-  bannerFocalY: 50,
-  profileAccent: "",
-  cardStyle: "glass",
-  pinnedTrack: null,
-  pinnedPlaylistIds: [],
-  socialLinks: [],
-  showNowPlaying: true,
-  showStatsSummary: true,
+  displayName: "", pronouns: "", bio: "", statusEmoji: "", statusText: "", location: "", favoriteGenres: [], badges: [],
+  avatarMode: "initials", avatarImage: "", avatarEmoji: "", avatarGradient: "sunset", avatarShape: "squircle", avatarFrame: "none",
+  bannerMode: "gradient", bannerImage: "", bannerGradient: "aurora", bannerFocalY: 50, profileAccent: "", cardStyle: "glass",
+  pinnedTrack: null, pinnedPlaylistIds: [], socialLinks: [], showNowPlaying: true, showStatsSummary: true,
 };
-const DEFAULT_USER_PROFILE = DEFAULT_USER_PROFILE_CLEAN;
-
-export interface ProfileGradientPreset {
-  id: string;
-  label: string;
-  css: string;
-  primaryHex: string;
-}
+export interface ProfileGradientPreset { id: string; label: string; css: string; primaryHex: string; }
 
 export const AVATAR_GRADIENTS: readonly ProfileGradientPreset[] = [
   { id: "sunset", label: "Copper Sunset", css: "linear-gradient(135deg, #f97316 0%, #e11d48 55%, #7c2d12 100%)", primaryHex: "#f97316" },
@@ -54,7 +18,6 @@ export const AVATAR_GRADIENTS: readonly ProfileGradientPreset[] = [
   { id: "vinyl", label: "Midnight Vinyl", css: "linear-gradient(135deg, #d9a441 0%, #334155 58%, #090c16 100%)", primaryHex: "#d9a441" },
   { id: "monolith", label: "Mercury Ink", css: "linear-gradient(135deg, #e4e4e7 0%, #71717a 52%, #18181b 100%)", primaryHex: "#d4d4d8" },
 ];
-
 export const BANNER_GRADIENTS: readonly ProfileGradientPreset[] = [
   { id: "aurora", label: "Boreal Aurora", css: "linear-gradient(125deg, #06141e 0%, #0f3a4a 36%, #1f8a88 74%, #38bdf8 100%)", primaryHex: "#2dd4bf" },
   { id: "ember", label: "Copper Ember", css: "linear-gradient(125deg, #120b09 0%, #431c10 38%, #b4471f 74%, #f59e42 100%)", primaryHex: "#e87a3e" },
@@ -65,166 +28,75 @@ export const BANNER_GRADIENTS: readonly ProfileGradientPreset[] = [
   { id: "noir", label: "Monolith Noir", css: "linear-gradient(125deg, #09090b 0%, #1f2026 48%, #3f3f46 82%, #71717a 100%)", primaryHex: "#e4e4e7" },
   { id: "sakura", label: "Sakura Horizon", css: "linear-gradient(125deg, #2b141a 0%, #6b2434 40%, #c94b5e 75%, #f6b4b0 100%)", primaryHex: "#e6736c" },
 ];
+export const PROFILE_BADGE_SUGGESTIONS = ["Audiophile", "Night Owl", "Vinyl Collector", "Guitarist", "Producer", "Playlist Curator", "Lossless", "Early Adopter"] as const;
+export const PROFILE_GENRE_SUGGESTIONS = ["K-Pop", "Indie", "Electronic", "R&B", "Hip-Hop", "Jazz", "Rock", "Classical", "Lo-Fi", "Synthwave", "Acoustic", "City Pop"] as const;
+export const PROFILE_EMOJI_PRESETS = ["🎧", "🎵", "🎹", "🎸", "💿", "🌙", "✨", "🔥", "🌊", "⚡", "🎙️", "🌌"] as const;
 
-export const PROFILE_BADGE_SUGGESTIONS = [
-  "Audiophile",
-  "Night Owl",
-  "Vinyl Collector",
-  "Guitarist",
-  "Producer",
-  "Playlist Curator",
-  "Lossless",
-  "Early Adopter",
-] as const;
+const seg = typeof Intl !== "undefined" && "Segmenter" in Intl ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : null;
+const graphemes = (s: string) => (!s ? [] : seg ? Array.from(seg.segment(s), (x) => x.segment) : Array.from(s));
 
-export const PROFILE_GENRE_SUGGESTIONS = [
-  "K-Pop",
-  "Indie",
-  "Electronic",
-  "R&B",
-  "Hip-Hop",
-  "Jazz",
-  "Rock",
-  "Classical",
-  "Lo-Fi",
-  "Synthwave",
-  "Acoustic",
-  "City Pop",
-] as const;
-
-export const PROFILE_EMOJI_PRESETS = [
-  "🎧", "🎵", "🎹", "🎸", "💿", "🌙", "✨", "🔥", "🌊", "⚡", "🎙️", "🌌",
-] as const;
-
-const graphemeSegmenter = typeof Intl !== "undefined" && "Segmenter" in Intl
-  ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
-  : null;
-
-function splitGraphemes(input: string): string[] {
-  if (!input) return [];
-  if (graphemeSegmenter) {
-    return Array.from(graphemeSegmenter.segment(input), (s) => s.segment);
-  }
-  return Array.from(input);
-}
-
-/**
- * Grapheme-safe profile initials (handles emoji, surrogate pairs, CJK, and multi-word names).
- */
 export function getProfileInitials(displayName?: string | null, username?: string | null): string {
-  const source = (displayName || "").trim() || (username || "").trim();
-  if (!source) return "CA";
-  const words = source.split(/[\s._-]+/).filter(Boolean);
-  if (words.length >= 2) {
-    const a = splitGraphemes(words[0])[0] || "";
-    const b = splitGraphemes(words[1])[0] || "";
-    const pair = (a + b).toUpperCase();
-    if (pair) return pair;
-  }
-  const chars = splitGraphemes(source).filter((g) => g.trim().length > 0);
-  if (chars.length === 0) return "CA";
-  return chars.slice(0, 2).join("").toUpperCase();
+  const src = (displayName || "").trim() || (username || "").trim();
+  if (!src) return "CA";
+  const words = src.split(/[\s._-]+/).filter(Boolean);
+  if (words.length >= 2) { const pair = ((graphemes(words[0])[0] || "") + (graphemes(words[1])[0] || "")).toUpperCase(); if (pair) return pair; }
+  const cs = graphemes(src).filter((g) => g.trim().length > 0);
+  return cs.length ? cs.slice(0, 2).join("").toUpperCase() : "CA";
 }
-
-export function getAvatarGradientCss(id?: string): string {
-  return AVATAR_GRADIENTS.find((g) => g.id === id)?.css ?? AVATAR_GRADIENTS[0].css;
-}
-
-export function getBannerGradientCss(id?: string): string {
-  return BANNER_GRADIENTS.find((g) => g.id === id)?.css ?? BANNER_GRADIENTS[0].css;
-}
-
+export const getAvatarGradientCss = (id?: string) => AVATAR_GRADIENTS.find((g) => g.id === id)?.css ?? AVATAR_GRADIENTS[0].css;
+export const getBannerGradientCss = (id?: string) => BANNER_GRADIENTS.find((g) => g.id === id)?.css ?? BANNER_GRADIENTS[0].css;
 export function isSafeProfileHttpsUrl(raw: string): boolean {
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 512 || !trimmed.startsWith("https://")) return false;
-  try {
-    const parsed = new URL(trimmed);
-    return parsed.protocol === "https:" && Boolean(parsed.hostname);
-  } catch {
-    return false;
-  }
+  const t = raw.trim();
+  if (!t || t.length > 512 || !t.startsWith("https://")) return false;
+  try { const p = new URL(t); return p.protocol === "https:" && Boolean(p.hostname); } catch { return false; }
 }
+
+const pick = <T extends string>(v: unknown, ok: readonly T[], fb: T): T => (typeof v === "string" && (ok as readonly string[]).includes(v) ? (v as T) : fb);
 
 export function sanitizeUserProfile(raw?: Partial<UserProfile> | null): UserProfile {
-  const src = raw && typeof raw === "object" ? raw : {};
-  const trimCap = (v: unknown, max: number, allowNewlines = false): string => {
-    if (typeof v !== "string") return "";
-    const cleaned = allowNewlines
-      ? v.replace(/[\x00-\x09\x0b-\x1f\x7f]/g, "")
-      : v.replace(/[\x00-\x1f\x7f]/g, "");
-    return cleaned.trim().slice(0, max);
-  };
-  const sanitizeImg = (v: unknown, maxBytes: number): string => {
+  const s = raw && typeof raw === "object" ? raw : {}, D = DEFAULT_USER_PROFILE_CLEAN;
+  const cap = (v: unknown, m: number, nl = false) => (typeof v === "string" ? v.replace(nl ? /[\x00-\x09\x0b-\x1f\x7f]/g : /[\x00-\x1f\x7f]/g, "").trim().slice(0, m) : "");
+  const img = (v: unknown, m: number) => {
     if (typeof v !== "string") return "";
     const t = v.trim();
-    if (!t) return "";
-    if (/^data:image\/(?:webp|jpeg|png);base64,/i.test(t) && t.length <= maxBytes) return t;
-    return isSafeProfileHttpsUrl(t) ? t : "";
+    return !t ? "" : /^data:image\/(?:webp|jpeg|png);base64,/i.test(t) && t.length <= m ? t : isSafeProfileHttpsUrl(t) ? t : "";
   };
-  const accent = typeof src.profileAccent === "string" ? src.profileAccent.trim() : "";
-  const focalY = typeof src.bannerFocalY === "number" && Number.isFinite(src.bannerFocalY)
-    ? Math.max(0, Math.min(100, Math.round(src.bannerFocalY)))
-    : DEFAULT_USER_PROFILE.bannerFocalY;
-
-  const avatarMode: ProfileAvatarMode =
-    src.avatarMode === "initials" || src.avatarMode === "image" || src.avatarMode === "emoji" || src.avatarMode === "gradient"
-      ? src.avatarMode : DEFAULT_USER_PROFILE.avatarMode;
-  const avatarShape: ProfileAvatarShape =
-    src.avatarShape === "squircle" || src.avatarShape === "circle" || src.avatarShape === "rounded" || src.avatarShape === "hex"
-      ? src.avatarShape : DEFAULT_USER_PROFILE.avatarShape;
-  const avatarFrame: ProfileAvatarFrame =
-    src.avatarFrame === "none" || src.avatarFrame === "accent-ring" || src.avatarFrame === "aurora-ring" || src.avatarFrame === "vinyl-groove" || src.avatarFrame === "glass-halo"
-      ? src.avatarFrame : DEFAULT_USER_PROFILE.avatarFrame;
-  const bannerMode: ProfileBannerMode =
-    src.bannerMode === "shader" || src.bannerMode === "gradient" || src.bannerMode === "image" || src.bannerMode === "solid"
-      ? src.bannerMode : DEFAULT_USER_PROFILE.bannerMode;
-  const cardStyle: ProfileCardStyle =
-    src.cardStyle === "glass" || src.cardStyle === "elevated" || src.cardStyle === "minimal" || src.cardStyle === "spotlight"
-      ? src.cardStyle : DEFAULT_USER_PROFILE.cardStyle;
-
-  const favoriteGenres = Array.isArray(src.favoriteGenres)
-    ? Array.from(new Set(src.favoriteGenres.map((g) => trimCap(g, 24)).filter(Boolean))).slice(0, 6)
-    : [];
-  const badges = Array.isArray(src.badges)
-    ? Array.from(new Set(src.badges.map((b) => trimCap(b, 24)).filter(Boolean))).slice(0, 4)
-    : [];
-  const pinnedPlaylistIds = Array.isArray(src.pinnedPlaylistIds)
-    ? Array.from(new Set(src.pinnedPlaylistIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0))).slice(0, 4)
-    : [];
-  const socialLinks: ProfileSocialLink[] = Array.isArray(src.socialLinks)
-    ? src.socialLinks
-      .filter((l): l is ProfileSocialLink => Boolean(l && typeof l === "object"))
-      .map((l) => ({ label: trimCap(l.label, 24), url: trimCap(l.url, 512) }))
-      .filter((l) => Boolean(l.label) && isSafeProfileHttpsUrl(l.url))
-      .slice(0, 4)
-    : [];
-
+  const accent = typeof s.profileAccent === "string" ? s.profileAccent.trim() : "";
+  const focalY = typeof s.bannerFocalY === "number" && Number.isFinite(s.bannerFocalY) ? Math.max(0, Math.min(100, Math.round(s.bannerFocalY))) : D.bannerFocalY;
+  const uniqStrs = (arr: unknown, maxLen: number, lim: number) => (Array.isArray(arr) ? Array.from(new Set(arr.map((x) => cap(x, maxLen)).filter(Boolean))).slice(0, lim) : []);
+  const socialLinks: ProfileSocialLink[] = Array.isArray(s.socialLinks)
+    ? s.socialLinks.filter((l): l is ProfileSocialLink => Boolean(l && typeof l === "object")).map((l) => ({ label: cap(l.label, 24), url: cap(l.url, 512) })).filter((l) => Boolean(l.label) && isSafeProfileHttpsUrl(l.url)).slice(0, 4) : [];
   return {
-    displayName: trimCap(src.displayName, 48),
-    pronouns: trimCap(src.pronouns, 24),
-    bio: trimCap(src.bio, 280, true),
-    statusEmoji: trimCap(src.statusEmoji, 8),
-    statusText: trimCap(src.statusText, 60),
-    location: trimCap(src.location, 48),
-    favoriteGenres,
-    badges,
-    avatarMode,
-    avatarImage: sanitizeImg(src.avatarImage, 96 * 1024),
-    avatarEmoji: trimCap(src.avatarEmoji, 8),
-    avatarGradient: trimCap(src.avatarGradient, 40) || DEFAULT_USER_PROFILE.avatarGradient,
-    avatarShape,
-    avatarFrame,
-    bannerMode,
-    bannerImage: sanitizeImg(src.bannerImage, 170 * 1024),
-    bannerGradient: trimCap(src.bannerGradient, 40) || DEFAULT_USER_PROFILE.bannerGradient,
-    bannerFocalY: focalY,
+    displayName: cap(s.displayName, 48), pronouns: cap(s.pronouns, 24), bio: cap(s.bio, 280, true), statusEmoji: cap(s.statusEmoji, 8), statusText: cap(s.statusText, 60), location: cap(s.location, 48),
+    favoriteGenres: uniqStrs(s.favoriteGenres, 24, 6), badges: uniqStrs(s.badges, 24, 4),
+    avatarMode: pick<ProfileAvatarMode>(s.avatarMode, ["initials", "image", "emoji", "gradient"], D.avatarMode),
+    avatarImage: img(s.avatarImage, 96 * 1024), avatarEmoji: cap(s.avatarEmoji, 8), avatarGradient: cap(s.avatarGradient, 40) || D.avatarGradient,
+    avatarShape: pick<ProfileAvatarShape>(s.avatarShape, ["squircle", "circle", "rounded", "hex"], D.avatarShape),
+    avatarFrame: pick<ProfileAvatarFrame>(s.avatarFrame, ["none", "accent-ring", "aurora-ring", "vinyl-groove", "glass-halo"], D.avatarFrame),
+    bannerMode: pick<ProfileBannerMode>(s.bannerMode, ["shader", "gradient", "image", "solid"], D.bannerMode),
+    bannerImage: img(s.bannerImage, 170 * 1024), bannerGradient: cap(s.bannerGradient, 40) || D.bannerGradient, bannerFocalY: focalY,
     profileAccent: /^#[0-9a-fA-F]{6}$/.test(accent) ? accent : "",
-    cardStyle,
-    pinnedTrack: src.pinnedTrack && typeof src.pinnedTrack === "object" && typeof src.pinnedTrack.id === "string"
-      ? src.pinnedTrack : null,
-    pinnedPlaylistIds,
-    socialLinks,
-    showNowPlaying: typeof src.showNowPlaying === "boolean" ? src.showNowPlaying : true,
-    showStatsSummary: typeof src.showStatsSummary === "boolean" ? src.showStatsSummary : true,
+    cardStyle: pick<ProfileCardStyle>(s.cardStyle, ["glass", "elevated", "minimal", "spotlight"], D.cardStyle),
+    pinnedTrack: s.pinnedTrack && typeof s.pinnedTrack === "object" && typeof s.pinnedTrack.id === "string" ? s.pinnedTrack : null,
+    pinnedPlaylistIds: Array.isArray(s.pinnedPlaylistIds) ? Array.from(new Set(s.pinnedPlaylistIds.filter((i): i is string => typeof i === "string" && i.trim().length > 0))).slice(0, 4) : [],
+    socialLinks, showNowPlaying: typeof s.showNowPlaying === "boolean" ? s.showNowPlaying : true, showStatsSummary: typeof s.showStatsSummary === "boolean" ? s.showStatsSummary : true,
   };
+}
+
+export function userProfilesEqual(a: UserProfile, b: UserProfile): boolean {
+  if (a === b) return true;
+  if (
+    a.displayName !== b.displayName || a.pronouns !== b.pronouns || a.bio !== b.bio || a.statusEmoji !== b.statusEmoji || a.statusText !== b.statusText
+    || a.location !== b.location || a.avatarMode !== b.avatarMode || a.avatarImage !== b.avatarImage || a.avatarEmoji !== b.avatarEmoji
+    || a.avatarGradient !== b.avatarGradient || a.avatarShape !== b.avatarShape || a.avatarFrame !== b.avatarFrame || a.bannerMode !== b.bannerMode
+    || a.bannerImage !== b.bannerImage || a.bannerGradient !== b.bannerGradient || a.bannerFocalY !== b.bannerFocalY || a.profileAccent !== b.profileAccent
+    || a.cardStyle !== b.cardStyle || a.showNowPlaying !== b.showNowPlaying || a.showStatsSummary !== b.showStatsSummary
+    || (a.pinnedTrack?.id ?? null) !== (b.pinnedTrack?.id ?? null)
+    || a.favoriteGenres.length !== b.favoriteGenres.length || a.badges.length !== b.badges.length
+    || a.pinnedPlaylistIds.length !== b.pinnedPlaylistIds.length || a.socialLinks.length !== b.socialLinks.length
+  ) return false;
+  return a.favoriteGenres.every((v, i) => v === b.favoriteGenres[i])
+    && a.badges.every((v, i) => v === b.badges[i])
+    && a.pinnedPlaylistIds.every((v, i) => v === b.pinnedPlaylistIds[i])
+    && a.socialLinks.every((l, i) => l.label === b.socialLinks[i].label && l.url === b.socialLinks[i].url);
 }

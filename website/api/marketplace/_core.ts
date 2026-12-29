@@ -11,7 +11,6 @@ import {
   readTextWithLimit,
   safeJsonParse,
   sha256Bytes,
-  sha256Hex,
   sha256HexBytes,
 } from "../_shared/edge";
 import { UpstashClient, type UpstashClientOptions } from "../_shared/upstash";
@@ -63,7 +62,6 @@ export interface MarketplaceStorage {
   incrementRateLimit?(key: string, windowSec: number): Promise<number>;
   getRateLimitCount?(key: string): Promise<number>;
   clearRateLimit?(key: string): Promise<void>;
-  claimDownloadMetric?(pluginId: string, ipHash: string, windowSec: number): Promise<boolean>;
 }
 
 export interface MarketplaceHandlerOptions {
@@ -81,7 +79,6 @@ const MAX_REORDER_BODY_BYTES = 64 * 1024;
 const MIN_ADMIN_TOKEN_LEN = 32;
 const ADMIN_LOCKOUT_MAX_FAILURES = 5;
 const ADMIN_LOCKOUT_WINDOW_SEC = 15 * 60;
-const DOWNLOAD_DEDUPE_WINDOW_SEC = 10 * 60;
 const DEFAULT_PUBLIC_ORIGIN = "https://cadence-self-omega.vercel.app";
 const PLUGIN_ID_RE = /^[a-z0-9][a-z0-9._-]{2,63}$/;
 const TAG_RE = /^[a-z0-9._ -]{1,32}$/i;
@@ -317,17 +314,6 @@ export class UpstashMarketplaceStorage implements MarketplaceStorage {
     return Number.isFinite(n) ? n : 0;
   }
 
-  async claimDownloadMetric(pluginId: string, ipHash: string, windowSec: number): Promise<boolean> {
-    const res = await this.client.cmd([
-      "SET",
-      `cadence:mkt:dlseen:${pluginId}:${ipHash}`,
-      "1",
-      "NX",
-      "EX",
-      windowSec,
-    ]);
-    return res === "OK";
-  }
 
   async putPlugin(id: string, meta: StoredMarketplaceMeta, packageBase64: string): Promise<void> {
     await this.client.evalScript(
@@ -539,32 +525,9 @@ export function createMarketplaceHandler(opts: MarketplaceHandlerOptions) {
   const pinnedOrigin = (opts.publicOrigin || DEFAULT_PUBLIC_ORIGIN).replace(/\/+$/, "");
 
   const rateLimiter = createRateLimiter({ storage, disabled: rateLimitDisabled });
-  const localDownloadClaims = new Map<string, number>();
 
   const checkRate = (key: string, limit: number, windowSec = 60): Promise<boolean> =>
     rateLimiter.checkRate(key, limit, windowSec);
-
-  const claimDownload = async (pluginId: string, ip: string): Promise<boolean> => {
-    const ipHash = (await sha256Hex(ip)).slice(0, 24);
-    if (storage?.claimDownloadMetric) {
-      try {
-        return await storage.claimDownloadMetric(pluginId, ipHash, DOWNLOAD_DEDUPE_WINDOW_SEC);
-      } catch {
-        // Fall through to local dedupe
-      }
-    }
-    const now = Date.now();
-    if (localDownloadClaims.size > 4096) {
-      for (const [k, exp] of localDownloadClaims) {
-        if (exp <= now) localDownloadClaims.delete(k);
-      }
-    }
-    const claimKey = `${pluginId}:${ipHash}`;
-    const exp = localDownloadClaims.get(claimKey);
-    if (exp && exp > now) return false;
-    localDownloadClaims.set(claimKey, now + DOWNLOAD_DEDUPE_WINDOW_SEC * 1000);
-    return true;
-  };
 
   const isAdminLocked = async (ip: string): Promise<boolean> =>
     (await rateLimiter.getCount(`admin-lock:${ip}`)) >= ADMIN_LOCKOUT_MAX_FAILURES;
@@ -773,11 +736,9 @@ export function createMarketplaceHandler(opts: MarketplaceHandlerOptions) {
           return jsonRes({ error: "Corrupted package payload in storage." }, 500);
         }
         try {
-          if (await claimDownload(pluginId, ip)) {
-            await storage.incrementDownloads(pluginId);
-          }
+          await storage.incrementDownloads(pluginId);
         } catch {
-          // Never fail a package download on a metric counter hiccup
+          return jsonRes({ error: "Package download counter unavailable." }, 503, "no-store");
         }
         return new Response(bytes as BodyInit, {
           status: 200,
@@ -787,7 +748,7 @@ export function createMarketplaceHandler(opts: MarketplaceHandlerOptions) {
             "Content-Disposition": `attachment; filename="${pluginId}.cadence-plugin"`,
             ETag: etag,
             "X-Plugin-Sha256": meta.sha256,
-            "Cache-Control": "public, max-age=300",
+            "Cache-Control": "no-store",
           }),
         });
       }

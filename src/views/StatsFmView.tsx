@@ -9,43 +9,29 @@ import { formatClock, formatHoursTotal } from "../utils/format";
 import { sanitizeHandle, sanitizeHeaderToken } from "../utils/sanitize";
 
 export type StatsRange = "today" | "weeks" | "months" | "lifetime";
-
 interface StatsFmViewProps {
-  linkedHandle: string; linkedToken: string; range: StatsRange; dashboard: StatsFmDashboard | null;
-  loading: boolean; error: string | null; currentTrackId?: string; isPlaying: boolean;
-  favoriteIds: Set<string>; proxyBase?: string; onLinkAccount: (handle: string, token: string) => void;
-  onUnlinkAccount: () => void; onRangeChange: (next: StatsRange) => void; onRefresh: () => void;
+  linkedHandle: string; linkedToken: string; range: StatsRange; dashboard: StatsFmDashboard | null; loading: boolean; error: string | null;
+  currentTrackId?: string; isPlaying: boolean; favoriteIds: Set<string>; proxyBase?: string;
+  onLinkAccount: (handle: string, token: string) => void; onUnlinkAccount: () => void; onRangeChange: (next: StatsRange) => void; onRefresh: () => void;
   onPlayTrack: (track: Track, index: number, list: Track[]) => void; onAddToQueue: (track: Track) => void;
-  onToggleFavorite: (track: Track) => void; onAddToPlaylist: (track: Track) => void;
-  onSearchArtistOrAlbum: (query: string) => void; onToast?: (msg: string) => void;
+  onToggleFavorite: (track: Track) => void; onAddToPlaylist: (track: Track) => void; onSearchArtistOrAlbum: (query: string) => void; onToast?: (msg: string) => void;
 }
-
-const RANGES: Array<{ id: StatsRange; label: string }> = [
-  { id: "today", label: "Today" }, { id: "weeks", label: "4 Weeks" },
-  { id: "months", label: "6 Months" }, { id: "lifetime", label: "Lifetime" },
-];
+const RANGES: Array<{ id: StatsRange; label: string }> = [{ id: "today", label: "Today" }, { id: "weeks", label: "4 Weeks" }, { id: "months", label: "6 Months" }, { id: "lifetime", label: "Lifetime" }];
 
 export const StatsFmView = memo(function StatsFmView({
-  linkedHandle, linkedToken, range, dashboard, loading, error, currentTrackId, isPlaying,
-  favoriteIds, onLinkAccount, onUnlinkAccount, onRangeChange, onRefresh,
-  onPlayTrack, onAddToQueue, onToggleFavorite, onAddToPlaylist, onSearchArtistOrAlbum, onToast,
+  linkedHandle, linkedToken, range, dashboard, loading, error, currentTrackId, isPlaying, favoriteIds,
+  onLinkAccount, onUnlinkAccount, onRangeChange, onRefresh, onPlayTrack, onAddToQueue, onToggleFavorite, onAddToPlaylist, onSearchArtistOrAlbum, onToast,
 }: StatsFmViewProps) {
-  const [handleInput, setHandleInput] = useState(linkedHandle);
-  const [tokenInput, setTokenInput] = useState(linkedToken);
-  const [showToken, setShowToken] = useState(Boolean(linkedToken));
-  const [activeTab, setActiveTab] = useState<"topTracks" | "recent" | "artists" | "albums">("topTracks");
+  const [handleInput, setHandleInput] = useState(linkedHandle), [tokenInput, setTokenInput] = useState(linkedToken);
+  const [showToken, setShowToken] = useState(Boolean(linkedToken)), [activeTab, setActiveTab] = useState<"topTracks" | "recent" | "artists" | "albums">("topTracks");
   const { armedKey: armedUnlink, confirm: confirmUnlink } = useConfirmAction();
 
   useEffect(() => setHandleInput(linkedHandle), [linkedHandle]);
   useEffect(() => { setTokenInput(linkedToken); if (linkedToken) setShowToken(true); }, [linkedToken]);
 
   const handleSubmit = (e: FormEvent) => {
-    e.preventDefault();
-    const clean = sanitizeHandle(handleInput, 100);
-    if (!clean) {
-      onToast?.("Enter a valid stats.fm username, @handle, or profile URL.");
-      return;
-    }
+    e.preventDefault(); const clean = sanitizeHandle(handleInput, 100);
+    if (!clean) { onToast?.("Enter a valid stats.fm username, @handle, or profile URL."); return; }
     onLinkAccount(clean, sanitizeHeaderToken(tokenInput, 4096));
   };
 
@@ -56,44 +42,25 @@ export const StatsFmView = memo(function StatsFmView({
   return (
     <div className="view-stack">
       <div className="view-header">
-        <div className="view-header__copy">
-          <h1 className="view-title">stats.fm</h1>
-          <p className="view-subtitle">Listening history, top charts, and live scrobble</p>
-        </div>
+        <div className="view-header__copy"><h1 className="view-title">stats.fm</h1><p className="view-subtitle">Listening history, top charts, and live scrobble</p></div>
         {linkedHandle && (
           <div className="view-header__actions">
-            <button type="button" className="pill-btn pill-btn--sm" onClick={onRefresh} disabled={loading}>
-              <RefreshCw size={13} className={loading ? "spin-icon" : ""} /><span>Sync Now</span>
-            </button>
-            <button type="button"
-              className={`pill-btn pill-btn--sm ${armedUnlink === "statsfm" ? "pill-btn--danger" : "pill-btn--ghost"}`}
-              aria-label={armedUnlink === "statsfm" ? "Confirm unlinking stats.fm account" : "Unlink stats.fm account"}
-              onClick={() => confirmUnlink("statsfm", onUnlinkAccount)}>
-              {armedUnlink === "statsfm" ? "Confirm Unlink?" : "Unlink"}
-            </button>
+            <button type="button" className="pill-btn pill-btn--sm" onClick={onRefresh} disabled={loading}><RefreshCw size={13} className={loading ? "spin-icon" : ""} /><span>Sync Now</span></button>
+            <button type="button" className={`pill-btn pill-btn--sm ${armedUnlink === "statsfm" ? "pill-btn--danger" : "pill-btn--ghost"}`} aria-label={armedUnlink === "statsfm" ? "Confirm unlinking stats.fm account" : "Unlink stats.fm account"} onClick={() => confirmUnlink("statsfm", onUnlinkAccount)}>{armedUnlink === "statsfm" ? "Confirm Unlink?" : "Unlink"}</button>
           </div>
         )}
       </div>
 
       <form onSubmit={handleSubmit} className="glass-raised panel-card panel-card--stack">
         <div className="pill-input-row">
-          <input type="text" className="cadence-input cadence-input--grow" value={handleInput} onChange={(e) => setHandleInput(e.target.value)}
-            placeholder="stats.fm username, @handle, or profile URL" aria-label="stats.fm username or profile link" />
-          <button type="submit" className="pill-btn pill-btn--accent" disabled={loading || !handleInput.trim()}>
-            <Link2 size={14} /><span>{linkedHandle ? "Update Link" : "Link Handle"}</span>
-          </button>
-          <button type="button" className="pill-btn" onClick={() => setShowToken((v) => !v)}>
-            <KeyRound size={14} /><span>{showToken ? "Hide Token" : "Private Token"}</span>
-          </button>
-          <button type="button" className="pill-btn pill-btn--ghost" title="Open stats.fm sign-in page in your browser"
-            onClick={() => void openStatsFmAuthWindow().catch((err) => onToast?.(err instanceof Error ? err.message : String(err)))}>
-            <ExternalLink size={14} /><span>Sign In</span>
-          </button>
+          <input type="text" className="cadence-input cadence-input--grow" value={handleInput} onChange={(e) => setHandleInput(e.target.value)} placeholder="stats.fm username, @handle, or profile URL" aria-label="stats.fm username or profile link" />
+          <button type="submit" className="pill-btn pill-btn--accent" disabled={loading || !handleInput.trim()}><Link2 size={14} /><span>{linkedHandle ? "Update Link" : "Link Handle"}</span></button>
+          <button type="button" className="pill-btn" onClick={() => setShowToken((v) => !v)}><KeyRound size={14} /><span>{showToken ? "Hide Token" : "Private Token"}</span></button>
+          <button type="button" className="pill-btn pill-btn--ghost" title="Open stats.fm sign-in page in your browser" onClick={() => void openStatsFmAuthWindow().catch((err) => onToast?.(err instanceof Error ? err.message : String(err)))}><ExternalLink size={14} /><span>Sign In</span></button>
         </div>
         {showToken && (
           <div className="field-stack">
-            <input type="password" className="cadence-input" value={tokenInput} onChange={(e) => setTokenInput(e.target.value)}
-              placeholder="Optional Bearer token for private stats.fm profiles" aria-label="Optional private stats.fm bearer token" />
+            <input type="password" className="cadence-input" value={tokenInput} onChange={(e) => setTokenInput(e.target.value)} placeholder="Optional Bearer token for private stats.fm profiles" aria-label="Optional private stats.fm bearer token" />
             <span className="field-hint">Public profiles need only a handle. Session tokens stay encrypted on this device.</span>
           </div>
         )}
@@ -101,23 +68,16 @@ export const StatsFmView = memo(function StatsFmView({
 
       {error && (
         <div className="empty-capsule empty-capsule--flush" role="alert">
-          <div className="empty-capsule__title">Could not load stats.fm profile</div>
-          <div className="empty-capsule__hint">{error}</div>
-          {linkedHandle && (
-            <button type="button" className="pill-btn pill-btn--accent pill-btn--sm" onClick={onRefresh} disabled={loading}>
-              <RefreshCw size={13} className={loading ? "spin-icon" : ""} aria-hidden="true" /><span>Retry</span>
-            </button>
-          )}
+          <div className="empty-capsule__title">Could not load stats.fm profile</div><div className="empty-capsule__hint">{error}</div>
+          {linkedHandle && <button type="button" className="pill-btn pill-btn--accent pill-btn--sm" onClick={onRefresh} disabled={loading}><RefreshCw size={13} className={loading ? "spin-icon" : ""} aria-hidden="true" /><span>Retry</span></button>}
         </div>
       )}
-      {loading && !dashboard && <div className="track-list">{Array.from({ length: 6 }, (_, i) => <div key={i} className="skeleton-row" />)}</div>}
+      {loading && !dashboard && <div className="track-list">{[0, 1, 2, 3, 4, 5].map((i) => <div key={i} className="skeleton-row" />)}</div>}
       {!loading && !dashboard && !error && (
         <div className="empty-capsule">
           <div className="empty-capsule__title">Connect your stats.fm profile</div>
           <div className="empty-capsule__hint">Enter your handle above — or preview a public profile like <span className="mono-num">sjoerd</span>.</div>
-          <button type="button" className="pill-btn pill-btn--accent" onClick={() => { setHandleInput("sjoerd"); onLinkAccount("sjoerd", ""); }}>
-            Preview Public Profile (sjoerd)
-          </button>
+          <button type="button" className="pill-btn pill-btn--accent" onClick={() => { setHandleInput("sjoerd"); onLinkAccount("sjoerd", ""); }}>Preview Public Profile (sjoerd)</button>
         </div>
       )}
 
@@ -125,44 +85,20 @@ export const StatsFmView = memo(function StatsFmView({
         <div className="view-stack">
           <div className="glass-raised profile-hero">
             <div className="profile-hero__identity">
-              <div className="avatar-squircle avatar-squircle--lg">
-                <ArtworkImg rawUrl={dashboard.profile.image} size="thumb" alt={dashboard.profile.displayName} fallback={<User size={26} />} />
-              </div>
+              <div className="avatar-squircle avatar-squircle--lg"><ArtworkImg rawUrl={dashboard.profile.image} size="thumb" alt={dashboard.profile.displayName} fallback={<User size={26} />} /></div>
               <div className="profile-hero__copy">
-                <div className="profile-hero__name-row">
-                  <span className="profile-hero__name">{dashboard.profile.displayName}</span>
-                  {dashboard.profile.isPlus && <span className="provider-pill provider-pill--accent">Plus</span>}
-                </div>
-                <div className="profile-hero__sub">
-                  {[dashboard.profile.customId ? `@${dashboard.profile.customId}` : "", dashboard.profile.bio || ""].filter(Boolean).join(" · ")}
-                </div>
+                <div className="profile-hero__name-row"><span className="profile-hero__name">{dashboard.profile.displayName}</span>{dashboard.profile.isPlus && <span className="provider-pill provider-pill--accent">Plus</span>}</div>
+                <div className="profile-hero__sub">{[dashboard.profile.customId ? `@${dashboard.profile.customId}` : "", dashboard.profile.bio || ""].filter(Boolean).join(" · ")}</div>
               </div>
             </div>
-            <CadenceSegmentedTabs
-              size="sm"
-              value={range}
-              options={RANGES.map((r) => ({ value: r.id, label: r.label }))}
-              onChange={onRangeChange}
-              ariaLabel="Time range"
-            />
+            <CadenceSegmentedTabs size="sm" value={range} options={RANGES.map((r) => ({ value: r.id, label: r.label }))} onChange={onRangeChange} ariaLabel="Time range" />
           </div>
 
-          {dashboard.warnings.length > 0 && (
-            <div className="status-banner status-banner--warn" role="status">
-              <ShieldAlert size={16} className="status-banner__icon" aria-hidden="true" />
-              <div className="status-banner__text">{dashboard.warnings.join(" · ")} — add a Private Token above if your profile restricts these feeds.</div>
-            </div>
-          )}
-
+          {dashboard.warnings.length > 0 && <div className="status-banner status-banner--warn" role="status"><ShieldAlert size={16} className="status-banner__icon" aria-hidden="true" /><div className="status-banner__text">{dashboard.warnings.join(" · ")} — add a Private Token above if your profile restricts these feeds.</div></div>}
           {dashboard.currentlyPlaying && (
             <div className="glass-raised live-scrobble-card">
-              <div className="live-scrobble-card__copy">
-                <div className="live-scrobble-card__label">Live on stats.fm</div>
-                <div className="live-scrobble-card__track">{dashboard.currentlyPlaying.title} — {dashboard.currentlyPlaying.artist}</div>
-              </div>
-              <button type="button" className="pill-btn pill-btn--accent pill-btn--sm" onClick={() => onPlayTrack(dashboard.currentlyPlaying!, 0, [dashboard.currentlyPlaying!])}>
-                <Play size={13} fill="currentColor" /><span>Play Now</span>
-              </button>
+              <div className="live-scrobble-card__copy"><div className="live-scrobble-card__label">Live on stats.fm</div><div className="live-scrobble-card__track">{dashboard.currentlyPlaying.title} — {dashboard.currentlyPlaying.artist}</div></div>
+              <button type="button" className="pill-btn pill-btn--accent pill-btn--sm" onClick={() => onPlayTrack(dashboard.currentlyPlaying!, 0, [dashboard.currentlyPlaying!])}><Play size={13} fill="currentColor" /><span>Play Now</span></button>
             </div>
           )}
 
@@ -171,74 +107,37 @@ export const StatsFmView = memo(function StatsFmView({
               [dashboard.summary.privacyRestricted ? "Private" : dashboard.summary.count.toLocaleString(), `Streams (${RANGES.find((r) => r.id === range)?.label ?? range})`],
               [dashboard.summary.privacyRestricted ? "—" : formatHoursTotal(dashboard.summary.durationMs), "Listening Time"],
               [dashboard.summary.privacyRestricted || dashboard.summary.avgTrackMs <= 0 ? "—" : formatClock(dashboard.summary.avgTrackMs, true), "Average Track Length"],
-            ].map(([val, lbl]) => (
-              <div key={lbl} className="stat-capsule"><div className="stat-capsule__value mono-num">{val}</div><div className="stat-capsule__label">{lbl}</div></div>
-            ))}
+            ].map(([val, lbl]) => <div key={lbl} className="stat-capsule"><div className="stat-capsule__value mono-num">{val}</div><div className="stat-capsule__label">{lbl}</div></div>)}
           </div>
 
           <div className="toolbar-row">
-            <CadenceSegmentedTabs
-              value={activeTab}
-              options={[
-                { value: "topTracks" as const, label: `Top Tracks (${topTracks.length})` },
-                { value: "recent" as const, label: `Recently Played (${recentTracks.length})` },
-                { value: "artists" as const, label: `Top Artists (${dashboard.topArtists.length})` },
-                { value: "albums" as const, label: `Top Albums (${dashboard.topAlbums.length})` },
-              ]}
-              onChange={setActiveTab}
-              ariaLabel="stats.fm feeds"
-            />
-            {activeTab === "topTracks" && topTracks.length > 0 && (
-              <button type="button" className="pill-btn pill-btn--accent pill-btn--sm" onClick={() => onPlayTrack(topTracks[0], 0, topTracks)}><Play size={13} fill="currentColor" /><span>Play Top Tracks</span></button>
-            )}
-            {activeTab === "recent" && recentTracks.length > 0 && (
-              <button type="button" className="pill-btn pill-btn--accent pill-btn--sm" onClick={() => onPlayTrack(recentTracks[0], 0, recentTracks)}><Play size={13} fill="currentColor" /><span>Play Recent</span></button>
-            )}
+            <CadenceSegmentedTabs value={activeTab} options={[{ value: "topTracks" as const, label: `Top Tracks (${topTracks.length})` }, { value: "recent" as const, label: `Recently Played (${recentTracks.length})` }, { value: "artists" as const, label: `Top Artists (${dashboard.topArtists.length})` }, { value: "albums" as const, label: `Top Albums (${dashboard.topAlbums.length})` }]} onChange={setActiveTab} ariaLabel="stats.fm feeds" />
+            {activeTab === "topTracks" && topTracks.length > 0 && <button type="button" className="pill-btn pill-btn--accent pill-btn--sm" onClick={() => onPlayTrack(topTracks[0], 0, topTracks)}><Play size={13} fill="currentColor" /><span>Play Top Tracks</span></button>}
+            {activeTab === "recent" && recentTracks.length > 0 && <button type="button" className="pill-btn pill-btn--accent pill-btn--sm" onClick={() => onPlayTrack(recentTracks[0], 0, recentTracks)}><Play size={13} fill="currentColor" /><span>Play Recent</span></button>}
           </div>
 
           {activeTab === "topTracks" && <TrackList tracks={topTracks} {...listProps} emptyTitle="No top tracks visible for this window" emptyHint="Try switching to Lifetime or adding a private stats.fm token." />}
           {activeTab === "recent" && <TrackList tracks={recentTracks} {...listProps} emptyTitle="No recent streams visible" emptyHint="Your stats.fm privacy settings may hide recent streams from public view." />}
-
-          {activeTab === "artists" && (dashboard.topArtists.length === 0 ? (
-            <div className="empty-capsule"><div className="empty-capsule__title">No top artists visible for this window</div><div className="empty-capsule__hint">Try switching to Lifetime or adding a private stats.fm token.</div></div>
-          ) : (
+          {activeTab === "artists" && (!dashboard.topArtists.length ? <div className="empty-capsule"><div className="empty-capsule__title">No top artists visible for this window</div><div className="empty-capsule__hint">Try switching to Lifetime or adding a private stats.fm token.</div></div> : (
             <div className="card-grid">
-              {dashboard.topArtists.map((art, idx) => (
-                <button
-                  key={`${art.position}-${art.name}-${idx}`}
-                  type="button"
-                  className="media-card"
-                  aria-label={`Search top artist #${art.position} ${art.name}`}
-                  onClick={() => onSearchArtistOrAlbum(art.name)}
-                >
-                  <div className="media-card__art media-card__art--round"><ArtworkImg rawUrl={art.image} size="card" alt={art.name} fallback={<User size={34} />} /></div>
-                  <div className="media-card__title" title={`#${art.position} · ${art.name}`}>#{art.position} · {art.name}</div>
-                  <div className="media-card__sub" title={`${art.streams} streams · ${formatHoursTotal(art.playedMs)}`}>{art.streams} streams · {formatHoursTotal(art.playedMs)}</div>
+              {dashboard.topArtists.map((a, idx) => (
+                <button key={`${a.position}-${a.name}-${idx}`} type="button" className="media-card" aria-label={`Search top artist #${a.position} ${a.name}`} onClick={() => onSearchArtistOrAlbum(a.name)}>
+                  <div className="media-card__art media-card__art--round"><ArtworkImg rawUrl={a.image} size="card" alt={a.name} fallback={<User size={34} />} /></div>
+                  <div className="media-card__title" title={`#${a.position} · ${a.name}`}>#{a.position} · {a.name}</div>
+                  <div className="media-card__sub" title={`${a.streams} streams · ${formatHoursTotal(a.playedMs)}`}>{a.streams} streams · {formatHoursTotal(a.playedMs)}</div>
                 </button>
               ))}
             </div>
           ))}
-
-          {activeTab === "albums" && (dashboard.topAlbums.length === 0 ? (
-            <div className="empty-capsule"><div className="empty-capsule__title">No top albums visible for this window</div><div className="empty-capsule__hint">Try switching to Lifetime or adding a private stats.fm token.</div></div>
-          ) : (
+          {activeTab === "albums" && (!dashboard.topAlbums.length ? <div className="empty-capsule"><div className="empty-capsule__title">No top albums visible for this window</div><div className="empty-capsule__hint">Try switching to Lifetime or adding a private stats.fm token.</div></div> : (
             <div className="card-grid">
-              {dashboard.topAlbums.map((alb, idx) => {
-                const q = `${alb.name} ${alb.artist}`.trim();
-                return (
-                  <button
-                    key={`${alb.position}-${alb.artist}-${alb.name}-${idx}`}
-                    type="button"
-                    className="media-card"
-                    aria-label={`Search top album #${alb.position} ${alb.name} by ${alb.artist}`}
-                    onClick={() => onSearchArtistOrAlbum(q)}
-                  >
-                    <div className="media-card__art"><ArtworkImg rawUrl={alb.image} size="card" alt={alb.name} fallback={<Disc3 size={34} />} /><span className="media-card__rank mono-num">#{alb.position}</span></div>
-                    <div className="media-card__title" title={alb.name}>{alb.name}</div>
-                    <div className="media-card__sub" title={`${alb.artist} · ${alb.streams} streams`}>{alb.artist} · {alb.streams} streams</div>
-                  </button>
-                );
-              })}
+              {dashboard.topAlbums.map((alb, idx) => (
+                <button key={`${alb.position}-${alb.artist}-${alb.name}-${idx}`} type="button" className="media-card" aria-label={`Search top album #${alb.position} ${alb.name} by ${alb.artist}`} onClick={() => onSearchArtistOrAlbum(`${alb.name} ${alb.artist}`.trim())}>
+                  <div className="media-card__art"><ArtworkImg rawUrl={alb.image} size="card" alt={alb.name} fallback={<Disc3 size={34} />} /><span className="media-card__rank mono-num">#{alb.position}</span></div>
+                  <div className="media-card__title" title={alb.name}>{alb.name}</div>
+                  <div className="media-card__sub" title={`${alb.artist} · ${alb.streams} streams`}>{alb.artist} · {alb.streams} streams</div>
+                </button>
+              ))}
             </div>
           ))}
         </div>

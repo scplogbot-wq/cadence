@@ -723,6 +723,90 @@ button.loop-pause:focus-visible {
   footer.closing .close__word { font-size: clamp(48px, 16vw, 72px); }
 }
 
+/* Keep the full desktop navigation inside the header at every desktop width. */
+@media (min-width: 1024px) {
+  .nav__bar {
+    gap: clamp(8px, 2vw, 32px);
+  }
+  .nav__links {
+    gap: clamp(0px, 0.28vw, 4px);
+    min-width: 0;
+  }
+  .nav__item {
+    min-width: 0;
+  }
+  .nav__link {
+    --nav-link-pad: clamp(4px, calc(1.92vw - 15.68px), 12px);
+    min-width: 0;
+    padding-inline: var(--nav-link-pad);
+    font-size: clamp(12px, calc(0.72vw + 4.63px), 15px);
+  }
+  .nav__link::before,
+  .nav__link[aria-current="page"]::after {
+    left: var(--nav-link-pad);
+    right: var(--nav-link-pad);
+  }
+  .nav__actions {
+    gap: clamp(8px, 1.1vw, var(--s-4));
+  }
+  .nav__actions > .nav__link {
+    --nav-link-pad: clamp(4px, calc(1.92vw - 15.68px), 8px);
+    padding-inline: var(--nav-link-pad);
+  }
+  .nav__actions .btn {
+    padding-inline: clamp(10px, 1.67vw, var(--s-5));
+    font-size: clamp(12px, calc(0.72vw + 4.63px), 15px);
+  }
+}
+
+/* Keep the desktop header readable on 1024–1279px laptops: reserve room for the actions. */
+@media (min-width: 1024px) and (max-width: 1279px) {
+  .nav__links > .nav__item:nth-child(3) { display: none; }
+  .nav__bar { gap: var(--s-3); }
+  .nav__actions { gap: var(--s-2); }
+  .nav__actions .btn { padding-inline: var(--s-3); }
+}
+
+/* Keep the compact phone bar bounded when the viewport is narrower than the long CTA copy. */
+@media (max-width: 639px) {
+  .nav__bar { gap: var(--s-2); }
+  .nav__logo { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .nav:not(.is-open) .nav__actions { min-width: 0; gap: var(--s-2); }
+  .nav:not(.is-open) .nav__actions .btn {
+    max-width: clamp(132px, 42vw, 184px);
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .nav__toggle { flex: none; }
+}
+
+/* Keep every desktop label and action inside the 1024px header without changing the layout direction. */
+@media (min-width: 1024px) and (max-width: 1100px) {
+  .nav__bar { gap: 12px; }
+  .nav__links { gap: 0; overflow: hidden; }
+  .nav__item { min-width: 0; overflow: hidden; }
+  .nav__link {
+    max-width: 100%;
+    padding-inline: 3px;
+    font-size: 11px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .nav__link::before,
+  .nav__link[aria-current="page"]::after { left: 3px; right: 3px; }
+  .nav__actions { gap: 6px; }
+  .nav__actions > .nav__link { padding-inline: 4px; }
+  .nav__actions .btn {
+    max-width: 190px;
+    min-width: 0;
+    padding-inline: 8px;
+    font-size: 11px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .cad-track-btn, .cad-preset, .cad-dot, .cad-band__fill, .cad-band__thumb,
   .cad-rel-filter, .cad-rel-item, .cad-rel-copy-btn { transition: none !important; }

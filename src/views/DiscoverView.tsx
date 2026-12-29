@@ -8,79 +8,49 @@ import { prefersReducedMotion } from "../motion/spring";
 import { providerLabel } from "../utils/format";
 
 export type DiscoverFeedTab = "home" | "charts" | "audius" | "radio";
-
 interface DiscoverViewProps {
   searchQuery: string; searchResults: Track[]; searchLoading: boolean; searchError: string | null;
-  charts: Track[]; chartsLoading: boolean; ytShelves: FeedShelf[]; audiusTrending: Track[];
-  audiusLoading?: boolean; radioStations: Track[]; radioLoading?: boolean;
-  providerFilter: ProviderKind | "all"; currentTrackId?: string; isPlaying: boolean;
-  favoriteIds: Set<string>; proxyBase?: string; recentSearches?: string[];
+  charts: Track[]; chartsLoading: boolean; ytShelves: FeedShelf[]; audiusTrending: Track[]; audiusLoading?: boolean;
+  radioStations: Track[]; radioLoading?: boolean; providerFilter: ProviderKind | "all"; currentTrackId?: string;
+  isPlaying: boolean; favoriteIds: Set<string>; proxyBase?: string; recentSearches?: string[];
   onClearRecentSearches?: () => void; feedTab?: DiscoverFeedTab; onSelectFeedTab?: (tab: DiscoverFeedTab) => void;
   onQuickSearch: (query: string, provider?: ProviderKind | "all") => void; onClearSearch: () => void;
   onPlayTrack: (track: Track, index: number, list: Track[]) => void; onAddToQueue: (track: Track) => void;
   onToggleFavorite: (track: Track) => void; onAddToPlaylist: (track: Track) => void; onRefreshCharts: () => void;
 }
-
 const MOOD_CHIPS: Array<{ label: string; query: string; provider?: ProviderKind | "all"; icon: typeof Flame }> = [
-  { label: "Energize", query: "upbeat electronic dance mix", icon: Zap },
-  { label: "Focus & Lo-Fi", query: "lofi hip hop study beats", icon: Headphones },
-  { label: "Chill", query: "chill synthwave ambient", icon: CloudMoon },
-  { label: "Workout", query: "high energy phonk workout", icon: Flame },
-  { label: "Late Night", query: "late night rnb soul", icon: Moon },
-  { label: "Daft Punk", query: "Daft Punk", icon: Disc3 },
-  { label: "Nujabes", query: "Nujabes", icon: Disc3 },
-  { label: "Lo-Fi Radio", query: "lofi", provider: "radio", icon: Radio },
+  { label: "Energize", query: "upbeat electronic dance mix", icon: Zap }, { label: "Focus & Lo-Fi", query: "lofi hip hop study beats", icon: Headphones },
+  { label: "Chill", query: "chill synthwave ambient", icon: CloudMoon }, { label: "Workout", query: "high energy phonk workout", icon: Flame },
+  { label: "Late Night", query: "late night rnb soul", icon: Moon }, { label: "Daft Punk", query: "Daft Punk", icon: Disc3 },
+  { label: "Nujabes", query: "Nujabes", icon: Disc3 }, { label: "Lo-Fi Radio", query: "lofi", provider: "radio", icon: Radio },
   { label: "Jazz Radio", query: "jazz", provider: "radio", icon: Radio },
 ];
-
-const SkeletonRows = ({ n = 6 }: { n?: number }) => (
-  <div className="track-list">{Array.from({ length: n }, (_, i) => <div key={i} className="skeleton-row" />)}</div>
-);
+const SkeletonRows = ({ n = 6 }: { n?: number }) => <div className="track-list">{Array.from({ length: n }, (_, i) => <div key={i} className="skeleton-row" />)}</div>;
 
 export const DiscoverView = memo(function DiscoverView({
-  searchQuery, searchResults, searchLoading, searchError, charts, chartsLoading, ytShelves,
-  audiusTrending, audiusLoading = false, radioStations, radioLoading = false, providerFilter,
-  currentTrackId, isPlaying, favoriteIds, recentSearches = [], onClearRecentSearches,
-  feedTab: controlledTab, onSelectFeedTab, onQuickSearch, onClearSearch, onPlayTrack,
-  onAddToQueue, onToggleFavorite, onAddToPlaylist, onRefreshCharts,
+  searchQuery, searchResults, searchLoading, searchError, charts, chartsLoading, ytShelves, audiusTrending,
+  audiusLoading = false, radioStations, radioLoading = false, providerFilter, currentTrackId, isPlaying, favoriteIds,
+  recentSearches = [], onClearRecentSearches, feedTab: controlledTab, onSelectFeedTab, onQuickSearch, onClearSearch,
+  onPlayTrack, onAddToQueue, onToggleFavorite, onAddToPlaylist, onRefreshCharts,
 }: DiscoverViewProps) {
-  const [localTab, setLocalTab] = useState<DiscoverFeedTab>("home");
-  const feedTab = controlledTab ?? localTab;
-  const [showAllCharts, setShowAllCharts] = useState(false);
-  const moodRailRef = useRef<HTMLDivElement | null>(null);
+  const [localTab, setLocalTab] = useState<DiscoverFeedTab>("home"), [showAllCharts, setShowAllCharts] = useState(false);
+  const feedTab = controlledTab ?? localTab, moodRailRef = useRef<HTMLDivElement | null>(null);
   const [moodScroll, setMoodScroll] = useState({ left: false, right: false });
 
   useEffect(() => {
-    const el = moodRailRef.current;
-    if (!el) return;
+    const el = moodRailRef.current; if (!el) return;
     const sync = () => {
-      const left = el.scrollLeft > 2;
-      const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 2;
-      setMoodScroll((p) => (p.left === left && p.right === right ? p : { left, right }));
+      const l = el.scrollLeft > 2, r = el.scrollLeft + el.clientWidth < el.scrollWidth - 2;
+      setMoodScroll((p) => (p.left === l && p.right === r ? p : { left: l, right: r }));
     };
-    sync();
-    const onWheel = (e: WheelEvent) => {
-      if (el.scrollWidth <= el.clientWidth || Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
-      e.preventDefault();
-      el.scrollLeft += e.deltaY;
-    };
-    el.addEventListener("scroll", sync, { passive: true });
-    el.addEventListener("wheel", onWheel, { passive: false });
-    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(sync) : null;
-    ro?.observe(el);
-    return () => {
-      el.removeEventListener("scroll", sync);
-      el.removeEventListener("wheel", onWheel);
-      ro?.disconnect();
-    };
+    const onWheel = (e: WheelEvent) => { if (el.scrollWidth > el.clientWidth && Math.abs(e.deltaY) > Math.abs(e.deltaX)) { e.preventDefault(); el.scrollLeft += e.deltaY; } };
+    sync(); el.addEventListener("scroll", sync, { passive: true }); el.addEventListener("wheel", onWheel, { passive: false });
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(sync) : null; ro?.observe(el);
+    return () => { el.removeEventListener("scroll", sync); el.removeEventListener("wheel", onWheel); ro?.disconnect(); };
   }, []);
 
-  const scrollMood = (dir: -1 | 1) => {
-    moodRailRef.current?.scrollBy({ left: dir * 220, behavior: prefersReducedMotion() ? "auto" : "smooth" });
-  };
-  const moodFadeCls = moodScroll.left && moodScroll.right ? "mood-rail--fade-both"
-    : moodScroll.right ? "mood-rail--fade-right"
-    : moodScroll.left ? "mood-rail--fade-left" : "";
+  const scrollMood = (dir: -1 | 1) => moodRailRef.current?.scrollBy({ left: dir * 220, behavior: prefersReducedMotion() ? "auto" : "smooth" });
+  const moodFadeCls = moodScroll.left && moodScroll.right ? "mood-rail--fade-both" : moodScroll.right ? "mood-rail--fade-right" : moodScroll.left ? "mood-rail--fade-left" : "";
   const showSearch = searchQuery.trim().length > 0 || searchResults.length > 0 || searchLoading;
   const homeCharts = useMemo(() => (showAllCharts ? charts : charts.slice(0, 12)), [charts, showAllCharts]);
   const homeShelves = useMemo(() => ytShelves.map((shelf) => ({ shelf, preview: shelf.tracks.slice(0, 6) })), [ytShelves]);
@@ -89,8 +59,7 @@ export const DiscoverView = memo(function DiscoverView({
   const listProps = { currentTrackId, isPlaying, favoriteIds, onPlayTrack, onAddToQueue, onToggleFavorite, onAddToPlaylist };
 
   const tabs: Array<[DiscoverFeedTab, string]> = [
-    ["home", "Quick Picks & Charts"],
-    ["charts", `Global Top 30 (${charts.length})`],
+    ["home", "Quick Picks & Charts"], ["charts", `Global Top 30 (${charts.length})`],
     ["audius", `Audius Trending${audiusTrending.length ? ` (${audiusTrending.length})` : ""}`],
     ["radio", `Live Radio${radioStations.length ? ` (${radioStations.length})` : ""}`],
   ];
@@ -105,51 +74,28 @@ export const DiscoverView = memo(function DiscoverView({
       <div className="view-header">
         <div className="view-header__copy">
           <h1 className="view-title">{showSearch ? `Results for "${searchQuery}"` : "Discover"}</h1>
-          <p className="view-subtitle">
-            {showSearch ? (providerFilter === "all" ? "Matched tracks across connected sources" : `${providerLabel(providerFilter)} matches`)
-              : "Global charts, curated picks, and live radio"}
-          </p>
+          <p className="view-subtitle">{showSearch ? (providerFilter === "all" ? "Matched tracks across connected sources" : `${providerLabel(providerFilter)} matches`) : "Global charts, curated picks, and live radio"}</p>
         </div>
         <div className="view-header__actions">
           {showSearch && <button type="button" className="pill-btn pill-btn--ghost pill-btn--sm" onClick={onClearSearch}><X size={14} /><span>Clear</span></button>}
-          {showSearch && searchResults.length > 0 && (
-            <button type="button" className="pill-btn pill-btn--accent pill-btn--sm" onClick={() => onPlayTrack(searchResults[0], 0, searchResults)}>
-              <Play size={14} fill="currentColor" /><span>Play Results</span>
-            </button>
-          )}
+          {showSearch && searchResults.length > 0 && <button type="button" className="pill-btn pill-btn--accent pill-btn--sm" onClick={() => onPlayTrack(searchResults[0], 0, searchResults)}><Play size={14} fill="currentColor" /><span>Play Results</span></button>}
           <button type="button" className="pill-btn pill-btn--sm" onClick={onRefreshCharts} disabled={anyRefreshing} aria-label="Refresh Discover feeds"><RefreshCw size={13} className={anyRefreshing ? "spin-icon" : ""} /><span>Refresh</span></button>
         </div>
       </div>
 
       <div className="mood-rail-wrap">
-        {moodScroll.left && (
-          <button type="button" className="mood-rail__btn mood-rail__btn--left" onClick={() => scrollMood(-1)} aria-label="Scroll mood picks left">
-            <ChevronLeft size={14} aria-hidden="true" />
-          </button>
-        )}
+        {moodScroll.left && <button type="button" className="mood-rail__btn mood-rail__btn--left" onClick={() => scrollMood(-1)} aria-label="Scroll mood picks left"><ChevronLeft size={14} aria-hidden="true" /></button>}
         <div ref={moodRailRef} className={`mood-rail ${moodFadeCls}`} aria-label="Quick mood and station picks">
-          {MOOD_CHIPS.map(({ label, query, provider, icon: Icon }) => (
-            <button key={label} type="button" className="mood-chip" onClick={() => onQuickSearch(query, provider)}>
-              <Icon size={12} aria-hidden="true" /><span>{label}</span>
-            </button>
-          ))}
+          {MOOD_CHIPS.map(({ label, query, provider, icon: Icon }) => <button key={label} type="button" className="mood-chip" onClick={() => onQuickSearch(query, provider)}><Icon size={12} aria-hidden="true" /><span>{label}</span></button>)}
         </div>
-        {moodScroll.right && (
-          <button type="button" className="mood-rail__btn mood-rail__btn--right" onClick={() => scrollMood(1)} aria-label="Scroll mood picks right">
-            <ChevronRight size={14} aria-hidden="true" />
-          </button>
-        )}
+        {moodScroll.right && <button type="button" className="mood-rail__btn mood-rail__btn--right" onClick={() => scrollMood(1)} aria-label="Scroll mood picks right"><ChevronRight size={14} aria-hidden="true" /></button>}
       </div>
 
       {!showSearch && recentSearches.length > 0 && (
         <div className="recent-searches-row">
           <span className="recent-searches-label">Recent</span>
-          {recentSearches.slice(0, 8).map((term) => (
-            <button key={term} type="button" className="recent-chip" onClick={() => onQuickSearch(term)}><Clock size={11} aria-hidden="true" /><span>{term}</span></button>
-          ))}
-          {onClearRecentSearches && (
-            <button type="button" className="recent-chip recent-chip--clear" onClick={onClearRecentSearches} aria-label="Clear recent searches"><X size={11} aria-hidden="true" /><span>Clear</span></button>
-          )}
+          {recentSearches.slice(0, 8).map((term) => <button key={term} type="button" className="recent-chip" onClick={() => onQuickSearch(term)}><Clock size={11} aria-hidden="true" /><span>{term}</span></button>)}
+          {onClearRecentSearches && <button type="button" className="recent-chip recent-chip--clear" onClick={onClearRecentSearches} aria-label="Clear recent searches"><X size={11} aria-hidden="true" /><span>Clear</span></button>}
         </div>
       )}
 
@@ -157,93 +103,64 @@ export const DiscoverView = memo(function DiscoverView({
         <section className="view-section">
           <div className="section-heading">
             <span>{providerFilter === "all" ? "Matched Tracks" : `${providerLabel(providerFilter)} Results`}</span>
-            <span className="section-heading__meta mono-num">
-              {searchLoading ? (searchResults.length ? `${searchResults.length} tracks · refining…` : "Searching…") : `${searchResults.length} tracks`}
-            </span>
+            <span className="section-heading__meta mono-num">{searchLoading ? (searchResults.length ? `${searchResults.length} tracks · refining…` : "Searching…") : `${searchResults.length} tracks`}</span>
           </div>
           {searchLoading && !searchResults.length ? <SkeletonRows n={5} /> : searchError && !searchResults.length ? (
             <div className="empty-capsule">
-              <div className="empty-capsule__title">Lookup hit a snag</div>
-              <div className="empty-capsule__hint">{searchError}</div>
+              <div className="empty-capsule__title">Lookup hit a snag</div><div className="empty-capsule__hint">{searchError}</div>
               <button type="button" className="pill-btn pill-btn--accent pill-btn--sm" onClick={() => onQuickSearch(searchQuery, providerFilter)}>Retry Search</button>
             </div>
-          ) : (
-            <TrackList tracks={searchResults} {...listProps} emptyTitle="No matching tracks found"
-              emptyHint="Try switching the source filter to All Sources or pasting a playlist link." />
-          )}
+          ) : <TrackList tracks={searchResults} {...listProps} emptyTitle="No matching tracks found" emptyHint="Try switching the source filter to All Sources or pasting a playlist link." />}
         </section>
       )}
 
       <div className="toolbar-row">
-        <CadenceSegmentedTabs
-          value={feedTab}
-          options={tabs.map(([value, label]) => ({ value, label }))}
-          onChange={switchTab}
-          ariaLabel="Discover feeds"
-        />
-        {feedTab === "home" && charts.length > 0 && (
-          <button type="button" className="pill-btn pill-btn--sm" onClick={() => onPlayTrack(charts[0], 0, charts)}>
-            <Play size={12} fill="currentColor" /><span>Play Top Charts</span>
-          </button>
-        )}
+        <CadenceSegmentedTabs value={feedTab} options={tabs.map(([value, label]) => ({ value, label }))} onChange={switchTab} ariaLabel="Discover feeds" />
+        {feedTab === "home" && charts.length > 0 && <button type="button" className="pill-btn pill-btn--sm" onClick={() => onPlayTrack(charts[0], 0, charts)}><Play size={12} fill="currentColor" /><span>Play Top Charts</span></button>}
       </div>
 
-      {feedTab === "home" ? (
+      {feedTab === "home" ? (chartsLoading && !charts.length && !ytShelves.length ? <SkeletonRows /> : (
         <>
-          {chartsLoading && charts.length === 0 && ytShelves.length === 0 ? <SkeletonRows /> : (
-            <>
-              {charts.length > 0 && (
-                <section className="view-section">
-                  <div className="section-heading section-heading--flush"><span>Trending Worldwide</span><span className="section-heading__meta">stats.fm</span></div>
-                  <div className="featured-grid" role="list">
-                    {charts.slice(0, 4).map((track, idx) => (
-                      <div key={`${track.id}-featured-${idx}`} role="listitem" className="stagger-card" style={{ ["--stagger-i" as string]: idx }}>
-                        <button type="button" className="media-card" onClick={() => onPlayTrack(track, idx, charts)}>
-                          <div className="media-card__art">
-                            <ArtworkImg rawUrl={track.artworkUrl} size="card" eager fallback={<Disc3 size={34} />} />
-                            <span className="media-card__rank mono-num">#{idx + 1}</span>
-                            <span className="media-card__play" aria-hidden="true"><Play size={16} fill="currentColor" /></span>
-                          </div>
-                          <div className="media-card__title" title={track.title}>{track.title}</div>
-                          <div className="media-card__sub" title={track.artist}>{track.artist}</div>
-                        </button>
+          {charts.length > 0 && (
+            <section className="view-section">
+              <div className="section-heading section-heading--flush"><span>Trending Worldwide</span><span className="section-heading__meta">stats.fm</span></div>
+              <div className="featured-grid" role="list">
+                {charts.slice(0, 4).map((track, idx) => (
+                  <div key={`${track.id}-featured-${idx}`} role="listitem" className="stagger-card" style={{ ["--stagger-i" as string]: idx }}>
+                    <button type="button" className="media-card" onClick={() => onPlayTrack(track, idx, charts)}>
+                      <div className="media-card__art">
+                        <ArtworkImg rawUrl={track.artworkUrl} size="card" eager fallback={<Disc3 size={34} />} />
+                        <span className="media-card__rank mono-num">#{idx + 1}</span>
+                        <span className="media-card__play" aria-hidden="true"><Play size={16} fill="currentColor" /></span>
                       </div>
-                    ))}
-                  </div>
-                </section>
-              )}
-              {homeShelves.map(({ shelf, preview }, sIdx) => (
-                <section key={`${shelf.title}-${sIdx}`} className="view-section">
-                  <div className="section-heading">
-                    <span>{shelf.title}</span>
-                    {shelf.tracks.length > 0 && (
-                      <button type="button" className="pill-btn pill-btn--sm" onClick={() => onPlayTrack(shelf.tracks[0], 0, shelf.tracks)}>
-                        <Play size={12} fill="currentColor" /><span>Play Mix</span>
-                      </button>
-                    )}
-                  </div>
-                  <TrackList tracks={preview} contextList={shelf.tracks} {...listProps} />
-                </section>
-              ))}
-              <section className="view-section">
-                <div className="section-heading">
-                  <span>Global Top Tracks</span>
-                  {charts.length > 12 && (
-                    <button type="button" className="pill-btn pill-btn--sm" onClick={() => setShowAllCharts((v) => !v)}>
-                      <span>{showAllCharts ? "Show Top 12" : `Show All ${charts.length}`}</span>
+                      <div className="media-card__title" title={track.title}>{track.title}</div>
+                      <div className="media-card__sub" title={track.artist}>{track.artist}</div>
                     </button>
-                  )}
-                </div>
-                <TrackList tracks={homeCharts} contextList={charts} {...listProps} emptyTitle="Global charts unavailable" emptyHint="Check your connection or press Refresh above." />
-              </section>
-            </>
+                  </div>
+                ))}
+              </div>
+            </section>
           )}
+          {homeShelves.map(({ shelf, preview }, sIdx) => (
+            <section key={`${shelf.title}-${sIdx}`} className="view-section">
+              <div className="section-heading">
+                <span>{shelf.title}</span>
+                {shelf.tracks.length > 0 && <button type="button" className="pill-btn pill-btn--sm" onClick={() => onPlayTrack(shelf.tracks[0], 0, shelf.tracks)}><Play size={12} fill="currentColor" /><span>Play Mix</span></button>}
+              </div>
+              <TrackList tracks={preview} contextList={shelf.tracks} {...listProps} />
+            </section>
+          ))}
+          <section className="view-section">
+            <div className="section-heading">
+              <span>Global Top Tracks</span>
+              {charts.length > 12 && <button type="button" className="pill-btn pill-btn--sm" onClick={() => setShowAllCharts((v) => !v)}><span>{showAllCharts ? "Show Top 12" : `Show All ${charts.length}`}</span></button>}
+            </div>
+            <TrackList tracks={homeCharts} contextList={charts} {...listProps} emptyTitle="Global charts unavailable" emptyHint="Check your connection or press Refresh above." />
+          </section>
         </>
-      ) : (() => {
-        const spec = feedSpec[feedTab];
-        return spec.loading && !spec.tracks.length ? <SkeletonRows /> : (
-          <TrackList tracks={spec.tracks} {...listProps} emptyTitle={spec.title} emptyHint={spec.hint} />
-        );
+      )) : (() => {
+        const s = feedSpec[feedTab];
+        return s.loading && !s.tracks.length ? <SkeletonRows /> : <TrackList tracks={s.tracks} {...listProps} emptyTitle={s.title} emptyHint={s.hint} />;
       })()}
     </div>
   );

@@ -99,9 +99,11 @@ test("marketplace API full publish -> catalog -> download -> reorder -> delete l
   const gotBytes = new Uint8Array(await dlRes.arrayBuffer());
   assert.deepEqual(gotBytes, zipBytes);
 
-  // Repeat download from same IP within window does not inflate counter
+  // Every successful package GET counts, including repeat downloads from the same IP.
   const dlRes2 = await handler(new Request("https://cadence.test/api/marketplace/v1/packages/cadence.chess"));
   assert.equal(dlRes2.status, 200);
+  const headRes = await handler(new Request("https://cadence.test/api/marketplace/v1/packages/cadence.chess", { method: "HEAD" }));
+  assert.equal(headRes.status, 200);
 
   const notModRes = await handler(
     new Request("https://cadence.test/api/marketplace/v1/packages/cadence.chess", {
@@ -111,7 +113,7 @@ test("marketplace API full publish -> catalog -> download -> reorder -> delete l
   assert.equal(notModRes.status, 304);
 
   const catAfter = await (await handler(new Request("https://cadence.test/api/marketplace/v1/catalog"))).json();
-  assert.equal(catAfter.plugins[0].downloads, 1);
+  assert.equal(catAfter.plugins[0].downloads, 2);
 
   const delRes = await handler(
     new Request("https://cadence.test/api/marketplace/v1/admin/plugins/cadence.chess", {
