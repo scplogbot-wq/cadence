@@ -46,6 +46,11 @@
   margin: 0 auto;
   padding-top: var(--nav, 72px);
 }
+/* Override system.css fixed 100svh section heights so hero & catalog flow cleanly above the footer */
+.marketplace-page main > :is(section, .section) {
+  height: auto !important;
+  min-height: 0 !important;
+}
 
 /* Editorial Hero */
 .marketplace-hero {
